@@ -5,12 +5,12 @@
 #   @DSH_BIN@      dsh 可执行文件的绝对路径（pnpm 的 shim）
 #   @ASSISTANT_HOME@ 数据根（默认 ~/.dsh-assistant）
 #   @CONFIG_DIR@   env 文件所在目录（默认 ~/.config/dsh-assistant）
-#   @NODE_BIN_DIR@ Node 的绝对目录（版本管理器给出的目录）—— 必须钉死版本路径：
-#                  systemd 用户单元拿不到版本管理器的 shell 初始化 PATH，不钉死就会找不到 node。
+#   @NODE_BIN_DIR@ Node 的绝对目录（fnm 默认别名）—— 必须给绝对路径：
+#                  systemd 用户单元拿不到版本管理器的 shell 初始化 PATH，裸 node 会找不到。
 #   @PNPM_BIN_DIR@ pnpm 的 bin 目录
 #
 # 三个刻意的写法：
-#  1. PATH 里放绝对版本路径（代价：版本管理器换默认版本后要重跑 install.sh）；
+#  1. PATH 里放绝对路径；用 fnm 的 aliases/default 跟随默认版本，升级 node 后无需重跑 install.sh；
 #  2. 代理依赖是可选的：需要 `Wants/After=<proxy>.service` 时，在
 #     ~/.config/systemd/user/dsh-assistant.service.d/ 加一个 drop-in；
 #  3. 不写 network-online.target：它不属于用户管理器，写了是无效依赖。

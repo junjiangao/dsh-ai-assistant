@@ -74,7 +74,14 @@ NODE_BIN="$(command -v node || true)"
 PNPM_BIN="$(command -v pnpm || true)"
 [ -n "$PNPM_BIN" ] || { echo "install: 找不到 pnpm" >&2; exit 1; }
 
-NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN")")"
+# 单元 PATH 用 fnm 的默认别名目录（跟随默认版本），而不是解析后的版本目录：
+# 版本目录在升级 node 后失效；systemd 里的 sh 脚本不读 shell 初始化，裸 node 找不到。
+FNM_NODE_BIN_DIR="${FNM_DIR:-$HOME/.local/share/fnm}/aliases/default/bin"
+if [ -x "$FNM_NODE_BIN_DIR/node" ]; then
+  NODE_BIN_DIR="$FNM_NODE_BIN_DIR"
+else
+  NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN")")"
+fi
 PNPM_BIN_DIR="$(dirname "$(readlink -f "$PNPM_BIN")")"
 
 say "install: DSH_HOME=$DSH_HOME"
