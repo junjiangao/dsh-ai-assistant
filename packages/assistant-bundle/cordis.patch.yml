@@ -91,10 +91,6 @@
 - id: workspace-files
   disabled: true
 
-# 浏览器账号设置
-- id: account-controller
-  disabled: true
-
 # 浏览器设置面板
 - id: settings-controller
   disabled: true
@@ -121,10 +117,6 @@
 
 # 浏览器点赞/点踩
 - id: message-feedback
-  disabled: true
-
-# 浏览器文档预览的转换后端
-- id: office-to-pdf
   disabled: true
 
 # 浏览器「本轮改动文件」卡片的数据源
@@ -229,9 +221,6 @@
 - id: ui-plugin-manager
   disabled: true
 
-- id: ui-settings-plugin-inventory
-  disabled: true
-
 - id: ui-conversation
   disabled: true
 
@@ -311,9 +300,6 @@
   disabled: true
 
 - id: ui-settings-session-log
-  disabled: true
-
-- id: ui-settings-plugins
   disabled: true
 
 - id: ui-settings-shell

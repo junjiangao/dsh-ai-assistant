@@ -25,7 +25,7 @@ docs/notes/           # DSH 接口契约与实现限制
 
 ## 环境要求
 
-- Linux、Node.js 22.18 或更新版本、pnpm 10，以及 DSH `0.2.2-rc.1`。
+- Linux、Node.js 22.18 或更新版本、pnpm 10，以及 DSH `0.2.3-alpha.2`。
 - 若使用 systemd 常驻运行，需要可用的 systemd 用户会话。
 - Telegram 通道需要 Bot Token、获准使用机器人的 owner 用户 ID，以及到 Telegram Bot API 的出站连接。
 
@@ -34,7 +34,7 @@ DSH 版本和安装方式会影响 bundle 兼容性。接口事实见 [DSH API �
 ## 安装
 
 ```sh
-pnpm add -g @deepseek-ai/dsh@0.2.2-rc.1
+pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.2
 pnpm install
 ./deploy/install.sh
 ```

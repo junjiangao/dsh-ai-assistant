@@ -1,6 +1,7 @@
-# DSH 0.2.2-rc.1 接口契约（本项目实际依赖的部分）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.2.3-alpha.2）
 
 > 本文只记录**本项目代码实际调用**的接口，以及从随包源码核对到的事实。关键条给出源码位置；升级 DSH 后按当前设计 §9.7 重新核对。
+> 正文源码行号采集自 `0.2.2-rc.1`；升到 `0.2.3-alpha.2` 时复核了 preset 新增行的插件包是否存在、两处构建的行清单是否一致（§11.1），行号未逐条重采，定位以符号名为准。
 > `$DSH_NM` 表示当前 DSH 安装树下的 `node_modules/@deepseek-ai`；以下源码位置均相对于该目录。
 
 ## 1. 插件（Cordis row）形态
@@ -131,10 +132,11 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 
 ## 11. 兼容性补充
 
-1. **同一个版本号有两个不同的构建**：`~/.local/opt/deepseek-harness/resources/app/dsh`（Electron 随包）
-   与 `dsh` 命令实际加载的 npm 全局安装并不一致：npm 版的 `dsh-web-app` 少 `mcp-manager` 与
-   `ui-agent-team` 两行，且 `@deepseek-ai/dsh-mcp-manager` 包本身不存在。`presets/standard.patch.yml` 两份一致。
-   判断"当前是哪一份"：`command -v dsh` 的 shim 里写死的 `NODE_PATH`（`gen-preset.mjs` 就是这么找的）。
+1. **同一版本号可能有两个构建**：`~/.local/opt/deepseek-harness/resources/app/dsh`（Electron 随包）
+   与 `dsh` 命令实际加载的 npm 全局安装。`0.2.2-rc.1` 时两者不一致（npm 版 `dsh-web-app` 少
+   `mcp-manager`、`ui-agent-team` 两行，且 `@deepseek-ai/dsh-mcp-manager` 包不存在）；`0.2.3-alpha.2`
+   两者行清单一致，`presets/standard.patch.yml` 也相同。判断"当前是哪一份"：
+   `command -v dsh` 的 shim 里写死的 `NODE_PATH`（`gen-preset.mjs` 就是这么找的）。
 2. **`disabled` 在启动审计阶段求值，此时行 `inject` 未生效**：因此 `!!js` 里不能出现
    `ctx.<service>`，连 `ctx.get('<service>')` 也会让该行被判 `failed to import`（审计只打印这句，不带原因）。
    只能读 `process.*` 等全局对象。

@@ -2,9 +2,10 @@
 
 ## 1. 宿主兼容性
 
-接口基线是 DSH npm `0.2.2-rc.1`。同版本的 npm 与桌面随包构建有插件行差异，
-例如 npm 构建缺少 `ui-agent-team`，普通 preset 检查会告警；升级核对可使用 `--strict`。
-生成器提供显式上游目录参数，也能从 DSH 安装位置发现上游包。
+接口基线是 DSH npm `0.2.3-alpha.2`。该版本的 npm 全局安装与桌面随包构建行清单一致
+（`cordis.patch.yml` 的 id 集合与 `presets/standard.patch.yml` 内容相同）；`0.2.2-rc.1` 曾有两处差异
+（npm 版缺 `mcp-manager`、`ui-agent-team`，且 `dsh-mcp-manager` 包不存在），升级核对仍用 `--strict`
+要求删除名单全命中。生成器提供显式上游目录参数，也能从 DSH 安装位置发现上游包。
 
 ## 2. 实现取舍
 
@@ -37,6 +38,7 @@
 | 开机自启、完整恢复 | 需部署环境验收 |
 | 第三方 MCP | 默认未安装管理器或 server，需另行配置和验收 |
 | 配置变更 | 身份和话题设置在启动时加载，修改后重启生效 |
+| 表现层裁剪覆盖度 | `0.2.3-alpha.2` 新增的浏览器行（`ui-session-status`、`ui-account-notifications`、`ui-connector-account`、`ui-session-panel`、`remote-connection`、三个 `client-ui-*`）尚未列入删除名单。临时数据根实测可启动，其中 `remote-connection` 停在 pending（等 `webServer`/`webApp`）、不阻塞；若追加禁用，`mcp-account` 会因失去 `connectorAccounts` 转为 pending，故本次不扩大裁剪，留待真实部署环境决策。 |
 
 ## 5. 维护
 

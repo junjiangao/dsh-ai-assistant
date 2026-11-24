@@ -285,8 +285,9 @@ validateGenerated(generated);
 const missing = validateDeleteList(webApp, layers);
 
 if (missing.length > 0) {
-  // 注意：`0.2.2-rc.1` 的**已发布** npm 包与 Electron 随包副本内容并不完全一致
-  // （后者多出 mcp-manager / ui-agent-team 两行）。因此"删不掉"只按告警处理，
+  // 注意：历史上（0.2.2-rc.1）已发布 npm 包与 Electron 随包副本的行清单不一致
+  // （后者多出 mcp-manager / ui-agent-team 两行）；0.2.3-alpha.2 两者已一致。
+  // 版本管理器或安装方式仍可能带来行差异，因此"删不掉"只按告警处理，
   // 而不是让安装失败；`--strict` 供升级核对时显式要求全命中。
   process.stderr.write(`⚠️  删除名单里有 ${missing.length} 个 row id 不在当前安装（${webApp}）里：\n  ${missing.join('\n  ')}\n`);
   process.stderr.write('   这一行会被 profile 忽略（不会崩），但也就"悄悄删不掉"；DSH 升级后请对照更新 cordis.patch.yml。\n');
