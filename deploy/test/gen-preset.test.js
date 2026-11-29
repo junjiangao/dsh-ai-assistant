@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+
+/**
+ * gen-preset 的"同树"解析：源码树里兄弟目录叫 base（不是 dsh-base）。
+ *
+ * 这里用真实的 dsh-web-app 内容搭一个源码形状的假树（packages/bundle/web-app + packages/bundle/base），
+ * 只有把 base 找对，生成的 preset 才能与仓库里的快照一致；硬拼 "dsh-base" 会让 --check 失败。
+ */
+
+const REPO_ROOT = join(import.meta.dirname, '..', '..');
+
+/** @returns {string | undefined} */
+function installedDsh() {
+  try {
+    return execFileSync('sh', ['-c', 'command -v dsh'], { encoding: 'utf8' }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => {
+  it('源码布局（兄弟目录叫 base）也能通过 --check', t => {
+    const dsh = installedDsh();
+    if (dsh === undefined) {
+      t.skip('本机没有全局 dsh，跳过（该用例需要一份真实安装树）');
+      return;
+    }
+    const webapp = execFileSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' })
+      .trim().split('\n').at(-1) ?? '';
+    if (!existsSync(join(webapp, 'cordis.patch.yml'))) {
+      t.skip('本机安装树里没有 dsh-web-app 的 cordis.patch.yml，跳过');
+      return;
+    }
+    const base = ['dsh-base', 'base']
+      .map((name) => join(join(webapp, '..'), name))
+      .find((dir) => existsSync(join(dir, 'cordis.patch.yml')));
+    assert.ok(base !== undefined, '安装树里应该有 dsh-base 的 cordis.patch.yml');
+
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-tree-'));
+    try {
+      const bundle = join(root, 'packages', 'bundle');
+      mkdirSync(bundle, { recursive: true });
+      // dereference：--print-web-app 给的是安装树里的嵌套路径，直接 cp 会复制成符号链接。
+      cpSync(webapp, join(bundle, 'web-app'), { recursive: true, dereference: true });
+      mkdirSync(join(bundle, 'base'), { recursive: true });
+      cpSync(join(base, 'cordis.patch.yml'), join(bundle, 'base', 'cordis.patch.yml'));
+      // 同树校验要看包清单：目录名可以叫 base，包名必须是 @deepseek-ai/dsh-base。
+      cpSync(join(base, 'package.json'), join(bundle, 'base', 'package.json'));
+      const output = execFileSync(process.execPath, [
+        join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--check', '--web-app', join(bundle, 'web-app')
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      assert.match(output, /核对均通过/u);
+      // 反面证据：删掉 base 的包清单必须失败 —— 说明同树校验真的读 packages/bundle/base，
+      // 而不是硬拼 dsh-base（那个路径根本不存在，硬拼的话错误里只会出现 dsh-base 路径）。
+      rmSync(join(bundle, 'base', 'package.json'));
+      let message = '';
+      try {
+        execFileSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--check', '--web-app', join(bundle, 'web-app')],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        message = String(error.stderr ?? '');
+      }
+      assert.match(message, /找不到 @deepseek-ai\/dsh-base/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

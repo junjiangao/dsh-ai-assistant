@@ -1,0 +1,751 @@
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  UpgradeError,
+  bundleFreshness,
+  classifyDshBin,
+  compareTrees,
+  findOnPath,
+  heartbeatStatus,
+  isInside,
+  normalizeRemote,
+  parseProperties,
+  pidState,
+  presetCleanInGit,
+  profileBundleProtocol,
+  readBaseline,
+  readUnitInfo,
+  satisfiesRange,
+  shimTarget,
+  unitMatchesTarget,
+  unitState,
+  verifyEnvFileLayout,
+  verifyEnvFileTargets,
+  verifyInstallTree,
+  verifySourceBuild
+} from '../upgrade-lib.mjs';
+
+/** @param {string} [prefix] */
+function tempDir(prefix = 'upgrade-lib-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+/** @param {string} file @param {unknown} value */
+function writeJson(file, value) {
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, JSON.stringify(value) + '\n');
+}
+
+describe('verifyInstallTree：同树校验', () => {
+  it('npm/安装布局：dsh-web-app 与 dsh-base 是同作用域兄弟目录', () => {
+    const root = tempDir();
+    try {
+      const scope = join(root, 'node_modules', '@deepseek-ai');
+      writeJson(join(scope, 'dsh-web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
+      writeJson(join(scope, 'dsh-base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      const result = verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app'), expectedVersion: '1.0.0' });
+      assert.equal(result.webAppVersion, '1.0.0');
+      assert.equal(result.baseVersion, '1.0.0');
+      assert.match(result.treeRoot, /node_modules\/@deepseek-ai$/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('源码布局：兄弟目录名是 base，包名仍是 @deepseek-ai/dsh-base', () => {
+    const root = tempDir();
+    try {
+      const bundleDir = join(root, 'packages', 'bundle');
+      writeJson(join(bundleDir, 'web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '2.0.0' });
+      writeJson(join(bundleDir, 'base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '2.0.0' });
+      const result = verifyInstallTree({ webAppDir: join(bundleDir, 'web-app'), expectedVersion: '2.0.0' });
+      assert.equal(result.baseVersion, '2.0.0');
+      assert.match(result.baseDir, /packages\/bundle\/base$/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('缺少 dsh-base / 版本不符 / 跨树链接都要失败', () => {
+    const root = tempDir();
+    const other = tempDir('upgrade-lib-other-');
+    try {
+      const scope = join(root, 'node_modules', '@deepseek-ai');
+      writeJson(join(scope, 'dsh-web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
+      assert.throws(
+        () => verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app'), expectedVersion: '1.0.0' }),
+        (error) => error instanceof UpgradeError && /找不到 @deepseek-ai\/dsh-base/u.test(error.message)
+      );
+
+      writeJson(join(scope, 'dsh-base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      assert.throws(
+        () => verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app'), expectedVersion: '9.9.9' }),
+        (error) => error instanceof UpgradeError && /版本是 1\.0\.0，期望 9\.9\.9/u.test(error.message)
+      );
+
+      // 跨树：dsh-base 链到另一棵树里同名同版本的包。
+      const foreign = join(other, 'node_modules', '@deepseek-ai', 'dsh-base');
+      writeJson(join(foreign, 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      rmSync(join(scope, 'dsh-base'), { recursive: true, force: true });
+      symlinkSync(foreign, join(scope, 'dsh-base'));
+      assert.throws(
+        () => verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app'), expectedVersion: '1.0.0' }),
+        (error) => error instanceof UpgradeError && /不在同一棵树里/u.test(error.message)
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('pnpm 虚拟存储布局：两个包各自 realpath 到 .pnpm/<hash>/node_modules 下，仍算同一棵树', () => {
+    const root = tempDir();
+    try {
+      // 复刻真实 pnpm 全局安装：web-app 与 dsh-base 是不同 hash 目录下的真实包，
+      // 通过 <root>/node_modules/@deepseek-ai 下的符号链接露出来。
+      const makePackage = (hash, name, version) => {
+        const dir = join(root, 'node_modules', '.pnpm', hash, 'node_modules', '@deepseek-ai', name);
+        mkdirSync(dir, { recursive: true });
+        writeJson(join(dir, 'package.json'), { name: '@deepseek-ai/' + name, version });
+        return dir;
+      };
+      const webappReal = makePackage('webapp@0.2.3', 'dsh-web-app', '0.2.3');
+      const baseReal = makePackage('base@0.2.3', 'dsh-base', '0.2.3');
+      const scope = join(root, 'node_modules', '@deepseek-ai');
+      mkdirSync(scope, { recursive: true });
+      symlinkSync(webappReal, join(scope, 'dsh-web-app'));
+      symlinkSync(baseReal, join(scope, 'dsh-base'));
+      const tree = verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app') });
+      assert.equal(tree.webAppVersion, '0.2.3');
+      assert.equal(tree.baseVersion, '0.2.3');
+      assert.ok(tree.treeRoot.includes('.pnpm'));
+
+      // 跨树：base 指向另一个安装（共同祖先不是 .pnpm 目录）时必须失败。
+      const elsewhere = join(root, 'other', 'node_modules', '@deepseek-ai', 'dsh-base');
+      mkdirSync(elsewhere, { recursive: true });
+      writeJson(join(elsewhere, 'package.json'), { name: '@deepseek-ai/dsh-base', version: '0.2.3' });
+      rmSync(join(scope, 'dsh-base'));
+      symlinkSync(elsewhere, join(scope, 'dsh-base'));
+      assert.throws(() => verifyInstallTree({ webAppDir: join(scope, 'dsh-web-app') }), /不在同一棵树/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('显式 --web-app 允许版本不一致（沿用旧行为），但同树仍然必须成立', () => {
+    const root = tempDir();
+    try {
+      const scope = join(root, 'node_modules', '@deepseek-ai');
+      writeJson(join(scope, 'dsh-web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
+      writeJson(join(scope, 'dsh-base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      const result = verifyInstallTree({
+        webAppDir: join(scope, 'dsh-web-app'),
+        expectedVersion: '9.9.9',
+        allowVersionMismatch: true
+      });
+      assert.equal(result.webAppVersion, '1.0.0');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('normalizeRemote：origin 标准化', () => {
+  it('HTTPS / SCP / ssh / .git / 末尾斜杠都归一到官方地址', () => {
+    const expected = 'https://github.com/deepseek-ai/deepseek-harness';
+    for (const url of [
+      expected,
+      expected + '.git',
+      expected + '/',
+      'git@github.com:deepseek-ai/deepseek-harness.git',
+      'ssh://git@github.com/deepseek-ai/deepseek-harness.git',
+      'https://www.github.com/deepseek-ai/deepseek-harness'
+    ]) {
+      assert.equal(normalizeRemote(url), expected, url);
+    }
+    assert.notEqual(normalizeRemote('https://github.com/someone/deepseek-harness'), expected);
+  });
+});
+
+describe('baseline / profile / 快照 / 心跳 / 单元 / shim', () => {
+  it('baseline 只从 gen-preset.mjs 的 BASELINE_VERSION 读', () => {
+    const root = tempDir();
+    try {
+      const file = join(root, 'gen-preset.mjs');
+      writeFileSync(file, "const BASELINE_VERSION = '1.2.3';\n");
+      assert.equal(readBaseline(file), '1.2.3');
+      writeFileSync(file, 'export {};\n');
+      assert.throws(() => readBaseline(file), /BASELINE_VERSION/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('profile 协议：link / file 通过，其它协议失败', () => {
+    const root = tempDir();
+    try {
+      const manifest = join(root, 'profiles', 'assistant', 'package.json');
+      for (const [spec, expected] of [
+        ['link:/repo/packages/assistant-bundle', 'link'],
+        ['file:/repo/packages/assistant-bundle', 'file']
+      ]) {
+        writeJson(manifest, { dependencies: { '@junjiangao/assistant-bundle': spec } });
+        assert.equal(profileBundleProtocol({ home: root }).protocol, expected);
+      }
+      writeJson(manifest, { dependencies: { '@junjiangao/assistant-bundle': '^1.0.0' } });
+      assert.throws(() => profileBundleProtocol({ home: root }), /协议不受支持/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('file: 快照新鲜度逐文件比对（条目带包名前缀，便于指出是哪个包的哪一处）', () => {
+    const root = tempDir();
+    try {
+      const source = join(root, 'packages', 'assistant-bundle');
+      mkdirSync(join(source, 'generated'), { recursive: true });
+      writeFileSync(join(source, 'package.json'), '{}\n');
+      writeFileSync(join(source, 'generated', 'preset.yml'), 'x\n');
+      const home = join(root, 'home');
+      const installed = join(home, 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
+      assert.equal(bundleFreshness({ home, repoRoot: root }).state, 'missing');
+      mkdirSync(installed, { recursive: true });
+      writeFileSync(join(installed, 'package.json'), '{}\n');
+      const stale = bundleFreshness({ home, repoRoot: root });
+      assert.equal(stale.state, 'stale');
+      assert.deepEqual(stale.missing, ['@junjiangao/assistant-bundle/generated/preset.yml']);
+      mkdirSync(join(installed, 'generated'), { recursive: true });
+      writeFileSync(join(installed, 'generated', 'preset.yml'), 'x\n');
+      assert.equal(bundleFreshness({ home, repoRoot: root }).state, 'fresh');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('心跳必须来自本次启动的新 pid 且时间戳不早于启动时刻', () => {
+    const root = tempDir();
+    try {
+      const run = join(root, 'run');
+      mkdirSync(run, { recursive: true });
+      assert.equal(heartbeatStatus({ home: root, expectPid: 7, sinceMs: 0 }).state, 'missing');
+      writeFileSync(join(run, 'heartbeat.json'), JSON.stringify({ ts: 1000, pid: 7 }));
+      assert.equal(heartbeatStatus({ home: root, expectPid: 7, sinceMs: 1000 }).state, 'ok');
+      assert.equal(heartbeatStatus({ home: root, expectPid: 7, sinceMs: 2000 }).state, 'stale-ts');
+      assert.equal(heartbeatStatus({ home: root, expectPid: 8, sinceMs: 0 }).state, 'stale-pid');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('pid 锁：不存在 / 陈旧 / 存活', () => {
+    const root = tempDir();
+    try {
+      const pidFile = join(root, 'host.pid');
+      assert.equal(pidState({ pidFile }).state, 'gone');
+      writeFileSync(pidFile, String(process.pid));
+      assert.deepEqual(pidState({ pidFile }), { state: 'running', pid: process.pid });
+      writeFileSync(pidFile, '99999999');
+      assert.equal(pidState({ pidFile }).state, 'gone');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('单元解析：ExecStart 与两个数据根变量', () => {
+    const root = tempDir();
+    try {
+      const file = join(root, 'unit.service');
+      assert.equal(readUnitInfo({ unitFile: file }).exists, false);
+      writeFileSync(file, '[Service]\nExecStart=/usr/local/bin/dsh --profile assistant\n'
+        + 'Environment=DSH_HOME=/data/assistant\nEnvironment=ASSISTANT_HOME=/data/assistant\n');
+      const info = readUnitInfo({ unitFile: file });
+      assert.equal(info.dshBin, '/usr/local/bin/dsh');
+      assert.equal(info.dshHome, '/data/assistant');
+      assert.equal(info.assistantHome, '/data/assistant');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shim 解析：cmd-shim-target 优先，其次文本里的 @deepseek-ai/dsh 路径，都没有则未知', () => {
+    const root = tempDir();
+    try {
+      const withTarget = join(root, 'shim-target');
+      writeFileSync(withTarget, '#!/bin/sh\n# cmd-shim-target=/x/node_modules/@deepseek-ai/dsh/lib/bin.js\n');
+      assert.deepEqual(shimTarget(withTarget), {
+        target: '/x/node_modules/@deepseek-ai/dsh/lib/bin.js',
+        dir: '/x/node_modules/@deepseek-ai/dsh'
+      });
+
+      const markerOnly = join(root, 'shim-marker');
+      writeFileSync(markerOnly, '#!/bin/sh\nexec node "/opt/global/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n');
+      assert.match(String(shimTarget(markerOnly)?.dir), /@deepseek-ai\/dsh$/u);
+
+      const unknown = join(root, 'shim-unknown');
+      writeFileSync(unknown, '#!/bin/sh\nexec node /whatever.js\n');
+      assert.equal(shimTarget(unknown), undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('verifySourceBuild：构建产物与同树', () => {
+  /**
+   * @param {string} release
+   * @param {string} version bin 打印的版本
+   */
+  function makeRelease(release, version) {
+    writeJson(join(release, 'apps', 'cli', 'package.json'), { name: '@deepseek-ai/dsh', version: '1.0.0', bin: { dsh: 'lib/bin.js' } });
+    mkdirSync(join(release, 'apps', 'cli', 'lib'), { recursive: true });
+    writeFileSync(join(release, 'apps', 'cli', 'lib', 'bin.js'),
+      '#!/usr/bin/env bash\nif [ "$1" = "--version" ]; then echo ' + version + '; fi\n');
+    chmodSync(join(release, 'apps', 'cli', 'lib', 'bin.js'), 0o755);
+    writeJson(join(release, 'packages', 'bundle', 'web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
+    writeJson(join(release, 'packages', 'bundle', 'base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+  }
+
+  it('bin.dsh 可执行、版本精确匹配、同树的 web-app/base 齐全', () => {
+    const root = tempDir();
+    try {
+      const release = join(root, 'release');
+      makeRelease(release, '1.0.0');
+      const result = verifySourceBuild({ releaseDir: release, baseline: '1.0.0' });
+      assert.match(result.bin, /apps\/cli\/lib\/bin\.js$/u);
+      assert.match(result.webapp, /packages\/bundle\/web-app$/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('web-app/base 指向发布 worktree 之外（符号链接）时失败', () => {
+    const root = tempDir();
+    try {
+      const release = join(root, 'release');
+      makeRelease(release, '1.0.0');
+      // 复刻"两包都链进某个 .pnpm store"：彼此算同一棵树，但都不在发布 worktree 里。
+      const store = join(root, 'outside', '.pnpm');
+      const webAppReal = join(store, 'webapp@1.0.0', 'node_modules', '@deepseek-ai', 'dsh-web-app');
+      const baseReal = join(store, 'base@1.0.0', 'node_modules', '@deepseek-ai', 'dsh-base');
+      writeJson(join(webAppReal, 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
+      writeJson(join(baseReal, 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      rmSync(join(release, 'packages', 'bundle', 'web-app'), { recursive: true, force: true });
+      rmSync(join(release, 'packages', 'bundle', 'base'), { recursive: true, force: true });
+      symlinkSync(webAppReal, join(release, 'packages', 'bundle', 'web-app'));
+      symlinkSync(baseReal, join(release, 'packages', 'bundle', 'base'));
+      assert.throws(() => verifySourceBuild({ releaseDir: release, baseline: '1.0.0' }), /不在本次发布 worktree 里/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('版本不符 / 缺可执行文件 / 缺兄弟包都失败', () => {
+    const root = tempDir();
+    try {
+      const release = join(root, 'release');
+      makeRelease(release, '2.0.0');
+      assert.throws(() => verifySourceBuild({ releaseDir: release, baseline: '1.0.0' }), /与基线 1\.0\.0 不一致/u);
+
+      rmSync(join(release, 'apps', 'cli', 'lib', 'bin.js'));
+      assert.throws(() => verifySourceBuild({ releaseDir: release, baseline: '1.0.0' }), /缺少可执行文件/u);
+
+      makeRelease(release, '1.0.0');
+      rmSync(join(release, 'packages', 'bundle', 'base'), { recursive: true, force: true });
+      assert.throws(() => verifySourceBuild({ releaseDir: release, baseline: '1.0.0' }), /找不到 @deepseek-ai\/dsh-base/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('compareTrees / bundleFreshness：三种"看起来装好了其实没刷新"', () => {
+  it('缺文件 / 多余残留 / 同名文件内容变了都要检出', () => {
+    const root = tempDir();
+    try {
+      const source = join(root, 'source');
+      const target = join(root, 'target');
+      mkdirSync(join(source, 'generated'), { recursive: true });
+      mkdirSync(join(target, 'generated'), { recursive: true });
+      writeFileSync(join(source, 'package.json'), '{}\n');
+      writeFileSync(join(source, 'generated', 'preset.yml'), 'new\n');
+      writeFileSync(join(target, 'package.json'), '{}\n');
+      writeFileSync(join(target, 'generated', 'preset.yml'), 'old\n');
+      writeFileSync(join(target, 'obsolete.js'), 'stale\n');
+      writeFileSync(join(target, 'extra.js'), 'leftover\n');
+      const diff = compareTrees(source, target);
+      assert.deepEqual(diff.changed, ['generated/preset.yml']);
+      assert.deepEqual(diff.extra.sort(), ['extra.js', 'obsolete.js']);
+      assert.deepEqual(diff.missing, []);
+
+      // 同级本地依赖（channel-core 之类）也是 file: 快照，内容陈旧同样算 stale。
+      const home = join(root, 'home');
+      const profileNode = join(home, 'profiles', 'assistant', 'node_modules', '@junjiangao');
+      mkdirSync(join(root, 'packages', 'assistant-bundle', 'generated'), { recursive: true });
+      writeFileSync(join(root, 'packages', 'assistant-bundle', 'package.json'),
+        JSON.stringify({ name: '@junjiangao/assistant-bundle', dependencies: { '@junjiangao/channel-core': 'file:../channel-core' } }));
+      writeFileSync(join(root, 'packages', 'assistant-bundle', 'generated', 'preset.yml'), 'new\n');
+      mkdirSync(join(root, 'packages', 'channel-core'), { recursive: true });
+      writeFileSync(join(root, 'packages', 'channel-core', 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+      writeFileSync(join(root, 'packages', 'channel-core', 'index.js'), 'export const v = 2;\n');
+      mkdirSync(join(profileNode, 'assistant-bundle', 'generated'), { recursive: true });
+      writeFileSync(join(profileNode, 'assistant-bundle', 'package.json'),
+        JSON.stringify({ name: '@junjiangao/assistant-bundle', dependencies: { '@junjiangao/channel-core': 'file:../channel-core' } }));
+      writeFileSync(join(profileNode, 'assistant-bundle', 'generated', 'preset.yml'), 'new\n');
+      mkdirSync(join(profileNode, 'channel-core'), { recursive: true });
+      writeFileSync(join(profileNode, 'channel-core', 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+      writeFileSync(join(profileNode, 'channel-core', 'index.js'), 'export const v = 1;\n');
+      const freshness = bundleFreshness({ home, repoRoot: root });
+      assert.equal(freshness.state, 'stale');
+      assert.deepEqual(freshness.changed, ['@junjiangao/channel-core/index.js']);
+      assert.ok(freshness.packages.includes('@junjiangao/channel-core'));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('来源识别与生效单元：拒绝含糊的输入', () => {
+  it('parseProperties 只按第一个等号切分（值里允许等号）', () => {
+    assert.deepEqual(parseProperties('A=1\nB=x=y\n没有等号\n\n'), { A: '1', B: 'x=y' });
+  });
+
+  it('pnpm shim 找不到全局记录时拒绝认领（不凭一个文件就认来源）', () => {
+    const root = tempDir();
+    try {
+      // 把假的 pnpm/npm 放到 PATH 最前面：没有任何全局包记录。
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const pkg = join(root, 'pkg', 'node_modules', '@deepseek-ai', 'dsh');
+      mkdirSync(join(pkg, 'lib'), { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '1.0.0', bin: { dsh: 'lib/bin.js' } }));
+      writeFileSync(join(pkg, 'lib', 'bin.js'), '#!/bin/sh\nexit 0\n');
+      chmodSync(join(pkg, 'lib', 'bin.js'), 0o755);
+      const shim = join(root, 'pnpmbin', 'dsh');
+      mkdirSync(join(root, 'pnpmbin'), { recursive: true });
+      writeFileSync(shim, '#! /bin/sh\n# cmd-shim-target=' + join(pkg, 'lib', 'bin.js') + '\n');
+      chmodSync(shim, 0o755);
+      writeFileSync(join(binDir, 'pnpm'), '#!/bin/sh\ncase "$1" in bin) echo "' + join(root, 'pnpmbin') + '" ;; root) echo "' + join(root, 'pnpmroot') + '" ;; list) echo "" ;; esac\n');
+      chmodSync(join(binDir, 'pnpm'), 0o755);
+      const savedPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (savedPath ?? '');
+      try {
+        assert.throws(() => classifyDshBin(shim), /找不到 @deepseek-ai\/dsh 的记录|不能认领/u);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('unitState：只有 inactive/dead 且没有残留 pid 才算 safe，过渡态一律 unsafe', () => {
+    const root = tempDir();
+    try {
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const stateFile = join(root, 'state.txt');
+      writeFileSync(join(binDir, 'systemctl'),
+        '#!/bin/sh\n'
+        + 'shift\n'
+        + 'cmd="${1:-}"\n'
+        + '[ "$cmd" = "show" ] || exit 0\n'
+        + 'cat "' + stateFile + '"\n');
+      chmodSync(join(binDir, 'systemctl'), 0o755);
+      const savedPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (savedPath ?? '');
+      try {
+        writeFileSync(stateFile, 'ActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\n');
+        assert.equal(unitState({ unit: 'x.service' }).safe, 'yes');
+        writeFileSync(stateFile, 'ActiveState=activating\nSubState=start-pre\nMainPID=0\nControlPID=0\n');
+        assert.equal(unitState({ unit: 'x.service' }).safe, 'no');
+        writeFileSync(stateFile, 'ActiveState=inactive\nSubState=dead\nMainPID=4242\nControlPID=0\n');
+        assert.equal(unitState({ unit: 'x.service' }).safe, 'no', 'pid 还在就不算停稳');
+        writeFileSync(stateFile, 'SubState=dead\n');
+        assert.throws(() => unitState({ unit: 'x.service' }), /无法确认服务状态/u);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('presetCleanInGit：路径级 status 干净 + 被跟踪才算没改过', () => {
+    const root = tempDir();
+    try {
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'git'),
+        '#!/bin/sh\ncase "$*" in\n  *" status "*) [ -f "' + root + '/dirty" ] && echo " M x" ;;\n'
+        + '  *" ls-files "*) [ -f "' + root + '/untracked" ] || echo "x" ;;\n'
+        + 'esac\nexit 0\n');
+      chmodSync(join(binDir, 'git'), 0o755);
+      const savedPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (savedPath ?? '');
+      try {
+        const clean = presetCleanInGit({ repoRoot: root });
+        assert.deepEqual([clean.clean, clean.tracked], ['yes', 'yes']);
+        writeFileSync(join(root, 'dirty'), '');
+        assert.equal(presetCleanInGit({ repoRoot: root }).clean, 'no');
+        const dirty = presetCleanInGit({ repoRoot: root });
+        assert.match(dirty.status, /M x/u);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('P1-6：本地依赖从已安装 bundle 的解析作用域定位', () => {
+  /** @param {string} root @param {string} repoRoot */
+  function seedBundle(root, repoRoot) {
+    const source = join(repoRoot, 'packages', 'assistant-bundle');
+    mkdirSync(join(source, 'generated'), { recursive: true });
+    writeFileSync(join(source, 'package.json'), JSON.stringify({
+      name: '@junjiangao/assistant-bundle',
+      dependencies: { '@junjiangao/channel-core': 'file:../channel-core' }
+    }));
+    writeFileSync(join(source, 'generated', 'preset.yml'), 'x\n');
+    mkdirSync(join(repoRoot, 'packages', 'channel-core'), { recursive: true });
+    writeFileSync(join(repoRoot, 'packages', 'channel-core', 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+    writeFileSync(join(repoRoot, 'packages', 'channel-core', 'index.js'), 'export {};\n');
+    const home = join(root, 'home');
+    const installed = join(home, 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
+    mkdirSync(join(installed, 'generated'), { recursive: true });
+    writeFileSync(join(installed, 'package.json'), JSON.stringify({
+      name: '@junjiangao/assistant-bundle',
+      dependencies: { '@junjiangao/channel-core': 'file:../channel-core' }
+    }));
+    writeFileSync(join(installed, 'generated', 'preset.yml'), 'x\n');
+    return { home, installed };
+  }
+
+  /** @param {string} installed @param {string} scopeDir 依赖所在的 node_modules 目录 */
+  function seedDep(installed, scopeDir) {
+    const dep = join(scopeDir, '@junjiangao', 'channel-core');
+    mkdirSync(dep, { recursive: true });
+    writeFileSync(join(dep, 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+    writeFileSync(join(dep, 'index.js'), 'export {};\n');
+    return dep;
+  }
+
+  it('依赖装在 bundle 自己的 node_modules（嵌套作用域）时也能找到', () => {
+    const root = tempDir();
+    try {
+      const repoRoot = join(root, 'repo');
+      const ctx = seedBundle(root, repoRoot);
+      seedDep(ctx.installed, join(ctx.installed, 'node_modules'));
+      const freshness = bundleFreshness({ home: ctx.home, repoRoot });
+      assert.equal(freshness.state, 'fresh');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('pnpm 虚拟 store：依赖从 .pnpm 链到 bundle 的 node_modules 时也算装上', () => {
+    const root = tempDir();
+    try {
+      const repoRoot = join(root, 'repo');
+      const ctx = seedBundle(root, repoRoot);
+      const store = join(ctx.installed, 'node_modules', '.pnpm', 'channel-core@0.0.0', 'node_modules', '@junjiangao', 'channel-core');
+      mkdirSync(store, { recursive: true });
+      writeFileSync(join(store, 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+      writeFileSync(join(store, 'index.js'), 'export {};\n');
+      const link = join(ctx.installed, 'node_modules', '@junjiangao', 'channel-core');
+      mkdirSync(join(ctx.installed, 'node_modules', '@junjiangao'), { recursive: true });
+      symlinkSync(store, link);
+      const freshness = bundleFreshness({ home: ctx.home, repoRoot });
+      assert.equal(freshness.state, 'fresh');
+      // 内容陈旧同样要检出（硬链接同步、但换目录后不一定）
+      writeFileSync(join(store, 'index.js'), 'export const changed = true;\n');
+      assert.match(String(bundleFreshness({ home: ctx.home, repoRoot }).changed), /channel-core\/index\.js/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('声明的本地依赖根本没装上：直接失败（绝不跳过）', () => {
+    const root = tempDir();
+    try {
+      const repoRoot = join(root, 'repo');
+      const ctx = seedBundle(root, repoRoot);
+      assert.throws(() => bundleFreshness({ home: ctx.home, repoRoot }), /找不到它声明的本地依赖 @junjiangao\/channel-core/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P1-5：EnvironmentFile 布局与内容', () => {
+  it('只接受单份且文件名为 env', () => {
+    assert.deepEqual(verifyEnvFileLayout({ envFiles: [] }), { envFile: '' });
+    assert.deepEqual(verifyEnvFileLayout({ envFiles: ['/etc/dsh/env'] }), { envFile: '/etc/dsh/env' });
+    assert.throws(() => verifyEnvFileLayout({ envFiles: ['/etc/a/env', '/etc/b/env'] }), /份 EnvironmentFile/u);
+    assert.throws(() => verifyEnvFileLayout({ envFiles: ['/etc/dsh/assistant-prod.env'] }), /文件名不是 env/u);
+  });
+
+  it('env 里覆盖 DSH_HOME / ASSISTANT_HOME / DSH_BIN 且与目标不符即报冲突', () => {
+    const root = tempDir();
+    try {
+      const file = join(root, 'env');
+      writeFileSync(file, 'DSH_HOME=/other\nASSISTANT_HOME=/other\nDSH_BIN=/other/dsh\nDEEPSEEK_API_KEY=k\n');
+      const result = verifyEnvFileTargets({ file, home: root, dshBin: '/usr/local/bin/dsh' });
+      assert.equal(result.conflicts.length, 3);
+      assert.match(result.conflicts.join('\n'), /DSH_HOME=\/other/u);
+      writeFileSync(file, 'DSH_HOME=' + root + '\nDSH_BIN=/usr/local/bin/dsh\n');
+      assert.deepEqual(verifyEnvFileTargets({ file, home: root, dshBin: '/usr/local/bin/dsh' }).conflicts, []);
+      // 文件不存在不算冲突（可能还没创建），但要标出来
+      assert.equal(verifyEnvFileTargets({ file: join(root, 'nope'), home: root }).missing, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P2：范围判定、单元与目标一致性、心跳年龄', () => {
+  it('satisfiesRange 支持 ^ / ~ / >= 与 || 组合', () => {
+    assert.equal(satisfiesRange('24.22.3', '^24.22.3 || >=26.13.1').ok, true);
+    assert.equal(satisfiesRange('25.0.0', '^24.22.3 || >=26.13.1').ok, false);
+    assert.equal(satisfiesRange('26.13.1', '^24.22.3 || >=26.13.1').ok, true);
+    assert.equal(satisfiesRange('24.22.2', '^24.22.3').ok, false);
+    assert.equal(satisfiesRange('24.23.0', '~24.22.3').ok, false);
+    // 认不出的写法不作为拒绝理由
+    assert.deepEqual(satisfiesRange('26.0.0', 'lts/*'), { ok: true, recognized: false });
+  });
+
+  it('findOnPath 只看真实存在的可执行文件', () => {
+    const root = tempDir();
+    try {
+      const a = join(root, 'a');
+      const b = join(root, 'b');
+      mkdirSync(a, { recursive: true });
+      mkdirSync(b, { recursive: true });
+      writeFileSync(join(b, 'node'), '#!/bin/sh\n');
+      assert.equal(findOnPath([a, b].join(':'), 'node'), join(b, 'node'));
+      assert.equal(findOnPath(a, 'node'), undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('isInside 按路径段比较，不把 /a/bc 当成 /a/b 的子路径', () => {
+    assert.equal(isInside('/a/b', '/a/b/c'), true);
+    assert.equal(isInside('/a/b', '/a/b'), true);
+    assert.equal(isInside('/a/b', '/a/bc'), false);
+  });
+
+  it('心跳：只有"足够新"才算 ok', () => {
+    const root = tempDir();
+    try {
+      mkdirSync(join(root, 'run'), { recursive: true });
+      const now = Date.now();
+      writeFileSync(join(root, 'run', 'heartbeat.json'), JSON.stringify({ ts: now - 300000, pid: 7 }));
+      assert.equal(heartbeatStatus({ home: root, expectPid: 7, sinceMs: 0, maxAgeMs: 90000 }).state, 'stale-age');
+      writeFileSync(join(root, 'run', 'heartbeat.json'), JSON.stringify({ ts: now, pid: 7 }));
+      assert.equal(heartbeatStatus({ home: root, expectPid: 7, sinceMs: 0, maxAgeMs: 90000 }).state, 'ok');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('P2-1：pnpm 认领要证明"同一个安装"', () => {
+  it('shim 指向的包既不在全局根下、也和全局记录不是同一个 realpath：拒绝', () => {
+    const root = tempDir();
+    try {
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const shimPkg = join(root, 'a', 'node_modules', '@deepseek-ai', 'dsh');
+      const recordPkg = join(root, 'b', 'node_modules', '@deepseek-ai', 'dsh');
+      for (const dir of [shimPkg, recordPkg]) {
+        mkdirSync(join(dir, 'lib'), { recursive: true });
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '1.0.0', bin: { dsh: 'lib/bin.js' } }));
+        writeFileSync(join(dir, 'lib', 'bin.js'), '#!/bin/sh\nexit 0\n');
+        chmodSync(join(dir, 'lib', 'bin.js'), 0o755);
+      }
+      const shim = join(root, 'pnpmbin', 'dsh');
+      mkdirSync(join(root, 'pnpmbin'), { recursive: true });
+      writeFileSync(shim, '#! /bin/sh\n# cmd-shim-target=' + join(shimPkg, 'lib', 'bin.js') + '\n');
+      chmodSync(shim, 0o755);
+      const writePnpm = (recordPath) => {
+        writeFileSync(join(binDir, 'pnpm'),
+          '#!/bin/sh\ncase "${1:-}" in\n'
+          + '  bin) echo "' + join(root, 'pnpmbin') + '" ;;\n'
+          + '  root) echo "' + join(root, 'global', 'root') + '" ;;\n'
+          + "  list) printf %s '" + JSON.stringify({ dependencies: { '@deepseek-ai/dsh': { version: '1.0.0', path: recordPath } } }) + "' ;;\n"
+          + '  --version) echo 10.18.3 ;;\n'
+          + 'esac\n');
+        chmodSync(join(binDir, 'pnpm'), 0o755);
+      };
+      const savedPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (savedPath ?? '');
+      try {
+        writePnpm(recordPkg);
+        assert.throws(() => classifyDshBin(shim), /不在 pnpm 全局根之下/u);
+        // 全局记录指向同一份安装后又能认领（证明判据不是"永远拒绝"）。
+        writePnpm(shimPkg);
+        assert.equal(classifyDshBin(shim).kind, 'pnpm');
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P1-5：unit-match 核对生效单元与本次目标', () => {
+  function withFakeSystemctl(root, unit) {
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const dump = join(root, 'props.txt');
+    writeFileSync(dump, [
+      'FragmentPath=/etc/systemd/user/x.service',
+      'ExecStart={ path=' + unit.exec + ' ; argv[]=' + unit.exec + ' --profile assistant ; }',
+      'Environment=DSH_HOME=' + unit.home + ' ASSISTANT_HOME=' + unit.home + ' PATH=' + (unit.path ?? ''),
+      'EnvironmentFiles='
+    ].join('\n') + '\n');
+    writeFileSync(join(binDir, 'systemctl'),
+      '#!/bin/sh\n'
+      + 'shift\n'
+      + 'cmd="${1:-}"\n'
+      + '[ "$cmd" = "show" ] || exit 0\n'
+      + 'cat "' + dump + '"\n');
+    chmodSync(join(binDir, 'systemctl'), 0o755);
+    return binDir;
+  }
+
+  it('ExecStart / 数据根 / node 路径三者都对才通过', () => {
+    const root = tempDir();
+    try {
+      const home = join(root, 'home');
+      const nodeDir = join(root, 'nodebin');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(nodeDir, { recursive: true });
+      writeFileSync(join(nodeDir, 'node'), '#!/bin/sh\n');
+      const binDir = withFakeSystemctl(root, { exec: join(root, 'dsh'), home, path: nodeDir });
+      const savedPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (savedPath ?? '');
+      try {
+        const matched = unitMatchesTarget({ unit: 'x.service', dshBin: join(root, 'dsh'), home, nodeBin: join(nodeDir, 'node') });
+        assert.equal(matched.dshBin, join(root, 'dsh'));
+        assert.throws(() => unitMatchesTarget({ unit: 'x.service', dshBin: join(root, 'other'), home }), /ExecStart 实际指向/u);
+        assert.throws(() => unitMatchesTarget({ unit: 'x.service', dshBin: join(root, 'dsh'), home: join(root, 'other') }), /DSH_HOME 实际是/u);
+        assert.throws(() => unitMatchesTarget({ unit: 'x.service', dshBin: join(root, 'dsh'), home, nodeBin: join(root, 'nope') }),
+          /PATH 里找不到 node|不是同一份/u);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -316,7 +316,7 @@ say "install: 身份快照"
 if [ "$DRY_RUN" -eq 1 ]; then
   say "  + $REPO_ROOT/deploy/bin/identity-snapshot.sh"
 else
-  DSH_HOME="$DSH_HOME" "$REPO_ROOT/deploy/bin/identity-snapshot.sh"
+  ASSISTANT_HOME="$ASSISTANT_HOME" DSH_HOME="$DSH_HOME" "$REPO_ROOT/deploy/bin/identity-snapshot.sh"
 fi
 
 cat <<EOF

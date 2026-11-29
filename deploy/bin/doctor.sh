@@ -4,9 +4,28 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # 固定助理数据根：从 dsh 进程里跑这些脚本时环境常带 DSH_HOME=~/.dsh（桌面 Web 的数据根），
-# 沿用它会读错/写错目录。ASSISTANT_HOME 可覆盖。
+# 沿用它会读错/写错目录。--home / --dsh-bin 或同名环境变量可覆盖。
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --home)
+      [ "$#" -ge 2 ] || { echo "doctor: --home 需要目录参数" >&2; exit 2; }
+      ASSISTANT_HOME="$2"; shift ;;
+    --home=*) ASSISTANT_HOME="${1#--home=}" ;;
+    --dsh-bin)
+      [ "$#" -ge 2 ] || { echo "doctor: --dsh-bin 需要可执行文件路径" >&2; exit 2; }
+      DSH_BIN="$2"; shift ;;
+    --dsh-bin=*) DSH_BIN="${1#--dsh-bin=}" ;;
+  esac
+  shift
+done
 ASSISTANT_HOME="${ASSISTANT_HOME:-$HOME/.dsh-assistant}"
 DSH_HOME="$ASSISTANT_HOME"
+# 显式传入（或由单元注入）的这两个值**锁定**：下面加载 env 文件时不能被覆盖，
+# 否则"验收的目标"会被 env 里的另一套 DSH_HOME / DSH_BIN 换掉，doctor 就是在检查另一个实例。
+LOCKED_DSH_HOME="$DSH_HOME"
+LOCKED_DSH_BIN="${DSH_BIN:-}"
+LOCKED_ASSISTANT_HOME="$ASSISTANT_HOME"
+export ASSISTANT_HOME
 export DSH_HOME
 
 # 手动跑 doctor 的 shell 不会加载 systemd 的 EnvironmentFile：这里补上，
@@ -17,7 +36,16 @@ if [ -f "$ENV_FILE" ]; then
   . "$ENV_FILE"
   set +a
 fi
-DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
+# env 文件恢复完之后把锁定值放回去（它们是"这次要检查哪一个实例"的唯一依据）。
+ASSISTANT_HOME="$LOCKED_ASSISTANT_HOME"
+DSH_HOME="$LOCKED_DSH_HOME"
+export ASSISTANT_HOME
+export DSH_HOME
+if [ -n "$LOCKED_DSH_BIN" ]; then
+  DSH_BIN="$LOCKED_DSH_BIN"
+else
+  DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
+fi
 
 status=0
 if [ ! -f "$DSH_HOME/profiles/assistant/package.json" ]; then

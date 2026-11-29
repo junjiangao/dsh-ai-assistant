@@ -3,7 +3,8 @@
 # 由 deploy/install.sh 渲染出 ~/.config/systemd/user/dsh-assistant.service：
 #   @REPO_ROOT@    本仓库的绝对路径（ExecStartPre 的启动快照脚本）
 #   @DSH_BIN@      dsh 可执行文件的绝对路径（pnpm 的 shim）
-#   @ASSISTANT_HOME@ 数据根（默认 ~/.dsh-assistant）
+#   @ASSISTANT_HOME@ 数据根（默认 ~/.dsh-assistant）—— 同时注入 DSH_HOME 与 ASSISTANT_HOME，
+#                  让 ExecStartPre 的 identity-snapshot.sh 与 doctor.sh 用同一个根
 #   @CONFIG_DIR@   env 文件所在目录（默认 ~/.config/dsh-assistant）
 #   @NODE_BIN_DIR@ Node 的绝对目录（fnm 默认别名）—— 必须给绝对路径：
 #                  systemd 用户单元拿不到版本管理器的 shell 初始化 PATH，裸 node 会找不到。
@@ -36,7 +37,10 @@ StartLimitBurst=5
 Type=simple
 ExecStartPre=@REPO_ROOT@/deploy/bin/identity-snapshot.sh
 ExecStart=@DSH_BIN@ --profile assistant
+# 两个变量指向同一个根：DSH 只认 DSH_HOME，仓库里的脚本只认 ASSISTANT_HOME。
+# 只注入 DSH_HOME 时，自定义 --home 的部署会让 ExecStartPre 的快照写回默认目录。
 Environment=DSH_HOME=@ASSISTANT_HOME@
+Environment=ASSISTANT_HOME=@ASSISTANT_HOME@
 Environment=HOME=%h
 Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。

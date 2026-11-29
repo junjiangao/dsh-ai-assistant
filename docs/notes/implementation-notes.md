@@ -133,8 +133,19 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | 桥接模式 | 桥接进程的协议只覆盖文本与文件；个人微信的协议稳定性、掉线重连与风控行为不在本项目范围内。 |
 | Web 控制台 | 上游表现层整层保留，只钉 loopback；浏览器侧能力（话题、菜单、SSE 重连）与 `api-remotes` 协同需真实浏览器验收。`--host` 被有意忽略；`DSH_ASSISTANT_WEB_PORT` 未做端口占用/权限失败的专项回归。 |
 | 会话归属分流 | waterfall 只认领有 IM 路由的会话（单测覆盖提问与审批的 `next()` 放行）；真实 Web 会话与 IM 会话并存、同一会话两边切换的交互需环境验收。 |
+| `deploy/upgrade.sh` 真机验收 | 来源识别（pnpm/npm/源码/未知/双安装、pnpm shim 无全局记录、npm shim 与清单不一致）、执行顺序、失败保护（脏树、缺 tag、tag 冲突、构建失败、preset 手改、插件安装失败、跨树链接、全局目录不可写、工具链不符）、过渡态（`activating`/`deactivating`/查询失败）拒写、运行中的发布目录不重建、连续两次源码升级、`--link` 保持、`file:` 快照三种脏法、`--no-restart`/`--no-systemd`、心跳/PID 验收失败与 doctor 后复查失败都在沙盒里用假 pnpm/npm/systemctl/git 覆盖；真实机器上的一次完整升级（源码模式的 `pnpm install && pnpm run build` 耗时、真实 `git worktree`、systemd Stop 与 `ControlPID` 时序）仍需部署环境验收。 |
+| 升级的 pnpm/npm 全局写操作 | 单测只断言"调用顺序与参数正确"，没有真的执行 `pnpm add -g`/`npm install -g`：全局装的权限、网络与 store 锁竞争需真机确认。 |
+| 升级的写入门禁与单元核对 | 过渡态/PID 缺失或非纯数字/`--no-systemd` 下的 pid 锁、`EnvironmentFile` 多份或自定义文件名、env 里覆盖数据根或 `DSH_BIN`、安装后 `ExecStart`/数据根/node 不一致，都在沙盒里用假 systemctl 覆盖；真实 systemd 的 `ControlPID` 时序与 drop-in 覆盖情况仍需部署环境确认。 |
+| `--dry-run` 的零写入 | npm 只读探测统一带 `--logs-max=0 --no-audit --no-fund --no-update-notifier`（本机实测：不带时会在 cache 下写 `_logs/*-debug-0.log`，带上后零文件）；但"npm 自身某些版本仍会创建 cache 目录"这类行为不在本项目控制范围内。 |
+| 心跳新鲜度阈值 | 默认 `UPGRADE_HEARTBEAT_MAX_AGE_MS=90000`（约两个心跳周期）；极慢盘/极大间隔的部署需要按实际心跳周期调大，否则复查会误判。 |
+| 升级的失败回滚边界 | 预检失败不写任何东西；安装阶段失败保持停机；拉起后自检失败保持现场不重启循环。但"全局 DSH 已换成新版本、profile 重装失败"这种中间态需要人工重跑本脚本收敛（脚本不做全局包降级）。 |
+| 源码发布 worktree 的磁盘占用 | 每个基线 × commit 一个 `$ASSISTANT_HOME/dsh-releases/<baseline>-<commit>`，含 `node_modules` 与构建产物；脚本不自动清理旧目录（正在运行的那份就在里面，删错代价太高），由运维自行清理。 |
+| `file:` 快照的同路径刷新 | 新鲜度判定已改为逐文件内容哈希 + 残留文件 + 同级本地依赖比对；但 pnpm 的 `file:` 快照在同路径升级下仍可能不刷新，脚本会重新 `add` 一次并以刷新后的结果再次判定，仍不一致就报错要求换独立 checkout 或改 `link:`。 |
 
 ## 5. 维护
 
 DSH 升级后重新核对接口契约、生成 preset 并查看差异，再运行 `pnpm verify`。
+常驻部署的升级走 `deploy/upgrade.sh`（预检 → 源码构建 → 维护窗口 → 拉起验收），不要手工拼装这几步。
+升级的判定都在 `deploy/upgrade-lib.mjs`（纯 Node ESM、可单独调用 `classify`/`plan`/`unit-state`/`freshness` 等子命令排查），
+诊断实例时用 `doctor.sh --home <数据根> --dsh-bin <那份 dsh>`：这两个值会被锁定，不会被 env 文件里的同名变量覆盖。
 部署路径由环境和安装器计算，凭据与运行状态不进入公开仓库。

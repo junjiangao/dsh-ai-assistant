@@ -7,7 +7,13 @@
 set -euo pipefail
 
 # 固定助理数据根：从 dsh 进程里跑这些脚本时环境常带 DSH_HOME=~/.dsh（桌面 Web 的数据根），
-# 沿用它会读错/写错目录。ASSISTANT_HOME 可覆盖。
+# 沿用它会读错/写错目录。--home 或 ASSISTANT_HOME 可覆盖；systemd 单元两个变量都注入同一个根。
+for argument in "$@"; do
+  case "$argument" in
+    --home=*) ASSISTANT_HOME="${argument#--home=}" ;;
+  esac
+done
+if [ "${1:-}" = "--home" ] && [ -n "${2:-}" ]; then ASSISTANT_HOME="$2"; fi
 ASSISTANT_HOME="${ASSISTANT_HOME:-$HOME/.dsh-assistant}"
 DSH_HOME="$ASSISTANT_HOME"
 KEEP="${IDENTITY_SNAPSHOT_KEEP:-30}"

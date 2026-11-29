@@ -87,6 +87,7 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 - 运行 `./deploy/bin/doctor.sh` 检查运行环境、通道配置、记忆容量与服务健康状态。
 - 通过 `systemctl --user status dsh-assistant.service` 或 `journalctl --user -u dsh-assistant.service` 查看服务状态与日志。
+- 版本升级用 `./deploy/upgrade.sh`：先 `--dry-run` 只读预检并打印计划，确认后加 `--maintenance` 执行；源码模式再加 `--dsh-source <官方仓库目录>`，其它开关见 `--help`。三种失败结果含义不同——预检失败不会碰正在运行的进程，安装阶段失败则保持停机等修好重跑，拉起后的自检失败会返回非零并保留现场（不做重启循环）。
 
 ## 仓库结构
 

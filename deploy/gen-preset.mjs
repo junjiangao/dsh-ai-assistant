@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFi
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
+import { verifyInstallTree } from './upgrade-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
@@ -473,6 +474,8 @@ function validateReferences(layers) {
   return { missingRows, missingPackages };
 }
 
+// 同树校验：dsh-web-app 与兄弟包 dsh-base 必须来自同一棵树（安装树或源码 worktree）。
+// 只做这一件事的 --print-web-app 分支不校验（它返回的是目录，调用方自己会再查）。
 const options = parseArgs(process.argv.slice(2));
 // --print-web-app：只解析"这一份 DSH"的安装树，供 install.sh 与校验共用同一份 DSH（reviewer #1）。
 if (options.printWebApp) {
@@ -501,10 +504,20 @@ function resolveWebApp(options) {
 
 /** @type {string} */
 let webApp;
+/** @type {{ baseDir: string }} */
+let installTree;
 try {
   webApp = resolveWebApp(options);
+  // 显式 --web-app 允许版本不一致（沿用原来的"警告后继续"），但**同树**不允许含糊：
+  // 源码树里兄弟目录叫 base，npm/pnpm 里叫 dsh-base，跨树链接会让快照与运行的 DSH 不是同一份。
+  // 这里记下校验过的 baseDir：后面收集宿主 row 必须用它，不能再硬拼 "dsh-base"（源码树里叫 base）。
+  installTree = verifyInstallTree({
+    webAppDir: webApp,
+    expectedVersion: BASELINE_VERSION,
+    allowVersionMismatch: options.webApp !== undefined
+  });
 } catch (error) {
-  // 安装树定位失败是配置问题，不该甩一屏栈：给一句人话 + 退出码即可。
+  // 安装树定位/同树校验失败是配置问题，不该甩一屏栈：给一句人话 + 退出码即可。
   process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
   process.exit(1);
 }
@@ -527,7 +540,8 @@ const layers = [
   join(webApp, 'presets', 'ptc.patch.yml'),
   join(webApp, 'presets', 'minimal.patch.yml'),
   join(webApp, 'presets', 'cordis.patch.yml'),
-  join(dirname(webApp), 'dsh-base', 'cordis.patch.yml')
+  // dsh-base 的目录名在源码树里是 base：用同树校验给出的真实路径，别硬拼。
+  join(installTree.baseDir, 'cordis.patch.yml')
 ].filter((file) => existsSync(file));
 validateGenerated(generated);
 const { missingRows, missingPackages } = validateReferences(layers);

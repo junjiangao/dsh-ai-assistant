@@ -1,0 +1,553 @@
+#!/usr/bin/env bash
+# 升级个人 AI 助理所用的 DSH 与助手 bundle（设计文档 9.7）。
+#
+# 为什么需要它：DSH 的版本、安装来源（pnpm 全局 / npm 全局 / 官方源码树）与 profile 里的
+# bundle 快照必须一起换，任何一个"换了一半"的组合都会让助手在启动后悄悄跑错版本。所以这里
+# 把「识别来源 -> 只读预检 -> 停服务 -> 换 DSH -> 重装 profile -> 拉起并验收」做成一条链路。
+#
+# 三种失败结果，含义不同：
+#   预检失败   —— 一个字节都没写，原来在跑的进程照旧（服务没被动过）。
+#   安装失败   —— 已进入维护窗口但不完整，**保持停机**，修好后重跑本脚本。
+#   验收失败   —— 已经拉起但自检不过，返回非零并保留现场（不做重启循环），按提示看 journalctl。
+#
+# 用法：
+#   deploy/upgrade.sh [--dry-run] [--maintenance] [--home <dir>] [--dsh-source <dir>]
+#                     [--no-restart] [--no-systemd]
+#
+#   --dry-run        只读预检并打印升级计划（不写文件、不联网、不跑 doctor）
+#   --maintenance    授权进入维护窗口（服务正在运行却没传它，会在任何写入/停服之前失败）
+#   --home <dir>     助理数据根（默认 ~/.dsh-assistant；与 install.sh 同源）
+#   --dsh-source     官方 deepseek-harness 源码仓库目录（也可用 DSH_SOURCE_DIR）
+#   --dsh-bin        要升级的那一份 dsh（等价于 DSH_BIN；与检测结果矛盾时报错）
+#   --no-restart     升级后保持停机（只能在服务已停止时使用）
+#   --no-systemd     没有可用的 systemd --user（第一版不碰系统级 systemctl，也不提权）
+#
+# 环境变量：DSH_BIN 指定要升级的那一份 dsh（与检测结果矛盾时报错）。
+# 退出码：0 成功（或 dry-run 打印完计划）；1 预检/执行/验收失败；2 用法错误。
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ASSISTANT_HOME="${ASSISTANT_HOME:-$HOME/.dsh-assistant}"
+CONFIG_DIR="${ASSISTANT_CONFIG_DIR:-$HOME/.config/dsh-assistant}"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT_FILE="$UNIT_DIR/dsh-assistant.service"
+UNIT_NAME="dsh-assistant.service"
+
+# 拉起与验收的等待上限：慢机器/慢盘可以调大，测试用 2 秒避免空等。
+WAIT_SECONDS="${UPGRADE_WAIT_SECONDS:-60}"
+DRY_RUN=0
+MAINTENANCE=0
+NO_RESTART=0
+NO_SYSTEMD=0
+DSH_SOURCE_ARG="${DSH_SOURCE_DIR:-}"
+DSH_BIN_ARG="${DSH_BIN:-}"
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'upgrade: %s\n' "$*" >&2; }
+die() { printf 'upgrade: %s\n' "$*" >&2; exit 1; }
+# 用法说明就是文件头的注释块：按"到 set -euo pipefail 为止"截取，加参数时不用同步改行号。
+usage() { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --maintenance) MAINTENANCE=1 ;;
+    --no-restart) NO_RESTART=1 ;;
+    --no-systemd) NO_SYSTEMD=1 ;;
+    --home)
+      [ "$#" -ge 2 ] || die "--home 需要目录参数"
+      ASSISTANT_HOME="$2"; shift ;;
+    --home=*) ASSISTANT_HOME="${1#--home=}" ;;
+    --dsh-source)
+      [ "$#" -ge 2 ] || die "--dsh-source 需要目录参数"
+      DSH_SOURCE_ARG="$2"; shift ;;
+    --dsh-source=*) DSH_SOURCE_ARG="${1#--dsh-source=}" ;;
+    --dsh-bin)
+      [ "$#" -ge 2 ] || die "--dsh-bin 需要可执行文件路径"
+      DSH_BIN_ARG="$2"; shift ;;
+    --dsh-bin=*) DSH_BIN_ARG="${1#--dsh-bin=}" ;;
+    -h|--help) usage; exit 0 ;;
+    *) warn "未知参数 $1"; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+[ -f "$REPO_ROOT/deploy/upgrade-lib.mjs" ] || die "缺少 deploy/upgrade-lib.mjs（仓库不完整）"
+command -v node >/dev/null 2>&1 || die "找不到 node"
+NODE_BIN="$(command -v node)"
+
+# 助理数据根必须是绝对路径：install.sh / doctor.sh / identity-snapshot.sh 只认 ASSISTANT_HOME，
+# DSH 只认 DSH_HOME，这里一次导出，避免自定义 --home 时两边分叉。
+case "$ASSISTANT_HOME" in
+  /*) ;;
+  *) ASSISTANT_HOME="$(pwd)/$ASSISTANT_HOME" ;;
+esac
+# 发布 worktree 放在数据根下，按 <baseline>-<commit> 固定：同版本不同 commit 不会互相踩。
+RELEASES_ROOT="$ASSISTANT_HOME/dsh-releases"
+export ASSISTANT_HOME
+export DSH_HOME="$ASSISTANT_HOME"
+
+lib() { "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" "$@"; }
+gen_preset() { "$NODE_BIN" "$REPO_ROOT/deploy/gen-preset.mjs" "$@"; }
+# 从 lib 的 key<TAB>value 输出里取一个字段（缺失时给空串）。
+kv() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; found=1} END{if(!found) print ""}'; }
+
+BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
+[ -n "$BASELINE" ] || die "无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION"
+
+# ── 0. systemd 与服务状态（只读）─────────────────────────────────────────────
+SYSTEMD_AVAILABLE=0
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  SYSTEMD_AVAILABLE=1
+fi
+if [ "$SYSTEMD_AVAILABLE" -eq 0 ] && [ "$NO_SYSTEMD" -eq 0 ]; then
+  die "没有可用的 systemd --user：请显式传 --no-systemd（第一版不切系统级 systemctl，也不提权）"
+fi
+
+# 生效单元的运行状态：写入前必须拿到 safe=yes（inactive/dead 且没有 MainPID、ControlPID）。
+# 任何过渡态（activating / auto-restart / deactivating …）都拒绝继续；查询异常同样拒绝。
+UNIT_STATE=""
+PID_LOCK="${ASSISTANT_HOME}/run/host.pid"
+PID_LOCK_DETAIL=""
+
+# 没有 systemd 时的"停稳"判据：pid 锁必须不存在，或锁里的进程已经退出。
+# 锁读不出来（格式坏了/权限不足）一律当成异常：宁可拒绝写入，也不要在手工实例还在跑时动安装树。
+# 返回值：0=锁文件不存在或进程已退出，1=进程还在跑，2=锁存在但读不出来/内容不合法/无法判定。
+# 只有"锁不存在"与"严格纯数字 pid 的 ESRCH"算停：其它一律按异常，由调用方拒写。
+pid_lock_stopped() {
+  local out state code
+  [ -f "$PID_LOCK" ] || return 0
+  out="$(lib pid --file "$PID_LOCK" 2>/dev/null)" || return 2
+  state="$(kv "$out" state)"
+  code="$(kv "$out" code)"
+  case "$state" in
+    gone) return 0 ;;
+    running) PID_LOCK_DETAIL="running/$(kv "$out" pid)"; return 1 ;;
+    *) PID_LOCK_DETAIL="${state:-error}/${code:-unknown}"; return 2 ;;
+  esac
+}
+
+# 轮询用的非致命版本：0=停稳，1=还在跑/过渡态，2=查询失败。
+unit_safe() {
+  local out
+  if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
+    out="$(lib unit-state --unit "$UNIT_NAME" 2>/dev/null)" || return 2
+    [ "$(kv "$out" safe)" = "yes" ] || return 1
+  fi
+  # 两种分支都要复查 pid 锁：systemd 说停了，仍可能有手工拉起的实例握着锁。
+  pid_lock_stopped
+}
+
+require_stopped() {
+  local stage="$1" out state lock
+  if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
+    if ! out="$(lib unit-state --unit "$UNIT_NAME")"; then
+      die "无法读取 $UNIT_NAME 的运行状态（$stage）：拒绝在状态未知时写入"
+    fi
+    state="$(kv "$out" safe)"
+    UNIT_STATE="$(kv "$out" activeState)/$(kv "$out" subState) main=$(kv "$out" mainPid) control=$(kv "$out" controlPid)"
+    if [ "$state" != "yes" ]; then
+      die "服务未停稳（$stage）：ActiveState=$(kv "$out" activeState) SubState=$(kv "$out" subState) MainPID=$(kv "$out" mainPid) ControlPID=$(kv "$out" controlPid)；过渡状态或残留进程一律不写入（pid 缺失或非纯数字同样按异常处理）"
+    fi
+  fi
+  # 不论有没有 systemd，都再核对一次 pid 锁：预检之后被手工拉起的实例同样会踩踏安装树。
+  PID_LOCK_DETAIL=""
+  # 注意：不能直接写 "pid_lock_stopped" 再取 $? —— set -e 会在非零返回时立刻退出（连消息都打不出来）。
+  lock=0
+  pid_lock_stopped || lock=$?
+  if [ "$lock" -eq 1 ]; then
+    die "检测到助理进程仍在运行（pid 锁 $PID_LOCK：${PID_LOCK_DETAIL:-未知}，$stage）：先停掉它并确认锁文件消失后重跑"
+  fi
+  if [ "$lock" -ne 0 ]; then
+    die "pid 锁 $PID_LOCK 无法判定（${PID_LOCK_DETAIL:-未知}，$stage）：锁文件读不出来或内容不是纯数字 pid，拒绝在这些情况下写入"
+  fi
+}
+
+UNIT_RUNNING=0
+if [ "$SYSTEMD_AVAILABLE" -eq 1 ] && systemctl --user is-active --quiet "$UNIT_NAME"; then
+  UNIT_RUNNING=1
+fi
+if [ "$UNIT_RUNNING" -eq 0 ] && [ -f "$PID_LOCK" ]; then
+  # systemd 说没跑，但 pid 锁还在：可能是手工起的实例，同样必须先停。
+  pid_state="$(lib pid --file "$PID_LOCK" | awk -F'\t' '$1=="state"{print $2}')"
+  if [ "$pid_state" != "gone" ]; then
+    die "检测到助理进程可能仍在运行（pid 锁状态 $pid_state），但它不在 systemd 管理下：请先手工停掉并确认 $PID_LOCK 消失后重跑"
+  fi
+fi
+
+if [ "$UNIT_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$MAINTENANCE" -eq 0 ]; then
+  die "服务正在运行（$UNIT_NAME），升级会打断它：加 --maintenance 明确授权维护窗口，或先 systemctl --user stop $UNIT_NAME"
+fi
+if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_RESTART" -eq 1 ]; then
+  die "--no-restart 只能在服务已停止时使用（当前 $UNIT_NAME 正在运行）"
+fi
+# --no-systemd 的语义是"完全不碰 systemd"：那就不能由我们停一个 systemd 管着的服务。
+if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_SYSTEMD" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+  die "服务正在运行，但传了 --no-systemd（我们不会去停/起 systemd 管理的服务）：先 systemctl --user stop $UNIT_NAME 再重跑"
+fi
+
+# ── 1. 只读预检 ──────────────────────────────────────────────────────────────
+plan_args=(plan --baseline "$BASELINE" --unit "$UNIT_FILE" --unit-name "$UNIT_NAME"
+  --systemd "$([ "$SYSTEMD_AVAILABLE" -eq 1 ] && echo yes || echo no)")
+[ -n "$DSH_BIN_ARG" ] && plan_args+=(--dsh-bin "$DSH_BIN_ARG")
+[ -n "$DSH_SOURCE_ARG" ] && plan_args+=(--dsh-source "$DSH_SOURCE_ARG")
+
+if ! plan_out="$(lib "${plan_args[@]}")"; then
+  exit 1
+fi
+KIND="$(kv "$plan_out" kind)"
+DSHBIN="$(kv "$plan_out" dshbin)"
+DSHVERSION="$(kv "$plan_out" dshversion)"
+VERSIONMATCH="$(kv "$plan_out" versionmatch)"
+TREE="$(kv "$plan_out" tree)"
+WEBAPP="$(kv "$plan_out" webapp)"
+UNITDSH="$(kv "$plan_out" unitdsh)"
+UNITDSHHOME="$(kv "$plan_out" unitdshhome)"
+UNITASSISTANTHOME="$(kv "$plan_out" unitassistanthome)"
+UNITENVFILES="$(kv "$plan_out" unitenvfiles)"
+UNITEFFECTIVE="$(kv "$plan_out" uniteffective)"
+WRITEPATH="$(kv "$plan_out" writepath)"
+NPM_PREFIX="$(kv "$plan_out" npmprefix)"
+SOURCETREE="$(kv "$plan_out" sourcetree)"
+SOURCETARGET="$(kv "$plan_out" sourcetarget)"
+SOURCETARGETFROM="$(kv "$plan_out" sourcetargetfrom)"
+
+[ -n "$DSHBIN" ] || die "预检没有给出 dsh 路径"
+case "$KIND" in
+  pnpm|npm|source) ;;
+  *) die "未知的 DSH 安装来源：$KIND" ;;
+esac
+
+# 数据根：单元里生效的 DSH_HOME / ASSISTANT_HOME 必须与本次 --home 一致。
+our_home_real="$(realpath -m -- "$ASSISTANT_HOME" 2>/dev/null || printf '%s' "$ASSISTANT_HOME")"
+check_home_var() {
+  local name="$1" value="$2" actual
+  [ -n "$value" ] || return 0
+  actual="$(realpath -m -- "$value" 2>/dev/null || printf '%s' "$value")"
+  [ "$actual" = "$our_home_real" ] || die "生效单元里的 $name=$value 与本次 --home=$ASSISTANT_HOME 不一致：先把两者对齐再升级（重跑 deploy/install.sh --home <同一个目录>）"
+}
+check_home_var DSH_HOME "$UNITDSHHOME"
+check_home_var ASSISTANT_HOME "$UNITASSISTANTHOME"
+
+# 生效单元用的 env 文件路径必须被原样保留（install.sh 重新渲染单元时不能改回默认路径）。
+# 即使文件当前不存在也照样沿用：运行中的单元指向哪里，重装后就该还是哪里。
+if [ -n "$UNITENVFILES" ]; then
+  first_env="${UNITENVFILES%%,*}"
+  CONFIG_DIR="$(dirname "$first_env")"
+  export ASSISTANT_CONFIG_DIR="$CONFIG_DIR"
+  if [ -f "$first_env" ]; then
+    say "upgrade: env 文件   $first_env（沿用生效单元的路径）"
+  else
+    warn "生效单元声明的 env 文件 $first_env 当前不存在；仍沿用该路径（重启前请确认它存在）"
+  fi
+fi
+export ASSISTANT_CONFIG_DIR="$CONFIG_DIR"
+
+# 目标全局安装目录的写权限：别等停完服务才发现写不进去。
+if [ -n "$WRITEPATH" ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
+  if ! lib writable --path "$WRITEPATH" >/dev/null; then
+    exit 1
+  fi
+fi
+
+# 插件安装模式必须保持不变（link: 开发 / file: 生产快照）。
+if ! profile_out="$(lib profile --home "$ASSISTANT_HOME")"; then
+  exit 1
+fi
+PROTOCOL="$(kv "$profile_out" protocol)"
+PROFILE_TARGET="$(kv "$profile_out" target)"
+case "$PROTOCOL" in
+  link|file) ;;
+  *) die "无法确定 profile 的安装模式（protocol=$PROTOCOL）" ;;
+esac
+
+# 生成的 preset 是否被本地手改：用 Git 判断，与当前 DSH 版本无关（版本不匹配时同样要查）。
+if ! preset_git="$(lib preset-clean --repo "$REPO_ROOT")"; then
+  exit 1
+fi
+if [ "$(kv "$preset_git" clean)" != "yes" ] || [ "$(kv "$preset_git" tracked)" != "yes" ]; then
+  die "生成的 preset 快照被本地改过（或未被跟踪）：$(kv "$preset_git" status)
+upgrade: 先在仓库里跑 node deploy/gen-preset.mjs 并 review diff，把生成文件恢复到与仓库一致"
+fi
+PRESET_CLEAN="是（Git 校验）"
+# 当前 DSH 就是目标版本时，再让生成器核对一遍 row 引用（版本不同时它只能比较"另一棵树"的快照）。
+if [ "$VERSIONMATCH" = "yes" ]; then
+  if ! preset_message="$(gen_preset --check --dsh-bin "$DSHBIN" 2>&1)"; then
+    die "$preset_message
+upgrade: 生成的 preset 快照与仓库不一致（本地手改或引用缺失）：先在仓库里跑 node deploy/gen-preset.mjs 并 review diff"
+  fi
+  PRESET_CLEAN="是（Git + 生成器校验）"
+fi
+
+# link 模式的仓库就是运行中的代码：预检阶段确认它与 profile 声明的目标一致。
+if [ "$PROTOCOL" = "link" ]; then
+  repo_bundle="$(realpath -m -- "$REPO_ROOT/packages/assistant-bundle" 2>/dev/null || printf '%s' "$REPO_ROOT/packages/assistant-bundle")"
+  target_real="$(realpath -m -- "$PROFILE_TARGET" 2>/dev/null || printf '%s' "$PROFILE_TARGET")"
+  [ "$repo_bundle" = "$target_real" ] || die "profile 的 link: 目标 $PROFILE_TARGET 不是当前仓库的 packages/assistant-bundle：请先在当前仓库跑 deploy/install.sh --link 收敛"
+fi
+
+# ── 2. 源码模式：停服务前完成校验、worktree 与构建 ────────────────────────────
+DSH_TARGET="$DSHBIN"
+WEBAPP_TARGET="$WEBAPP"
+RELEASE_DIR=""
+RELEASE_IN_USE=0
+if [ "$KIND" = "source" ]; then
+  SOURCE_DIR="$SOURCETARGET"
+  [ -n "$SOURCE_DIR" ] || die "源码模式的预检没有给出目标源码树"
+  if [ "$SOURCETARGETFROM" = "main-checkout" ]; then
+    say "upgrade: 当前跑的是 $SOURCETREE 里的发布 worktree，目标源码树取同仓库主 checkout $SOURCE_DIR"
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # --no-remote：只读预检完全不联网（不 ls-remote、不 fetch、不写 index）。
+    lib source-verify --source "$SOURCE_DIR" --baseline "$BASELINE" --no-remote >/dev/null || exit 1
+    say "upgrade: [dry-run] 源码树只读校验通过（不 fetch/worktree/build）：$SOURCE_DIR"
+  else
+    say "upgrade: 校验目标源码树（origin / 干净工作区 / master 或 release tag / tag $BASELINE）"
+    if ! source_out="$(lib source-verify --source "$SOURCE_DIR" --baseline "$BASELINE")"; then
+      exit 1
+    fi
+    SOURCE_TAG="$(kv "$source_out" tag)"
+    SOURCE_COMMIT="$(kv "$source_out" commit)"
+    [ -n "$SOURCE_COMMIT" ] || die "源码校验没有给出 tag 对应的 commit"
+    # 工具链锁定到目标 tag 声明的那一套（Node / pnpm），避免用错版本构建。
+    say "upgrade: 核对工具链（$SOURCE_TAG 声明的 Node/pnpm）"
+    if ! toolchain_out="$(lib toolchain --source "$SOURCE_DIR" --tag "$SOURCE_TAG")"; then
+      exit 1
+    fi
+    SOURCE_SHORT="${SOURCE_COMMIT:0:12}"
+    RELEASE_DIR="$RELEASES_ROOT/$BASELINE-$SOURCE_SHORT"
+    # "正在使用"必须按 realpath 比对：--home 传符号链接别名时，字面路径前缀匹配会漏判，
+    # 结果就是把正在跑的代码目录当空闲目录重建（构建中途会破坏运行实例）。
+    release_real="$(realpath -m -- "$RELEASE_DIR" 2>/dev/null || printf '%s' "$RELEASE_DIR")"
+    if [ -n "$UNITDSH" ]; then
+      unit_dsh_real="$(realpath -m -- "$UNITDSH" 2>/dev/null || printf '%s' "$UNITDSH")"
+      case "$unit_dsh_real" in
+        "$release_real"/*) RELEASE_IN_USE=1 ;;
+      esac
+    fi
+    RELEASE_DIR="$release_real"
+    # 运行中的实例正在用这个目录时只读校验（--in-use）：commit 一致就复用、不一致就报错，
+    # 绝不重建、绝不 worktree remove，也不在别人正在跑的目录里重新构建。
+    worktree_args=(source-worktree --source "$SOURCE_DIR" --release "$RELEASE_DIR" --commit "$SOURCE_COMMIT")
+    [ "$RELEASE_IN_USE" -eq 1 ] && worktree_args+=(--in-use)
+    if [ "$RELEASE_IN_USE" -eq 1 ]; then
+      say "upgrade: $RELEASE_DIR 正被运行中的实例使用：只读校验，不重建"
+      lib "${worktree_args[@]}" >/dev/null || exit 1
+    else
+      say "upgrade: 准备发布 worktree $RELEASE_DIR（detach 到 $SOURCE_COMMIT）"
+      lib "${worktree_args[@]}" >/dev/null || exit 1
+      say "upgrade: 在 $RELEASE_DIR 安装依赖并构建（停服务之前完成，失败不会影响运行中的实例）"
+      ( cd "$RELEASE_DIR" && pnpm install --frozen-lockfile && pnpm run build ) \
+        || die "源码构建失败（服务未被触碰，仍在原版本运行）"
+    fi
+    if ! build_out="$(lib source-build-verify --release "$RELEASE_DIR" --baseline "$BASELINE")"; then
+      exit 1
+    fi
+    DSH_TARGET="$(kv "$build_out" bin)"
+    WEBAPP_TARGET="$(kv "$build_out" webapp)"
+    if [ -z "$DSH_TARGET" ] || [ -z "$WEBAPP_TARGET" ]; then
+      die "源码构建校验没有给出可执行文件或 dsh-web-app"
+    fi
+    say "upgrade: 构建产物 $DSH_TARGET（dsh-web-app=$WEBAPP_TARGET）"
+  fi
+fi
+
+# ── 3. 打印计划（dry-run 到此为止）────────────────────────────────────────────
+say "upgrade: 数据根      $ASSISTANT_HOME"
+say "upgrade: 项目基线    $BASELINE"
+say "upgrade: DSH 来源    $KIND（$DSHBIN）"
+if [ "$VERSIONMATCH" = "yes" ]; then
+  say "upgrade: 当前版本    $DSHVERSION（已匹配，跳过 DSH 包安装）"
+else
+  say "upgrade: 当前版本    $DSHVERSION（需要安装 $BASELINE）"
+fi
+say "upgrade: 目标 dsh    $DSH_TARGET"
+if [ -n "$WEBAPP_TARGET" ]; then
+  say "upgrade: dsh-web-app $WEBAPP_TARGET"
+else
+  say "upgrade: dsh-web-app （待升级后解析：当前安装里没有基线版本的 dsh-web-app）"
+fi
+say "upgrade: 插件模式    $PROTOCOL（$PROFILE_TARGET）"
+if [ "$UNIT_RUNNING" -eq 1 ]; then
+  say "upgrade: 服务状态    运行中"
+else
+  say "upgrade: 服务状态    已停止"
+fi
+say "upgrade: 单元来源    $([ "$UNITEFFECTIVE" = "yes" ] && echo "systemctl 生效属性" || echo "磁盘模板")"
+say "upgrade: preset 快照 本地手改：$PRESET_CLEAN"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  say "upgrade: [dry-run] 计划如上；未写入任何文件、未联网、未调用 doctor"
+  exit 0
+fi
+
+# ── 4. 维护窗口 ──────────────────────────────────────────────────────────────
+if [ "$UNIT_RUNNING" -eq 1 ]; then
+  say "upgrade: 停服务 $UNIT_NAME"
+  systemctl --user stop "$UNIT_NAME" || die "无法停止 $UNIT_NAME"
+  # 等到"确实停稳"：inactive/dead 且 MainPID、ControlPID 都为 0；过渡态一律继续等。
+  deadline=$(( $(date +%s) + WAIT_SECONDS ))
+  stopped=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
+      if unit_safe; then stopped=1; break; fi
+    else
+      if [ ! -f "$ASSISTANT_HOME/run/host.pid" ]; then stopped=1; break; fi
+      pid_state="$(lib pid --file "$ASSISTANT_HOME/run/host.pid" | awk -F'\t' '$1=="state"{print $2}')"
+      if [ "$pid_state" != "running" ]; then stopped=1; break; fi
+    fi
+    sleep 1
+  done
+  require_stopped "停服务后"
+  say "upgrade: 维护窗口开始（服务已停且无残留进程：$UNIT_STATE）"
+else
+  # 本来没在跑：仍要确认"确实停止"（可能有人手工起过），尤其源码构建期间可能被别人拉起。
+  require_stopped "确认没有残留实例"
+  say "upgrade: 维护窗口开始（服务本来就没在运行）"
+fi
+
+# 4.1 仓库依赖：profile 安装要用到本仓库的包，必须在维护窗口内做完（它可能正被运行实例引用）。
+# 源码构建可能耗时几分钟，期间服务可能被重启（Restart=on-failure / 手工操作）：每次写入前重新核对。
+if [ -f "$REPO_ROOT/pnpm-lock.yaml" ]; then
+  # 源码构建已经跑过一轮（可能几分钟）：动仓库依赖之前再确认一次服务确实停着。
+  require_stopped "安装仓库依赖前"
+  say "upgrade: 安装仓库依赖（pnpm install --frozen-lockfile）"
+  ( cd "$REPO_ROOT" && pnpm install --frozen-lockfile ) \
+    || die "仓库依赖安装失败；服务保持停机，修好后重跑本脚本"
+fi
+
+# 4.2 全局 DSH：只有版本不匹配才装；同版本只校验同树的 dsh-web-app。
+if [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
+  require_stopped "全局 DSH 升级前"
+  case "$KIND" in
+    pnpm)
+      say "upgrade: pnpm add -g @deepseek-ai/dsh@$BASELINE"
+      pnpm add -g "@deepseek-ai/dsh@$BASELINE" || die "pnpm 全局升级失败；服务保持停机"
+      DSH_TARGET="$DSHBIN"
+      ;;
+    npm)
+      # prefix 来自预检的读盘推算（预检不调用 npm：那会初始化缓存目录），这里只负责写入。
+      [ -n "$NPM_PREFIX" ] || die "预检没有给出 npm 全局 prefix（npm 全局安装目录不见了？）"
+      say "upgrade: npm install -g --prefix $NPM_PREFIX @deepseek-ai/dsh@$BASELINE"
+      npm install -g --prefix "$NPM_PREFIX" "@deepseek-ai/dsh@$BASELINE" || die "npm 全局升级失败；服务保持停机"
+      DSH_TARGET="$NPM_PREFIX/bin/dsh"
+      ;;
+  esac
+  upgraded_version="$("$DSH_TARGET" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+  [ "$upgraded_version" = "$BASELINE" ] \
+    || die "升级后 $DSH_TARGET --version 是 $upgraded_version，期望 $BASELINE；服务保持停机"
+  if ! WEBAPP_TARGET="$(gen_preset --print-web-app --dsh-bin "$DSH_TARGET")"; then
+    die "升级后仍无法定位同树的 dsh-web-app；服务保持停机"
+  fi
+fi
+
+# 4.3 重装/刷新 profile（绝不传 --start：拉起由第 5 步统一负责）。
+require_stopped "重装 profile 前"
+install_args=(--home "$ASSISTANT_HOME")
+if [ "$NO_SYSTEMD" -eq 1 ]; then install_args+=(--no-systemd); fi
+if [ "$PROTOCOL" = "link" ]; then install_args+=(--link); fi
+say "upgrade: deploy/install.sh ${install_args[*]}（DSH_BIN=$DSH_TARGET）"
+DSH_BIN="$DSH_TARGET" ASSISTANT_CONFIG_DIR="$CONFIG_DIR" \
+  "$REPO_ROOT/deploy/install.sh" "${install_args[@]}" \
+  || die "install.sh 失败；服务保持停机，不要手工拉起半升级的实例"
+
+# 4.4 安装后校验：同树、版本、preset、生效单元、file: 快照是否真的刷新。
+require_stopped "安装后校验前"
+if ! install_tree_out="$(lib install-tree --webapp "$WEBAPP_TARGET" --expected-version "$BASELINE")"; then
+  die "安装后的 DSH 树不一致（跨树链接或版本不符）；服务保持停机"
+fi
+INSTALLED_WEBAPP="$(kv "$install_tree_out" webAppDir)"
+INSTALLED_BASE="$(kv "$install_tree_out" baseDir)"
+# gen-preset 自己也会做同树校验，这里再跑一次 --check 确认快照与引用都对得上。
+if ! preset_check="$(gen_preset --check --web-app "$WEBAPP_TARGET" 2>&1)"; then
+  die "$preset_check
+upgrade: 新树上的 preset 快照校验失败；服务保持停机"
+fi
+# 生效单元必须真的指向本次目标：install.sh 写对还不够，drop-in 可能覆盖，daemon-reload 也可能没生效。
+if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
+  systemctl --user daemon-reload || die "systemctl --user daemon-reload 失败；服务保持停机（单元未重新加载，拉起会跑旧配置）"
+  unit_match_args=(unit-match --unit "$UNIT_NAME" --dsh-bin "$DSH_TARGET" --home "$ASSISTANT_HOME")
+  # 源码模式下单元里的 node 必须是本次构建校验用的那一份，否则构建产物可能根本跑不起来。
+  if [ "$KIND" = "source" ]; then unit_match_args+=(--node-bin "$NODE_BIN"); fi
+  if ! unit_match_out="$(lib "${unit_match_args[@]}")"; then
+    exit 1
+  fi
+  say "upgrade: 生效单元已指向 $DSH_TARGET（$(kv "$unit_match_out" unitFile)）"
+fi
+if [ "$PROTOCOL" = "file" ]; then
+  freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"
+  if [ "$(kv "$freshness" state)" != "fresh" ]; then
+    say "upgrade: file: 快照与仓库不一致（缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)），重新 add 一次"
+    require_stopped "重新 add file: 快照前"
+    DSH_BIN="$DSH_TARGET" "$DSH_TARGET" plugin --profile assistant add \
+      "file:$REPO_ROOT/packages/assistant-bundle" \
+      || die "重新 add file: 快照失败；服务保持停机"
+    freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"
+    if [ "$(kv "$freshness" state)" != "fresh" ]; then
+      die "file: 快照刷新后仍与仓库不一致（缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)）：pnpm 的硬链接快照在同路径升级下无法保证新内容生效。换一个独立 checkout 后重跑，或改用 link: 开发模式"
+    fi
+  fi
+fi
+say "upgrade: 安装后校验通过（dsh-web-app=$INSTALLED_WEBAPP，dsh-base=$INSTALLED_BASE）"
+
+# ── 5. 拉起与验收 ────────────────────────────────────────────────────────────
+if [ "$NO_RESTART" -eq 1 ] || [ "$NO_SYSTEMD" -eq 1 ] || [ "$UNIT_RUNNING" -eq 0 ]; then
+  say "upgrade: 升级完成，服务保持停机"
+  say "upgrade: 需要时手动拉起：systemctl --user start $UNIT_NAME"
+  exit 0
+fi
+
+STARTED_AT_MS="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"
+say "upgrade: 拉起 $UNIT_NAME"
+systemctl --user start "$UNIT_NAME" \
+  || die "systemctl --user start 失败；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+deadline=$(( $(date +%s) + WAIT_SECONDS ))
+MAINPID=""
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if systemctl --user is-active --quiet "$UNIT_NAME"; then
+    candidate="$(systemctl --user show -p MainPID --value "$UNIT_NAME" 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ "$candidate" != "0" ]; then MAINPID="$candidate"; break; fi
+  fi
+  sleep 1
+done
+if [ -z "$MAINPID" ]; then
+  die "服务 ${WAIT_SECONDS}s 内没有变成 active/拿到 MainPID；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+say "upgrade: 新进程 MainPID=$MAINPID，等待本次启动写出的新心跳"
+
+# 心跳验收：既要"本次启动的新进程写出"，也要"足够新"（不超过 2 个心跳周期）。
+# 只看 ts>=启动时刻的话，进程写完首个心跳后卡住时复查会一直通过。
+HEARTBEAT_MAX_AGE_MS="${UPGRADE_HEARTBEAT_MAX_AGE_MS:-90000}"
+HEARTBEAT_STATE=""
+deadline=$(( $(date +%s) + WAIT_SECONDS ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  HEARTBEAT_STATE="$(lib heartbeat --home "$ASSISTANT_HOME" --pid "$MAINPID" --since "$STARTED_AT_MS" \
+    --max-age "$HEARTBEAT_MAX_AGE_MS" | awk -F'\t' '$1=="state"{print $2}')"
+  if [ "$HEARTBEAT_STATE" = "ok" ]; then break; fi
+  sleep 1
+done
+if [ "$HEARTBEAT_STATE" != "ok" ]; then
+  die "验收失败：心跳未通过（state=${HEARTBEAT_STATE:-unknown}，期望 pid=$MAINPID、ts>=$STARTED_AT_MS 且年龄<=${HEARTBEAT_MAX_AGE_MS}ms）；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+
+say "upgrade: 跑 deploy/bin/doctor.sh 验收"
+if ! DSH_BIN="$DSH_TARGET" ASSISTANT_HOME="$ASSISTANT_HOME" DSH_HOME="$ASSISTANT_HOME" \
+     ASSISTANT_CONFIG_DIR="$CONFIG_DIR" "$REPO_ROOT/deploy/bin/doctor.sh"; then
+  die "验收失败：doctor.sh 返回非零（服务保持在本次启动，不做重启循环）；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+
+# 后置复查：doctor 期间 daemon 可能退出或被替换，必须确认还是同一个实例、心跳仍新鲜。
+post_pid="$(systemctl --user show -p MainPID --value "$UNIT_NAME" 2>/dev/null || true)"
+if [ "$post_pid" != "$MAINPID" ]; then
+  die "验收失败：doctor 跑完后 MainPID 从 $MAINPID 变成了 ${post_pid:-未知}（实例被替换或退出）；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+if ! systemctl --user is-active --quiet "$UNIT_NAME"; then
+  die "验收失败：doctor 跑完后 $UNIT_NAME 不再是 active；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+POST_HEARTBEAT="$(lib heartbeat --home "$ASSISTANT_HOME" --pid "$MAINPID" --since "$STARTED_AT_MS" \
+  --max-age "$HEARTBEAT_MAX_AGE_MS" | awk -F'\t' '$1=="state"{print $2}')"
+if [ "$POST_HEARTBEAT" != "ok" ]; then
+  die "验收失败：doctor 跑完后心跳不再新鲜（state=${POST_HEARTBEAT:-unknown}，要求年龄<=$HEARTBEAT_MAX_AGE_MS ms）；进程可能写完首个心跳后就卡住了：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
+
+say "upgrade: 完成（$BASELINE，来源 $KIND，MainPID=$MAINPID，post-check ok）"

@@ -1,0 +1,1795 @@
+#!/usr/bin/env node
+/**
+ * deploy/upgrade.sh 的判定与校验层（纯 Node ESM，只用内建模块）。
+ *
+ * 为什么单独一个模块：来源识别（pnpm 全局 / npm 全局 / 官方源码树）、符号链接与 realpath、
+ * manifest 读取、git 远端与 tag 校验全是"要么全对要么别动"的判定，用 shell 写既难读也难测。
+ * 这里每个函数都可以直接 import 进 node:test；CLI 只是给 upgrade.sh 用的薄封装。
+ *
+ * 输出约定（CLI）：成功时向 stdout 打 key<TAB>value 行，失败时打错误信息到 stderr 并返回非零。
+ * shell 只做 while IFS=$'\t' read -r k v 的机械解析，不解析 JSON。
+ */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const OFFICIAL_REMOTE = 'https://github.com/deepseek-ai/deepseek-harness';
+export const WEB_APP_NAME = '@deepseek-ai/dsh-web-app';
+export const BASE_NAME = '@deepseek-ai/dsh-base';
+export const DSH_NAME = '@deepseek-ai/dsh';
+export const BUNDLE_NAME = '@junjiangao/assistant-bundle';
+export const UNIT_NAME = 'dsh-assistant.service';
+export const PROFILE_NAME = 'assistant';
+
+/** 判定失败的统一错误类型（CLI 只打消息，不甩栈）。 */
+export class UpgradeError extends Error {
+  /** @param {string} message */
+  constructor(message) {
+    super(message);
+    this.name = 'UpgradeError';
+  }
+}
+
+/**
+ * 给运维看的提示：写 stderr，不污染 CLI 的 key<TAB>value 输出。
+ * @param {string} message
+ */
+function say_stdout(message) {
+  process.stderr.write(message + '\n');
+}
+
+/** @param {string} message @returns {never} */
+function fail(message) {
+  throw new UpgradeError(message);
+}
+
+/** @param {string} path @returns {string | undefined} */
+export function realpathOrUndefined(path) {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** @param {string} file @returns {any} */
+export function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 基线版本只认一个来源：deploy/gen-preset.mjs 里的 BASELINE_VERSION。
+ * @param {string} genPreset
+ * @returns {string}
+ */
+export function readBaseline(genPreset) {
+  let text;
+  try {
+    text = readFileSync(genPreset, 'utf8');
+  } catch {
+    fail('读不到 ' + genPreset + '（缺少它就无法确定目标版本）');
+  }
+  const match = /^const BASELINE_VERSION = '([^']+)';/mu.exec(text);
+  if (match === null) fail('无法从 ' + genPreset + ' 读出 BASELINE_VERSION');
+  return match[1];
+}
+
+/**
+ * 把 origin 的 HTTPS / SSH 写法标准化，只用来做"是不是官方仓库"的比对。
+ * @param {string} url
+ * @returns {string}
+ */
+export function normalizeRemote(url) {
+  let text = url.trim().replace(/\/+$/u, '');
+  const scp = /^(?:[^@/]+@)?([^:/]+):(.+)$/u.exec(text);
+  if (scp !== null && !text.includes('://')) text = 'https://' + scp[1] + '/' + scp[2];
+  text = text.replace(/^ssh:\/\//u, 'https://').replace(/^git@([^:/]+):/u, 'https://$1/');
+  const https = /^https?:\/\/([^/]+)\/(.+)$/u.exec(text);
+  if (https !== null) text = 'https://' + https[1] + '/' + https[2];
+  if (text.startsWith('https://www.')) text = 'https://' + text.slice('https://www.'.length);
+  // ssh://git@host/... 里的 userinfo 对"是不是同一个仓库"没有意义。
+  text = text.replace(/^https:\/\/[^@/]+@/u, 'https://');
+  return text.replace(/\.git$/u, '').replace(/\/+$/u, '');
+}
+
+/**
+ * 两个绝对路径的公共祖先目录（按路径段比较，不碰文件系统）。
+ * @param {string} left
+ * @param {string} right
+ * @returns {string | undefined}
+ */
+export function commonAncestor(left, right) {
+  const a = left.split('/').filter((part) => part !== '');
+  const b = right.split('/').filter((part) => part !== '');
+  const shared = [];
+  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+    if (a[index] !== b[index]) break;
+    shared.push(a[index]);
+  }
+  if (shared.length === 0) return undefined;
+  return '/' + shared.join('/');
+}
+
+/** @param {string} dir @returns {string | undefined} */
+/**
+ * target 是否在 root 之下（按路径段比较，两侧都应是已解析的绝对路径）。
+ * @param {string} root
+ * @param {string} target
+ * @returns {boolean}
+ */
+export function isInside(root, target) {
+  const base = root.endsWith('/') ? root.slice(0, -1) : root;
+  return target === base || target.startsWith(base + '/');
+}
+
+/** @param {string} dir @returns {string | undefined} */
+export function findGitRoot(dir) {
+  let current = resolve(dir);
+  for (let depth = 0; depth < 40; depth += 1) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+  return undefined;
+}
+
+/**
+ * 同树校验（gen-preset 与 upgrade.sh 共用；对应 design 9.7 的"同一份 DSH"要求）。
+ *
+ * dsh-web-app 的宿主树 = 它所在作用域目录的上一级（例如 <root>/node_modules、<repo>/packages/bundle）。
+ * 兄弟包必须在那里、包名/版本一致、且 realpath 也在同一棵树内 —— pnpm 把它链进
+ * <tree>/node_modules/.pnpm/...；源码树里则是 <tree>/web-app 与 <tree>/base 并列。
+ * 两种布局都落在同一个 treeRoot 之下，跨树链接（指向别的安装/别的 worktree）则一定在外。
+ *
+ * @param {{ webAppDir: string, expectedVersion?: string, allowVersionMismatch?: boolean }} input
+ * @returns {{ webAppDir: string, webAppReal: string, webAppVersion: string, baseDir: string, baseReal: string,
+ *   baseVersion: string, treeRoot: string }}
+ */
+export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMismatch = false }) {
+  const webApp = realpathOrUndefined(webAppDir) ?? fail('dsh-web-app 目录不存在：' + webAppDir);
+  const webAppManifest = readJson(join(webApp, 'package.json')) ?? fail('读不到 ' + webApp + '/package.json');
+  if (webAppManifest.name !== WEB_APP_NAME) {
+    fail(webApp + ' 不是 ' + WEB_APP_NAME + '（实际 ' + String(webAppManifest.name) + '）');
+  }
+  if (expectedVersion !== undefined && webAppManifest.version !== expectedVersion && !allowVersionMismatch) {
+    fail(WEB_APP_NAME + ' 版本是 ' + String(webAppManifest.version) + '，期望 ' + expectedVersion + '：' + webApp);
+  }
+
+  // 兄弟包：npm/pnpm 里叫 dsh-base，源码树里的目录名是 base。
+  const scopeDir = dirname(resolve(webAppDir));  // 必须用**未解引用**的路径：兄弟包只在这个作用域里并列
+  /** @type {{ dir: string, name: string | undefined, version: string | undefined }[]} */
+  const baseCandidates = [];
+  for (const name of ['dsh-base', 'base']) {
+    const dir = join(scopeDir, name);
+    const manifest = readJson(join(dir, 'package.json'));
+    if (manifest !== undefined) baseCandidates.push({ dir, name: manifest.name, version: manifest.version });
+  }
+  const base = baseCandidates.find((entry) => entry.name === BASE_NAME);
+  if (base === undefined) {
+    fail([
+      '在 ' + WEB_APP_NAME + ' 的同级目录里找不到 ' + BASE_NAME + '：',
+      '  已尝试：' + join(scopeDir, 'dsh-base') + '、' + join(scopeDir, 'base'),
+      baseCandidates.length === 0
+        ? '  （两个位置都没有 package.json）'
+        : '  找到的包名都不对：' + baseCandidates.map((entry) => String(entry.name) + '（' + entry.dir + '）').join('、'),
+      '安装、校验与运行必须是同一棵 DSH 树；请重装完整的 @deepseek-ai/dsh，或在源码树里 build 出 packages/bundle/base。'
+    ].join('\n'));
+  }
+  const baseReal = realpathOrUndefined(base.dir) ?? fail('无法解析 ' + base.dir);
+  if (expectedVersion !== undefined && base.version !== expectedVersion && !allowVersionMismatch) {
+    fail(BASE_NAME + ' 版本是 ' + String(base.version) + '，期望 ' + expectedVersion + '：' + base.dir);
+  }
+  // 同树判定要覆盖两种真实布局：
+  //  1. npm 全局 / 源码树：两个包 realpath 后是同一个作用域目录下的兄弟目录；
+  //  2. pnpm：两个包各自链进同一个 store（<root>/node_modules/.pnpm/<pkg>@.../...），
+  //     共同祖先的目录名就是 .pnpm。
+  // 其它情况（共同祖先只是 /home 之类）一律判定为跨树链接。
+  const webAppScope = dirname(webApp);
+  const baseScope = dirname(baseReal);
+  const common = commonAncestor(webApp, baseReal);
+  const siblings = webAppScope === baseScope;
+  const sharedStore = common !== undefined && basename(common) === '.pnpm';
+  if (!siblings && !sharedStore) {
+    fail([
+      WEB_APP_NAME + ' 与 ' + BASE_NAME + ' 不在同一棵树里（跨树链接）：',
+      '  dsh-web-app -> ' + webApp,
+      '  dsh-base    -> ' + baseReal,
+      '  共同祖先    -> ' + String(common ?? '（无）'),
+      '混用两棵树会让 preset 快照与实际运行的 DSH 不是同一个版本。请重装完整的 @deepseek-ai/dsh。'
+    ].join('\n'));
+  }
+  return {
+    // webAppDir 保持调用方的解析作用域（后续步骤要在这个作用域里找兄弟包，
+    // pnpm 里解引用后的真实目录在 .pnpm 虚拟包里，那里没有 dsh-base）；
+    // webAppReal 是解引用后的真实目录，只用于打印与日志。
+    webAppDir: resolve(webAppDir),
+    webAppReal: webApp,
+    webAppVersion: String(webAppManifest.version),
+    baseDir: base.dir,
+    baseReal,
+    baseVersion: String(base.version),
+    treeRoot: siblings ? webAppScope : String(common)
+  };
+}
+
+/**
+ * 执行一条命令并抓 stdout；失败时返回 ok:false 而不是抛错（判定逻辑要自己给消息）。
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string }} [options]
+ * @returns {{ ok: boolean, out: string, err: string }}
+ */
+export function run(command, args, options = {}) {
+  try {
+    const out = execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options });
+    return { ok: true, out: String(out).trim(), err: '' };
+  } catch (error) {
+    const captured = /** @type {any} */ (error);
+    return {
+      ok: false,
+      out: String(captured?.stdout ?? '').trim(),
+      err: String(captured?.stderr ?? captured?.message ?? '').trim()
+    };
+  }
+}
+
+/**
+ * 判断版本是否满足 engines 里声明的范围。
+ *
+ * 只实现 DSH（以及绝大多数 Node 包）实际会写的子集：`^x.y.z`、`~x.y.z`、`>=x.y.z`、`>x.y.z`、
+ * `<=x.y.z`、`<x.y.z`、`=x.y.z`、裸版本，用空格表示"同时满足"，用 `||` 表示"任一满足"。
+ * 认不出的比较符（例如 `lts/*`）**不**作为拒绝理由：宁可放过也不要用解析不了的范围挡住升级。
+ * @param {string} version
+ * @param {string} range
+ * @returns {{ ok: boolean, recognized: boolean }}
+ */
+export function satisfiesRange(version, range) {
+  /** @param {string} text @returns {number[]} */
+  const parseVersion = (text) => {
+    const parts = text.trim().replace(/^v/u, '').split('.');
+    return [0, 1, 2].map((index) => {
+      const raw = parts[index] ?? '0';
+      return /^\d+$/u.test(raw) ? Number.parseInt(raw, 10) : 0;
+    });
+  };
+  /**
+   * @param {number[]} left
+   * @param {number[]} right
+   * @returns {number}
+   */
+  const compare = (left, right) => {
+    for (let index = 0; index < 3; index += 1) {
+      if ((left[index] ?? 0) !== (right[index] ?? 0)) return (left[index] ?? 0) < (right[index] ?? 0) ? -1 : 1;
+    }
+    return 0;
+  };
+  const have = parseVersion(version);
+  let recognized = false;
+  /** @param {string} token @returns {boolean} */
+  const satisfiesToken = (token) => {
+    const match = /^(\^|~|>=|<=|>|<|=)?\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(token);
+    if (match === null) return true; // 认不出的写法不作为拒绝理由
+    recognized = true;
+    const operator = match[1] ?? '=';
+    const want = [Number(match[2] ?? 0), Number(match[3] ?? 0), Number(match[4] ?? 0)];
+    const order = compare(have, want);
+    switch (operator) {
+      case '>=': return order >= 0;
+      case '>': return order > 0;
+      case '<=': return order <= 0;
+      case '<': return order < 0;
+      case '^': {
+        // ^a.b.c：只锁最高位（a>0 时到 (a+1).0.0，否则到 0.(b+1).0 之类）
+        if (order < 0) return false;
+        if (want[0] > 0) return have[0] === want[0];
+        if (want[1] > 0) return have[0] === 0 && have[1] === want[1];
+        return have[0] === 0 && have[1] === 0 && have[2] === want[2];
+      }
+      case '~': {
+        if (order < 0) return false;
+        return have[0] === want[0] && have[1] === want[1];
+      }
+      default: return order === 0;
+    }
+  };
+  const ok = range
+    .split('||')
+    .map((part) => part.trim())
+    .filter((part) => part !== '')
+    .some((part) => part.split(/\s+/u).filter((token) => token !== '').every(satisfiesToken));
+  return { ok, recognized };
+}
+
+/** @param {string} json @returns {any} */
+function parseJsonLoose(json) {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * pnpm 全局记录（pnpm list -g --depth=0 --json；数组或对象都兼容）。
+ * @returns {{ version: string, path?: string } | undefined}
+ */
+function pnpmGlobalRecord() {
+  const listing = run('pnpm', ['list', '-g', '--depth=0', '--json']);
+  if (!listing.ok && listing.out === '') return undefined;
+  const parsed = parseJsonLoose(listing.out);
+  const entries = Array.isArray(parsed) ? parsed : [parsed];
+  for (const entry of entries) {
+    const record = entry?.dependencies?.[DSH_NAME];
+    if (record !== undefined) {
+      return { version: String(record.version ?? ''), ...(typeof record.path === 'string' ? { path: record.path } : {}) };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * npm 全局 prefix 的候选列表（按可信度排序）。
+ *
+ * **不调用 npm**：npm 的任何子命令都会初始化缓存目录（实测：即使 \`--logs-max=0\`，
+ * \`npm prefix -g\` 仍会创建 \`<npm_config_cache>\` 或 \`$HOME/.npm\`），而 \`--dry-run\` 要求零写入。
+ * 这里改成读盘推导，优先级：环境变量 → 用户 .npmrc 的 prefix= → 选定 bin 所在 prefix → Node 自己的前缀。
+ * @param {string} [binReal] 选定的 dsh 可执行文件的 realpath
+ * @returns {string[]}
+ */
+export function npmPrefixCandidates(binReal = '') {
+  /** @type {string[]} */
+  const candidates = [];
+  /** @param {string} value */
+  const push = (value) => {
+    if (typeof value === 'string' && value.trim() !== '') candidates.push(resolve(value.trim()));
+  };
+  push(process.env.npm_config_prefix ?? '');
+  push(process.env.NPM_CONFIG_PREFIX ?? '');
+  push(readNpmrcPrefix());
+  // ① <prefix>/bin/dsh ⇒ prefix 就是它的上两级；
+  // ② 解引用后的 <prefix>/lib/node_modules/@deepseek-ai/dsh/... ⇒ 截到 <prefix>。
+  // 两种都试（解引用后 ① 的形态已经不成立了），存在性检查会兜住误判。
+  if (binReal.endsWith(join('bin', 'dsh'))) push(dirname(dirname(binReal)));
+  const marker = join('lib', 'node_modules', '@deepseek-ai', 'dsh') + '/';
+  const index = binReal.indexOf(marker);
+  if (index > 0) push(binReal.slice(0, index));
+  // npm 的默认 prefix 就是 Node 自己的安装前缀。
+  push(dirname(dirname(process.execPath)));
+  return [...new Set(candidates)];
+}
+
+/**
+ * 从用户 npmrc 里读 \`prefix=\`（只读文件，不启动 npm）。
+ * @returns {string}
+ */
+function readNpmrcPrefix() {
+  const file = process.env.npm_config_userconfig ?? join(process.env.HOME ?? '', '.npmrc');
+  if (file === '' ) return '';
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+  /** @type {string} */
+  let prefix = '';
+  for (const line of text.split('\n')) {
+    const match = /^\s*prefix\s*=\s*(.+)$/u.exec(line);
+    if (match !== null) prefix = match[1].trim();
+  }
+  return prefix;
+}
+
+/**
+ * 找出 npm 全局安装（\`<prefix>/lib/node_modules/@deepseek-ai/dsh\`），同样不调用 npm。
+ * @param {{ binReal?: string }} [input]
+ * @returns {{ prefix: string, pkgDir: string, version: string } | undefined}
+ */
+export function npmGlobalInstall({ binReal = '' } = {}) {
+  for (const prefix of npmPrefixCandidates(binReal)) {
+    const pkgDir = join(prefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh');
+    const manifest = readJson(join(pkgDir, 'package.json'));
+    if (manifest?.name === DSH_NAME) {
+      return { prefix, pkgDir, version: String(manifest.version ?? '') };
+    }
+  }
+  return undefined;
+}
+
+/** @param {string} file @returns {string} */
+function readShimText(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 从 pnpm/npm 的 shim 脚本里读出它要执行的目标脚本与所属包目录。
+ * 优先认 pnpm 写的 cmd-shim-target 行，其次在文本里找 @deepseek-ai/dsh 的路径片段。
+ * @param {string} shim
+ * @returns {{ target: string, dir: string } | undefined}
+ */
+export function shimTarget(shim) {
+  const text = readShimText(shim);
+  if (text === '') return undefined;
+  const declared = /^# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
+  if (declared !== undefined && declared !== '') return { target: declared, dir: dirname(dirname(declared)) };
+  const marker = '/@deepseek-ai/dsh/';
+  const index = text.indexOf(marker);
+  if (index < 0) return undefined;
+  // 取出包含该 marker 的那一段引号内路径（pnpm 会把它和 $basedir 拼起来，可能是相对路径）。
+  let start = index;
+  while (start > 0 && !/[\s"'`]/u.test(text[start - 1])) start -= 1;
+  let end = index;
+  while (end < text.length && !/[\s"'`]/u.test(text[end])) end += 1;
+  const piece = text.slice(start, end);
+  if (!piece.includes(marker)) return undefined;
+  const resolved = resolve(piece.startsWith('/') ? piece : join(dirname(shim), piece));
+  return { target: resolved, dir: resolved.slice(0, resolved.indexOf(marker)) + marker.slice(0, -1) };
+}
+
+/**
+ * 把一个 dsh 可执行文件归类到三种来源之一；归不了类就报错并列出所有线索。
+ * @param {string} dshBin
+ * @returns {{ kind: 'pnpm'|'npm'|'source', bin: string, real: string, root?: string, version?: string,
+ *   prefix?: string }}
+ */
+export function classifyDshBin(dshBin) {
+  const bin = resolve(dshBin);
+  const real = realpathOrUndefined(bin);
+  if (real === undefined) fail('DSH_BIN 指向的文件不存在：' + bin);
+
+  // 1. 官方源码树：可执行文件在 git 工作区里，且 apps/cli/package.json 的 bin.dsh 与之吻合。
+  const gitRoot = findGitRoot(dirname(real));
+  if (gitRoot !== undefined) {
+    const cli = readJson(join(gitRoot, 'apps', 'cli', 'package.json'));
+    if (cli?.name === DSH_NAME && typeof cli?.bin?.dsh === 'string') {
+      const declared = realpathOrUndefined(join(gitRoot, 'apps', 'cli', cli.bin.dsh));
+      if (declared === real) return { kind: 'source', bin, real, root: gitRoot, version: String(cli.version ?? '') };
+    }
+  }
+
+  // 2. pnpm 全局：bin -g 的 shim 决定"真正会跑哪一份"，全局记录负责佐证版本。
+  //    注意 pnpm 的 shim 是**脚本**（不是指向包的符号链接），所以要读它写死的目标；
+  //    全局记录里的 path 可能是另一个 hash 目录里的同一版本，哈希不同不代表冲突，版本不同才是。
+  const pnpmBin = run('pnpm', ['bin', '-g']);
+  const pnpmRoot = run('pnpm', ['root', '-g']);
+  if (pnpmBin.ok && pnpmRoot.ok) {
+    const shim = join(pnpmBin.out, 'dsh');
+    if (existsSync(shim) && realpathOrUndefined(shim) === real) {
+      const target = shimTarget(shim) ?? fail([
+        '无法从 pnpm 的 dsh shim 里读出它要执行的脚本（未知 shim）：',
+        '  shim = ' + shim,
+        '既没有 cmd-shim-target 行，也没有指向 @deepseek-ai/dsh 的 exec 行。',
+        '请重新安装：pnpm add -g ' + DSH_NAME + '@<项目基线>'
+      ].join('\n'));
+      const pkgDir = realpathOrUndefined(target.dir) ?? fail('shim 指向的包目录不存在：' + target.dir);
+      const manifest = readJson(join(pkgDir, 'package.json')) ?? fail('shim 指向的目录里没有 package.json：' + pkgDir);
+      if (manifest.name !== DSH_NAME) fail(pkgDir + ' 不是 ' + DSH_NAME + '（实际 ' + String(manifest.name) + '）');
+      const record = pnpmGlobalRecord();
+      // 没有全局包记录就不认领：只凭一个 shim 文件判断来源，会把手工放的脚本也当成安装。
+      if (record === undefined) fail('pnpm 全局里找不到 ' + DSH_NAME + ' 的记录（pnpm list -g），不能认领该 shim：' + real);
+      if (record.version !== manifest.version) {
+        fail([
+          'pnpm 全局记录与 dsh shim 指向的安装版本不同（双安装/残留）：',
+          '  shim 指向：' + manifest.version + '（' + pkgDir + '）',
+          '  全局记录：' + record.version + (record.path === undefined ? '' : '（' + record.path + '）'),
+          '先清理其中一份（pnpm remove -g ' + DSH_NAME + '），再重装目标版本。'
+        ].join('\n'));
+      }
+      // 版本相同还不够：必须证明 shim 指向的包就是 pnpm 全局根下的那一份
+      // （或在全局记录里就是同一个 realpath），否则可能是别处手放的安装。
+      const globalRootReal = realpathOrUndefined(pnpmRoot.out) ?? pnpmRoot.out;
+      const insideGlobalRoot = pkgDir === globalRootReal || pkgDir.startsWith(globalRootReal + '/');
+      const recordReal = record.path === undefined ? undefined : realpathOrUndefined(record.path);
+      const sameInstall = insideGlobalRoot || (recordReal !== undefined && recordReal === pkgDir);
+      if (!sameInstall) {
+        fail([
+          'pnpm 的 dsh shim 指向的安装不在 pnpm 全局根之下，全局记录也对不上（来源存疑）：',
+          '  shim 指向   = ' + pkgDir,
+          '  pnpm root -g = ' + globalRootReal,
+          '  全局记录     = ' + (record.path === undefined ? '（没有 path 字段）' : record.path),
+          '重新安装：pnpm add -g ' + DSH_NAME + '@<项目基线>；之后用 pnpm list -g 确认只有这一份。'
+        ].join('\n'));
+      }
+      return { kind: 'pnpm', bin, real, root: pkgDir, version: String(manifest.version) };
+    }
+  }
+
+  // 3. npm 全局：<prefix>/bin/dsh ⇄ <prefix>/lib/node_modules/@deepseek-ai/dsh 必须互相指认。
+  //    **不调用 npm**：npm 的任何子命令都会初始化缓存目录（实测即使 --logs-max=0 也会创建
+  //    <npm_config_cache> 或 $HOME/.npm），而 --dry-run 要求零写入。这里只读盘。
+  const npmInstall = npmGlobalInstall({ binReal: bin }) ?? npmGlobalInstall({ binReal: real });
+  if (npmInstall !== undefined) {
+    const declaredBinField = readJson(join(npmInstall.pkgDir, 'package.json'))?.bin?.dsh;
+    const declaredBin = typeof declaredBinField === 'string'
+      ? realpathOrUndefined(join(npmInstall.pkgDir, declaredBinField))
+      : undefined;
+    const shimReal = realpathOrUndefined(join(npmInstall.prefix, 'bin', 'dsh'));
+    // 只有当这个文件确实属于这份 npm 安装（在 prefix 或包目录里）或被它的 shim 指认时才继续核对；
+    // 否则说明选定的 dsh 和这份 npm 安装无关，不要拿它去"解释"另一个文件。
+    const belongs = isInside(npmInstall.prefix, real) || isInside(npmInstall.pkgDir, real);
+    if (!belongs && shimReal !== real) {
+      // 落到后面的"无法识别来源"分支
+    } else if (typeof declaredBinField !== 'string') {
+      fail('npm 全局的 ' + npmInstall.pkgDir + ' 里读不到 bin.dsh，无法确认来源：' + real);
+    } else if (declaredBin !== real) {
+      fail([
+        'npm 全局的 bin/dsh 与包清单 bin.dsh 指向不一致（来源存疑）：',
+        '  shim         -> ' + String(shimReal ?? '（不存在）'),
+        '  清单 bin.dsh -> ' + String(declaredBin ?? '（读取失败）'),
+        '  本次选定     -> ' + real,
+        '重装：npm install -g --prefix ' + npmInstall.prefix + ' ' + DSH_NAME + '@<项目基线>'
+      ].join('\n'));
+    } else if (shimReal !== undefined && shimReal !== real) {
+      fail([
+        'npm 全局的 bin/dsh 与本次选定的文件不是同一份（来源存疑）：',
+        '  ' + npmInstall.prefix + '/bin/dsh -> ' + shimReal,
+        '  本次选定            -> ' + real
+      ].join('\n'));
+    } else {
+      return { kind: 'npm', bin, real, root: npmInstall.pkgDir, version: npmInstall.version, prefix: npmInstall.prefix };
+    }
+  }
+
+  fail([
+    '无法识别 DSH_BIN 的安装来源（既不是 pnpm 全局、也不是 npm 全局、也不在官方源码树里）：',
+    '  DSH_BIN       = ' + bin,
+    '  realpath      = ' + real,
+    '  pnpm bin -g   = ' + (pnpmBin.ok ? pnpmBin.out : '（pnpm 不可用）'),
+    '  pnpm root -g  = ' + (pnpmRoot.ok ? pnpmRoot.out : '（pnpm 不可用）'),
+    '  npm 全局      = ' + (npmGlobalInstall({ binReal: real })?.prefix ?? '（没有找到 <prefix>/lib/node_modules/@deepseek-ai/dsh）'),
+    '手动升级（三选一），然后用同一个 DSH_BIN 重跑本脚本：',
+    '  pnpm add -g ' + DSH_NAME + '@<项目基线>',
+    '  npm install -g --prefix <npm 全局 prefix> ' + DSH_NAME + '@<项目基线>',
+    '  cd <deepseek-harness 源码> && git fetch --tags && git worktree add --detach <dir> dsh-v<项目基线>'
+      + ' && (cd <dir> && pnpm install --frozen-lockfile && pnpm run build)'
+  ].join('\n'));
+}
+
+/** @param {string} output @param {string} ref @returns {string | undefined} */
+function pickRemoteRef(output, ref) {
+  for (const line of output.split('\n')) {
+    const parts = line.trim().split(/\s+/u);
+    if (parts.length === 2 && parts[1] === ref) return parts[0];
+  }
+  return undefined;
+}
+
+/**
+ * 仓库的共同 git 目录：同一个仓库的不同 worktree 共享它，用来判断"是不是同一个源码仓库"。
+ * @param {string} dir
+ * @returns {string | undefined}
+ */
+export function gitCommonDir(dir) {
+  const result = run('git', ['-C', dir, 'rev-parse', '--git-common-dir']);
+  if (!result.ok || result.out === '') return undefined;
+  const raw = resolve(dir, result.out);
+  return realpathOrUndefined(raw) ?? raw;
+}
+
+/**
+ * 目标 tag 声明的工具链（Node / pnpm）。源码构建与版本校验都锁它，避免用错 Node/pnpm 构建出
+ * 与基线不匹配的产物。
+ * @param {{ sourceDir: string, tag: string }} input
+ * @returns {{ node: string, packageManager: string }}
+ */
+export function readTagToolchain({ sourceDir, tag }) {
+  const manifest = run('git', ['-C', sourceDir, 'show', tag + ':package.json']);
+  if (!manifest.ok) fail('读不到 ' + tag + ' 的根 package.json：' + manifest.err);
+  const parsed = parseJsonLoose(manifest.out) ?? {};
+  const node = typeof parsed?.engines?.node === 'string' ? parsed.engines.node : '';
+  const packageManager = typeof parsed?.packageManager === 'string' ? parsed.packageManager : '';
+  return { node, packageManager };
+}
+
+/**
+ * 核对本机工具链是否满足目标 tag 的要求。
+ * @param {{ sourceDir: string, tag: string }} input
+ * @returns {{ node: string, packageManager: string, nodeVersion: string, pnpmVersion: string }}
+ */
+export function verifyToolchain({ sourceDir, tag }) {
+  const required = readTagToolchain({ sourceDir, tag });
+  const nodeVersion = process.versions.node;
+  const pnpm = run('pnpm', ['--version']);
+  const pnpmVersion = pnpm.ok ? pnpm.out.split('\n').at(-1)?.trim() ?? '' : '';
+  // engines 可能是复合范围（例如 "^24.22.3 || >=26.13.1"），按范围判定而不是只认 ">=x.y.z"。
+  const engines = required.node.trim();
+  if (engines !== '') {
+    const verdict = satisfiesRange(nodeVersion, engines);
+    if (verdict.recognized && !verdict.ok) {
+      fail([
+        '本机 Node 版本不满足目标 tag 的 engines 要求，拒绝用它构建发布版本：',
+        '  本机 node = ' + nodeVersion,
+        '  ' + tag + ' engines.node = ' + required.node,
+        '装匹配的 Node 后重跑（切换后确认 systemd 单元的 PATH 也跟着变）。'
+      ].join('\n'));
+    }
+  }
+  if (required.packageManager !== '') {
+    const expected = required.packageManager.replace(/^pnpm@/u, '');
+    if (pnpmVersion === '') fail('读不到本机 pnpm 版本（pnpm --version 失败），无法核对目标 tag 的 packageManager');
+    if (pnpmVersion !== expected) {
+      fail([
+        '本机 pnpm 版本与目标 tag 声明的不一致，拒绝用它构建发布版本：',
+        '  本机 pnpm = ' + pnpmVersion,
+        '  ' + tag + ' packageManager = ' + required.packageManager,
+        '装匹配版本后重跑（corepack enable 或 pnpm self-update）。'
+      ].join('\n'));
+    }
+  }
+  return { node: required.node, packageManager: required.packageManager, nodeVersion, pnpmVersion };
+}
+
+/**
+ * 源码树的只读校验：origin、干净工作区、HEAD 位置、目标 tag 的存在与一致性、目标清单版本。
+ * @param {{ sourceDir: string, baseline: string, fetch?: boolean, checkRemote?: boolean }} input
+ * @returns {{ tag: string, commit: string, sourceDir: string }}
+ */
+export function verifySourceCheckout({ sourceDir, baseline, fetch = true, checkRemote = undefined }) {
+  const dir = resolve(sourceDir);
+  if (!existsSync(dir)) fail('源码目录不存在：' + dir);
+  const top = run('git', ['-C', dir, 'rev-parse', '--show-toplevel']);
+  if (!top.ok) fail(dir + ' 不是 git 工作区：' + top.err);
+  const topReal = realpathOrUndefined(top.out) ?? top.out;
+  const dirReal = realpathOrUndefined(dir) ?? dir;
+  if (topReal !== dirReal) fail('--dsh-source 必须是仓库根（收到 ' + dir + '，实际根是 ' + top.out + '）');
+
+  const origin = run('git', ['-C', dir, 'remote', 'get-url', 'origin']);
+  if (!origin.ok) fail(dir + ' 没有配置 origin：' + origin.err);
+  const remote = normalizeRemote(origin.out);
+  if (remote !== OFFICIAL_REMOTE) {
+    fail(['origin 不是官方仓库，拒绝用它升级：', '  origin   = ' + origin.out, '  标准化   = ' + remote, '  期望     = ' + OFFICIAL_REMOTE].join('\n'));
+  }
+
+  // --no-optional-locks：git status 否则会写 index 的 stat 缓存（dry-run 要求零写入）。
+  const status = run('git', ['--no-optional-locks', '-C', dir, 'status', '--porcelain', '--untracked-files=normal']);
+  if (!status.ok) fail('git status 失败：' + status.err);
+  if (status.out !== '') {
+    fail(['源码工作区不干净（含未跟踪文件），拒绝在它之上构建发布版本：',
+      ...status.out.split('\n').slice(0, 20).map((line) => '  ' + line)].join('\n'));
+  }
+
+  const tag = 'dsh-v' + baseline;
+  const remoteRef = 'refs/tags/' + tag;
+  // 只读模式（--dry-run）不联网：不做 ls-remote、不做 fetch，只报告"能否用本地状态判断"。
+  const wantsNetwork = checkRemote ?? fetch;
+  /** @type {string | undefined} */
+  let remoteCommit;
+  if (wantsNetwork) {
+    // 先比"本地 tag 的 peeled commit"与"远端目标 ref 的 peeled commit"，冲突就报错，
+    // **绝不** 先 fetch --tags --force 覆盖本地再比（那会把冲突掩盖成"已一致"）。
+    const remoteTags = run('git', ['-C', dir, 'ls-remote', 'origin', remoteRef, remoteRef + '^{}']);
+    if (!remoteTags.ok) fail('git ls-remote 失败：' + remoteTags.err);
+    const remotePeeled = pickRemoteRef(remoteTags.out, remoteRef + '^{}') ?? pickRemoteRef(remoteTags.out, remoteRef);
+    if (remotePeeled === undefined) {
+      fail(['远端没有 tag ' + tag + '（目标版本 ' + baseline + ' 尚未发布）：', '  origin = ' + OFFICIAL_REMOTE, '先确认版本号，或等上游打出该 tag。'].join('\n'));
+    }
+    const localPeeled = run('git', ['-C', dir, 'rev-parse', '--verify', remoteRef + '^{commit}']);
+    if (localPeeled.ok && localPeeled.out !== remotePeeled) {
+      fail([
+        '本地 tag ' + tag + ' 与远端指向不一致（tag 冲突）：',
+        '  本地 = ' + localPeeled.out,
+        '  远端 = ' + remotePeeled,
+        '不做强制覆盖。核对后手动处理（例如 git tag -d ' + tag + ' && git fetch origin ' + remoteRef + '）。'
+      ].join('\n'));
+    }
+    if (!localPeeled.ok) {
+      // 只取目标 ref，且不带 --force：本地若已存在且不同，fetch 自己就会拒绝。
+      const fetched = run('git', ['-C', dir, 'fetch', 'origin', remoteRef + ':' + remoteRef]);
+      if (!fetched.ok) fail('git fetch ' + remoteRef + ' 失败：' + fetched.err);
+    }
+    remoteCommit = remotePeeled;
+  }
+
+  const localCommit = run('git', ['-C', dir, 'rev-parse', '--verify', remoteRef + '^{commit}']);
+  if (!localCommit.ok) {
+    fail(wantsNetwork
+      ? '本地没有 tag ' + tag + '（fetch 之后仍然缺失，请手动 git fetch origin ' + remoteRef + '）'
+      : ['本地没有 tag ' + tag + '，只读模式不联网获取：', '  先手动 git fetch origin ' + remoteRef + '，或用非 --dry-run 的执行路径。'].join('\n'));
+  }
+  if (remoteCommit !== undefined && localCommit.out !== remoteCommit) {
+    fail(['本地 tag ' + tag + ' 与远端指向不一致：', '  本地 = ' + localCommit.out, '  远端 = ' + remoteCommit].join('\n'));
+  }
+
+  const branch = run('git', ['-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD']);
+  const head = run('git', ['-C', dir, 'rev-parse', '--verify', 'HEAD']);
+  if (!head.ok) fail('git rev-parse HEAD 失败：' + head.err);
+  if (branch.ok && branch.out !== '') {
+    if (branch.out !== 'master') {
+      fail([
+        '源码树停在自定义分支 ' + branch.out + '，拒绝升级：',
+        '  只接受未分叉的 master，或停在已验证 release tag 的 detached HEAD。',
+        '  git -C ' + dir + ' checkout master   # 先切回去'
+      ].join('\n'));
+    }
+    const behind = run('git', ['-C', dir, 'rev-list', '--count', 'refs/remotes/origin/master..HEAD']);
+    if (!behind.ok) fail('无法比较 origin/master（缺 refs/remotes/origin/master？）：' + behind.err);
+    if (behind.out !== '0') {
+      fail(['master 有 ' + behind.out + ' 个未推送提交（已分叉），拒绝升级：', '  只在干净的官方 master 或 release tag 上构建发布版本。'].join('\n'));
+    }
+  } else if (head.out !== localCommit.out) {
+    fail(['detached HEAD 不在已验证的官方 release tag ' + tag + ' 上：', '  HEAD = ' + head.out, '  ' + tag + ' = ' + localCommit.out].join('\n'));
+  }
+
+  const manifest = run('git', ['-C', dir, 'show', tag + ':apps/cli/package.json']);
+  if (!manifest.ok) fail('读不到 ' + tag + ' 的 apps/cli/package.json：' + manifest.err);
+  const parsed = parseJsonLoose(manifest.out);
+  if (parsed?.version !== baseline) {
+    fail(['tag ' + tag + ' 里的 apps/cli 版本是 ' + String(parsed?.version) + '，与项目基线 ' + baseline + ' 不一致：',
+      '  上游可能改过 tag；核对后再升级。'].join('\n'));
+  }
+  return { tag, commit: localCommit.out, sourceDir: dir };
+}
+
+/**
+ * 建立/复用持久 worktree（git worktree add --detach），返回该目录。
+ * @param {{ sourceDir: string, releaseDir: string, commit: string, inUse?: boolean }} input
+ * @returns {{ releaseDir: string, reused: boolean }}
+ */
+export function prepareReleaseWorktree({ sourceDir, releaseDir, commit, inUse = false }) {
+  const existing = readJson(join(releaseDir, 'apps', 'cli', 'package.json'));
+  if (existing !== undefined) {
+    const head = run('git', ['-C', releaseDir, 'rev-parse', '--verify', 'HEAD']);
+    if (head.ok && head.out === commit) return { releaseDir, reused: true };
+    // 已有的发布目录一律不动：它可能就是正在运行的那份代码（`--home` 传符号链接别名时
+    // 上面按路径比对的"正在使用"判断可能漏判），也可能是别人正在构建的 worktree。
+    // 删掉它代价远高于让用户手工处理，所以这里只报错、保留现场。
+    fail([
+      '发布目录已存在，但里面的 commit 与目标不一致，拒绝重建或删除（保留现场）：',
+      '  目录        = ' + releaseDir,
+      '  目录里 HEAD = ' + (head.ok ? head.out : '（读不到）'),
+      '  目标 commit = ' + commit,
+      '若确认没有实例在用它，手工处理后再重跑：',
+      '  git -C ' + sourceDir + ' worktree remove ' + releaseDir,
+      '（脚本不会替你执行 --force 删除。）'
+    ].join('\n'));
+  } else if (inUse) {
+    fail('运行中的实例指向 ' + releaseDir + '，但该目录里没有构建产物；先修好实例或换一个 --home，不要就地重建正在使用的目录');
+  }
+  const added = run('git', ['-C', sourceDir, 'worktree', 'add', '--detach', releaseDir, commit]);
+  if (!added.ok) fail('git worktree add 失败（' + releaseDir + '）：' + added.err);
+  return { releaseDir, reused: false };
+}
+
+/**
+ * 源码构建产物的校验：bin.dsh 可执行、--version 精确匹配、同树的 dsh-web-app/dsh-base 齐全。
+ * @param {{ releaseDir: string, baseline: string }} input
+ * @returns {{ bin: string, webapp: string, webappReal: string, base: string, baseReal: string, release: string }}
+ */
+export function verifySourceBuild({ releaseDir, baseline }) {
+  const dir = resolve(releaseDir);
+  const manifest = readJson(join(dir, 'apps', 'cli', 'package.json')) ?? fail('构建产物里没有 apps/cli/package.json：' + dir);
+  if (manifest.name !== DSH_NAME) fail(dir + '/apps/cli 不是 ' + DSH_NAME + '（实际 ' + String(manifest.name) + '）');
+  const binField = manifest.bin?.dsh;
+  if (typeof binField !== 'string') fail('apps/cli/package.json 缺少 bin.dsh，无法定位可执行文件');
+  const binPath = resolve(dir, 'apps', 'cli', binField);
+  if (!existsSync(binPath)) fail('构建产物缺少可执行文件：' + binPath);
+  if (!statSync(binPath).isFile()) fail('bin.dsh 不是普通文件：' + binPath);
+  const version = run(binPath, ['--version']);
+  if (!version.ok) fail('无法执行 ' + binPath + ' --version：' + version.err);
+  const actual = version.out.split('\n').at(-1)?.trim();
+  if (actual !== baseline) fail('源码构建产物的版本是 ' + String(actual) + '，与基线 ' + baseline + ' 不一致：' + binPath);
+  // 校验目标 CLI **实际解析**出的那一对包，而不是硬拼 packages/bundle/*：
+  // 源码树 build 后可能把 bundle 包放进 apps/cli/node_modules，也可能仍是 workspace 目录。
+  const webAppCandidates = [
+    join(dir, 'apps', 'cli', 'node_modules', '@deepseek-ai', 'dsh-web-app'),
+    join(dir, 'node_modules', '@deepseek-ai', 'dsh-web-app'),
+    join(dir, 'packages', 'bundle', 'web-app')
+  ];
+  const webAppDir = webAppCandidates.find((candidate) => {
+    const candidateManifest = readJson(join(candidate, 'package.json'));
+    return candidateManifest?.name === WEB_APP_NAME;
+  }) ?? fail([
+    '构建产物里找不到 ' + WEB_APP_NAME + '（CLI 解析出的位置都没有）：',
+    ...webAppCandidates.map((candidate) => '  ' + candidate)
+  ].join('\n'));
+  const tree = verifyInstallTree({ webAppDir, expectedVersion: baseline });
+  // 不仅要"两包彼此同树"，还要"就在这次构建的发布 worktree 里"：
+  // 指向别的 checkout / 全局安装的链接会让 install.sh 用另一份预设。
+  const releaseReal = realpathOrUndefined(dir) ?? dir;
+  /** @type {string[]} */
+  const outside = [];
+  for (const [label, real] of [['dsh-web-app', tree.webAppReal], ['dsh-base', tree.baseReal]]) {
+    if (!isInside(releaseReal, real)) outside.push('  ' + label + ' -> ' + real);
+  }
+  if (outside.length > 0) {
+    fail([
+      '构建产物里的 DSH 包不在本次发布 worktree 里（可能是符号链接到别处）：',
+      '  发布 worktree = ' + releaseReal,
+      ...outside,
+      '重新构建这一份 worktree（pnpm install --frozen-lockfile && pnpm run build），不要复用别处的包。'
+    ].join('\n'));
+  }
+  return {
+    bin: realpathOrUndefined(binPath) ?? binPath,
+    webapp: tree.webAppDir,
+    webappReal: tree.webAppReal,
+    base: tree.baseDir,
+    baseReal: tree.baseReal,
+    release: releaseReal
+  };
+}
+
+/**
+ * 读取已部署 profile 的 assistant-bundle 协议（决定安装模式是否保持）。
+ * @param {{ home: string }} input
+ * @returns {{ protocol: 'link'|'file', target: string, manifest: string }}
+ */
+export function profileBundleProtocol({ home }) {
+  const profileDir = join(home, 'profiles', 'assistant');
+  const manifestPath = join(profileDir, 'package.json');
+  const manifest = readJson(manifestPath);
+  if (manifest === undefined) fail('读不到 ' + manifestPath + '（还没装过？先跑 deploy/install.sh）');
+  const spec = manifest?.dependencies?.[BUNDLE_NAME];
+  if (typeof spec !== 'string') fail(manifestPath + ' 里没有依赖 ' + BUNDLE_NAME + '（缺失说明 profile 结构已被改坏）');
+  if (spec.startsWith('link:')) return { protocol: 'link', target: resolve(profileDir, spec.slice('link:'.length)), manifest: manifestPath };
+  if (spec.startsWith('file:')) return { protocol: 'file', target: resolve(profileDir, spec.slice('file:'.length)), manifest: manifestPath };
+  fail(['profile 里 ' + BUNDLE_NAME + ' 的协议不受支持：' + spec,
+    '只接受 link:（开发）或 file:（生产快照）；其它协议请手工改成这两者之一再升级。'].join('\n'));
+}
+
+/** @param {string} dir @param {string[]} into @param {number} budget */
+function collectFiles(dir, into, budget = 4000) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (into.length >= budget) return;
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) collectFiles(full, into, budget);
+    else if (entry.isFile()) into.push(full);
+  }
+}
+
+/**
+ * file: 快照是否真的被刷新过：pnpm 把包文件硬链接进 profile，就地改内容会同步，
+ * 但新增/改名的文件不会 —— 所以判断依据是"源包里的每个文件在快照里都存在"。
+ * @param {{ home: string, repoRoot: string }} input
+ * @returns {{ state: 'fresh'|'stale'|'missing', missing: string[] }}
+ */
+/**
+ * 比较两个目录的文件集合与内容：名字相同但内容陈旧、以及"快照里多出来的残留文件"都要检出。
+ * @param {string} source
+ * @param {string} installed
+ * @returns {{ missing: string[], extra: string[], changed: string[] }}
+ */
+export function compareTrees(source, installed) {
+  /** @type {string[]} */
+  const sourceFiles = [];
+  /** @type {string[]} */
+  const installedFiles = [];
+  collectFiles(source, sourceFiles);
+  collectFiles(installed, installedFiles);
+  /** @param {string} root @param {string} file */
+  const relativeOf = (root, file) => file.slice(root.length + 1);
+  const installedSet = new Set(installedFiles.map((file) => relativeOf(installed, file)));
+  const sourceSet = new Set(sourceFiles.map((file) => relativeOf(source, file)));
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const changed = [];
+  for (const file of sourceFiles) {
+    const relative = relativeOf(source, file);
+    if (!installedSet.has(relative)) {
+      missing.push(relative);
+      continue;
+    }
+    if (hashFile(file) !== hashFile(join(installed, relative))) changed.push(relative);
+  }
+  const extra = installedFiles.map((file) => relativeOf(installed, file)).filter((relative) => !sourceSet.has(relative));
+  return { missing, extra, changed };
+}
+
+/** @param {string} file @returns {string} */
+function hashFile(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+
+/**
+ * file: 快照是否真的被刷新过。
+ *
+ * 只查"同名文件在不在"不够：pnpm 的 file: 快照会把包文件硬链接进 profile，
+ * 于是"内容被改过但没重新 add"、"源包删了文件而快照还留着"、以及 **同级的本地 workspace 依赖**
+ * （channel-core / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
+ * 所以这里逐文件比内容哈希，并同时比对 bundle 声明为本地依赖的那些同级包。
+ * @param {{ home: string, repoRoot: string }} input
+ * @returns {{ state: 'fresh'|'stale'|'missing', missing: string[], extra: string[], changed: string[], packages: string[] }}
+ */
+export function bundleFreshness({ home, repoRoot }) {
+  const profileDir = join(home, 'profiles', 'assistant');
+  const sourceDir = join(repoRoot, 'packages', 'assistant-bundle');
+  const installed = join(profileDir, 'node_modules', BUNDLE_NAME);
+  const empty = { missing: [], extra: [], changed: [], packages: [] };
+  if (!existsSync(installed)) return { state: 'missing', ...empty };
+
+  const sourceBundleManifest = readJson(join(sourceDir, 'package.json'));
+  /** @type {string[]} */
+  const packages = [BUNDLE_NAME];
+  /**
+   * 本地依赖（file:/link: 声明）→ 源包目录。源包按声明相对 **bundle 源目录** 解析，
+   * 不再假设仓库里的包目录名等于包名。
+   * @type {{ name: string, source: string }[]}
+   */
+  const localDeps = [];
+  for (const [name, spec] of Object.entries(sourceBundleManifest?.dependencies ?? {})) {
+    const text = String(spec);
+    if (!/^(file|link):/u.test(text)) continue;
+    localDeps.push({ name, source: resolve(sourceDir, text.replace(/^(file|link):/u, '')) });
+    packages.push(name);
+  }
+
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const extra = [];
+  /** @type {string[]} */
+  const changed = [];
+  for (const { name, source } of [{ name: BUNDLE_NAME, source: sourceDir }, ...localDeps]) {
+    if (!existsSync(source)) continue;
+    // 从**已安装 bundle 自己的解析作用域**找依赖：pnpm 把它放在 <bundle>/node_modules（或
+    // 虚拟 store 里），profile 顶层的 node_modules 不一定有；直接从 profile 顶层找会漏判。
+    const target = name === BUNDLE_NAME ? installed : resolvePackageDir(installed, name);
+    if (target === undefined) {
+      // 声明了却没装出来 ⇒ 快照是半装的。这里必须直接失败：跳过会让"旧代码还在跑"看起来像已升级。
+      fail([
+        '已安装的 ' + BUNDLE_NAME + ' 里找不到它声明的本地依赖 ' + name + '：',
+        '  已安装 bundle = ' + installed,
+        '  （从 bundle 的解析作用域逐级向上找 node_modules/' + name + ' 都没有）',
+        '重装 profile：deploy/install.sh（' + name + ' 必须与 bundle 一起装上）'
+      ].join('\n'));
+    }
+    const diff = compareTrees(source, target);
+    for (const file of diff.missing) missing.push(name + '/' + file);
+    for (const file of diff.extra) extra.push(name + '/' + file);
+    for (const file of diff.changed) changed.push(name + '/' + file);
+  }
+  const state = missing.length === 0 && extra.length === 0 && changed.length === 0 ? 'fresh' : 'stale';
+  return {
+    state,
+    missing: missing.slice(0, 20),
+    extra: extra.slice(0, 20),
+    changed: changed.slice(0, 20),
+    packages: packages.slice(0, 20)
+  };
+}
+
+/**
+ * Node 风格的裸包解析：从 fromDir 开始逐级向上找 `<dir>/node_modules/<name>`。
+ * @param {string} fromDir
+ * @param {string} name
+ * @returns {string | undefined}
+ */
+export function resolvePackageDir(fromDir, name) {
+  // 先对起点做 realpath：真实 pnpm 布局里 profile 顶层的 bundle 是符号链接，
+  // 指向 <store>/<bundle>@x/node_modules/@junjiangao/assistant-bundle，
+  // 它的同级依赖在 <store>/<bundle>@x/node_modules/@junjiangao/ 下 ——
+  // 从链接路径向上找只会找到 profile 的 node_modules，永远找不到那些依赖。
+  let current = realpathOrResolve(fromDir);
+  for (let depth = 0; depth < 40; depth += 1) {
+    const candidate = join(current, 'node_modules', name);
+    if (existsSync(join(candidate, 'package.json'))) return candidate;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+  return undefined;
+}
+
+/** @param {string} output @returns {Record<string, string>} */
+export function parseProperties(output) {
+  /** @type {Record<string, string>} */
+  const props = {};
+  for (const line of output.split('\n')) {
+    const index = line.indexOf('=');
+    if (index <= 0) continue;
+    props[line.slice(0, index)] = line.slice(index + 1);
+  }
+  return props;
+}
+
+/**
+ * 读**生效的** systemd 单元属性（含 drop-in 与 EnvironmentFile 的合并结果），
+ * 而不是磁盘上的模板文件：升级前后的启动路径必须与真正在跑的那份一致。
+ * @param {{ unit?: string }} [input]
+ * @returns {{ unit: string, exists: boolean, fragmentPath: string, dshBin: string, dshHome: string,
+ *   assistantHome: string, envPath: string, envFiles: string[], argv: string[] }}
+ */
+export function readEffectiveUnit({ unit = UNIT_NAME } = {}) {
+  const result = run('systemctl', ['--user', 'show', unit, '-p', 'FragmentPath', '-p', 'ExecStart',
+    '-p', 'Environment', '-p', 'EnvironmentFiles']);
+  if (!result.ok) fail('无法读取生效单元（systemctl --user show ' + unit + ' 失败）：' + (result.err || result.out));
+  const props = parseProperties(result.out);
+  const fragmentPath = props.FragmentPath ?? '';
+  if (fragmentPath === '') {
+    return { unit, exists: false, fragmentPath: '', dshBin: '', dshHome: '', assistantHome: '', envPath: '', envFiles: [], argv: [] };
+  }
+  const exec = props.ExecStart ?? '';
+  const execPath = /path=([^;]+?)\s*;/u.exec(exec)?.[1]?.trim() ?? '';
+  // argv[]：systemd 用空格分隔、超过 5 个参数会以 "..." 结尾。只用来核对"启动的是哪个 profile"。
+  const argvRaw = /argv\[\]=([^;]*)/u.exec(exec)?.[1]?.trim() ?? '';
+  const argv = argvRaw === '' || argvRaw === '...' ? [] : argvRaw.split(/\s+/u);
+  /** @param {string} key */
+  const environment = (key) => {
+    const match = new RegExp('(?:^|\\s)' + key + '=("([^"]*)"|\\S+)', 'u').exec(props.Environment ?? '');
+    return match === null ? '' : (match[2] ?? match[1] ?? '').replace(/^"|"$/gu, '');
+  };
+  const envFiles = (props.EnvironmentFiles ?? '')
+    .split(/\s+/u)
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith('/'));
+  return {
+    unit,
+    exists: true,
+    fragmentPath,
+    dshBin: execPath,
+    dshHome: environment('DSH_HOME'),
+    assistantHome: environment('ASSISTANT_HOME'),
+    envPath: environment('PATH'),
+    envFiles,
+    argv
+  };
+}
+
+/**
+ * 生效单元的运行状态。写入前必须拿到 safe=yes：任何过渡态（activating / auto-restart /
+ * deactivating …）或查询异常都拒绝继续，否则会在"服务其实还在起/还在停"时动安装树。
+ * @param {{ unit?: string }} [input]
+ * @returns {{ activeState: string, subState: string, mainPid: number, controlPid: number, safe: 'yes'|'no' }}
+ */
+export function unitState({ unit = UNIT_NAME } = {}) {
+  const result = run('systemctl', ['--user', 'show', unit, '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', '-p', 'ControlPID']);
+  if (!result.ok) fail('无法读取 ' + unit + ' 的运行状态（systemctl --user show 失败）：' + (result.err || result.out));
+  const props = parseProperties(result.out);
+  const activeState = (props.ActiveState ?? '').trim();
+  if (activeState === '') fail('systemctl --user show 没有返回 ActiveState，无法确认服务状态（拒绝在状态未知时写入）');
+  const subState = (props.SubState ?? '').trim();
+  if (subState === '') fail('systemctl --user show 没有返回 SubState，无法确认服务状态（拒绝在状态未知时写入）');
+  // pid 缺失或被写成别的东西一律当异常：把"读不出来"当成 0 会让门禁在服务还在跑时放行。
+  /** @param {string | undefined} raw @param {string} label @returns {number} */
+  const parsePid = (raw, label) => {
+    const text = (raw ?? '').trim();
+    if (text === '') fail('systemctl --user show 没有返回 ' + label + '，无法确认是否还有残留进程（拒绝在状态未知时写入）');
+    if (!/^[0-9]+$/u.test(text)) {
+      fail('systemctl --user show 返回的 ' + label + ' 不是纯数字（' + text + '），拒绝在状态未知时写入');
+    }
+    return Number.parseInt(text, 10);
+  };
+  const mainPid = parsePid(props.MainPID, 'MainPID');
+  const controlPid = parsePid(props.ControlPID, 'ControlPID');
+  const safe = activeState === 'inactive' && subState === 'dead' && mainPid === 0 && controlPid === 0;
+  return { activeState, subState, mainPid, controlPid, safe: safe ? 'yes' : 'no' };
+}
+
+/**
+ * 目标目录是否可写：升级要在全局安装目录里写东西，先确认权限，别等停完服务才发现写不进去。
+ * @param {{ path: string }} input
+ * @returns {{ writable: 'yes', checked: string }}
+ */
+export function checkWritable({ path }) {
+  let current = resolve(path);
+  for (let depth = 0; depth < 40; depth += 1) {
+    if (existsSync(current)) {
+      try {
+        accessSync(current, constants.W_OK);
+        return { writable: 'yes', checked: current };
+      } catch {
+        fail('目标目录不可写：' + current + '（升级要在这里安装全局包；先修权限或用有权限的账号重跑，别等停了服务才发现）');
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  fail('目标目录不存在，也找不到可写的祖先目录：' + path);
+}
+
+/**
+ * 生成的 preset 是否被本地手改：用 Git 判断（与 DSH 版本无关，任何基线下都成立）。
+ * @param {{ repoRoot: string, relative?: string }} input
+ * @returns {{ clean: 'yes'|'no', status: string, tracked: 'yes'|'no' }}
+ */
+export function presetCleanInGit({ repoRoot, relative = 'packages/assistant-bundle/generated/preset-standard.patch.yml' }) {
+  const status = run('git', ['--no-optional-locks', '-C', repoRoot, 'status', '--porcelain', '--untracked-files=all', '--', relative]);
+  if (!status.ok) fail('git status 失败（无法判断生成的 preset 是否被本地手改）：' + status.err);
+  const tracked = run('git', ['-C', repoRoot, 'ls-files', '--', relative]);
+  return {
+    clean: status.out === '' ? 'yes' : 'no',
+    status: status.out.split('\n').slice(0, 10).join(' | '),
+    tracked: tracked.ok && tracked.out !== '' ? 'yes' : 'no'
+  };
+}
+
+/** @param {string} path @returns {string} */
+function realpathOrResolve(path) {
+  return realpathOrUndefined(path) ?? resolve(path);
+}
+
+/**
+ * \`EnvironmentFile\` 只接受标准布局：单份、文件名必须是 \`env\`。
+ *
+ * 多份或自定义文件名说明这套部署有自己的环境文件约定，脚本无法安全地推断"哪一份才是运行实例读的"，
+ * 静默拼成 \`<dir>/env\` 会让升级后的单元丢掉配置。所以停服前直接拒绝。
+ * @param {{ envFiles: string[] }} input
+ * @returns {{ envFile: string }}
+ */
+export function verifyEnvFileLayout({ envFiles }) {
+  if (envFiles.length > 1) {
+    fail([
+      '生效单元里有 ' + envFiles.length + ' 份 EnvironmentFile，本脚本只支持单份标准布局：',
+      ...envFiles.map((file) => '  ' + file),
+      '请把它收敛成一份 <配置目录>/env，或手工升级后再重跑 --dry-run 复核。'
+    ].join('\n'));
+  }
+  if (envFiles.length === 0) return { envFile: '' };
+  const file = envFiles[0];
+  if (basename(file) !== 'env') {
+    fail([
+      '生效单元的 EnvironmentFile 文件名不是 env（自定义布局，本脚本不猜）：',
+      '  ' + file,
+      '升级会按 <配置目录>/env 重新渲染单元，静默改路径会让运行实例丢掉配置。',
+      '请改回标准布局，或手工升级。'
+    ].join('\n'));
+  }
+  return { envFile: file };
+}
+
+/**
+ * env 文件里如果覆盖了 DSH_HOME / ASSISTANT_HOME / DSH_BIN，必须与本次要升级的实例一致。
+ *
+ * systemd 的 EnvironmentFile 不是 shell：它**不做**变量展开，所以 \`$HOME/x\` 这种写法本身就是错的，
+ * 这里按"冲突"报出来而不是替用户猜。
+ * @param {{ file: string, home?: string, dshBin?: string }} input
+ * @returns {{ envFile: string, missing: boolean, conflicts: string[] }}
+ */
+export function verifyEnvFileTargets({ file, home = '', dshBin = '' }) {
+  /** @type {string} */
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return { envFile: file, missing: true, conflicts: [] };
+  }
+  const wantHome = home === '' ? '' : realpathOrResolve(home);
+  const wantBin = dshBin === '' ? '' : realpathOrResolve(dshBin);
+  /** @type {string[]} */
+  const conflicts = [];
+  for (const line of text.split('\n')) {
+    const match = /^\s*(?:export\s+)?(DSH_HOME|ASSISTANT_HOME|DSH_BIN)\s*=\s*(.*)$/u.exec(line);
+    if (match === null) continue;
+    const key = match[1];
+    const raw = match[2].trim().replace(/^["']|["']$/gu, '');
+    if (raw === '') continue;
+    const unexpanded = /[$~\u0060]/u.test(raw);
+    const actual = unexpanded ? raw : realpathOrResolve(raw);
+    if (key === 'DSH_BIN') {
+      if (wantBin === '' || actual === wantBin) continue;
+      conflicts.push(key + '=' + raw + '（期望 ' + wantBin + '）');
+      continue;
+    }
+    if (wantHome === '' || actual === wantHome) continue;
+    conflicts.push(key + '=' + raw + '（期望 ' + wantHome + '）');
+  }
+  return { envFile: file, missing: false, conflicts };
+}
+
+/**
+ * 从 env 文件里读出的 PATH（systemd 会先应用 \`Environment=\`，再用 \`EnvironmentFile=\` 覆盖）。
+ * @param {{ envFiles: string[] }} input
+ * @returns {{ path: string, source: string, missing: string[] }}
+ */
+export function envFilePath({ envFiles }) {
+  /** @type {string} */
+  let path = '';
+  /** @type {string} */
+  let source = '';
+  /** @type {string[]} */
+  const missing = [];
+  for (const file of envFiles) {
+    let text;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch {
+      missing.push(file);
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      const match = /^\s*(?:export\s+)?PATH\s*=\s*(.*)$/u.exec(line);
+      if (match === null) continue;
+      path = match[1].trim().replace(/^["']|["']$/gu, '');
+      source = file;
+    }
+  }
+  return { path, source, missing };
+}
+
+
+/**
+ * 安装/重装之后核对**生效单元**确实指向本次升级的目标。
+ *
+ * 只看 install.sh 的输入不够：单元可能被 drop-in 覆盖，或者 daemon-reload 没生效。
+ * 除了 ExecStart 与两个数据根，还核对：
+ *  - \`argv[]\` 仍然是 \`--profile assistant\`（防止 drop-in 把它改去启动别的 profile）；
+ *  - \`PATH\` 的最终来源（\`EnvironmentFile\` 会覆盖 \`Environment=\`），源码模式下用它解析 node 并核对同一份。
+ * @param {{ unit?: string, dshBin: string, home: string, nodeBin?: string }} input
+ * @returns {{ dshBin: string, unitFile: string, pathSource: string, argv: string }}
+ */
+export function unitMatchesTarget({ unit = UNIT_NAME, dshBin, home, nodeBin = undefined }) {
+  const effective = readEffectiveUnit({ unit });
+  if (!effective.exists) {
+    fail('安装后读不到生效单元 ' + unit + '（FragmentPath 为空）：install.sh 可能没写单元，或 daemon-reload 没执行');
+  }
+  /** @type {string[]} */
+  const problems = [];
+  const wantBin = realpathOrResolve(dshBin);
+  const gotBin = effective.dshBin === '' ? '' : realpathOrResolve(effective.dshBin);
+  if (gotBin !== wantBin) problems.push('ExecStart 实际指向 ' + (gotBin || '（空）') + '，期望 ' + wantBin);
+  const wantHome = realpathOrResolve(home);
+  for (const [name, value] of [['DSH_HOME', effective.dshHome], ['ASSISTANT_HOME', effective.assistantHome]]) {
+    const got = value === '' ? '' : realpathOrResolve(value);
+    if (got !== wantHome) problems.push(name + ' 实际是 ' + (got || '（未设置）') + '，期望 ' + wantHome);
+  }
+  // argv 核对：同一个可执行文件也能被 drop-in 改去启动别的 profile。
+  const argv = effective.argv;
+  if (argv.length === 0) {
+    problems.push('读不到 ExecStart 的 argv[]，无法确认启动的是哪个 profile');
+  } else {
+    const index = argv.indexOf('--profile');
+    if (index < 0 || argv[index + 1] !== PROFILE_NAME) {
+      problems.push('argv 不是 --profile ' + PROFILE_NAME + '（实际：' + argv.join(' ') + '）');
+    }
+  }
+  // PATH 的最终来源：EnvironmentFile 优先于 Environment=。
+  const fromEnv = envFilePath({ envFiles: effective.envFiles });
+  const effectivePath = fromEnv.path !== '' ? fromEnv.path : effective.envPath;
+  const pathSource = fromEnv.path !== '' ? fromEnv.source : (effective.envPath === '' ? '' : 'Environment=PATH');
+  if (nodeBin !== undefined) {
+    const wantNode = realpathOrResolve(nodeBin);
+    const onPath = effectivePath === '' ? undefined : findOnPath(effectivePath, 'node');
+    if (onPath === undefined) {
+      problems.push('生效 PATH 里找不到 node（来源：' + (pathSource || '无') + '，PATH=' + (effectivePath || '（未设置）') + '）'
+        + '，无法用它运行本次构建的 ' + wantNode);
+    } else if (onPath !== wantNode) {
+      problems.push('生效 PATH 解析出的 node 是 ' + onPath + '（来源：' + pathSource + '），与本次构建使用的 ' + wantNode + ' 不是同一份');
+    }
+  }
+  // env 文件不存在不算"单元指错了目标"（可能还没创建），但要让人看见。
+  for (const file of fromEnv.missing) {
+    say_stdout('upgrade: env 文件   ' + file + ' 当前不存在（沿用该路径，重启前请确认它存在）');
+  }
+  if (problems.length > 0) {
+    fail([
+      '安装后的生效单元与本次升级目标不一致：',
+      ...problems.map((line) => '  ' + line),
+      '  （单元文件：' + effective.fragmentPath + '）',
+      '不要在这里拉起服务；先修好单元（或清掉覆盖它的 drop-in）再重跑本脚本。'
+    ].join('\n'));
+  }
+  return { dshBin: gotBin, unitFile: effective.fragmentPath, pathSource, argv: argv.join(' ') };
+}
+
+/**
+ * 在 PATH 字符串里找第一个存在的可执行文件，返回其 realpath。
+ * @param {string} pathEnv
+ * @param {string} name
+ * @returns {string | undefined}
+ */
+export function findOnPath(pathEnv, name) {
+  for (const dir of pathEnv.split(':')) {
+    if (dir === '') continue;
+    const candidate = join(dir, name);
+    if (existsSync(candidate)) return realpathOrResolve(candidate);
+  }
+  return undefined;
+}
+
+/**
+ * 读已部署的用户单元：ExecStart 的 dsh 路径与两个数据根变量。
+ * @param {{ unitFile: string }} input
+ * @returns {{ unitFile: string, exists: boolean, dshBin: string, dshHome: string, assistantHome: string,
+ *   envFiles: string[], envPath: string }}
+ */
+export function readUnitInfo({ unitFile }) {
+  const file = resolve(unitFile);
+  if (!existsSync(file)) return { unitFile: file, exists: false, dshBin: '', dshHome: '', assistantHome: '', envFiles: [], envPath: '' };
+  const text = readFileSync(file, 'utf8');
+  /** @param {string} key */
+  const environment = (key) => {
+    const match = new RegExp('^Environment=' + key + '=(.*)$', 'mu').exec(text);
+    return match === null ? '' : match[1].trim().replace(/^"|"$/gu, '');
+  };
+  const exec = /^ExecStart=(.*)$/mu.exec(text);
+  const firstToken = exec === null ? '' : (exec[1].trim().split(/\s+/u)[0] ?? '').replace(/^"|"$/gu, '');
+  const envFiles = [...text.matchAll(/^EnvironmentFile=(.*)$/gmu)]
+    .map((match) => match[1].trim().replace(/^"|"$/gu, ''))
+    .filter((value) => value !== '');
+  return {
+    unitFile: file,
+    exists: true,
+    dshBin: firstToken,
+    dshHome: environment('DSH_HOME'),
+    assistantHome: environment('ASSISTANT_HOME'),
+    envFiles,
+    envPath: environment('PATH')
+  };
+}
+
+
+/**
+ * 合并后的来源判定：显式参数、环境变量、生效单元三者必须相互一致。
+ *
+ * 两个刻意的设计：
+ *  1. **当前运行来源** 与 **目标 tag** 分开校验：源码版升级后单元指向的是一个 detached worktree
+ *     （旧 tag），下次再升级时它当然不等于新 tag —— 它只用来回答"现在跑的是哪一份"。
+ *     同一仓库的不同 worktree 用 git 共同目录（rev-parse --git-common-dir）认亲，不按绝对路径比。
+ *  2. "源码安装升级到下一版"时，目标来源取主 checkout（共同目录的父目录），所以自动就能继续升；
+ *     显式 --dsh-source 仍然优先，允许指向另一个干净、尚未构建的 checkout。
+ *
+ * @param {{ baseline: string, dshBin?: string, dshSource?: string, unitFile?: string,
+ *   unitName?: string, systemd?: boolean }} input
+ * @returns {Record<string, string>}
+ */
+export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = UNIT_NAME, systemd = undefined }) {
+  const systemdAvailable = systemd ?? (run('systemctl', ['--user', 'show-environment']).ok);
+  // 生效单元（含 drop-in / EnvironmentFile）优先；读不到才退回磁盘模板。
+  /** @type {ReturnType<typeof readUnitInfo> | undefined} */
+  let unit;
+  let unitEffective = 'no';
+  if (systemdAvailable) {
+    try {
+      const effective = readEffectiveUnit({ unit: unitName });
+      if (effective.exists) {
+        unit = {
+          unitFile: effective.fragmentPath,
+          exists: true,
+          dshBin: effective.dshBin,
+          dshHome: effective.dshHome,
+          assistantHome: effective.assistantHome,
+          envFiles: effective.envFiles,
+          envPath: effective.envPath
+        };
+        unitEffective = 'yes';
+      }
+    } catch (error) {
+      // 读不到生效单元时不要静默退回模板：那会让后续提示与真实运行实例不一致。
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (unit === undefined && unitFile !== undefined) unit = readUnitInfo({ unitFile });
+
+  /** @param {string} dir @returns {{ dir: string, common: string }} */
+  const signalOf = (dir) => {
+    const absolute = resolve(dir);
+    return { dir: absolute, common: gitCommonDir(absolute) ?? (realpathOrUndefined(absolute) ?? absolute) };
+  };
+  /** @type {{ dir: string, common: string }[]} */
+  const sourceSignals = [];
+  if (typeof dshSource === 'string' && dshSource !== '') sourceSignals.push(signalOf(dshSource));
+  if (typeof dshBin === 'string' && dshBin !== '') {
+    const classified = classifyDshBin(dshBin);
+    if (classified.kind === 'source') sourceSignals.push(signalOf(/** @type {string} */ (classified.root)));
+  }
+  if (unit !== undefined && unit.dshBin !== '') {
+    const classified = classifyDshBin(unit.dshBin);
+    if (classified.kind === 'source') sourceSignals.push(signalOf(/** @type {string} */ (classified.root)));
+  }
+  const distinctSources = [...new Set(sourceSignals.map((signal) => signal.common))];
+  if (distinctSources.length > 1) {
+    fail([
+      '检测到多个互相矛盾的官方源码树：',
+      ...sourceSignals.map((signal) => '  ' + signal.dir + '（共同目录 ' + signal.common + '）'),
+      '显式 --dsh-source 与环境变量/单元里的 dsh 指向不同仓库，请只保留一个。'
+    ].join('\n'));
+  }
+
+  /** @type {'explicit'|'unit'|'path'} */
+  let binSource = 'explicit';
+  /** @type {string} */
+  let bin = '';
+  if (typeof dshBin === 'string' && dshBin !== '') {
+    bin = resolve(dshBin);
+  } else if (unit !== undefined && unit.dshBin !== '') {
+    bin = unit.dshBin;
+    binSource = 'unit';
+  } else {
+    const viaPath = run('sh', ['-c', 'command -v dsh']);
+    if (viaPath.ok && viaPath.out !== '') bin = viaPath.out;
+    binSource = 'path';
+  }
+
+  /** @type {ReturnType<typeof classifyDshBin>} */
+  let classified;
+  if (bin === '') {
+    if (distinctSources.length === 1) classified = classifyDshBin(join(sourceSignals[0].dir, 'apps', 'cli', 'lib', 'bin.js'));
+    else fail('检测不到 dsh：请设置 DSH_BIN、用 --dsh-source 指定官方源码树，或先安装 @deepseek-ai/dsh');
+  } else {
+    classified = classifyDshBin(bin);
+  }
+
+  if (unit !== undefined && unit.dshBin !== '' && realpathOrUndefined(unit.dshBin) !== classified.real) {
+    const bothSource = classified.kind === 'source' && gitCommonDir(dirname(dirname(classified.real))) !== undefined;
+    fail([
+      '生效单元里的 ExecStart 与本次选定的 dsh 不是同一份（参数矛盾）：',
+      '  单元（' + unit.unitFile + '）：' + unit.dshBin,
+      '  本次                     ：' + classified.bin,
+      bothSource ? '两者在同一个源码仓库里但指向不同文件：确认你要升级的是单元里跑的那一份。' : '',
+      '要么用 DSH_BIN 指向单元里那份，要么重跑 install.sh 让单元指向新的一份；不要在两者之间猜。'
+    ].filter((line) => line !== '').join('\n'));
+  }
+  if (distinctSources.length === 1 && classified.kind !== 'source') {
+    fail([
+      '显式指定了官方源码树，但选定的 dsh 不在源码树里（参数矛盾）：',
+      '  --dsh-source = ' + sourceSignals[0].dir,
+      '  dsh          = ' + classified.bin,
+      '请用源码树构建出的 apps/cli/lib/bin.js 作为 DSH_BIN。'
+    ].join('\n'));
+  }
+
+  // 目标来源：显式给的优先；否则源码安装取"主 checkout"（同一仓库的其它 worktree 用共同目录认亲），
+  // 这样"源码版升到下一基线"不需要手工再指一次路径。
+  const currentSourceRoot = classified.kind === 'source' ? String(classified.root) : '';
+  const currentCommon = currentSourceRoot === '' ? undefined : gitCommonDir(currentSourceRoot);
+  const mainCheckout = currentCommon === undefined ? undefined : dirname(currentCommon);
+  /** @type {string} */
+  let sourceTarget = '';
+  let sourceTargetFrom = '';
+  if (typeof dshSource === 'string' && dshSource !== '') {
+    sourceTarget = resolve(dshSource);
+    sourceTargetFrom = 'explicit';
+  } else if (currentSourceRoot !== '') {
+    sourceTarget = mainCheckout ?? currentSourceRoot;
+    sourceTargetFrom = mainCheckout !== undefined && mainCheckout !== currentSourceRoot ? 'main-checkout' : 'current';
+  }
+
+  // 生效单元的 EnvironmentFile 必须是我们认得的标准布局，且不能把数据根/dsh 指到别处。
+  const envFiles = unit?.envFiles ?? [];
+  const layout = verifyEnvFileLayout({ envFiles });
+  if (layout.envFile !== '') {
+    const target = verifyEnvFileTargets({
+      file: layout.envFile,
+      ...(unit?.dshHome === '' || unit?.dshHome === undefined ? {} : { home: unit.dshHome }),
+      dshBin: classified.real
+    });
+    if (target.conflicts.length > 0) {
+      fail([
+        'env 文件 ' + layout.envFile + ' 覆盖了本次升级要动的东西，先对齐再升级：',
+        ...target.conflicts.map((line) => '  ' + line),
+        'env 文件由 systemd 直接读取（不是 shell，变量不会被展开）：把它改成与单元一致的实际路径，或从 env 里删掉这些行。'
+      ].join('\n'));
+    }
+    if (target.missing) {
+      // 文件不存在不算冲突（可能还没创建），但要让运维看见。
+      say_stdout('upgrade: env 文件   ' + layout.envFile + ' 当前不存在（沿用该路径）');
+    }
+  }
+
+  const version = run(classified.bin, ['--version']);
+  const actualVersion = version.ok ? (version.out.split('\n').at(-1)?.trim() ?? '') : '';
+  if (actualVersion === '') fail('无法执行 ' + classified.bin + ' --version：' + (version.err || version.out));
+
+  const pnpmRecord = pnpmGlobalRecord();
+  // npm 侧同样不调用 npm（任何子命令都会初始化缓存目录），直接读全局安装目录。
+  const npmInstall = npmGlobalInstall({ binReal: classified.real });
+  // 只有"按 PATH 猜"的情况才算真冲突：显式 DSH_BIN 或生效单元已经指明了要动哪一份。
+  if (binSource === 'path' && pnpmRecord !== undefined && npmInstall !== undefined) {
+    fail([
+      'pnpm 全局与 npm 全局各装了一份 ' + DSH_NAME + '，无法判断该升级哪一份（双安装冲突）：',
+      '  pnpm 全局：' + pnpmRecord.version + (pnpmRecord.path === undefined ? '' : '（' + pnpmRecord.path + '）'),
+      '  npm 全局 ：' + npmInstall.version + '（' + npmInstall.prefix + '）',
+      '用 DSH_BIN=/绝对/路径/dsh 显式选定其中一份后重跑；另一份建议卸掉。'
+    ].join('\n'));
+  }
+
+  // 全局安装目录（写权限预检用）：pnpm 写 store，npm 写 prefix。都不启动包管理器。
+  let writepath = '';
+  let npmprefix = '';
+  if (classified.kind === 'pnpm') writepath = run('pnpm', ['root', '-g']).out;
+  else if (classified.kind === 'npm') {
+    npmprefix = npmInstall?.prefix ?? '';
+    writepath = npmprefix;
+  }
+
+  /** @type {Record<string, string>} */
+  const plan = {
+    baseline,
+    kind: classified.kind,
+    dshbin: classified.bin,
+    dshreal: classified.real,
+    dshversion: actualVersion,
+    versionmatch: actualVersion === baseline ? 'yes' : 'no',
+    tree: String(classified.root ?? ''),
+    systemd: systemdAvailable ? 'yes' : 'no',
+    unit: unit?.unitFile ?? '',
+    uniteffective: unitEffective,
+    unitdsh: unit?.dshBin ?? '',
+    unitdshhome: unit?.dshHome ?? '',
+    unitassistanthome: unit?.assistantHome ?? '',
+    unitenvfiles: envFiles.join(','),
+    unitenvpath: unit?.envPath ?? '',
+    binsource: binSource,
+    sourcetree: currentSourceRoot,
+    sourcetarget: sourceTarget,
+    sourcetargetfrom: sourceTargetFrom,
+    sourcecommon: currentCommon ?? '',
+    writepath,
+    npmprefix,
+    webapp: ''
+  };
+  // 目标版本的 dsh-web-app：源码模式要等构建后才知道，这里先给"当前这份"，供预检的 preset 校验用。
+  try {
+    const tree = verifyInstallTree({ webAppDir: resolveWebAppForBin(classified.bin), expectedVersion: baseline });
+    plan.webapp = tree.webAppDir;
+    plan.webappreal = tree.webAppReal;
+    plan.basepkg = tree.baseDir;
+  } catch (error) {
+    plan.webapperror = error instanceof Error ? error.message.split('\n')[0] : String(error);
+  }
+  return plan;
+}
+
+/**
+ * 找这一份 dsh 自己的 dsh-web-app：直接复用 gen-preset 的 --print-web-app，避免两处实现漂移。
+ * @param {string} dshBin
+ * @returns {string}
+ */
+export function resolveWebAppForBin(dshBin) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const result = run(process.execPath, [join(here, 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dshBin]);
+  if (!result.ok) fail(result.err === '' ? '无法定位 ' + dshBin + ' 所属安装树里的 dsh-web-app' : result.err);
+  return result.out.split('\n').at(-1)?.trim() ?? '';
+}
+
+
+/**
+ * 心跳是否由本次启动的新进程写出，并且足够新。
+ * @param {{ home: string, expectPid: number, sinceMs: number, maxAgeMs?: number }} input
+ * @returns {{ state: 'ok'|'stale-pid'|'stale-ts'|'stale-age'|'missing', pid: number, ts: number, ageMs: number }}
+ */
+export function heartbeatStatus({ home, expectPid, sinceMs, maxAgeMs = undefined }) {
+  const data = readJson(join(home, 'run', 'heartbeat.json'));
+  if (data === undefined) return { state: 'missing', pid: 0, ts: 0, ageMs: 0 };
+  const pid = typeof data.pid === 'number' ? data.pid : 0;
+  const ts = typeof data.ts === 'number' ? data.ts : 0;
+  const ageMs = Math.max(0, Date.now() - ts);
+  if (pid !== expectPid) return { state: 'stale-pid', pid, ts, ageMs };
+  if (ts < sinceMs) return { state: 'stale-ts', pid, ts, ageMs };
+  // 只有"新心跳"还不够：进程写完第一个心跳后卡住时，ts>=since 仍然成立。
+  // 所以再要求心跳足够新（不超过 maxAgeMs，一般取 2 个心跳周期）。
+  if (maxAgeMs !== undefined && ageMs > maxAgeMs) return { state: 'stale-age', pid, ts, ageMs };
+  return { state: 'ok', pid, ts, ageMs };
+}
+
+/**
+ * pid 锁的状态（只有三种结论，含糊一律算 error）。
+ *
+ * 判定规则刻意保守：**只**把 ENOENT（锁文件不存在）与"严格纯数字 pid 的 ESRCH（进程不存在）"
+ * 判成 gone；EACCES/EIO/坏格式等一律 error —— 让调用方拒绝写入，而不是把"读不出来"当成"已停"。
+ * @param {{ pidFile: string }} input
+ * @returns {{ state: 'gone'|'running'|'error', pid: number, code: string }}
+ */
+export function pidState({ pidFile }) {
+  /** @type {string} */
+  let text;
+  try {
+    text = readFileSync(pidFile, 'utf8');
+  } catch (error) {
+    const code = String(/** @type {any} */ (error)?.code ?? '');
+    // 只有"锁文件不存在"才算没有实例；EACCES/EIO/EISDIR 这类读错误一律报异常，
+    // 把"读不出来"当成"已停"正是最危险的默认值。
+    if (code === 'ENOENT') return { state: 'gone', pid: 0, code };
+    return { state: 'error', pid: 0, code: code || 'EUNKNOWN' };
+  }
+  const trimmed = text.trim();
+  // 锁文件必须是纯数字：宁可拒绝写入，也不要从 'pid 1234 (stale)' 这种内容里"猜"出 pid。
+  if (!/^[0-9]+$/u.test(trimmed)) return { state: 'error', pid: 0, code: 'EINVAL' };
+  const pid = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { state: 'error', pid: 0, code: 'ERANGE' };
+  try {
+    process.kill(pid, 0);
+    return { state: 'running', pid, code: '' };
+  } catch (error) {
+    const code = String(/** @type {any} */ (error)?.code ?? '');
+    // ESRCH = 进程不存在（gone）；EPERM = 存在但不属于我们（仍在跑）；
+    // 其它错误（EINVAL 等）= 无法判定，按异常处理。
+    if (code === 'ESRCH') return { state: 'gone', pid, code };
+    if (code === 'EPERM') return { state: 'running', pid, code };
+    return { state: 'error', pid, code: code || 'EUNKNOWN' };
+  }
+}
+
+/** @param {string[]} argv @returns {{ command: string, flags: Record<string, string> }} */
+export function parseCli(argv) {
+  const command = argv[0] ?? '';
+  /** @type {Record<string, string>} */
+  const flags = {};
+  for (let index = 1; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (!argument.startsWith('--')) fail('未知参数：' + argument);
+    const [name, inline] = argument.slice(2).split('=', 2);
+    if (inline !== undefined) {
+      flags[name] = inline;
+      continue;
+    }
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) {
+      flags[name] = 'true';
+    } else {
+      flags[name] = value;
+      index += 1;
+    }
+  }
+  return { command, flags };
+}
+
+/**
+ * CLI 入口：给 upgrade.sh 用。所有输出都是 key<TAB>value。
+ * @param {string[]} argv
+ * @returns {number} 退出码
+ */
+export function main(argv) {
+  const { command, flags } = parseCli(argv);
+  /** @param {Record<string, string | number | boolean | string[]>} rows */
+  const emit = (rows) => {
+    for (const [key, value] of Object.entries(rows)) {
+      process.stdout.write(key + '\t' + (Array.isArray(value) ? value.join(' | ') : String(value)) + '\n');
+    }
+  };
+  try {
+    if (command === 'plan') {
+      emit(planUpgrade({
+        baseline: flags.baseline ?? fail('缺少 --baseline'),
+        ...(flags['dsh-bin'] === undefined ? {} : { dshBin: flags['dsh-bin'] }),
+        ...(flags['dsh-source'] === undefined ? {} : { dshSource: flags['dsh-source'] }),
+        ...(flags.unit === undefined ? {} : { unitFile: flags.unit }),
+        ...(flags['unit-name'] === undefined ? {} : { unitName: flags['unit-name'] }),
+        ...(flags.systemd === undefined ? {} : { systemd: flags.systemd === 'yes' })
+      }));
+      return 0;
+    }
+    if (command === 'classify') {
+      emit(classifyDshBin(flags.bin ?? fail('缺少 --bin')));
+      return 0;
+    }
+    if (command === 'npm-global') {
+      const found = npmGlobalInstall({ ...(flags['bin-real'] === undefined ? {} : { binReal: flags['bin-real'] }) });
+      emit(found === undefined ? { found: 'no' } : { found: 'yes', prefix: found.prefix, version: found.version });
+      return 0;
+    }
+    if (command === 'source-verify') {
+      emit(verifySourceCheckout({
+        sourceDir: flags.source ?? fail('缺少 --source'),
+        baseline: flags.baseline ?? fail('缺少 --baseline'),
+        fetch: flags['no-fetch'] === undefined,
+        // --no-remote：只读预检（--dry-run）用，完全不联网（不 ls-remote、不 fetch）。
+        ...(flags['no-remote'] === undefined ? {} : { checkRemote: false })
+      }));
+      return 0;
+    }
+    if (command === 'source-worktree') {
+      emit(prepareReleaseWorktree({
+        sourceDir: flags.source ?? fail('缺少 --source'),
+        releaseDir: flags.release ?? fail('缺少 --release'),
+        commit: flags.commit ?? fail('缺少 --commit'),
+        // --in-use：该目录正被运行中的实例使用，禁止重建/删除。
+        inUse: flags['in-use'] !== undefined
+      }));
+      return 0;
+    }
+    if (command === 'source-build-verify') {
+      emit(verifySourceBuild({
+        releaseDir: flags.release ?? fail('缺少 --release'),
+        baseline: flags.baseline ?? fail('缺少 --baseline')
+      }));
+      return 0;
+    }
+    if (command === 'install-tree') {
+      emit(verifyInstallTree({
+        webAppDir: flags.webapp ?? fail('缺少 --webapp'),
+        ...(flags['expected-version'] === undefined ? {} : { expectedVersion: flags['expected-version'] })
+      }));
+      return 0;
+    }
+    if (command === 'profile') {
+      emit(profileBundleProtocol({ home: flags.home ?? fail('缺少 --home') }));
+      return 0;
+    }
+    if (command === 'freshness') {
+      emit(bundleFreshness({ home: flags.home ?? fail('缺少 --home'), repoRoot: flags.repo ?? fail('缺少 --repo') }));
+      return 0;
+    }
+    if (command === 'unit') {
+      emit(readUnitInfo({ unitFile: flags.file ?? fail('缺少 --file') }));
+      return 0;
+    }
+    if (command === 'unit-effective') {
+      emit(readEffectiveUnit({ ...(flags.unit === undefined ? {} : { unit: flags.unit }) }));
+      return 0;
+    }
+    if (command === 'unit-state') {
+      emit(unitState({ ...(flags.unit === undefined ? {} : { unit: flags.unit }) }));
+      return 0;
+    }
+    if (command === 'unit-match') {
+      emit(unitMatchesTarget({
+        ...(flags.unit === undefined ? {} : { unit: flags.unit }),
+        dshBin: flags['dsh-bin'] ?? fail('缺少 --dsh-bin'),
+        home: flags.home ?? fail('缺少 --home'),
+        ...(flags['node-bin'] === undefined ? {} : { nodeBin: flags['node-bin'] })
+      }));
+      return 0;
+    }
+    if (command === 'env-check') {
+      const envFiles = (flags.files ?? '').split(',').map((file) => file.trim()).filter((file) => file !== '');
+      const layout = verifyEnvFileLayout({ envFiles });
+      const targets = layout.envFile === ''
+        ? { envFile: '', missing: false, conflicts: [] }
+        : verifyEnvFileTargets({
+          file: layout.envFile,
+          ...(flags.home === undefined ? {} : { home: flags.home }),
+          ...(flags['dsh-bin'] === undefined ? {} : { dshBin: flags['dsh-bin'] })
+        });
+      emit({
+        envfile: layout.envFile,
+        missing: targets.missing ? 'yes' : 'no',
+        conflicts: targets.conflicts
+      });
+      return 0;
+    }
+    if (command === 'writable') {
+      emit(checkWritable({ path: flags.path ?? fail('缺少 --path') }));
+      return 0;
+    }
+    if (command === 'preset-clean') {
+      emit(presetCleanInGit({
+        repoRoot: flags.repo ?? fail('缺少 --repo'),
+        ...(flags.relative === undefined ? {} : { relative: flags.relative })
+      }));
+      return 0;
+    }
+    if (command === 'toolchain') {
+      emit(verifyToolchain({
+        sourceDir: flags.source ?? fail('缺少 --source'),
+        tag: flags.tag ?? fail('缺少 --tag')
+      }));
+      return 0;
+    }
+    if (command === 'heartbeat') {
+      emit(heartbeatStatus({
+        home: flags.home ?? fail('缺少 --home'),
+        expectPid: Number(flags.pid ?? fail('缺少 --pid')),
+        sinceMs: Number(flags.since ?? fail('缺少 --since')),
+        ...(flags['max-age'] === undefined ? {} : { maxAgeMs: Number(flags['max-age']) })
+      }));
+      return 0;
+    }
+    if (command === 'pid') {
+      emit(pidState({ pidFile: flags.file ?? fail('缺少 --file') }));
+      return 0;
+    }
+    process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|source-verify|source-worktree|'
+      + 'source-build-verify|install-tree|profile|freshness|unit|unit-effective|unit-state|unit-match|'
+      + 'env-check|writable|preset-clean|toolchain|heartbeat|pid> [--key value]\n');
+    return 2;
+  } catch (error) {
+    process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+    return 1;
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exit(main(process.argv.slice(2)));
+}
+
