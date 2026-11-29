@@ -2,10 +2,13 @@
 
 ## 1. 宿主兼容性
 
-接口基线是 DSH npm `0.2.3-alpha.2`。该版本的 npm 全局安装与桌面随包构建行清单一致
-（`cordis.patch.yml` 的 id 集合与 `presets/standard.patch.yml` 内容相同）；`0.2.2-rc.1` 曾有两处差异
-（npm 版缺 `mcp-manager`、`ui-agent-team`，且 `dsh-mcp-manager` 包不存在），升级核对仍用 `--strict`
-要求删除名单全命中。生成器提供显式上游目录参数，也能从 DSH 安装位置发现上游包。
+## 1. 宿主兼容性
+
+接口基线是 DSH npm `0.2.3-alpha.3`。生成器只接受**与基线版本一致**的 `dsh-web-app`（同机常并存多个 DSH 版本：
+本机 pnpm 全局 `dsh` 停在 `0.2.2-rc.3`，桌面随包是 `0.2.3-alpha.3`）；显式 `--web-app` 不校验版本，只提示。
+`0.2.2-rc.1` 曾有两处行差异（npm 版缺 `mcp-manager`、`ui-agent-team`，且 `dsh-mcp-manager` 包不存在）。
+`0.2.3-alpha.3` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
+bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁引用的 row id 与插入包名是否仍存在。
 
 ## 2. 实现取舍
 
@@ -15,10 +18,46 @@
 - 入站附件延后到白名单检查之后准备；收据和请求 id 保持各自的幂等职责。
 - 权限继承底座默认值。聊天审批使用独立的内存待办，避免与普通问题的超时补答语义混用。
 - 不在安装器中隐式安装额外 MCP 管理插件，扩展由部署者独立选择。
+- Web 控制台保留上游实现，只把 `webserver.host` 钉在 `127.0.0.1`、`web-runtime.openBrowser` 置 false；
+  `--once` / `--doctor` / `--help` 下 `web-startup` + `webserver` + `web-runtime` 三行同关，
+  因为 web-startup 会用 commander 解析同一份 argv（未知 flag 直接退出），而没有 `webStartup` 时
+  后两行会 pending 成 app-boot 的必需行失败。
+- `connection` 保留 `inject: []` + `trustedHosts: []`：它是必需行，三种启动模式下都必须可用；
+  仅监听 loopback 时 loopback/bind-IP 围栏已经足够，不需要额外 trustedHosts。
+- 长期记忆用**函数式** prompt section（每次组装重新读文件），而不是 apply 时读一次的静态文本：
+  后者只有重启才更新。实测 DSH 会把变化的 section 以 `system/message` 增量下发，见接口契约 §16.3。
+- 记忆写入超限**拒绝而非截断**：静默截断会让模型以为自己记住了；手改超限的文件在注入侧才做裁剪并注明。
+- 记忆模板只放 `<!-- -->` 运维注释，注入时剥掉：注释是给人看的，进提示词既浪费 token 又容易被当成规则。
+- 调度推送的判据是**这一轮** `user/message` 的 `source.kind === 'schedule'`，不是会话 origin、也不是"会话是新建的"：
+  后者会把 Web 控制台里用户自己开的会话也推给 IM。人类消息会清掉标记，一次推送结束也会清空，
+  所以同一个调度会话之后在 Web 里继续聊不会继续进 IM。
+- 语音转写是**同步阻塞**入站的一步（默认 60s 超时）：宁可慢一条语音，也不要"提交了却没听懂"。
+  失败只降级为"附件 + 说明"，不重投——重投会把同一条语音反复送去转写。
+- `/usage` 直接汇总持久事件里的 `assistant/message.usage`，不读 `sessionStats` 投影：
+  投影没有输入/缓存 token，而且多一个可选的读取面就多一处"组合变了就空"的风险。
+- `/retry` 只重放人类的最后一条消息：调度注入、文件变更提示、子代理回传都不是"用户说的话"。
+  重放会产生一次**新的回合**，因此上一条消息里的工具调用会被再执行一遍（见 §4 的限制）。
+- 企业微信没有"编辑消息"API：core 用 `capabilities.edit === false` 对它关掉流式草稿，只在回合结束发终稿。
+  这条能力声明缺省即"全支持"，Telegram 行为一行未改。
+- 企业微信没有 inline keyboard：审批/提问的按钮在适配器里翻成编号列表，用户回数字再由适配器还原成 callback
+  事件（core 的审批只认 callback，纯文本会被当成普通消息）。编号映射只在内存，重启后失效——
+  core 侧的待办本来也会在 600 秒/重启后失效，语义一致。
+- 企业微信回调**没有游标可回退**（不像 Telegram 的 offset）：入站失败只能在适配器内重试 3 次，
+  再失败就上报错误并丢弃。这是平台差异，不是偷懒。
+- 企业微信语音若带 `Recognition`，归一化直接写进 `attachment.transcript`，core 见到已有转写的附件就不再跑 STT：
+  既不浪费一次外部调用，也不会在正文里出现两份转写。
+- 桥接模式（`bridge`）把"个人微信协议"隔离在独立进程：入站 `POST /bridge/inbound`、出站 `POST <BRIDGE_URL>`，
+  可选共享密钥；没配密钥时只接受 loopback。主进程不为风控/掉线买单。
+- 记忆文件由插件直接写数据根（与 channel-core 写状态文件同一类），**不经过 DSH 的文件沙箱**：
+  路径固定为 `$DSH_HOME/memory`、单文件有字节上限、只接受 `memory_update` 的两种写模式。
+  记忆内容本身不构成额外权限——它只是提示词里的事实背景。
 
 ## 3. 自动化验证
 
-`pnpm verify` 包含 JSDoc 类型检查、Node.js 业务回归、preset 快照与禁用名单核对。
+`pnpm verify` 包含 JSDoc 类型检查、Node.js 业务回归（`assistant-memory` 的存储/配置/提示词/工具/插件面，
+通知路由、调度推送、语音转写与 `/usage`、`/retry`、`/notify` 的命令面，
+以及 `channel-wecom` 的加解密、XML、归一化、三种传输、入站 HTTP 服务、适配器与插件面）、preset 快照与本 bundle 的 row 引用核对。
+工具与提示词契约另用 DSH 自身的 `assertSupportedJsonSchema` / `validateJsonSchemaValue` / `projectToolSchema` 做过一次性核对（不入库、不成为 CI 依赖）。
 假宿主按 [DSH 接口契约](dsh-api-contract.md) 提供事件和服务，审批测试只覆盖普通请求的生命周期，
 不执行需要扩大权限的真实文件或命令操作。安全修复采用静态复核。
 
@@ -37,8 +76,19 @@
 | /compact、/goal、模型切换 | 转发有普通回归，真实模型效果需要会话验证 |
 | 开机自启、完整恢复 | 需部署环境验收 |
 | 第三方 MCP | 默认未安装管理器或 server，需另行配置和验收 |
-| 配置变更 | 身份和话题设置在启动时加载，修改后重启生效 |
-| 表现层裁剪覆盖度 | `0.2.3-alpha.2` 新增的浏览器行（`ui-session-status`、`ui-account-notifications`、`ui-connector-account`、`ui-session-panel`、`remote-connection`、三个 `client-ui-*`）尚未列入删除名单。临时数据根实测可启动，其中 `remote-connection` 停在 pending（等 `webServer`/`webApp`）、不阻塞；若追加禁用，`mcp-account` 会因失去 `connectorAccounts` 转为 pending，故本次不扩大裁剪，留待真实部署环境决策。 |
+| 配置变更 | 身份和话题设置在启动时加载，修改后重启生效；记忆文件每次组装重新读取，不需要重启 |
+| 记忆沉淀质量 | 机制（文件、注入、工具、上限、原子写）有单测与抓包实测；"值得记什么"靠模型判断，真实会话里的事实准确性、去重效果与长期漂移需要运行一段时间后回看 `MEMORY.md`。 |
+| 记忆并发写入 | 同一进程内是同步原子写；两个进程（daemon 与 `--once`）同时写同一文件时是"最后写入者胜"，不提供跨进程锁。 |
+| 记忆容量 | 单文件 16384 字节上限按 UTF-8 计；达到上限后模型需要 `memory_read` + `replace` 重写，实际是否会做这一步需要真实会话观察。 |
+| 调度推送真机 | 单测覆盖判据、幂等与降级；真实 `schedule` 的 `new`/`new_once` 触发、跨重启恢复与"推送到话题"需要部署环境验收。 |
+| 语音转写真机 | HTTP 与命令两条路径都有桩测试；真实 Telegram 语音格式（ogg/opus）、真实 whisper 服务与本地命令的超时/大文件行为需要环境验收。 |
+| /usage 的 provider 差异 | 汇总的是 provider 报的 usage；不报 cache 字段的 provider 会显示 0，需按真实模型核对口径。 |
+| /retry 的副作用 | 重放是一个新回合：上一条消息里的工具调用会再执行一次（对写文件、发消息这类操作不是幂等的）。命令只在运行中拒绝，不提供"仅重放最后一步"的细粒度控制。 |
+| 企业微信真机 | 加解密/签名/XML/HTTP 服务/三种传输都有单测与 loopback 端到端（simulated）；真实企业微信后台的回调验证、频控退避、媒体上传大小限制需要部署环境验收。 |
+| 企业微信交互 | 编号化按钮在真实客户端里依赖"用户愿意回数字"；不用 inline keyboard 就没有点击回执，失败只表现为歧义文本。 |
+| 桥接模式 | 桥接进程的协议只覆盖文本与文件；个人微信的协议稳定性、掉线重连与风控行为不在本项目范围内。 |
+| Web 控制台 | 上游表现层整层保留，只钉 loopback；浏览器侧能力（话题、菜单、SSE 重连）与 `api-remotes` 协同需真实浏览器验收。`--host` 被有意忽略；`DSH_ASSISTANT_WEB_PORT` 未做端口占用/权限失败的专项回归。 |
+| 会话归属分流 | waterfall 只认领有 IM 路由的会话（单测覆盖提问与审批的 `next()` 放行）；真实 Web 会话与 IM 会话并存、同一会话两边切换的交互需环境验收。 |
 
 ## 5. 维护
 

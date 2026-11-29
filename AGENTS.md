@@ -6,6 +6,8 @@
 
 - 改通道、会话或事件代码前，阅读 `docs/notes/dsh-api-contract.md`。
 - 改 bundle 或 preset 前，阅读 `packages/assistant-bundle/cordis.patch.yml` 顶部说明及 `deploy/gen-preset.mjs` 的修改次数校验。
+- 改工具或 prompt section 前，阅读 `docs/notes/dsh-api-contract.md` §16（`ctx.tools.register` 与 `systemPrompt.section` 的确切契约）。
+- 改通道适配器前，阅读 `ChannelAdapter` 契约（`packages/channel-core/src/protocol.js`）与 §18（`capabilities`、企业微信回调事实）。
 - 已知实现限制见 `docs/notes/implementation-notes.md`；不要把待验证项描述为已完成。
 - `docs/design/backlog.md` 是滚动待办；历史调研和实例记录属于本地资料，不作为当前设计依据。
 
@@ -20,7 +22,7 @@ node deploy/gen-preset.mjs --check
 ```
 
 - 使用纯 ESM JavaScript 与 JSDoc 类型；`pnpm typecheck` 必须通过。
-- `channel-core`、`channel-telegram` 和 `assistant-startup` 运行时只依赖 Node.js 内建模块和本项目包。
+- `channel-core`、`channel-telegram`、`channel-wecom`、`assistant-startup` 和 `assistant-memory` 运行时只依赖 Node.js 内建模块和本项目包。
 - 带 carrier 的 DSH 事件监听必须使用 `ctx.on(name, fn, { global: true })`。
 - Patch 中的 `disabled: !!js` 表达式只能依赖全局对象；求值时注入服务尚不可用。
 - 状态文件写入必须使用 `writeJsonAtomicSync`。
