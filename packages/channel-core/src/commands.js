@@ -23,7 +23,10 @@ const REGISTRY = Object.freeze([
   { name: 'compact', description: '压缩当前会话历史' },
   { name: 'goal', input: '<目标描述>', description: '创建或更新目标' },
   { name: 'stop', description: '中断当前回合' },
-  { name: 'skip', description: '跳过当前待答提问' }
+  { name: 'skip', description: '跳过当前待答提问' },
+  { name: 'usage', description: '当前会话的模型、轮次与 token 用量' },
+  { name: 'retry', description: '重放上一条消息并重新生成' },
+  { name: 'notify', input: '[here|off|status|auto]', description: '定时任务的默认推送目标' }
 ]);
 
 const KNOWN = new Set(REGISTRY.map((command) => command.name));
@@ -55,6 +58,7 @@ export function parseCommand(text) {
  * @param {import('./runtime.js').RuntimeState} deps.state
  * @param {{
  *   create: (request: any) => Promise<{ sessionId: string, agentPreset?: string }>,
+ *   prompt: (request: any, signal: AbortSignal) => Promise<unknown>,
  *   cancel: (request: { sessionId: string }) => { accepted: boolean },
  *   resolveAgent: (sessionId: string) => Promise<{ agent?: any, error?: any }>,
  *   list?: (request: any, signal: AbortSignal) => Promise<{ items?: any[] }>,
@@ -67,8 +71,9 @@ export function parseCommand(text) {
  * @param {{ skip: (routeKey: string) => number }} deps.approvals
  * @param {(context?: { routeKey?: string }) => Promise<Record<string, unknown>>} deps.report
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string) => Promise<{ messageId?: string }>} deps.sendDirect
+ * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, sessionController, agentPresets, commandsService, questions, approvals, report, sendDirect }) {
+export function createCommands({ logger, audit, state, sessionController, agentPresets, commandsService, questions, approvals, report, sendDirect, notify }) {
   /**
    * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string } }} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
@@ -126,6 +131,15 @@ export function createCommands({ logger, audit, state, sessionController, agentP
           await reply(total === 0 ? '当前没有待回答的提问或审批。' : `已跳过 ${skipped} 个提问，拒绝 ${rejected} 个审批。`);
           return { handled: true };
         }
+        case 'usage':
+          await reply(await usageText(context));
+          return { handled: true };
+        case 'retry':
+          await reply(await retryCommand(event, context));
+          return { handled: true };
+        case 'notify':
+          await reply(await notifyCommand(event, context));
+          return { handled: true };
         case 'stop': {
           const binding = context.stores.routes.get(context.routeKey);
           if (binding === undefined) {
@@ -426,6 +440,119 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     }
   }
 
+  /**
+   * /usage：模型、回合/步骤与 token 用量。
+   *
+   * 数据源是**持久会话事件**里的 `assistant/message.data.usage`（TokenUsage：inputTokens 只含未缓存输入，
+   * 缓存读取/写入分开计），不是流帧：流帧可能重试、可能丢，而日志的一条对应一次真实模型调用。
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores }} context
+   * @returns {Promise<string>}
+   */
+  async function usageText(context) {
+    const binding = context.stores.routes.get(context.routeKey);
+    if (binding === undefined) return '这个聊天还没有会话；直接发一条消息开始。';
+    const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
+    const agent = resolved.agent;
+    if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
+    const usage = sessionUsage(agent);
+    const current = agent.model?.current?.();
+    const lines = ['当前会话用量（' + binding.sessionId + '）'];
+    lines.push('- 模型：' + (current === undefined
+      ? '未选择（沿用部署默认）'
+      : current.provider + '/' + current.model + (current.reasoningEffort === undefined ? '' : '（effort ' + current.reasoningEffort + '）')));
+    lines.push('- 回合：' + String(usage.turns) + '；步骤：' + String(usage.steps));
+    if (usage.calls === 0) {
+      lines.push('- token：这个会话还没有模型调用的用量记录。');
+      return lines.join('\n');
+    }
+    lines.push('- 输入：' + formatCount(usage.input) + ' tokens（缓存读取 ' + formatCount(usage.cacheRead) + '、缓存写入 ' + formatCount(usage.cacheWrite) + '）');
+    lines.push('- 输出：' + formatCount(usage.output) + ' tokens' + (usage.reasoning > 0 ? '（含推理 ' + formatCount(usage.reasoning) + '）' : ''));
+    lines.push('- 合计：' + formatCount(usage.input + usage.output + usage.cacheRead + usage.cacheWrite) + ' tokens，共 ' + String(usage.calls) + ' 次模型调用');
+    return lines.join('\n');
+  }
+
+  /**
+   * /retry：把当前会话里**最后一条人类消息**重新提交一次。
+   *
+   * 只认 `source.kind === 'user'`：调度注入、文件变更提示、子代理回传都不是"用户说的话"，
+   * 重放它们既没有意义也可能触发副作用。
+   * @param {import('./protocol.js').InboundEvent} event
+   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
+   * @returns {Promise<string>}
+   */
+  async function retryCommand(event, context) {
+    const binding = context.stores.routes.get(context.routeKey);
+    if (binding === undefined) return '这个聊天还没有会话；直接发一条消息开始。';
+    if (state.inFlight.has(context.routeKey)) return '当前回合仍在运行；先 /stop 或等它结束再 /retry。';
+    const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
+    const agent = resolved.agent;
+    if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
+    const last = lastUserMessage(agent);
+    if (last === undefined) return '这个会话里还没有可以重放的消息。';
+    state.markInFlight(context.routeKey, binding.sessionId);
+    try {
+      await sessionController.prompt({
+        sessionId: binding.sessionId,
+        content: last,
+        requestId: 'retry:' + context.route.channel + ':' + String(Date.now().toString(36)),
+        mode: 'queue'
+      }, new AbortController().signal);
+    } catch (error) {
+      state.consumeInFlight(context.routeKey);
+      return '重放失败：' + messageOf(error);
+    }
+    audit.record('command-retry', { channel: context.route.channel, chatId: context.route.chatId, sessionId: binding.sessionId, userId: event.userId });
+    return '🔁 已重放上一条消息，正在重新生成。';
+  }
+
+  /**
+   * /notify：管理"无聊天绑定会话"的默认推送目标（设计文档 §7.6）。
+   * @param {import('./protocol.js').InboundEvent} event
+   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string }} context
+   * @returns {Promise<string>}
+   */
+  async function notifyCommand(event, context) {
+    const arg = (event.command?.args ?? '').trim().toLowerCase();
+    if (arg === '' || arg === 'status') return notifyStatusText();
+    if (arg === 'here') {
+      const effective = await notify.setHere({
+        channel: context.route.channel,
+        account: context.route.account,
+        chatId: context.route.chatId,
+        ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId })
+      });
+      audit.record('command-notify', { channel: context.route.channel, chatId: context.route.chatId, userId: event.userId, action: 'here', route: effective.route });
+      return '✅ 定时任务的输出将推送到这里。每次任务只推一轮结果；同一个回合不会重复投递。';
+    }
+    if (arg === 'off') {
+      await notify.off();
+      audit.record('command-notify', { channel: context.route.channel, chatId: context.route.chatId, userId: event.userId, action: 'off' });
+      return '✅ 已关闭默认推送。没有聊天绑定的会话（例如定时任务新建的会话）输出只记录为未投递。';
+    }
+    if (arg === 'auto') {
+      const effective = await notify.reset();
+      audit.record('command-notify', { channel: context.route.channel, chatId: context.route.chatId, userId: event.userId, action: 'auto' });
+      return effective.mode === 'on'
+        ? '✅ 已改回跟随环境变量：推送到 ' + describeRoute(effective.route) + '。'
+        : '✅ 已改回跟随环境变量，但当前没有配置默认通知路由（等同关闭）。';
+    }
+    return '用法：/notify here 设为本聊天；/notify off 关闭；/notify auto 跟随环境变量；/notify status 查看当前设置。';
+  }
+
+  /** @returns {string} */
+  function notifyStatusText() {
+    const effective = notify.effective();
+    const lines = ['默认通知路由（定时任务等无聊天绑定会话的推送目标）：'];
+    if (effective.mode === 'on' && effective.route !== undefined) {
+      lines.push('- 目标：' + describeRoute(effective.route));
+      lines.push('- 来源：' + (effective.source === 'chat' ? '聊天里的 /notify here' : '环境变量 DSH_ASSISTANT_NOTIFY_ROUTE'));
+    } else {
+      lines.push('- 目标：未设置（无绑定会话的输出只记为未投递）');
+    }
+    lines.push('', '设置：/notify here；关闭：/notify off；跟随环境变量：/notify auto。');
+    return lines.join('\n');
+  }
+
   return { handle, parse: parseCommand, list: () => REGISTRY.map(({ name, description }) => ({ name, description })) };
 }
 
@@ -478,4 +605,77 @@ function format(value) {
 /** @param {unknown} error @returns {string} */
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 从持久会话事件里汇总用量。
+ * @param {{ session?: any }} agent
+ * @returns {{ turns: number, steps: number, calls: number, input: number, output: number, cacheRead: number, cacheWrite: number, reasoning: number }}
+ */
+export function sessionUsage(agent) {
+  const session = agent?.session;
+  const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : [];
+  const turns = new Set();
+  let steps = 0;
+  let calls = 0;
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let reasoning = 0;
+  for (const event of events) {
+    if (event?.type === 'turn/start') {
+      turns.add(event.data?.turn);
+      continue;
+    }
+    if (event?.type === 'step/start') {
+      steps += 1;
+      continue;
+    }
+    if (event?.type !== 'assistant/message') continue;
+    const usage = event.data?.usage;
+    if (usage === undefined || usage === null) continue;
+    calls += 1;
+    input += countOf(usage.inputTokens);
+    output += countOf(usage.outputTokens);
+    cacheRead += countOf(usage.cacheReadTokens);
+    cacheWrite += countOf(usage.cacheWriteTokens);
+    reasoning += countOf(usage.reasoningTokens);
+  }
+  return { turns: turns.size, steps, calls, input, output, cacheRead, cacheWrite, reasoning };
+}
+
+/**
+ * 最后一条人类消息的内容块。
+ * @param {{ session?: any }} agent
+ * @returns {any[] | undefined}
+ */
+export function lastUserMessage(agent) {
+  const session = agent?.session;
+  const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'user/message') continue;
+    if (event.data?.source?.kind !== 'user') continue;
+    const content = event.data?.content;
+    if (!Array.isArray(content) || content.length === 0) continue;
+    return content;
+  }
+  return undefined;
+}
+
+/** @param {unknown} value @returns {number} */
+function countOf(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** @param {number} value @returns {string} */
+function formatCount(value) {
+  return value.toLocaleString('en-US');
+}
+
+/** @param {{ channel: string, account: string, chatId: string, threadId?: string } | undefined} route @returns {string} */
+function describeRoute(route) {
+  if (route === undefined) return '未设置';
+  return route.channel + '/' + route.account + '/' + route.chatId + (route.threadId === undefined ? '' : '/' + route.threadId);
 }

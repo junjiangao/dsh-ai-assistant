@@ -8,16 +8,19 @@ import { Heartbeat } from './heartbeat.js';
 import { createInbound } from './inbound.js';
 import { isAlive, LockHeldError, PidLock } from './lock.js';
 import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
+import { NotifySettings } from './notify.js';
 import { createOutbound } from './outbound.js';
 import { createQuestions } from './questions.js';
 import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { ChannelStores } from './stores.js';
+import { createTranscriber } from './stt.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
  * 这样通道包不需要依赖 core 的运行时实现，只依赖它的类型。
+ * @typedef {import('./protocol.js').AttachmentRef} AttachmentRef
  * @typedef {import('./protocol.js').ChannelAdapter} ChannelAdapter
  * @typedef {import('./protocol.js').ChannelHost} ChannelHost
  * @typedef {import('./protocol.js').Button} Button
@@ -91,6 +94,18 @@ export function apply(ctx, rawConfig = {}) {
   const audit = new AuditLog({ dir: config.auditDir, logger });
   const pacer = new ChatPacer({ ...config.rate, clock });
 
+  // ── 默认通知路由与语音转写（设计文档 §7.6 / §7.7）──────────────────────────
+  // 通知路由的状态文件放在 channels/ 根下：它是跨通道的默认值，不属于某一个通道。
+  const notify = new NotifySettings({
+    path: join(config.channelsDir, 'notify.json'),
+    envRoute: config.notifyRoute,
+    clock,
+    logger
+  });
+  const notifyLoad = notify.load();
+  if (notifyLoad.recovered) logger.warn('channel-core: 通知路由状态文件损坏，已隔离并从环境变量/未设置继续');
+  const transcriber = createTranscriber({ config: config.stt, logger });
+
   /** @type {Map<string, ChannelStores>} */
   const stores = new Map();
   /** @type {Map<string, import('./protocol.js').ChannelAdapter>} */
@@ -149,7 +164,19 @@ export function apply(ctx, rawConfig = {}) {
     return adapters.get(channel);
   }
 
-  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes });
+  /**
+   * 当前生效的默认通知路由（供 outbound 用）。状态文件优先于环境变量；
+   * 通道还没注册适配器时也照样返回——出站会自己降级成"发不出去"并留痕。
+   * @returns {{ routeKey: string, route: import('./notify.js').NotifyRoute, stores: ChannelStores } | undefined}
+   */
+  function resolveNotify() {
+    const effective = notify.effective();
+    if (effective.mode !== 'on' || effective.route === undefined) return undefined;
+    const route = effective.route;
+    return { routeKey: routeKeyOf(route), route, stores: storeFor(route.channel) };
+  }
+
+  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify });
   const questions = createQuestions({
     config,
     clock,
@@ -173,7 +200,8 @@ export function apply(ctx, rawConfig = {}) {
     questions,
     approvals,
     report: (context) => buildStatus(context?.routeKey),
-    sendDirect: outbound.sendDirect
+    sendDirect: outbound.sendDirect,
+    notify
   });
   const inbound = createInbound({
     config,
@@ -186,7 +214,10 @@ export function apply(ctx, rawConfig = {}) {
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
     questions,
     approvals,
-    commands
+    commands,
+    transcribe: transcriber.enabled
+      ? async (/** @type {{ path: string, kind: string }} */ input) => await transcriber.transcribe({ path: input.path })
+      : undefined
   });
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
@@ -364,6 +395,8 @@ export function apply(ctx, rawConfig = {}) {
       在途回合: state.inFlightCount,
       队列深度: pacer.totalDepth,
       未投递: state.droppedCount,
+      通知路由: describeNotify(notify.effective()),
+      语音转写: transcriber.enabled ? transcriber.mode : '未启用',
 
       待答提问: questions.activeCount(),
       心跳年龄: `${Math.round(ageMs / 1000)}s`,
@@ -428,10 +461,23 @@ export function apply(ctx, rawConfig = {}) {
     stopHeartbeat();
     try {
       await Promise.all([...stores.values()].map(async (store) => await store.settled()));
+      await notify.settled();
     } finally {
       lock.release();
     }
   }, 'channel-core: lifecycle');
+}
+
+/**
+ * /status 里「通知路由」一行的人话描述。
+ * @param {import('./notify.js').EffectiveNotify} effective
+ * @returns {string}
+ */
+function describeNotify(effective) {
+  if (effective.mode !== 'on' || effective.route === undefined) return '未设置（无绑定会话的输出只记为未投递）';
+  const route = effective.route;
+  const source = effective.source === 'chat' ? '聊天设置' : '环境变量';
+  return route.channel + '/' + route.account + '/' + route.chatId + (route.threadId === undefined ? '' : '/' + route.threadId) + '（' + source + '）';
 }
 
 /**

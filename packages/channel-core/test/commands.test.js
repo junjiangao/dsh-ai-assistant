@@ -305,6 +305,132 @@ describe('命令面', () => {
     });
   });
 });
+describe('用量 / 重试 / 通知命令', () => {
+  it('/usage 汇总模型、回合、步骤与 token 用量（含缓存）', async () => {
+    await withCore(async (core) => {
+      const sessionId = await bindAndFinish(core);
+      await core.host.ingest(inboundEvent({ rawId: 'u-model', text: '/model provider-a/model-b' }));
+      const session = /** @type {any} */ (core.fake.sessions.get(sessionId));
+      session.events.push(
+        { type: 'turn/start', seq: 0, data: { turn: 0 } },
+        { type: 'step/start', seq: 1, data: { turn: 0, step: 0 } },
+        {
+          type: 'assistant/message',
+          seq: 2,
+          data: {
+            turn: 0,
+            step: 0,
+            message: { content: [{ type: 'text', text: '你好' }] },
+            usage: { inputTokens: 120, outputTokens: 30, cacheReadTokens: 800, cacheWriteTokens: 40 }
+          }
+        },
+        {
+          type: 'assistant/message',
+          seq: 3,
+          data: { turn: 0, step: 1, message: { content: [{ type: 'text', text: '再说一句' }] }, usage: { inputTokens: 60, outputTokens: 10 } }
+        }
+      );
+      const result = await core.host.ingest(inboundEvent({ rawId: 'u-1', text: '/usage' }));
+      assert.equal(result.status, 'command');
+      const text = core.adapter.lastText();
+      assert.match(text, /模型：provider-a\/model-b/u);
+      assert.match(text, /回合：1；步骤：1/u);
+      assert.match(text, /输入：180 tokens（缓存读取 800、缓存写入 40）/u);
+      assert.match(text, /输出：40 tokens/u);
+      assert.match(text, /共 2 次模型调用/u);
+    });
+  });
+
+  it('/usage 在没有会话、没有用量时给出人话', async () => {
+    await withCore(async (core) => {
+      await core.host.ingest(inboundEvent({ rawId: 'u-none', text: '/usage' }));
+      assert.match(core.adapter.lastText(), /还没有会话/u);
+      await bindAndFinish(core);
+      await core.host.ingest(inboundEvent({ rawId: 'u-empty', text: '/usage' }));
+      assert.match(core.adapter.lastText(), /还没有模型调用的用量记录/u);
+      assert.match(core.adapter.lastText(), /模型：未选择/u);
+    });
+  });
+
+  it('/retry 重放最后一条人类消息；运行中与无历史时都有明确提示', async () => {
+    await withCore(async (core) => {
+      const sessionId = await bindAndFinish(core);
+      core.fake.appendSessionEvent(sessionId, {
+        type: 'user/message',
+        data: { role: 'user', content: [{ type: 'text', text: '帮我总结一下' }], source: { kind: 'user' } }
+      });
+      // 调度注入的消息不是"用户说的话"，不该被重放。
+      core.fake.appendSessionEvent(sessionId, {
+        type: 'user/message',
+        data: { role: 'user', content: [{ type: 'text', text: '[SCHEDULE REMINDER] 喝水' }], source: { kind: 'schedule' } }
+      });
+
+      await core.host.ingest(inboundEvent({ rawId: 'r-0', text: '这一轮还在跑' }));
+      await core.host.ingest(inboundEvent({ rawId: 'r-1', text: '/retry' }));
+      assert.match(core.adapter.lastText(), /当前回合仍在运行/u);
+      // 用新的回合号收尾：同一 (session, turn) 的第二份终稿会被账本判成重复，不会清在途标记。
+      core.fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      await eventually(() => core.core.inFlightCount() === 0);
+
+      const before = core.fake.prompts.length;
+      await core.host.ingest(inboundEvent({ rawId: 'r-2', text: '/retry' }));
+      assert.match(core.adapter.lastText(), /已重放上一条消息/u);
+      assert.equal(core.fake.prompts.length, before + 1);
+      assert.deepEqual(core.fake.prompts.at(-1)?.content, [{ type: 'text', text: '帮我总结一下' }]);
+    });
+  });
+
+  it('/retry 在空会话里友好提示', async () => {
+    await withCore(async (core) => {
+      await bindAndFinish(core);
+      await core.host.ingest(inboundEvent({ rawId: 'r-empty', text: '/retry' }));
+      assert.match(core.adapter.lastText(), /还没有可以重放的消息/u);
+    });
+  });
+
+  it('/notify status / here / off 管理默认通知路由并原子落盘', async () => {
+    const core = await startCore({ config: { notifyRoute: 'telegram:200' } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'nf-0', text: '/notify status' }));
+      assert.match(core.adapter.lastText(), /telegram\/default\/200/u);
+      assert.match(core.adapter.lastText(), /环境变量/u);
+
+      await core.host.ingest(inboundEvent({ rawId: 'nf-1', text: '/notify here' }));
+      assert.match(core.adapter.lastText(), /推送到这里/u);
+      await core.host.ingest(inboundEvent({ rawId: 'nf-2', text: '/notify status' }));
+      assert.match(core.adapter.lastText(), /telegram\/default\/42/u);
+      assert.match(core.adapter.lastText(), /聊天里的 \/notify here/u);
+      const saved = core.fake.readJson(join(core.fake.home, 'channels', 'notify.json'));
+      assert.equal(saved.mode, 'chat');
+      assert.equal(saved.route.chatId, '42');
+
+      await core.host.ingest(inboundEvent({ rawId: 'nf-3', text: '/notify off' }));
+      assert.match(core.adapter.lastText(), /已关闭默认推送/u);
+      await core.host.ingest(inboundEvent({ rawId: 'nf-4', text: '/notify status' }));
+      assert.match(core.adapter.lastText(), /未设置/u);
+
+      await core.host.ingest(inboundEvent({ rawId: 'nf-5', text: '/notify auto' }));
+      assert.match(core.adapter.lastText(), /跟随环境变量/u);
+      assert.match(core.adapter.lastText(), /telegram\/default\/200/u);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('/notify 用法说明与 /help 注册', async () => {
+    await withCore(async (core) => {
+      await core.host.ingest(inboundEvent({ rawId: 'nf-9', text: '/notify bogus' }));
+      assert.match(core.adapter.lastText(), /\/notify here/u);
+      await core.host.ingest(inboundEvent({ rawId: 'nf-10', text: '/help' }));
+      for (const command of ['/usage', '/retry', '/notify']) {
+        assert.ok(core.adapter.lastText().includes(command), `help 缺少 ${command}`);
+      }
+      const menu = core.core.botCommands().map((/** @type {any} */ entry) => entry.name);
+      for (const name of ['usage', 'retry', 'notify']) assert.ok(menu.includes(name), `菜单缺少 ${name}`);
+    });
+  });
+});
+
 describe('话题角色', () => {
   /**
    * @param {Awaited<ReturnType<typeof startCore>>} core

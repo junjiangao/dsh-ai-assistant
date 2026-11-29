@@ -17,6 +17,8 @@
  * @property {number} [size] 字节数
  * @property {string} [path] core 落盘后的本地绝对路径（由 core 填写）
  * @property {string} [fileId] 平台侧文件标识（适配器下载用，core 不解释）
+ * @property {string} [transcript] 语音/音频的转写结果（由 core 的 STT 步骤填写，未启用时不存在）
+ * @property {string} [transcriptError] 转写失败原因（附件仍然保留，用于向模型说明降级）
  */
 
 /**
@@ -58,7 +60,10 @@
 /**
  * @typedef {object} ChannelAdapter
  * @property {string} id
- * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅）
+ * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean }} [capabilities]
+ *   平台能力声明；缺省视为全支持。`edit: false` 的通道（企业微信/微信）不会收到流式草稿编辑，
+ *   core 只在回合结束时发一条终稿。
+ * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅/回调推送）
  * @property {() => Promise<void>} stop 停止收事件
  * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean }) => Promise<{ messageId: string }>} send
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][] }) => Promise<'ok' | 'unchanged'>} edit

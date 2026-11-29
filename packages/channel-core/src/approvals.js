@@ -6,6 +6,9 @@ const MAX_WAIT_MS = 600_000;
 
 /**
  * Telegram 审批桥：只在当前进程等待，旧进程的按钮不会恢复成有效授权。
+ *
+ * 认领范围只有本通道路由绑定的会话：没有路由（例如 Web 控制台直接开的会话）一律 `next()`，
+ * 交还给 api-remotes/浏览器那一路的应答方，避免同一个审批被两边同时挂起。
  * @param {{resolveRoute: (sessionId:string)=>any, adapterFor:(channel:string)=>any, sendDirect:Function, timeoutMs?:number}} deps
  */
 export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutMs = MAX_WAIT_MS }) {

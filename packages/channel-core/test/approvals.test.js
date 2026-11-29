@@ -94,6 +94,19 @@ describe('Telegram 审批桥', () => {
 
 
 describe('审批宿主接入', () => {
+  it('非本通道会话的审批交还下一个应答方（Web 控制台/api-remotes）', async () => {
+    const core = await startCore();
+    try {
+      // Web 控制台的应答方注册在本插件之后；没有认领时应当轮到它。
+      core.fake.ctx.on('approval/request', async () => 'allowed-once');
+      const result = await core.fake.dispatchWaterfall('approval/request', { agent: { id: 'web-session' }, toolName: 'bash' });
+      assert.equal(result, 'allowed-once');
+      assert.equal(core.adapter.outbox.length, 0, '不属于本通道的审批不应出现在聊天里');
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
   it('宿主事件经聊天按钮返回决定，skip 结算后续请求', async () => {
     const core = await startCore();
     try {

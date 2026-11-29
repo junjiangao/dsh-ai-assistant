@@ -182,6 +182,28 @@ describe('适配器', () => {
     assert.equal(host.ingested[0].attachments[0].path, '/tmp/inbox/a.txt');
   });
 
+  it('语音与音频消息同样会下载落盘，供 core 做转写', async () => {
+    const transport = stubTransport({
+      updates: [{
+        update_id: 0,
+        message: { from: { id: 1000 }, chat: { id: 42 }, voice: { file_id: 'voice-1', file_size: 6, duration: 3 } }
+      }, {
+        update_id: 1,
+        message: { from: { id: 1000 }, chat: { id: 42 }, audio: { file_id: 'audio-1', file_name: 'song.mp3', file_size: 6 } }
+      }]
+    });
+    const host = fakeHost();
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate, pollIntervalMs: 5, initialBackoffMs: 5 });
+    await adapter.start(host);
+    await sleep(40);
+    await adapter.stop();
+    assert.deepEqual(host.ingested.map((event) => event.attachments[0].kind), ['voice', 'audio']);
+    assert.equal(host.ingested[0].attachments[0].fileId, 'voice-1');
+    assert.equal(host.ingested[0].attachments[0].path, '/tmp/inbox/a.txt');
+    assert.equal(host.ingested[1].attachments[0].name, 'song.mp3');
+    assert.deepEqual(transport.calls.filter((call) => call.method === 'downloadFile').map((call) => call.request.fileId), ['voice-1', 'audio-1']);
+  });
+
   it('send/edit 映射 chat/thread/按钮，probe 报告账号', async () => {
     const transport = stubTransport({ updates: [] });
     const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate, pollIntervalMs: 5 });

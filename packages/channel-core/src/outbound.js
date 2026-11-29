@@ -4,6 +4,14 @@ import { hashText } from './util.js';
 /** @typedef {import('./stores.js').RouteEntry} RouteEntry */
 
 /**
+ * 这次投递的目标：要么是会话已绑定的聊天，要么是默认通知路由（调度会话）。
+ * @typedef {object} DeliveryRoute
+ * @property {string} routeKey
+ * @property {{ channel: string, account: string, chatId: string, threadId?: string }} route
+ * @property {import('./stores.js').ChannelStores} stores
+ */
+
+/**
  * 出站编排（设计文档 §7.3）。
  *
  * 两件事：把回合中的文本增量**编辑进同一条消息**（≤1 次/秒），并在 `turn/end` 用
@@ -23,8 +31,9 @@ import { hashText } from './util.js';
  * @param {(sessionId: string) => { routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores } | undefined} deps.resolveRoute
  * @param {(channel: string) => import('./protocol.js').ChannelAdapter | undefined} deps.adapterFor
  * @param {() => Array<{ routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores }>} deps.allRoutes
+ * @param {() => (DeliveryRoute | undefined)} [deps.resolveNotify] 默认通知路由（未配置时返回 undefined）
  */
-export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes }) {
+export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify = () => undefined }) {
   /**
    * 以 `(routeKey, turn)` 为键。同一路由可以同时有多个已受理的回合在投递：
    * 排队时后一条消息的 `turn/start` 会早于前一条的 `turn/end` 到达。每路由一个槽位会被后到的回合覆盖，
@@ -59,16 +68,56 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   const droppedTurns = new Set();
 
   /**
-   * 会话没有聊天绑定时的处置：**不投递**，但必须留痕。
+   * 最近的用户输入来自调度器的会话（设计文档 §7.6）。
+   *
+   * 判据只能是**这一轮的用户消息**来源：`user/message` 的 `data.source.kind === 'schedule'`。
+   * 不能用 session header 的 `origin`（它只有 subagent/side），也不能用"会话是新建的"——
+   * Web 控制台里用户自己开的会话同样没有聊天绑定，把它们推到 IM 就是骚扰。
+   * 人类输入（`source.kind === 'user'`）会把标记清掉，因此同一个会话后来在 Web 里继续聊不会继续推送。
+   * @type {Map<string, number>}
+   */
+  const scheduledSessions = new Map();
+
+  /** @param {string} sessionId @returns {boolean} */
+  function isScheduled(sessionId) {
+    return scheduledSessions.has(sessionId);
+  }
+
+  /**
+   * 这一轮该投到哪：已绑定的聊天优先；否则只在"本轮由调度器发起"时用默认通知路由。
+   * @param {string} sessionId
+   * @returns {DeliveryRoute | undefined}
+   */
+  function resolveDelivery(sessionId) {
+    const bound = resolveRoute(sessionId);
+    if (bound !== undefined) return bound;
+    if (!isScheduled(sessionId)) return undefined;
+    return resolveNotify();
+  }
+
+  /**
+   * 平台能不能编辑已发出的消息。企业微信/微信声明 `capabilities.edit === false`：
+   * 对它们**不发流式草稿**（每条草稿都会变成一条撤不回的独立消息），只在回合结束时发终稿。
+   * @param {string} channel
+   * @returns {boolean}
+   */
+  function canEdit(channel) {
+    return adapterFor(channel)?.capabilities?.edit !== false;
+  }
+
+  /**
+   * 会话没有可投递目标时的处置：**不投递**，但必须留痕。
    *
    * 这类会话通常来自 `schedule` 的 `new`/`new_once` 目标：宿主侧创建、路由表里没有它。
-   * 早先这里直接 `return`，于是"消息蒸发"在审计、心跳、日志里都看不到
-   * 定时会话可能没有聊天路由，记录后才能明确诊断未投递的输出。
+   * 早先这里直接 `return`，于是"消息蒸发"在审计、心跳、日志里都看不到。
+   * 现在分两种原因：没有绑定也没有默认通知路由（`no-route`），
+   * 以及本轮是调度发起但没配置默认通知路由（`schedule-no-notify`，用户可 /notify here 修）。
    * @param {string} sessionId
    * @param {unknown} turn
+   * @param {'no-route'|'schedule-no-notify'} [reason]
    * @returns {void}
    */
-  function noteDrop(sessionId, turn) {
+  function noteDrop(sessionId, turn, reason = 'no-route') {
     const key = `${sessionId}\u0000${typeof turn === 'number' ? turn : 'unknown'}`;
     if (droppedTurns.has(key)) return;
     // 无路由的会话可能是长期的定时会话，别让集合无界增长。
@@ -78,9 +127,12 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     audit.record('outbound-dropped', {
       sessionId,
       ...(typeof turn === 'number' ? { turn } : {}),
-      reason: 'no-route'
+      reason
     });
-    logger.warn(`channel-core: 会话 ${sessionId} 没有聊天绑定，第 ${typeof turn === 'number' ? turn : '?'} 回合的输出没有投递`);
+    const hint = reason === 'schedule-no-notify'
+      ? '本轮来自定时任务，但没有配置默认通知路由（在任意聊天发 /notify here 即可开启）'
+      : '会话没有聊天绑定，也没有默认通知路由';
+    logger.warn(`channel-core: 会话 ${sessionId} 第 ${typeof turn === 'number' ? turn : '?'} 回合的输出没有投递：${hint}`);
     heartbeat.update({ dropped: state.droppedCount });
   }
 
@@ -133,15 +185,14 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
   /**
    * 回合开始：登记账本与本次投递的草稿状态。
-   * @param {string} routeKey
+   * @param {DeliveryRoute} resolved
    * @param {string} sessionId
    * @param {number} turn
    * @param {'user'|'unattended'} kind
    * @returns {Delivery | undefined}
    */
-  function beginTurn(routeKey, sessionId, turn, kind) {
-    const resolved = resolveRoute(sessionId);
-    if (resolved === undefined) return undefined;
+  function beginTurn(resolved, sessionId, turn, kind) {
+    const routeKey = resolved.routeKey;
     const existing = deliveries.get(keyOf(routeKey, turn));
     if (existing !== undefined && !existing.finalized) return existing;
     /** @type {Delivery} */
@@ -220,6 +271,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   async function flushDraft(delivery) {
     if (delivery.finalized) return;
+    // 不能编辑的通道没有"草稿"这个概念：中间态一旦发出就撤不回来。
+    if (!canEdit(delivery.channel)) return;
     if (delivery.sending) {
       delivery.dirty = true;
       return;
@@ -296,9 +349,9 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   function onAssistantStream({ agent, frame }) {
     const sessionId = agent?.id ?? agent?.session?.id;
     if (typeof sessionId !== 'string') return;
-    const resolved = resolveRoute(sessionId);
+    const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
-      noteDrop(sessionId, frame?.turn);
+      noteDrop(sessionId, frame?.turn, isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route');
       return;
     }
     const delivery = deliveryFor(resolved.routeKey, frame?.turn);
@@ -334,16 +387,27 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   async function onSessionEvent(session, event) {
     const sessionId = session?.id;
     if (typeof sessionId !== 'string') return;
-    const resolved = resolveRoute(sessionId);
+
+    // 调度标记必须**在**路由判定之前更新：这一轮到底是谁发起的，只有这条用户消息说得清。
+    if (event.type === 'user/message') {
+      const source = typeof event.data?.source?.kind === 'string' ? event.data.source.kind : undefined;
+      if (source === 'schedule') {
+        scheduledSessions.set(sessionId, clock.now());
+      } else if (source === 'user') {
+        scheduledSessions.delete(sessionId);
+      }
+    }
+
+    const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
-      noteDrop(sessionId, event.data?.turn);
+      noteDrop(sessionId, event.data?.turn, isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route');
       return;
     }
 
     if (event.type === 'turn/start') {
       const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0;
       const kind = state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended';
-      const started = beginTurn(resolved.routeKey, sessionId, turn, kind);
+      const started = beginTurn(resolved, sessionId, turn, kind);
       started?.tools.clear();
       state.setTurn(resolved.routeKey, turn);
       heartbeat.update({ inFlight: state.inFlightCount });
@@ -406,7 +470,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     // 没有看到 turn/start（例如订阅晚于回合开始）：仍要尽力给出终稿。
     // 这条路由上还有已受理未结束的提交，就说明这一轮是用户回合，别判成无人值守。
     const current = deliveries.get(keyOf(resolved.routeKey, turn))
-      ?? beginTurn(resolved.routeKey, sessionId, turn, state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended');
+      ?? beginTurn(resolved, sessionId, turn, state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended');
     if (current === undefined || current.finalized) return;
 
     if (current.timer !== undefined) {
@@ -430,7 +494,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       if (adapter === undefined) throw new Error(`通道 ${current.channel} 未注册`);
       // 第一条复用流式那条消息；超长终稿的其余部分作为新消息补发，保证一份终稿不丢内容。
       const first = chunks[0] ?? '';
-      if (current.messageId === null) {
+      if (current.messageId === null || !canEdit(current.channel)) {
         const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, {}));
         current.messageId = sent.messageId;
       } else {
@@ -487,6 +551,9 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       // 只有用户回合消耗一次在途标记：无人值守回合本来就没有标记，
       // 无条件清掉会把同一路由上仍在排队的用户回合一起抹掉。
       if (current.kind === 'user') state.consumeInFlight(resolved.routeKey);
+      // 一次调度投递只推一轮：之后同一会话若在 Web 里继续聊，不该再进 IM。
+      // （人类输入本来就会清标记，这里是调度自身多步回合的兜底。）
+      if (isScheduled(sessionId)) scheduledSessions.delete(sessionId);
       heartbeat.update({ inFlight: state.inFlightCount, queueDepth: pacer.totalDepth });
     }
   }
@@ -499,7 +566,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   async function recoverInterrupted(onlyChannel) {
     let handled = 0;
-    for (const candidate of allRoutes()) {
+    // 默认通知路由不是"会话绑定"，不在 allRoutes() 里；它的账本同样可能停在 open，
+    // 漏掉就会在下次启动后留一条永远不会封口的中断记录。
+    const notify = resolveNotify();
+    const candidates = [...allRoutes(), ...(notify === undefined ? [] : [notify])];
+    for (const candidate of candidates) {
       if (onlyChannel !== undefined && candidate.route.channel !== onlyChannel) continue;
       for (const entry of candidate.stores.ledger.all()) {
         if (entry.state !== 'open') continue;
