@@ -42,6 +42,26 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   const deliveries = new Map();
 
+  /**
+   * 正在处理终稿的 (session, turn)。
+   *
+   * 终稿处理权必须**独占**：并发到达两个 turn/end（重放、上游重复发射、订阅与恢复同时命中）时，
+   * 两边都能通过账本的 prior 检查（此刻还没有 final 记录），也都会看到同一个 delivery；
+   * 若只在"消息发完之后"才置 finalized，两边都会把超长终稿的续段各发一遍（reviewer #4）。
+   * 因此进入终稿流程前就先占位，第二个事件直接短路。
+   * @type {Set<string>}
+   */
+  const finalizing = new Set();
+
+  /**
+   * @param {string} sessionId
+   * @param {number} turn
+   * @returns {string}
+   */
+  function finalKey(sessionId, turn) {
+    return sessionId + '\u0000' + String(turn);
+  }
+
   /** @param {string} routeKeyValue @param {number} turn @returns {string} */
   function keyOf(routeKeyValue, turn) {
     return `${routeKeyValue}\u0000${turn}`;
@@ -456,6 +476,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     const turn = typeof event.data?.turn === 'number'
       ? event.data.turn
       : latestOf(resolved.routeKey)?.turn ?? 0;
+    const turnKey = finalKey(sessionId, turn);
+
+    // 这一回合的终稿已经在处理：并发/重放的第二个 turn/end 直接短路。
+    if (finalizing.has(turnKey)) return;
+
     // 重复 turn/end（重放、恢复、上游重复发射）不能让同一回合出现第二份终稿。
     const prior = resolved.stores.ledger.findByTurn(sessionId, turn);
     if (prior !== undefined && (prior.state === 'final' || prior.state === 'aborted')) {
@@ -473,24 +498,31 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       ?? beginTurn(resolved, sessionId, turn, state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended');
     if (current === undefined || current.finalized) return;
 
-    if (current.timer !== undefined) {
-      clearTimeout(current.timer);
-      current.timer = undefined;
-    }
-    if (current.sendingPromise !== undefined) await current.sendingPromise.catch(() => undefined);
-    stopTyping(current);
-    current.tools.clear();
-    const reason = event.data?.reason ?? { kind: 'completed' };
-    const finalText = finalTextOf(session, turn, current, reason);
+    // ── 独占终稿处理权（reviewer #4：并发 turn/end 的终稿竞态）──────────────────
+    // 必须早于 `await current.sendingPromise`：草稿可能正卡在一次 send/edit 上，
+    // 两个并发事件都会通过上面所有检查，只有"先占位"能保证只有一个赢家。
+    // 置 finalized 的第二个作用：正在飞的那次草稿发送收尾时不会再调度新一轮 flush。
     current.finalized = true;
+    finalizing.add(turnKey);
 
     const chat = { chatId: current.chatId, ...(current.threadId === undefined ? {} : { threadId: current.threadId }) };
     const adapter = adapterFor(current.channel);
     const chatKey = chatKeyOf({ channel: current.channel, ...chat });
-    const chunks = splitForDelivery(finalText, config);
-    const hash = hashText(finalText);
 
     try {
+      if (current.timer !== undefined) {
+        clearTimeout(current.timer);
+        current.timer = undefined;
+      }
+      // 等正在飞的那次草稿发送自然结束：它会带回 messageId，终稿据此决定"编辑还是新发"。
+      if (current.sendingPromise !== undefined) await current.sendingPromise.catch(() => undefined);
+      stopTyping(current);
+      current.tools.clear();
+      const reason = event.data?.reason ?? { kind: 'completed' };
+      const finalText = finalTextOf(session, turn, current, reason);
+      const chunks = splitForDelivery(finalText, config);
+      const hash = hashText(finalText);
+
       if (adapter === undefined) throw new Error(`通道 ${current.channel} 未注册`);
       // 第一条复用流式那条消息；超长终稿的其余部分作为新消息补发，保证一份终稿不丢内容。
       const first = chunks[0] ?? '';
@@ -548,6 +580,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     } finally {
       stopTyping(current);
       deliveries.delete(keyOf(resolved.routeKey, turn));
+      // 无论成功、失败还是抛错都要释放终稿处理权，否则这一回合以后再也进不来。
+      finalizing.delete(turnKey);
       // 只有用户回合消耗一次在途标记：无人值守回合本来就没有标记，
       // 无条件清掉会把同一路由上仍在排队的用户回合一起抹掉。
       if (current.kind === 'user') state.consumeInFlight(resolved.routeKey);
@@ -607,7 +641,16 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     deliveries.clear();
   }
 
-  return { onAssistantStream, onSessionEvent, recoverInterrupted, sendDirect, dispose, get activeDeliveries() { return deliveries.size; } };
+  return {
+    onAssistantStream,
+    onSessionEvent,
+    recoverInterrupted,
+    sendDirect,
+    dispose,
+    get activeDeliveries() { return deliveries.size; },
+    /** 正在处理终稿的回合数（诊断/测试用；正常情况下只有 0 或 1）。 @returns {number} */
+    get activeFinalizations() { return finalizing.size; }
+  };
 }
 
 /**

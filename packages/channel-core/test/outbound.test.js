@@ -372,4 +372,81 @@ describe('出站编排', () => {
     assert.equal(sends.at(-1)?.buttons?.[0]?.[0]?.label, '好');
     assert.equal(result.messageId, sends.at(-1)?.messageId);
   });
+
+  it('草稿还在飞时并发两个超长终稿 turn/end：只发一份（reviewer #4）', async () => {
+    const h = await harness({ maxMessageChars: 260, editIntervalMs: 1 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+
+    const longText = '长'.repeat(600);
+    const session = { id: 'session-1', events: /** @type {any[]} */ ([]), seq: 0, snapshotEvents: () => session.events };
+    session.events.push({
+      type: 'assistant/message',
+      seq: 0,
+      data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: longText }] } }
+    });
+    await h.outbound.onSessionEvent(session, { type: 'turn/start', data: { turn: 1 } });
+
+    // 让第一次草稿发送挂起：这正是竞态的窗口。
+    /** @type {(() => void) | undefined} */
+    let release;
+    let sends = 0;
+    const realSend = h.adapter.adapter.send;
+    h.adapter.adapter.send = async (/** @type {any} */ chat, /** @type {string} */ text, /** @type {any} */ options) => {
+      sends += 1;
+      if (sends === 1) await new Promise((resolve) => { release = () => resolve(undefined); });
+      return await realSend(chat, text, options);
+    };
+
+    h.outbound.onAssistantStream({
+      agent: { id: 'session-1', session: { id: 'session-1' } },
+      frame: { type: 'chunk', turn: 1, step: 0, chunk: { type: 'text-delta', text: '草稿段落' } }
+    });
+    await eventually(() => release !== undefined, { label: 'draft send in flight' });
+
+    // 同一 (session, turn) 并发两个 turn/end：第二个必须立刻短路，不等草稿。
+    const first = h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    const second = h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(h.outbound.activeFinalizations, 1, '先到的 turn/end 已独占处理权，第二个不再进入');
+    // 释放挂起的草稿发送：修好之前两个事件都会继续往下走，终稿续段会被各发一遍。
+    /** @type {any} */ (release)();
+    await Promise.all([first, second]);
+    await settle();
+
+    const continuation = h.adapter.outbox.filter((entry) => entry.kind === 'send' && entry.text.startsWith('（2/'));
+    assert.equal(continuation.length, 1, '续段只能发一次：并发 turn/end 不能各发一遍');
+    const drafts = h.adapter.outbox.filter((entry) => entry.text.includes('草稿段落'));
+    assert.equal(drafts.length, 1, '草稿只发一次，且不再调度第二轮');
+
+    const finals = h.stores.ledger.all().filter((entry) => entry.sessionId === 'session-1' && entry.turn === 1);
+    assert.equal(finals.length, 1, '账本里该回合只有一条记录');
+    assert.equal(finals[0].state, 'final');
+    assert.equal(finals[0].text, longText, '终稿必须是持久日志里的全文');
+    assert.equal(finals[0].messageIds?.length, 3, '三条消息：草稿那条 + 两条续段');
+    assert.equal(h.outbound.activeFinalizations, 0, '终稿结束后必须释放独占权');
+
+    // 竞态窗口过去之后再来的 turn/end 也应被账本/占位挡住。
+    await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(h.adapter.outbox.filter((entry) => entry.text.startsWith('（2/')).length, 1);
+    assert.equal(h.state.inFlightCount, 0);
+  });
+
+  it('终稿发送失败时也释放独占权，且该回合不会被重投（账本 aborted 挡住）', async () => {
+    const h = await harness({ maxMessageChars: 260 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    const session = { id: 'session-1', events: /** @type {any[]} */ ([]), seq: 0, snapshotEvents: () => session.events };
+    session.events.push({ type: 'assistant/message', seq: 0, data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'x'.repeat(300) }] } } });
+    await h.outbound.onSessionEvent(session, { type: 'turn/start', data: { turn: 1 } });
+
+    h.adapter.failNextSend(new Error('platform down'));
+    await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(h.stores.ledger.all().filter((entry) => entry.turn === 1)[0]?.state, 'aborted');
+    assert.equal(h.outbound.activeFinalizations, 0, '失败路径也必须释放独占权');
+
+    // 失败回合不会被自动重投（aborted 是"这一轮已经结束"的结论），也不会卡住下一轮。
+    const before = h.adapter.outbox.length;
+    await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(h.adapter.outbox.length, before, '同一回合重复 turn/end 不能重投');
+    assert.equal(h.outbound.activeFinalizations, 0);
+    assert.equal(h.outbound.activeDeliveries, 0, '投递槽位已清理');
+  });
 });
