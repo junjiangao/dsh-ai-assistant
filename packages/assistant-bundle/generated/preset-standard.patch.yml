@@ -1,5 +1,5 @@
 # 由 deploy/gen-preset.mjs 生成，请勿手工编辑。
-# 源：@deepseek-ai/dsh-web-app@0.2.3-alpha.2/presets/standard.patch.yml
+# 源：@deepseek-ai/dsh-web-app@0.2.3-alpha.3/presets/standard.patch.yml
 # 上游 Copyright (c) 2026 DeepSeek，MIT；许可见包内 THIRD_PARTY_NOTICES.md。
 # 三处修改：删除 persona；tool-ask-user 改 timed/600；tool-plugin-manager 恒关。
 # 升级 DSH 后重跑并看 diff：更改的是"官方能力快照"本身。
@@ -28,9 +28,6 @@
             disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              # Set false to drop the apply_patch tool beside edit.
-              applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -134,8 +131,8 @@
             name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
-          - id: tool-office
-            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
             disabled: true

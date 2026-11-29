@@ -2,7 +2,7 @@
   "name": "@junjiangao/assistant-bundle",
   "version": "0.1.0",
   "private": true,
-  "description": "个人 AI 助理的 bundle patch 层：删除 Web 表面、身份注入、preset 快照",
+  "description": "个人 AI 助理的 bundle patch 层：loopback Web 控制台、身份注入、长期记忆、preset 快照",
   "type": "module",
   "license": "MIT",
   "dsh": {
@@ -19,8 +19,10 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
+    "@junjiangao/assistant-memory": "file:../assistant-memory",
     "@junjiangao/assistant-startup": "file:../assistant-startup",
     "@junjiangao/channel-core": "file:../channel-core",
-    "@junjiangao/channel-telegram": "file:../channel-telegram"
+    "@junjiangao/channel-telegram": "file:../channel-telegram",
+    "@junjiangao/channel-wecom": "file:../channel-wecom"
   }
 }

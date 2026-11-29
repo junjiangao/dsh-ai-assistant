@@ -14,6 +14,10 @@
 #  2. 代理依赖是可选的：需要 `Wants/After=<proxy>.service` 时，在
 #     ~/.config/systemd/user/dsh-assistant.service.d/ 加一个 drop-in；
 #  3. 不写 network-online.target：它不属于用户管理器，写了是无效依赖。
+#
+# Web 控制台由本单元内的 dsh 进程提供，只监听 127.0.0.1:3080（DSH_ASSISTANT_WEB_PORT 可改，
+# 见 EnvironmentFile）。远程访问用 SSH 端口转发，不要改成对外地址：
+#   ssh -N -L 3080:127.0.0.1:3080 <本机>   →   http://127.0.0.1:3080/
 [Unit]
 Description=Personal AI Assistant
 StartLimitIntervalSec=0

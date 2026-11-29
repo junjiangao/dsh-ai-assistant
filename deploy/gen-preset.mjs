@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 生成 `preset-standard` 的快照（设计文档 §4.4）。
+ * 生成 `preset-standard` 的快照，并核对本 bundle 引用的 row id（设计文档 §4.4）。
  *
  * 为什么是"生成"而不是手抄：preset 的插件列表在 `config.plugins` 里，而补丁层只按
  * **顶层行 id** 整段替换 config（`applyPatches` 只把顶层行与 group 行收进 id 表），
@@ -12,10 +12,16 @@
  *   3. `tool-plugin-manager` 恒关（它让模型自己装/卸宿主进程里的第三方代码）。
  *
  * 每一处都要求**恰好命中一次**；DSH 改格式或改结构时这里会报错退出，而不是静默漂移。
+ *
+ * 同一次运行还核对 `cordis.patch.yml` 引用的宿主 row id 与包名：
+ * bundle 现在保留 dsh-web-app 的 Web 控制台（只钉 loopback），不再自带一份"禁用表现层"
+ * 名单，所以核对对象是「本补丁覆盖的 id」与「本补丁插入的包名」。`applyPatches` 对不存在的
+ * id 只告警并跳过覆盖，覆盖行会**悄悄失效**，因此这件事必须在升级时主动查。
+ *
  * 用法：
- *   node deploy/gen-preset.mjs            # 生成/更新
- *   node deploy/gen-preset.mjs --check    # 只检查（CI/升级时用）
- *   node deploy/gen-preset.mjs --check --strict  # 删除名单必须全部命中（升级核对）
+ *   node deploy/gen-preset.mjs             # 生成/更新（引用缺失只告警）
+ *   node deploy/gen-preset.mjs --strict    # 生成，但引用缺失即失败
+ *   node deploy/gen-preset.mjs --check     # 只检查（CI/升级时用；引用缺失即失败）
  *   node deploy/gen-preset.mjs --web-app /path/to/dsh-web-app
  */
 import { execFileSync } from 'node:child_process';
@@ -28,6 +34,18 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
 const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', 'preset-standard.patch.yml');
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
+
+/** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
+const BASELINE_VERSION = '0.2.3-alpha.3';
+
+/** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
+const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
+  new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar',
+    resolve: () => true,
+    construct: (/** @type {string} */ data) => ({ __jsExpr: data })
+  })
+]);
 
 /**
  * @param {string[]} argv
@@ -43,38 +61,57 @@ function parseArgs(argv) {
     else if (argument === '--web-app') options.webApp = argv[++index];
     else if (argument?.startsWith('--web-app=')) options.webApp = argument.slice('--web-app='.length);
     else if (argument === '--help' || argument === '-h') {
-      process.stdout.write('用法：node deploy/gen-preset.mjs [--check] [--web-app <dsh-web-app 目录>]\n');
+      process.stdout.write('用法：node deploy/gen-preset.mjs [--check] [--strict] [--web-app <dsh-web-app 目录>]\n');
       process.exit(0);
     } else {
-      throw new Error(`未知参数：${argument}`);
+      throw new Error('未知参数：' + argument);
     }
   }
   return options;
+}
+
+/** @param {string} file @returns {any} */
+function readPackageJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * 找 `dsh-web-app` 包目录。找不到就报错并给出明确的解决方式，不做猜测。
  *
  * 定位顺序（与 DSH 自己的模块解析一致：先安装目录、再 profile）：
- *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT`；
+ *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT`（显式目录不校验版本，只提示）；
  *  2. `dsh` 可执行文件里的 `NODE_PATH`（pnpm/npm 的 shim 把它写死在脚本里）；
  *  3. pnpm 全局 store 里的 `@deepseek-ai+dsh-web-app@*`；
- *  4. 本机桌面版的固定位置。
+ *  4. 本机桌面版的固定位置（`app.asar.unpacked` 与旧的 `app` 布局）。
+ * 自动发现时**只接受与基线版本一致的那一份**：同机常同时存在多个 DSH 版本，混用会让
+ * 快照与 patch 的依据不一致。
  * @param {string | undefined} explicit
  * @returns {string}
  */
 function locateWebApp(explicit) {
   /** @param {string} dir */
   const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  /** @param {string} dir @returns {string | undefined} */
+  const versionOf = (dir) => {
+    const manifest = readPackageJson(join(dir, 'package.json'));
+    return typeof manifest?.version === 'string' ? manifest.version : undefined;
+  };
   if (explicit !== undefined) {
     const candidate = resolve(explicit);
     if (!usable(candidate)) throw new Error('--web-app 指向的目录里没有 presets/standard.patch.yml：' + candidate);
+    const found = versionOf(candidate);
+    if (found !== BASELINE_VERSION) {
+      process.stderr.write('⚠️  --web-app 指向 dsh-web-app@' + String(found) + '，基线是 ' + BASELINE_VERSION + '；按指定目录继续。\n');
+    }
     return candidate;
   }
 
   /** @type {string[]} */
   const candidates = [];
-  if (process.env.DSH_WEB_APP_DIR) candidates.push(resolve(process.env.DSH_WEB_APP_DIR));
   if (process.env.DSH_INSTALL_ROOT) candidates.push(join(process.env.DSH_INSTALL_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
   candidates.push(join(repoRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
 
@@ -111,15 +148,37 @@ function locateWebApp(explicit) {
       }
     }
   }
-  candidates.push(join(process.env.HOME ?? '', '.local', 'opt', 'deepseek-harness', 'resources', 'app', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-web-app'));
 
-  for (const candidate of candidates) if (usable(candidate)) return candidate;
+  // 本机桌面版：resources/app.asar.unpacked/dsh（当前布局）与 resources/app/dsh（旧布局）。
+  const desktopRoot = join(process.env.HOME ?? '', '.local', 'opt', 'deepseek-harness');
+  for (const layout of [join('current', 'resources', 'app.asar.unpacked', 'dsh'), join('resources', 'app', 'dsh')]) {
+    candidates.push(join(desktopRoot, layout, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+  }
+
+  /** @type {{ dir: string, version: string | undefined }[]} */
+  const found = [];
+  for (const candidate of [...new Set(candidates)].filter(usable)) {
+    found.push({ dir: candidate, version: versionOf(candidate) });
+  }
+  const matched = found.find((entry) => entry.version === BASELINE_VERSION);
+  if (matched !== undefined) return matched.dir;
   throw new Error([
-    '找不到 dsh-web-app 包。请显式指定：',
+    '找不到 dsh-web-app@' + BASELINE_VERSION + '（接口基线，见 docs/design/v4-定稿与实施计划.md §2）。',
+    '安装匹配版本：pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
+    '或显式指定（不校验版本）：',
     '  node deploy/gen-preset.mjs --web-app /path/to/node_modules/@deepseek-ai/dsh-web-app',
-    '或设置 DSH_WEB_APP_DIR / DSH_INSTALL_ROOT。',
-    '已尝试：\n  ' + candidates.filter(Boolean).join('\n  ')
+    '已找到的位置与版本：\n  ' + (found.length === 0
+      ? '（没有可用目录）'
+      : found.map((entry) => dsh_web_app_note(entry)).join('\n  '))
   ].join('\n'));
+}
+
+/**
+ * @param {{ dir: string, version: string | undefined }} entry
+ * @returns {string}
+ */
+function dsh_web_app_note(entry) {
+  return (entry.version ?? '版本未知') + '：' + entry.dir;
 }
 
 /**
@@ -141,12 +200,12 @@ function safeReaddir(dir) {
  * @returns {{ start: number, end: number, indent: string }}
  */
 function findBlock(lines, id) {
-  const pattern = new RegExp(`^(\\s*)- id: ${id.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'u');
+  const pattern = new RegExp('^(\\s*)- id: ' + id.replaceAll(/[.*+?^\${}()|[\]\\]/gu, '\\$&') + '$', 'u');
   const start = lines.findIndex((line) => pattern.test(line));
   if (start < 0) throw new Error('源文件里没有 "- id: ' + id + '"，无法按预期生成');
   const indent = /** @type {RegExpExecArray} */ (pattern.exec(lines[start]))[1];
   let end = lines.length;
-  const nextItem = new RegExp(`^${indent}- id: `, 'u');
+  const nextItem = new RegExp('^' + indent + '- id: ', 'u');
   for (let index = start + 1; index < lines.length; index += 1) {
     if (nextItem.test(lines[index])) {
       end = index;
@@ -182,7 +241,7 @@ function transform(source) {
       throw new Error('tool-ask-user 块已经带 config，生成器的"插入 config"假设失效，请人工确认');
     }
     const indent = /^(\s*)/u.exec(blockLines[nameIndex])?.[1] ?? '';
-    lines.splice(block.start + nameIndex + 1, 0, `${indent}config:`, `${indent}  mode: timed`, `${indent}  timeout: 600`);
+    lines.splice(block.start + nameIndex + 1, 0, indent + 'config:', indent + '  mode: timed', indent + '  timeout: 600');
     hits += 1;
   }
 
@@ -194,14 +253,14 @@ function transform(source) {
     for (let index = block.start; index < block.end; index += 1) {
       const match = disabledPattern.exec(lines[index]);
       if (match === null) continue;
-      lines[index] = `${match[1]}disabled: true`;
+      lines[index] = match[1] + 'disabled: true';
       replaced += 1;
     }
-    if (replaced !== 1) throw new Error(`tool-plugin-manager 的 disabled 表达式命中 ${replaced} 次（期望 1 次），请人工确认`);
+    if (replaced !== 1) throw new Error('tool-plugin-manager 的 disabled 表达式命中 ' + replaced + ' 次（期望 1 次），请人工确认');
     hits += 1;
   }
 
-  if (hits !== 3) throw new Error(`生成器只命中 ${hits} 处修改（期望 3 处）`);
+  if (hits !== 3) throw new Error('生成器只命中 ' + hits + ' 处修改（期望 3 处）');
   return lines.join('\n');
 }
 
@@ -211,13 +270,7 @@ function transform(source) {
  * @returns {void}
  */
 function validateGenerated(text) {
-  const JsExpr = new yaml.Type('tag:yaml.org,2002:js', {
-    kind: 'scalar',
-    resolve: () => true,
-    construct: (data) => ({ __jsExpr: data })
-  });
-  const schema = yaml.DEFAULT_SCHEMA.extend([JsExpr]);
-  const entries = /** @type {any[]} */ (yaml.load(text, { schema }));
+  const entries = /** @type {any[]} */ (yaml.load(text, { schema: EXPRESSION_SCHEMA }));
   const insert = entries.flatMap((entry) => entry.insert ?? []);
   const preset = insert.find((entry) => entry.id === 'preset-standard');
   if (preset === undefined) throw new Error('生成结果里没有 preset-standard 行');
@@ -229,33 +282,65 @@ function validateGenerated(text) {
   if (askUser?.config?.mode !== 'timed' || askUser?.config?.timeout !== 600) throw new Error('tool-ask-user 未改成 timed/600');
   if (byId.get('tool-plugin-manager')?.disabled !== true) throw new Error('tool-plugin-manager 未被恒关');
   for (const required of ['tool-bash', 'tool-fs', 'tool-skill', 'tool-schedule', 'tool-goal', 'tool-web', 'present', 'agent-instructions', 'time-context']) {
-    if (!byId.has(required)) throw new Error(`生成结果缺少 ${required}，preset 快照不完整`);
+    if (!byId.has(required)) throw new Error('生成结果缺少 ' + required + '，preset 快照不完整');
   }
 }
 
 /**
- * 校验删除名单里的 row id 在当前安装里仍然存在。
- * @param {string} webApp
- * @param {string[]} layers
- * @returns {string[]} 未命中的 id
+ * 读一个补丁层，返回其顶层条目。
+ * @param {string} file
+ * @returns {any[]}
  */
-function validateDeleteList(webApp, layers) {
-  const JsExpr = new yaml.Type('tag:yaml.org,2002:js', {
-    kind: 'scalar',
-    resolve: () => true,
-    construct: (data) => ({ __jsExpr: data })
-  });
-  const schema = yaml.DEFAULT_SCHEMA.extend([JsExpr]);
-  const bundle = /** @type {any[]} */ (yaml.load(readFileSync(bundlePatchPath, 'utf8'), { schema }));
-  const deleteIds = bundle.filter((entry) => entry?.disabled === true).map((entry) => entry.id);
+function readRows(file) {
+  const rows = yaml.load(readFileSync(file, 'utf8'), { schema: EXPRESSION_SCHEMA });
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * 递归收集 id：`applyPatches` 的 id 表包含顶层行、group 行内部的 `- id:`，以及 `insert:` 插入的条目。
+ * @param {any} row
+ * @param {Set<string>} into
+ * @returns {void}
+ */
+function collectIds(row, into) {
+  if (typeof row?.id === 'string') into.add(row.id);
+  if (row?.group === true && Array.isArray(row.config)) for (const child of row.config) collectIds(child, into);
+  if (Array.isArray(row?.insert)) for (const child of row.insert) collectIds(child, into);
+}
+
+/**
+ * 核对本 bundle 的引用：覆盖的 id 必须在宿主层里存在，插入的包必须在工作区里存在。
+ *
+ * 覆盖行找不到 id 时 `applyPatches` 只告警并跳过，等于"补丁悄悄失效"；DSH 升级改名后
+ * 这正是最容易静默退化的地方（例如 webserver 改名 → loopback 固定与 openBrowser: false 失效）。
+ *
+ * @param {string[]} layers 宿主补丁层文件
+ * @returns {{ missingRows: string[], missingPackages: string[] }}
+ */
+function validateReferences(layers) {
+  const bundleRows = readRows(bundlePatchPath);
+  const inserted = new Set();
+  for (const row of bundleRows) {
+    for (const child of row?.insert ?? []) if (typeof child?.id === 'string') inserted.add(child.id);
+  }
+  const overrides = bundleRows.filter((row) => row?.insert === undefined && typeof row?.id === 'string' && !inserted.has(row.id));
+
   const known = new Set();
-  for (const file of layers) {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const match = /^\s*- id: (\S+)/u.exec(line);
-      if (match) known.add(match[1]);
+  for (const file of layers) for (const row of readRows(file)) collectIds(row, known);
+  const missingRows = overrides.filter((row) => !known.has(row.id)).map((row) => row.id);
+
+  /** @type {string[]} */
+  const missingPackages = [];
+  for (const row of bundleRows) {
+    for (const child of row?.insert ?? []) {
+      const name = child?.name;
+      if (typeof name !== 'string' || !name.startsWith('@junjiangao/')) continue;
+      const packageDir = join(repoRoot, 'packages', name.slice('@junjiangao/'.length));
+      const manifest = readPackageJson(join(packageDir, 'package.json'));
+      if (manifest?.name !== name) missingPackages.push(name + '（' + packageDir + ' 里没有同名包）');
     }
   }
-  return deleteIds.filter((id) => !known.has(id));
+  return { missingRows, missingPackages };
 }
 
 const options = parseArgs(process.argv.slice(2));
@@ -265,7 +350,7 @@ const source = readFileSync(sourcePath, 'utf8');
 const version = JSON.parse(readFileSync(join(webApp, 'package.json'), 'utf8')).version;
 const generated = [
   '# 由 deploy/gen-preset.mjs 生成，请勿手工编辑。',
-  `# 源：@deepseek-ai/dsh-web-app@${version}/presets/standard.patch.yml`,
+  '# 源：@deepseek-ai/dsh-web-app@' + version + '/presets/standard.patch.yml',
   '# 上游 Copyright (c) 2026 DeepSeek，MIT；许可见包内 THIRD_PARTY_NOTICES.md。',
   '# 三处修改：删除 persona；tool-ask-user 改 timed/600；tool-plugin-manager 恒关。',
   '# 升级 DSH 后重跑并看 diff：更改的是"官方能力快照"本身。',
@@ -282,21 +367,19 @@ const layers = [
   join(dirname(webApp), 'dsh-base', 'cordis.patch.yml')
 ].filter((file) => existsSync(file));
 validateGenerated(generated);
-const missing = validateDeleteList(webApp, layers);
+const { missingRows, missingPackages } = validateReferences(layers);
+const missing = [...missingRows, ...missingPackages];
 
 if (missing.length > 0) {
-  // 注意：历史上（0.2.2-rc.1）已发布 npm 包与 Electron 随包副本的行清单不一致
-  // （后者多出 mcp-manager / ui-agent-team 两行）；0.2.3-alpha.2 两者已一致。
-  // 版本管理器或安装方式仍可能带来行差异，因此"删不掉"只按告警处理，
-  // 而不是让安装失败；`--strict` 供升级核对时显式要求全命中。
-  process.stderr.write(`⚠️  删除名单里有 ${missing.length} 个 row id 不在当前安装（${webApp}）里：\n  ${missing.join('\n  ')}\n`);
-  process.stderr.write('   这一行会被 profile 忽略（不会崩），但也就"悄悄删不掉"；DSH 升级后请对照更新 cordis.patch.yml。\n');
+  process.stderr.write('⚠️  本 bundle 引用的 ' + String(missing.length) + ' 项在当前安装（' + webApp + '）里找不到：\n  ' + missing.join('\n  ') + '\n');
+  process.stderr.write('   不存在的 row id 只会让该覆盖被跳过（profile 不会崩），但"补丁悄悄失效"正是升级时最难查的问题；\n');
+  process.stderr.write('   升级 DSH 后请对照更新 packages/assistant-bundle/cordis.patch.yml（--strict 可让这项检查失败）。\n');
   if (options.strict) process.exit(1);
 }
 
 if (options.check) {
   if (!existsSync(outputPath)) {
-    process.stderr.write(`缺少生成文件：${outputPath}；先跑 node deploy/gen-preset.mjs\n`);
+    process.stderr.write('缺少生成文件：' + outputPath + '；先跑 node deploy/gen-preset.mjs\n');
     process.exit(1);
   }
   const current = readFileSync(outputPath, 'utf8');
@@ -304,16 +387,20 @@ if (options.check) {
     const currentLines = current.split('\n');
     const nextLines = generated.split('\n');
     const index = currentLines.findIndex((line, position) => line !== nextLines[position]);
-    process.stderr.write(`生成文件已过期（第一处差异在第 ${index + 1} 行）：\n`);
-    process.stderr.write(`  当前：${JSON.stringify(currentLines[index] ?? '')}\n`);
-    process.stderr.write(`  期望：${JSON.stringify(nextLines[index] ?? '')}\n`);
+    process.stderr.write('生成文件已过期（第一处差异在第 ' + String(index + 1) + ' 行）：\n');
+    process.stderr.write('  当前：' + JSON.stringify(currentLines[index] ?? '') + '\n');
+    process.stderr.write('  期望：' + JSON.stringify(nextLines[index] ?? '') + '\n');
     process.stderr.write('跑 node deploy/gen-preset.mjs 更新后看 diff。\n');
     process.exit(1);
   }
-  process.stdout.write(`preset 快照与删除名单均通过（dsh-web-app@${version}：${webApp}）。\n`);
+  if (missing.length > 0) {
+    process.stderr.write('--check 同时要求本 bundle 的引用全部命中；见上面的清单。\n');
+    process.exit(1);
+  }
+  process.stdout.write('preset 快照（dsh-web-app@' + version + '：' + webApp + '）与 row 引用核对均通过。\n');
   process.exit(0);
 }
 
 mkdirSync(dirname(outputPath), { recursive: true });
 writeFileSync(outputPath, generated, 'utf8');
-process.stdout.write(`已写入 ${outputPath}（dsh-web-app@${version}：${webApp}）\n`);
+process.stdout.write('已写入 ' + outputPath + '（dsh-web-app@' + version + '：' + webApp + '）\n');

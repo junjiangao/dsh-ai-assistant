@@ -23,6 +23,9 @@ importers:
 
   packages/assistant-bundle:
     dependencies:
+      '@junjiangao/assistant-memory':
+        specifier: file:../assistant-memory
+        version: link:../assistant-memory
       '@junjiangao/assistant-startup':
         specifier: file:../assistant-startup
         version: link:../assistant-startup
@@ -32,6 +35,11 @@ importers:
       '@junjiangao/channel-telegram':
         specifier: file:../channel-telegram
         version: link:../channel-telegram
+      '@junjiangao/channel-wecom':
+        specifier: file:../channel-wecom
+        version: link:../channel-wecom
+
+  packages/assistant-memory: {}
 
   packages/assistant-startup:
     dependencies:
@@ -45,6 +53,12 @@ importers:
   packages/channel-core: {}
 
   packages/channel-telegram:
+    dependencies:
+      '@junjiangao/channel-core':
+        specifier: file:../channel-core
+        version: link:../channel-core
+
+  packages/channel-wecom:
     dependencies:
       '@junjiangao/channel-core':
         specifier: file:../channel-core
