@@ -83,6 +83,48 @@ describe('doctor', () => {
     assert.equal(report.ok, true, '只有提示不应判定为失败');
   });
 
+  it('长期记忆：有服务时报体积，超上限降级为 warn', async () => {
+    const fixture = healthyHome();
+    /** @param {{ bytes: number }} memory @param {{ bytes: number }} user */
+    const withMemory = (memory, user) => ({
+      get: (/** @type {string} */ name) => {
+        if (name === 'assistantMemory') {
+          return {
+            status: () => ({
+              dir: join(fixture.home, 'memory'),
+              limit_bytes: 16384,
+              files: [
+                { target: 'memory', bytes: memory.bytes, limit_bytes: 16384 },
+                { target: 'user', bytes: user.bytes, limit_bytes: 16384 }
+              ]
+            })
+          };
+        }
+        return fixture.ctx.get(name);
+      }
+    });
+    const normal = await runDoctor({
+      ctx: withMemory({ bytes: 120 }, { bytes: 0 }),
+      config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
+      env: /** @type {any} */ (fixture.env),
+      now: fixture.now,
+      probeTelegram: async () => ({ ok: true })
+    });
+    const memoryCheck = normal.checks.find((check) => check.name === '记忆');
+    assert.equal(memoryCheck?.status, 'ok');
+    assert.match(memoryCheck?.detail ?? '', /MEMORY\.md 120\/16384B/u);
+
+    const truncated = await runDoctor({
+      ctx: withMemory({ bytes: 20000 }, { bytes: 0 }),
+      config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
+      env: /** @type {any} */ (fixture.env),
+      now: fixture.now,
+      probeTelegram: async () => ({ ok: true })
+    });
+    assert.equal(truncated.checks.find((check) => check.name === '记忆')?.status, 'warn');
+    assert.equal(truncated.ok, true, '截断只是提示，不应判定为失败');
+  });
+
   it('探活失败是 fail；缺失服务降级为 warn', async () => {
     const fixture = healthyHome();
     const report = await runDoctor({

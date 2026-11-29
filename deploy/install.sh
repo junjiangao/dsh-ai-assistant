@@ -13,8 +13,8 @@
 #
 # 它做的事：
 #   1. 建数据根与目录骨架；
-#   2. 从模板落地 SOUL/SYSTEM/AGENTS 与 ~/.config/dsh-assistant/env（仅当缺失）；
-#   3. 生成 preset 快照（会核对 DSH 升级是否让删除名单与 preset 结构失效）；
+#   2. 从模板落地 SOUL/SYSTEM/AGENTS、长期记忆 MEMORY/USER 与 ~/.config/dsh-assistant/env（仅当缺失）；
+#   3. 生成 preset 快照（会核对 bundle 引用的 row id 与 preset 结构是否随 DSH 升级失效）；
 #   4. 建/更新 profile assistant：bundles = [dsh-base, dsh-web-app, assistant-bundle]；
 #   5. 渲染并安装 systemd 用户单元与健康 timer；
 #   6. 跑一次 identity-snapshot。
@@ -90,6 +90,7 @@ say "install: node=$NODE_BIN_DIR"
 
 # ── 1. 目录骨架 ────────────────────────────────────────────────────────────────
 for dir in "$DSH_HOME" "$DSH_HOME/identity" "$DSH_HOME/identity-history" "$DSH_HOME/skills" \
+           "$DSH_HOME/memory" \
            "$DSH_HOME/sessions" "$DSH_HOME/storages" "$DSH_HOME/workspace" "$DSH_HOME/workspace/inbox" \
            "$DSH_HOME/run" "$DSH_HOME/audit" "$DSH_HOME/logs" "$CONFIG_DIR"; do
   run mkdir -p "$dir"
@@ -108,6 +109,9 @@ copy_if_missing() {
 copy_if_missing "$REPO_ROOT/deploy/templates/SOUL.md.tmpl" "$DSH_HOME/identity/SOUL.md" 600
 copy_if_missing "$REPO_ROOT/deploy/templates/SYSTEM.md.tmpl" "$DSH_HOME/identity/SYSTEM.md" 600
 copy_if_missing "$REPO_ROOT/deploy/templates/AGENTS.md.tmpl" "$DSH_HOME/AGENTS.md" 600
+# 长期记忆：只创建空的模板，绝不覆盖 —— 里面是助理自己攒下来的事实与用户偏好。
+copy_if_missing "$REPO_ROOT/deploy/templates/MEMORY.md.tmpl" "$DSH_HOME/memory/MEMORY.md" 600
+copy_if_missing "$REPO_ROOT/deploy/templates/USER.md.tmpl" "$DSH_HOME/memory/USER.md" 600
 copy_if_missing "$REPO_ROOT/deploy/templates/env.example" "$CONFIG_DIR/env" 600
 # 已有 env 不受 copy_if_missing 的权限约束：手工建的 644 文件会让同机其它用户读到 token。
 if [ -f "$CONFIG_DIR/env" ] && [ "$(stat -c '%a' "$CONFIG_DIR/env")" != "600" ]; then
@@ -116,7 +120,7 @@ if [ -f "$CONFIG_DIR/env" ] && [ "$(stat -c '%a' "$CONFIG_DIR/env")" != "600" ];
 fi
 
 # ── 3. preset 快照 ────────────────────────────────────────────────────────────
-say "install: 生成 preset 快照并核对删除名单"
+say "install: 生成 preset 快照并核对 row 引用"
 if [ "$DRY_RUN" -eq 1 ]; then
   say "  + node $REPO_ROOT/deploy/gen-preset.mjs"
 else
@@ -220,9 +224,12 @@ cat <<EOF
 
 安装完成。下一步：
   1. 填 $CONFIG_DIR/env（至少 DEEPSEEK_API_KEY；接真实 Telegram 时填 TELEGRAM_BOT_TOKEN 与 TELEGRAM_OWNER_ID）
+     可选：直接编辑 $DSH_HOME/memory/{MEMORY,USER}.md 预置长期记忆（助理也会用 memory_update 自己维护）
   2. 诊断：$REPO_ROOT/deploy/bin/doctor.sh
   3. 一次性自检：DSH_HOME=$DSH_HOME $DSH_BIN --profile assistant --once "报一下今天的日期"
   4. 常驻：systemctl --user restart dsh-assistant.service
   5. 无登录也常驻：sudo loginctl enable-linger $USER
+  6. Web 控制台（仅 loopback）：ssh -N -L ${DSH_ASSISTANT_WEB_PORT:-3080}:127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080} <本机>
+     然后打开 http://127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080}/
 占位符模式：把一行 JSON 追加到 $DSH_HOME/channels/telegram/sim/inbox.jsonl 即可对话。
 EOF

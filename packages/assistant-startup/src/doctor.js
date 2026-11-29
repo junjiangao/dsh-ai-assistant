@@ -151,6 +151,27 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     }
   }
 
+  // 11. 长期记忆（assistant-memory 提供状态；组合里没有它时只报告目录）
+  const memoryService = /** @type {any} */ (ctx.get?.('assistantMemory'));
+  if (memoryService?.status !== undefined) {
+    try {
+      const status = memoryService.status();
+      const parts = status.files.map((/** @type {{ target: string, bytes: number, limit_bytes: number }} */ file) =>
+        `${file.target === 'memory' ? 'MEMORY.md' : 'USER.md'} ${file.bytes}/${file.limit_bytes}B`);
+      const truncated = status.files.filter((/** @type {{ bytes: number, limit_bytes: number }} */ file) => file.bytes > file.limit_bytes);
+      add('记忆', truncated.length > 0 ? 'warn' : 'ok', truncated.length > 0
+        ? `${parts.join('、')}；有文件超过上限，注入提示词时会被截断`
+        : `${parts.join('、')}；${status.dir}`);
+    } catch (error) {
+      add('记忆', 'warn', `读取 assistantMemory 状态失败：${String(error)}`);
+    }
+  } else {
+    const memoryDir = join(config.dshHome, 'memory');
+    add('记忆', 'warn', existsSync(memoryDir)
+      ? `${memoryDir} 存在，但当前组合没有 assistant-memory 服务（记忆不会注入提示词）`
+      : `${memoryDir} 不存在；install.sh 会创建，助理首次写入时也会自建`);
+  }
+
   const failed = checks.filter((check) => check.status === 'fail');
   const warned = checks.filter((check) => check.status === 'warn');
   const lines = [

@@ -1,0 +1,21 @@
+{
+  "name": "@junjiangao/assistant-memory",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "长期记忆：MEMORY.md / USER.md 的原子存储、system prompt 注入与 memory_read / memory_update 工具",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  }
+}
