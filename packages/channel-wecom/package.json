@@ -1,0 +1,24 @@
+{
+  "name": "@junjiangao/channel-wecom",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "企业微信/微信通道：回调加解密、三种传输（simulated / wecom / bridge）与文本化交互",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/channel-core": "file:../channel-core"
+  }
+}
