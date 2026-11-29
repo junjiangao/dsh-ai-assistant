@@ -1,30 +1,52 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { choiceFrom, renderOutgoing, splitTextByBytes } from '../src/render.js';
+import { parseChoiceReply, renderOutgoing, requestPrefixFor, splitTextByBytes } from '../src/render.js';
 
-describe('文本化按钮', () => {
-  it('按钮翻成编号列表（多行按钮展平），没有按钮时原样返回', () => {
-    const rendered = renderOutgoing('要发布吗？', [
-      [{ label: '批准一次', data: 'ap:1:y' }],
-      [{ label: '拒绝', data: 'ap:1:n' }, { label: '总是允许', data: 'ap:1:a' }]
-    ]);
-    assert.deepEqual(rendered.options.map((option) => option.data), ['ap:1:y', 'ap:1:n', 'ap:1:a']);
-    assert.match(rendered.text, /^要发布吗？/u);
-    assert.match(rendered.text, /1\. 批准一次/u);
-    assert.match(rendered.text, /3\. 总是允许/u);
-    assert.match(rendered.text, /回复序号即可/u);
+const APPROVAL = [[{ label: '批准一次', data: 'ap:nonce:y' }, { label: '拒绝', data: 'ap:nonce:n' }]];
+
+describe('带请求短号的按钮渲染', () => {
+  it('审批用 A、提问用 Q 前缀；无按钮时原样返回', () => {
+    assert.equal(requestPrefixFor(APPROVAL), 'A');
+    assert.equal(requestPrefixFor([[{ label: '发布', data: 'v1|abcd|0|0|o' }]]), 'Q');
+    assert.equal(requestPrefixFor(undefined), 'Q');
     assert.equal(renderOutgoing('纯文本', undefined).text, '纯文本');
     assert.deepEqual(renderOutgoing('纯文本', []).options, []);
   });
 
-  it('数字回复还原成按钮 data；全角数字也认，越界与文本都不认', () => {
-    const options = [{ label: 'A', data: 'a' }, { label: 'B', data: 'b' }];
-    assert.equal(choiceFrom(options, '1'), 'a');
-    assert.equal(choiceFrom(options, ' 2 '), 'b');
-    assert.equal(choiceFrom(options, '２'), 'b');
-    assert.equal(choiceFrom(options, '3'), undefined);
-    assert.equal(choiceFrom(options, '好的'), undefined);
-    assert.equal(choiceFrom([], '1'), undefined);
+  it('每行都带同一个请求短号，并给出明确回复格式', () => {
+    const rendered = renderOutgoing('要发布吗？', APPROVAL, { code: 'A1' });
+    assert.equal(rendered.code, 'A1');
+    assert.deepEqual(rendered.options.map((option) => option.data), ['ap:nonce:y', 'ap:nonce:n']);
+    assert.match(rendered.text, /^要发布吗？/u);
+    assert.match(rendered.text, /A1 · 1\. 批准一次/u);
+    assert.match(rendered.text, /A1 · 2\. 拒绝/u);
+    assert.match(rendered.text, /回复「A1 1」到「A1 2」/u);
+  });
+
+  it('没有短号时退化成纯序号（仅用于不登记待办的兼容路径）', () => {
+    const rendered = renderOutgoing('x', [[{ label: '好', data: 'd' }]]);
+    assert.match(rendered.text, /1\. 好/u);
+    assert.equal(rendered.code, undefined);
+  });
+
+  it('解析「短号 + 序号」：大小写、全角、多余空格都兼容', () => {
+    assert.deepEqual(parseChoiceReply('A1 1'), { code: 'A1', index: 1 });
+    assert.deepEqual(parseChoiceReply('a1 2'), { code: 'A1', index: 2 });
+    assert.deepEqual(parseChoiceReply('  A1   2  '), { code: 'A1', index: 2 });
+    assert.deepEqual(parseChoiceReply('Ａ１　１'), { code: 'A1', index: 1 });
+    // 带 epoch 的正式形状：A1-1 / Q2-3
+    assert.deepEqual(parseChoiceReply('A1-1 1'), { code: 'A1-1', index: 1 });
+    assert.deepEqual(parseChoiceReply('a2-1 2'), { code: 'A2-1', index: 2 });
+    assert.deepEqual(parseChoiceReply(' Q2-3   12 '), { code: 'Q2-3', index: 12 });
+    assert.deepEqual(parseChoiceReply('Ａ１－１　１'), { code: 'A1-1', index: 1 });
+    // 兼容不带 epoch 的历史形状（只在同进程内有效）
+    assert.deepEqual(parseChoiceReply('A1 1'), { code: 'A1', index: 1 });
+  });
+
+  it('纯数字、只有短号、普通文本都不算选择', () => {
+    for (const text of ['1', '2', 'A1-1', '批准', '', 'A1-1 1 2', 'A 1', '1A2 1', 'A7K2 1', 'A1--1 1']) {
+      assert.equal(parseChoiceReply(text), undefined, '不应解析 ' + JSON.stringify(text));
+    }
   });
 });
 
@@ -47,8 +69,7 @@ describe('按字节分条', () => {
     assert.deepEqual(splitTextByBytes('短', 2048), ['短']);
     assert.deepEqual(splitTextByBytes('', 2048), []);
     const emoji = '😀'.repeat(500);
-    const chunks = splitTextByBytes(emoji, 300);
-    for (const chunk of chunks) {
+    for (const chunk of splitTextByBytes(emoji, 300)) {
       assert.ok(Buffer.byteLength(chunk, 'utf8') <= 300);
       assert.doesNotMatch(chunk, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u, '出现了孤立的高位代理');
     }

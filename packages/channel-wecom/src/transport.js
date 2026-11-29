@@ -3,11 +3,11 @@ import { basename, join } from 'node:path';
 
 /**
  * 三种传输（设计文档 §8.1）。形状对齐 channel-telegram 的 transport：
- * \`sendMessage\` / \`sendDocument\` / \`downloadFile\` / \`probe\`，占位符模式另有 \`pull\`。
+ * `sendMessage` / `sendDocument` / `downloadFile` / `probe`，占位符模式另有 `pull`。
  *
- * - \`simulated\`：本地 inbox/outbox JSONL，用于离线测试与验收；
- * - \`wecom\`：企业微信自建应用官方 API（gettoken 缓存、message/send、media/upload、media/get）；
- * - \`bridge\`：本机微信桥接进程的极简 HTTP JSON 协议，与 DSH（以及掉线/风控）解耦。
+ * - `simulated`：本地 inbox/outbox JSONL，用于离线测试与验收；
+ * - `wecom`：企业微信自建应用官方 API（gettoken 缓存、message/send、media/upload、media/get）；
+ * - `bridge`：本机微信桥接进程的极简 HTTP JSON 协议，与 DSH（以及掉线/风控）解耦。
  *
  * 三者都不碰路由、去重、账本——那是 channel-core 的事。
  */
@@ -28,7 +28,7 @@ const TOKEN_ERRCODES = new Set([40014, 42001, 40001]);
  */
 
 /**
- * 占位符传输：\`<dir>/inbox.jsonl\` 每行一条简化 JSON，出站写 \`<dir>/outbox.jsonl\`。
+ * 占位符传输：`<dir>/inbox.jsonl` 每行一条简化 JSON，出站写 `<dir>/outbox.jsonl`。
  * @param {{ dir: string }} options
  * @returns {WecomTransport}
  */
@@ -71,7 +71,7 @@ export function createSimulatedTransport({ dir }) {
       return { ok: true, detail: '占位符传输（' + inboxPath + '）' };
     },
     /**
-     * 读出尚未处理的行；每条都补上稳定的 \`id\` 与可下载的附件 URL。
+     * 读出尚未处理的行；每条都补上稳定的 `id` 与可下载的附件 URL。
      * @returns {Promise<any[]>}
      */
     async pull() {
@@ -363,7 +363,7 @@ export function createBridgeTransport({ config, fetchImpl }) {
 }
 
 /**
- * 企业微信错误码 → 异常。频控类错误带上 \`retryAfterMs\`，core 的限速器会据此重排队。
+ * 企业微信错误码 → 异常。频控类错误带上 `retryAfterMs`，core 的限速器会据此重排队。
  * @param {number} errcode
  * @param {unknown} errmsg
  * @returns {Error}

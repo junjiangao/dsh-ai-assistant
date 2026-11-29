@@ -476,6 +476,7 @@ export function createCommands({ logger, audit, state, sessionController, agentP
    *
    * 只认 `source.kind === 'user'`：调度注入、文件变更提示、子代理回传都不是"用户说的话"，
    * 重放它们既没有意义也可能触发副作用。
+   * requestId 用入站事件的稳定标识（`retry:<channel>:<rawId>`）：重投/恢复命中 DSH 幂等，不重复执行。
    * @param {import('./protocol.js').InboundEvent} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
    * @returns {Promise<string>}
@@ -494,7 +495,9 @@ export function createCommands({ logger, audit, state, sessionController, agentP
       await sessionController.prompt({
         sessionId: binding.sessionId,
         content: last,
-        requestId: 'retry:' + context.route.channel + ':' + String(Date.now().toString(36)),
+        // requestId 必须由**触发这次 /retry 的入站事件**派生，而不是时间戳：
+        // 崩溃恢复/平台重投同一个事件时，DSH 按 requestId 幂等，不会把同一轮再跑一遍。
+        requestId: 'retry:' + event.channel + ':' + event.rawId,
         mode: 'queue'
       }, new AbortController().signal);
     } catch (error) {

@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEq
  * 企业微信回调消息加解密（设计文档 §8.2）。纯 node:crypto 实现，不引第三方 SDK。
  *
  * 规格（企业微信「加密方案」）：
- * - \`EncodingAESKey\` 是 43 位 base64（无 padding），补一个 '=' 解出 32 字节 AESKey；
+ * - `EncodingAESKey` 是 43 位 base64（无 padding），补一个 '=' 解出 32 字节 AESKey；
  * - AES-256-CBC，IV 取 AESKey 前 16 字节；
  * - 明文 = random(16) + msg_len(4 字节大端) + msg + receiveid；
  * - 补位用 PKCS#7，但**块长是 32**（不是 AES 的 16），因此必须关掉 OpenSSL 的自动补位；
@@ -72,7 +72,7 @@ function unpad(buffer) {
 }
 
 /**
- * 加密一条回调消息，返回可以直接放进 XML 的 \`Encrypt\` 字段。
+ * 加密一条回调消息，返回可以直接放进 XML 的 `Encrypt` 字段。
  * @param {{ encodingAESKey: string, message: string, receiveId: string, random?: () => Buffer }} input
  * @returns {{ encrypt: string, msgSignature: (m: { token: string, timestamp: string | number, nonce: string }) => string }}
  */

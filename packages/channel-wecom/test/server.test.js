@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { resolveWecomConfig } from '../src/config.js';
 import { computeSignature, encryptMessage } from '../src/crypto.js';
+import { WecomInbox } from '../src/inbox-store.js';
 import { createInboundServer } from '../src/server.js';
 
 const AES_KEY = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG';
@@ -19,9 +23,9 @@ afterEach(async () => {
 
 /**
  * 起一个只监听 loopback、端口由内核分配的入站服务。
- * @param {{ mode: 'wecom'|'bridge', extraEnv?: Record<string, string>, onMessage?: (payload: any) => void, key?: string }} [options]
+ * @param {{ mode?: 'wecom'|'bridge', extraEnv?: Record<string, string>, accept?: (payload: any) => Promise<any>, key?: string }} [options]
  */
-async function startServer({ mode = 'wecom', extraEnv = {}, onMessage = () => {}, key } = {}) {
+async function startServer({ mode = 'wecom', extraEnv = {}, accept, key } = {}) {
   const config = resolveWecomConfig({
     mode,
     port: 0,
@@ -38,19 +42,22 @@ async function startServer({ mode = 'wecom', extraEnv = {}, onMessage = () => {}
     ...extraEnv
   }), '/home/me');
   /** @type {any[]} */
-  const received = [];
+  const accepted = [];
+  const inbox = new WecomInbox({ dir: mkdtempSync(join(tmpdir(), 'wecom-server-inbox-')) });
+  inbox.load();
   const server = createInboundServer({
     mode,
     config,
-    onMessage: (payload) => {
-      received.push(payload);
-      onMessage(payload);
-    },
+    accept: accept ?? (async (payload) => {
+      accepted.push(payload);
+      const result = inbox.enqueue({ id: String(payload.MsgId ?? payload.id ?? 'x'), event: payload });
+      return { ok: true, ...(result.duplicate ? { duplicate: true } : {}) };
+    }),
     logger: { info: () => {}, warn: () => {}, error: () => {} }
   });
   const address = await server.start();
   cleanups.push(async () => { await server.stop(); });
-  return { server, address, received, config };
+  return { server, address, config, accepted, inbox };
 }
 
 /** @param {string} innerXml @param {string} [timestamp] @param {string} [nonce] */
@@ -65,6 +72,14 @@ function encryptedCallback(innerXml, timestamp = '1700000000', nonce = 'n-1') {
     })
   };
 }
+
+/** @param {string} msgId @param {string} [agentId] */
+function innerText(msgId, agentId = '1000002') {
+  return '<xml><FromUserName><![CDATA[zhangsan]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[你好]]></Content><MsgId>' + msgId + '</MsgId><AgentID>' + agentId + '</AgentID></xml>';
+}
+
+/** @param {string} url @param {string} body @param {URLSearchParams} [query] */
+const post = (url, body, query) => fetch(query === undefined ? url : url + '?' + query.toString(), { method: 'POST', body });
 
 describe('入站 HTTP 服务（企业微信）', () => {
   it('GET 回调解密 echostr 并原样返回', async () => {
@@ -88,37 +103,58 @@ describe('入站 HTTP 服务（企业微信）', () => {
     assert.equal(response.status, 403);
   });
 
-  it('POST 验签解密后把字段交给 onMessage，并立刻回 success', async () => {
-    const { address, received } = await startServer();
-    const inner = '<xml><ToUserName><![CDATA[' + CORP_ID + ']]></ToUserName><FromUserName><![CDATA[zhangsan]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[你好]]></Content><MsgId>42</MsgId><AgentID>1000002</AgentID></xml>';
-    const { body, query } = encryptedCallback(inner);
-    const response = await fetch('http://127.0.0.1:' + String(address.port) + address.path + '?' + query.toString(), { method: 'POST', body });
+  it('POST 先落盘再回 success（accept 在响应之前完成）', async () => {
+    /** @type {string[]} */
+    const order = [];
+    const { address } = await startServer({
+      accept: async () => {
+        order.push('persist');
+        return { ok: true };
+      }
+    });
+    const { body, query } = encryptedCallback(innerText('42'));
+    const response = await post('http://127.0.0.1:' + String(address.port) + address.path, body, query);
+    order.push('acked');
     assert.equal(response.status, 200);
     assert.equal(await response.text(), 'success');
-    // onMessage 是异步的：等一拍。
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(received.length, 1);
-    assert.equal(received[0].Content, '你好');
-    assert.equal(received[0].MsgId, '42');
+    assert.deepEqual(order, ['persist', 'acked'], 'ACK 必须晚于落盘');
+  });
+
+  it('落盘失败返回 500，让平台重试（不是 success）', async () => {
+    const { address, accepted } = await startServer({
+      accept: async () => {
+        throw new Error('disk full');
+      }
+    });
+    const { body, query } = encryptedCallback(innerText('43'));
+    const response = await post('http://127.0.0.1:' + String(address.port) + address.path, body, query);
+    assert.equal(response.status, 500);
+    assert.equal(accepted.length, 0);
+  });
+
+  it('重复回调（同一 MsgId）只入队一次，但仍回 success', async () => {
+    const { address, inbox } = await startServer();
+    const first = encryptedCallback(innerText('44'));
+    const target = 'http://127.0.0.1:' + String(address.port) + address.path;
+    assert.equal((await post(target, first.body, first.query)).status, 200);
+    assert.equal((await post(target, first.body, first.query)).status, 200, '重复投递也要 ACK，避免平台无休止重发');
+    assert.equal(inbox.pendingCount, 1);
   });
 
   it('发往其它 AgentID 的消息被忽略（仍回 success）', async () => {
-    const { address, received } = await startServer();
-    const inner = '<xml><FromUserName><![CDATA[zhangsan]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[x]]></Content><MsgId>43</MsgId><AgentID>999</AgentID></xml>';
-    const { body, query } = encryptedCallback(inner);
-    const response = await fetch('http://127.0.0.1:' + String(address.port) + address.path + '?' + query.toString(), { method: 'POST', body });
+    const { address, accepted } = await startServer();
+    const { body, query } = encryptedCallback(innerText('45', '999'));
+    const response = await post('http://127.0.0.1:' + String(address.port) + address.path, body, query);
     assert.equal(await response.text(), 'success');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(received.length, 0);
+    assert.equal(accepted.length, 0);
   });
 
-  it('POST 验签失败返回 403 且不投递', async () => {
-    const { address, received } = await startServer();
-    const inner = '<xml><FromUserName><![CDATA[zhangsan]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[x]]></Content><MsgId>44</MsgId></xml>';
-    const { body } = encryptedCallback(inner);
-    const response = await fetch('http://127.0.0.1:' + String(address.port) + address.path + '?msg_signature=bad&timestamp=1&nonce=n', { method: 'POST', body });
+  it('POST 验签失败返回 403 且不落盘', async () => {
+    const { address, accepted } = await startServer();
+    const { body } = encryptedCallback(innerText('46'));
+    const response = await post('http://127.0.0.1:' + String(address.port) + address.path, body, new URLSearchParams({ msg_signature: 'bad', timestamp: '1', nonce: 'n' }));
     assert.equal(response.status, 403);
-    assert.equal(received.length, 0);
+    assert.equal(accepted.length, 0);
   });
 
   it('未知路径 404、错误方法 405', async () => {
@@ -129,19 +165,39 @@ describe('入站 HTTP 服务（企业微信）', () => {
 });
 
 describe('入站 HTTP 服务（桥接）', () => {
-  it('POST JSON 交给 onMessage；配了密钥就必须带对', async () => {
-    const { address, received } = await startServer({ mode: 'bridge', key: 'shared-secret', extraEnv: { DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send' } });
+  it('POST JSON 先落盘再 200；配了密钥就必须带对', async () => {
+    const { address, accepted } = await startServer({ mode: 'bridge', key: 'shared-secret', extraEnv: { DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send' } });
     const url = 'http://127.0.0.1:' + String(address.port) + address.path;
     const payload = { id: 'b-1', userId: 'zhangsan', text: '在吗' };
-    assert.equal((await fetch(url, { method: 'POST', body: JSON.stringify(payload) })).status, 401);
-    const ok = await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers: { 'x-bridge-key': 'shared-secret' } });
-    assert.equal(ok.status, 200);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(received.length, 1);
-    assert.equal(received[0].text, '在吗');
-    // 也支持 Authorization: Bearer
+    assert.equal((await post(url, JSON.stringify(payload))).status, 401);
+    const ok = await post(url, JSON.stringify(payload));
+    assert.equal(ok.status, 401, '没有密钥不应通过');
+    const authorized = await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers: { 'x-bridge-key': 'shared-secret' } });
+    assert.equal(authorized.status, 200);
+    assert.equal((await authorized.json()).ok, true);
+    assert.equal(accepted.length, 1);
     const bearer = await fetch(url, { method: 'POST', body: JSON.stringify({ ...payload, id: 'b-2' }), headers: { authorization: 'Bearer shared-secret' } });
     assert.equal(bearer.status, 200);
+  });
+
+  it('桥接落盘失败返回 500，重复 id 回 duplicate', async () => {
+    const failing = await startServer({
+      mode: 'bridge',
+      extraEnv: { DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send' },
+      accept: async () => {
+        throw new Error('disk full');
+      }
+    });
+    const url = 'http://127.0.0.1:' + String(failing.address.port) + failing.address.path;
+    assert.equal((await post(url, JSON.stringify({ id: 'b-9', userId: 'zhangsan', text: 'x' }))).status, 500);
+
+    const dedup = await startServer({ mode: 'bridge', extraEnv: { DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send' } });
+    const dedupUrl = 'http://127.0.0.1:' + String(dedup.address.port) + dedup.address.path;
+    const body = JSON.stringify({ id: 'b-10', userId: 'zhangsan', text: 'x' });
+    assert.equal((await post(dedupUrl, body)).status, 200);
+    const again = await post(dedupUrl, body);
+    assert.deepEqual(await again.json(), { ok: true, duplicate: true });
+    assert.equal(dedup.inbox.pendingCount, 1);
   });
 
   it('GET 提供健康回显；坏 JSON 返回 400', async () => {
@@ -150,6 +206,6 @@ describe('入站 HTTP 服务（桥接）', () => {
     const health = await fetch(url);
     assert.equal(health.status, 200);
     assert.match(await health.text(), /bridge/u);
-    assert.equal((await fetch(url, { method: 'POST', body: 'not json' })).status, 400);
+    assert.equal((await post(url, 'not json')).status, 400);
   });
 });

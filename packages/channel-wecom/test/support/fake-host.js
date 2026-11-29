@@ -2,9 +2,9 @@ import { join } from 'node:path';
 
 /**
  * adapter/插件测试用的最小假宿主（对齐 channel-core 的 ChannelHost 契约）。
- * @param {{ failIngest?: number }} [options]
+ * @param {{ failIngest?: number, ingestStatus?: 'accepted'|'denied'|'answered'|'duplicate'|'command', throwIngest?: boolean, onIngest?: (event: any) => Promise<void> | void }} [options]
  */
-export function createFakeHost({ failIngest = 0 } = {}) {
+export function createFakeHost({ failIngest = 0, ingestStatus = 'accepted', throwIngest = false, onIngest } = {}) {
   /** @type {any[]} */
   const ingested = [];
   /** @type {any[]} */
@@ -16,6 +16,10 @@ export function createFakeHost({ failIngest = 0 } = {}) {
   /** @type {number[]} */
   const polls = [];
   let failures = failIngest;
+  let status = ingestStatus;
+  let shouldThrow = throwIngest;
+  /** @type {((event: any) => Promise<void> | void) | undefined} */
+  let ingestHook = onIngest;
   let cursor = 0;
 
   return {
@@ -35,13 +39,28 @@ export function createFakeHost({ failIngest = 0 } = {}) {
      */
     async ingest(event, options = {}) {
       await options.prepareAttachments?.(event);
+      // 在"core 处理中"调用外部回调：用来精确复现"ingest 期间被 edit() 刷新"的场景。
+      if (ingestHook !== undefined) await ingestHook(event);
       ingested.push(event);
       if (typeof event.nextCursor === 'number') cursor = event.nextCursor;
+      if (shouldThrow) throw new Error('ingest exploded');
       if (failures > 0) {
         failures -= 1;
         return { status: 'failed', error: new Error('boom') };
       }
-      return { status: 'accepted' };
+      return { status };
+    },
+    /** @param {'accepted'|'denied'|'answered'|'duplicate'|'command'} value */
+    setIngestStatus(value) {
+      status = value;
+    },
+    /** @param {boolean} value */
+    setThrowIngest(value) {
+      shouldThrow = value;
+    },
+    /** @param {((event: any) => Promise<void> | void) | undefined} value */
+    setIngestHook(value) {
+      ingestHook = value;
     },
     /** @param {any} ts */
     reportPoll(ts) {

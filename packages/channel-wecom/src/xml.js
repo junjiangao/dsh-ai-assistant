@@ -1,7 +1,7 @@
 /**
  * 极简 XML 读写（设计文档 §8.2）。
  *
- * 企业微信回调是**扁平**的 \`<xml><Key><![CDATA[value]]></Key>…</xml>\`，没有属性、没有嵌套业务字段。
+ * 企业微信回调是**扁平**的 `<xml><Key><![CDATA[value]]></Key>…</xml>`，没有属性、没有嵌套业务字段。
  * 因此这里只实现"一层键值 + CDATA"的子集，而不是引一个 XML 解析器：
  * 没有实体展开（**天然免疫 billion laughs**）、没有 DTD、没有外部实体解析。
  */
@@ -10,7 +10,7 @@
  * 解析一层 XML 成普通对象。
  * @param {string} text
  * @returns {Record<string, string>}
- * @throws 不是 \`<xml>…</xml>\` 形状
+ * @throws 不是 `<xml>…</xml>` 形状
  */
 export function parseXml(text) {
   const source = String(text ?? '').trim();

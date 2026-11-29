@@ -16,44 +16,82 @@ const DIVIDER = '──────────';
  */
 
 /**
- * 把 core 给的按钮翻成可回复的编号列表。
+ * 每类请求用不同的前缀，用户一眼能分辨这是审批还是提问。
+ *
+ * 没有键盘的通道只能靠文本绑定：审批是 core 的 `ap:<nonce>:<y|n>`，
+ * 提问是 `v1|...`（见 channel-core 的 approvals.js / callback.js），据此选 A / Q。
+ * @param {import('@junjiangao/channel-core').Button[][] | undefined} buttons
+ * @returns {'A'|'Q'}
+ */
+export function requestPrefixFor(buttons) {
+  for (const row of buttons ?? []) {
+    for (const button of row) {
+      if (typeof button?.data === 'string' && button.data.startsWith('ap:')) return 'A';
+    }
+  }
+  return 'Q';
+}
+
+/**
+ * 把 core 给的按钮翻成**带请求短号**的可回复列表（reviewer #3）。
+ *
+ * 渲染成这样：
+ * ```
+ * 要发布吗？
+ * ──────────
+ * A1 · 1. 批准一次
+ * A1 · 2. 拒绝
+ * （回复「A1 1」选择（编号只在这条请求内有效））
+ * ```
+ * 为什么不只回 `1`：并发两条审批时"1"属于谁无法判定，误批准一次不可撤销。
  * @param {string} text
  * @param {import('@junjiangao/channel-core').Button[][] | undefined} buttons
- * @returns {Rendered}
+ * @param {{ code?: string }} [options] 请求短号；调用方应在**发送成功后**才登记它
+ * @returns {Rendered & { code?: string }}
  */
-export function renderOutgoing(text, buttons) {
+export function renderOutgoing(text, buttons, options = {}) {
   /** @type {{ label: string, data: string }[]} */
-  const options = [];
+  const optionList = [];
   for (const row of buttons ?? []) {
     for (const button of row) {
       if (typeof button?.label !== 'string' || typeof button?.data !== 'string') continue;
-      options.push({ label: button.label, data: button.data });
+      optionList.push({ label: button.label, data: button.data });
     }
   }
-  if (options.length === 0) return { text, options };
-  const lines = options.length === 1
-    ? ['1. ' + options[0].label]
-    : options.map((option, index) => String(index + 1) + '. ' + option.label);
+  if (optionList.length === 0) return { text, options: optionList };
+  const code = options.code;
+  const lines = optionList.map((option, index) => (code === undefined
+    ? String(index + 1) + '. ' + option.label
+    : code + ' · ' + String(index + 1) + '. ' + option.label));
+  const hint = code === undefined
+    ? '回复序号即可'
+    : '回复「' + code + ' 1」' + (optionList.length === 1 ? '' : '到「' + code + ' ' + String(optionList.length) + '」') + '选择；编号只在这条请求内有效';
   return {
-    text: [text.trimEnd(), DIVIDER, lines.join('\n'), '（回复序号即可）'].filter((part) => part !== '').join('\n'),
-    options
+    text: [text.trimEnd(), DIVIDER, lines.join('\n'), '（' + hint + '）'].filter((part) => part !== '').join('\n'),
+    options: optionList,
+    ...(code === undefined ? {} : { code })
   };
 }
 
 /**
- * 用户回的序号 → 按钮 data。只接受纯数字（允许全角数字），其余一律当普通文本。
- * @param {{ label: string, data: string }[]} options
+ * 解析"请求短号 + 选项序号"的回复。
+ *
+ * 只接受 `<code> <index>` 两段（大小写不敏感、允许全角数字与多余空格）；
+ * 单纯的 `1` / `2` **不再**匹配任何审批 —— 那正是并发误批准的来源。
+ * 短号形状是 `<A|Q><epoch>-<seq>`（如 `A1-1`、`Q2-3`；epoch 由持久计数器保证跨重启单调递增，
+ * 所以旧短号在新进程里不可能被分配出来）。也兼容不带 epoch 的历史形状 `A1`（仅同进程内有效）。
  * @param {string} text
- * @returns {string | undefined}
+ * @returns {{ code: string, index: number } | undefined}
  */
-export function choiceFrom(options, text) {
-  if (options.length === 0) return undefined;
-  const normalized = String(text)
-    .trim()
-    .replaceAll(/[\uFF10-\uFF19]/gu, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xFEE0));
-  if (!/^\d{1,2}$/u.test(normalized)) return undefined;
-  const index = Number(normalized) - 1;
-  return options[index]?.data;
+export function parseChoiceReply(text) {
+  // 全角数字/字母与全角空格都按半角处理：手机上很容易打出全角。
+  const normalized = String(text ?? '')
+    .replaceAll(/[\uFF01-\uFF5E]/gu, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0))
+    .replaceAll('\u3000', ' ')
+    .trim();
+  const match = /^([A-Za-z]{1,2}\d{1,9}(?:-\d{1,9})?)\s+(\d{1,2})$/u.exec(normalized);
+  if (match === null) return undefined;
+  return { code: /** @type {string} */ (match[1]).toUpperCase(), index: Number(match[2]) };
 }
 
 /**

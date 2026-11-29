@@ -2,7 +2,7 @@ import { resolveWecomConfig } from './config.js';
 import { createBridgeTransport, createWecomTransport } from './transport.js';
 
 /**
- * \`--doctor\` 用的探活：未配置时如实说明"未启用"，而不是报失败。
+ * `--doctor` 用的探活：未配置时如实说明"未启用"，而不是报失败。
  * @param {{ env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch }} [options]
  * @returns {Promise<{ ok: boolean, detail?: string }>}
  */

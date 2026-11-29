@@ -10,20 +10,24 @@ const MAX_BODY_BYTES = 1024 * 1024;
  * 入站 HTTP 服务（设计文档 §8.2）。
  *
  * 两种模式共用一个只监听 loopback 的服务器：
- * - \`wecom\`：GET 处理回调 URL 验证，POST 处理加密消息（解密 + 验签 + receiveId 校验）；
- * - \`bridge\`：POST 收本机桥接进程推来的 JSON（可选共享密钥）。
+ * - `wecom`：GET 处理回调 URL 验证，POST 处理加密消息（解密 + 验签 + receiveId 校验）；
+ * - `bridge`：POST 收本机桥接进程推来的 JSON（可选共享密钥）。
  *
  * 为什么不直接暴露公网：DSH 主进程不带 TLS、也不做边缘防护，反代/隧道属于部署层。
- * 服务器**只负责收**：拿到消息立刻回 \`success\`，真正的处理（模型回合、审批）异步进行。
+ *
+ * **ACK 顺序**（reviewer #2）：验签解密 → `accept()` 持久化 → 才回 `success` / 200。
+ * 企业微信只等 5 秒且没有游标可回退，先 ACK 再处理等于"崩在中间就丢消息"；
+ * 落盘失败返回 5xx，让平台/桥接自己重试。
  *
  * @param {object} options
  * @param {'wecom'|'bridge'} options.mode
  * @param {import('./config.js').WecomConfig} options.config
- * @param {(payload: any) => Promise<void> | void} options.onMessage 已解密的 XML 字段（wecom）或简化 JSON（bridge）
+ * @param {(payload: any) => Promise<{ duplicate?: boolean }>} options.accept
+ *   已解密的 XML 字段（wecom）或简化 JSON（bridge）：**返回即表示已落盘**
  * @param {{ info?: (m: string) => void, warn?: (m: string) => void, error?: (m: string) => void }} [options.logger]
  * @returns {{ start: () => Promise<{ host: string, port: number, path: string }>, stop: () => Promise<void>, url: () => string }}
  */
-export function createInboundServer({ mode, config, onMessage, logger }) {
+export function createInboundServer({ mode, config, accept, logger }) {
   /** @type {import('node:http').Server | undefined} */
   let server;
   let boundPort = config.port;
@@ -156,11 +160,15 @@ export function createInboundServer({ mode, config, onMessage, logger }) {
         reply(req, res, 200, 'success');
         return;
       }
-      // 先回 success：企业微信只等 5 秒，模型回合远不止 5 秒。
+      // 先落盘再 ACK：落盘失败要 5xx，让企业微信重试（它会重发同一 MsgId，判重由收件箱负责）。
+      try {
+        await accept(fields);
+      } catch (error) {
+        logger?.warn?.('channel-wecom: 收件箱写入失败，返回 500 让平台重试：' + messageOf(error));
+        reply(req, res, 500, 'persist failed');
+        return;
+      }
       reply(req, res, 200, 'success');
-      void Promise.resolve(onMessage(fields)).catch((error) => {
-        logger?.warn?.('channel-wecom: 入站处理失败：' + messageOf(error));
-      });
     } catch (error) {
       logger?.warn?.('channel-wecom: 回调解密/验签失败：' + messageOf(error));
       reply(req, res, 403, 'invalid message');
@@ -204,9 +212,17 @@ export function createInboundServer({ mode, config, onMessage, logger }) {
       reply(req, res, 400, 'bad json');
       return;
     }
-    reply(req, res, 200, '{"ok":true}');
-    void Promise.resolve(onMessage(json)).catch((error) => {
-      logger?.warn?.('channel-wecom: 桥接入站处理失败：' + messageOf(error));
+    /** @type {{ duplicate?: boolean }} */
+    let accepted;
+    try {
+      accepted = await accept(json);
+    } catch (error) {
+      logger?.warn?.('channel-wecom: 收件箱写入失败，返回 500 让桥接重试：' + messageOf(error));
+      reply(req, res, 500, 'persist failed');
+      return;
+    }
+    reply(req, res, 200, JSON.stringify({ ok: true, ...(accepted?.duplicate === true ? { duplicate: true } : {}) }), {
+      'content-type': 'application/json; charset=utf-8'
     });
   }
 

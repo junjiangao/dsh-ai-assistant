@@ -3,14 +3,14 @@ import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 
 /**
- * 语音转写（设计文档 §7.7）。零三方依赖：HTTP 走 Node 内建 \`fetch\` + \`FormData\` + \`Blob\`，
- * 本地命令走 \`execFile\`（**不经过 shell**，参数逐项传递）。
+ * 语音转写（设计文档 §7.7）。零三方依赖：HTTP 走 Node 内建 `fetch` + `FormData` + `Blob`，
+ * 本地命令走 `execFile`（**不经过 shell**，参数逐项传递）。
  *
  * 两种互斥的模式，由环境变量选择（HTTP 优先）：
- * - \`DSH_ASSISTANT_STT_URL\`：OpenAI 兼容的 multipart 转写接口（\`/audio/transcriptions\` 形状）；
- * - \`DSH_ASSISTANT_STT_CMD\`：本地可执行文件，音频路径作为**最后一个参数**传入，stdout 即转写结果。
+ * - `DSH_ASSISTANT_STT_URL`：OpenAI 兼容的 multipart 转写接口（`/audio/transcriptions` 形状）；
+ * - `DSH_ASSISTANT_STT_CMD`：本地可执行文件，音频路径作为**最后一个参数**传入，stdout 即转写结果。
  *
- * 没配置任何一项时 \`enabled === false\`，入站流程完全不变（只保留附件说明）。
+ * 没配置任何一项时 `enabled === false`，入站流程完全不变（只保留附件说明）。
  */
 
 /** 默认超时：转写是同步阻塞入站的，卡住比失败更糟。 */
@@ -217,7 +217,7 @@ async function transcribeHttp(config, input, fetchImpl) {
 }
 
 /**
- * 本地命令：音频路径作为最后一个参数，stdout 即结果。\`execFile\` 不经过 shell。
+ * 本地命令：音频路径作为最后一个参数，stdout 即结果。`execFile` 不经过 shell。
  * @param {SttConfig} config
  * @param {{ path: string }} input
  * @param {typeof execFile} execFileImpl
@@ -238,7 +238,7 @@ async function transcribeCommand(config, input, execFileImpl) {
 }
 
 /**
- * 兼容三种常见返回：\`{text}\` JSON、\`{result}\` JSON、纯文本。
+ * 兼容三种常见返回：`{text}` JSON、`{result}` JSON、纯文本。
  * @param {string} raw
  * @returns {string}
  */

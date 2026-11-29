@@ -31,7 +31,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
 
 /**
  * 解析通道配置。**没配置模式时返回 enabled=false 且不校验其它字段**：
- * patch 层会用 \`disabled: !!js\` 直接关掉整行，这里只是给"手工挂载但没配置"兜底。
+ * patch 层会用 `disabled: !!js` 直接关掉整行，这里只是给"手工挂载但没配置"兜底。
  * @param {Record<string, unknown>} [raw]
  * @param {NodeJS.ProcessEnv} [env]
  * @param {string} [home]

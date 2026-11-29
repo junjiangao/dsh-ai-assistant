@@ -380,6 +380,34 @@ describe('用量 / 重试 / 通知命令', () => {
     });
   });
 
+  it('/retry 的 requestId 由入站事件派生：不同进程/重投同一事件得到完全相同的 id', async () => {
+    /** @param {string} rawId */
+    const runRetry = async (rawId) => {
+      const core = await startCore();
+      try {
+        const sessionId = await bindAndFinish(core);
+        core.fake.appendSessionEvent(sessionId, {
+          type: 'user/message',
+          data: { role: 'user', content: [{ type: 'text', text: '再总结一次' }], source: { kind: 'user' } }
+        });
+        await core.host.ingest(inboundEvent({ rawId, text: '/retry' }));
+        assert.match(core.adapter.lastText(), /已重放上一条消息/u);
+        return /** @type {any} */ (core.fake.prompts.at(-1)).requestId;
+      } finally {
+        await core.fake.dispose();
+      }
+    };
+
+    const first = await runRetry('retry-event-1');
+    const second = await runRetry('retry-event-1');
+    assert.equal(first, 'retry:telegram:retry-event-1');
+    assert.equal(second, first, '同一事件（含崩溃后重投）必须命中同一个 requestId 幂等键');
+    const other = await runRetry('retry-event-2');
+    assert.notEqual(other, first, '不同事件要能各自重放');
+    // 形式固定 ⇒ 不含时间戳/随机数，这正是"重投命中幂等"的前提。
+    assert.match(first, /^retry:telegram:retry-event-1$/u);
+  });
+
   it('/retry 在空会话里友好提示', async () => {
     await withCore(async (core) => {
       await bindAndFinish(core);

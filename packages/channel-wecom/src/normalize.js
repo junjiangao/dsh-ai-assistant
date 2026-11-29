@@ -2,7 +2,7 @@
  * 企业微信 / 桥接 JSON → 归一化入站事件（设计文档 §8.2）。
  *
  * 与 channel-telegram 的分工一致：这里只翻译方言，不判权限、不去重、不建会话。
- * 不认识的类型返回 \`{ unsupported: true, rawId }\`，适配器只记日志。
+ * 不认识的类型返回 `{ unsupported: true, rawId }`，适配器只记日志。
  */
 
 /** 企业微信"消息"类型到附件 kind 的映射。 */
@@ -74,11 +74,11 @@ export function normalizeWecomMessage(fields, { channel, account, receivedAt = D
 /**
  * 归一化桥接进程 / 占位符传输给的简化 JSON。
  *
- * 形状（与 \`sim/inbox.jsonl\` 一致）：
- * \`\`\`json
+ * 形状（与 `sim/inbox.jsonl` 一致）：
+ * ```json
  * { "id": "m-1", "userId": "zhangsan", "chatId": "zhangsan", "text": "你好",
  *   "attachments": [{ "kind": "voice", "url": "http://127.0.0.1:9000/a.amr" }] }
- * \`\`\`
+ * ```
  * @param {any} json
  * @param {NormalizeContext} context
  * @returns {import('@junjiangao/channel-core').InboundEvent | { unsupported: true, rawId: string }}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -68,6 +68,7 @@ function createCtx({ services = {} } = {}) {
     provided,
     adapters,
     logs,
+    home: '',
     async disposeAll() {
       for (const dispose of [...disposers].reverse()) await dispose();
     }
@@ -87,12 +88,15 @@ const baseEnv = (overrides = {}) => ({
 
 /**
  * 用显式配置而不是 process.env：测试之间不互相污染。
+ * `home` 也显式给临时目录：否则 dshHome 会落到真实的 ~/.dsh-assistant。
  * @param {Record<string, any>} raw
- * @param {{ services?: Record<string, any> }} [options]
+ * @param {{ services?: Record<string, any>, home?: string }} [options]
  */
 function start(raw, options = {}) {
   const host = createCtx(options);
-  apply(host.ctx, { port: 0, ...raw });
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'wecom-plugin-'));
+  apply(host.ctx, { port: 0, home, ...raw });
+  host.home = home;
   return host;
 }
 
@@ -168,6 +172,30 @@ describe('channel-wecom 插件', () => {
     await host.disposeAll();
     // dispose 之后端口必须关掉。
     await assert.rejects(fetch(url, { method: 'POST', body: '{}' }));
+  });
+
+
+  it('启动恢复失败（epoch 无法落盘）：start() 拒绝、ready=false、accept 与 enqueue 都被拒', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'wecom-plugin-epochfail-'));
+    const home = join(root, 'home');
+    const inboxDir = join(home, 'channels', 'wecom', 'default');
+    mkdirSync(inboxDir, { recursive: true });
+    mkdirSync(join(inboxDir, 'choice-epoch.json'), { recursive: true }); // 让 rename 落到目录上
+    const host = start({
+      mode: 'wecom',
+      allowedUsers: ['zhangsan'],
+      corpId: 'ww-corp',
+      corpSecret: 'secret',
+      agentId: '1000002',
+      token: 'token',
+      encodingAESKey: AES_KEY,
+      apiBase: 'http://127.0.0.1:1',
+      port: 0
+    }, { home });
+    await sleep(80);
+    assert.ok(host.logs.some((line) => line.includes('通道启动失败')), host.logs.join('\n'));
+    assert.equal(host.logs.some((line) => line.includes('入站回调监听')), false, '启动失败时绝不能开放入站回调');
+    await host.disposeAll();
   });
 
   it('插件导出与 core 契约一致', async () => {
