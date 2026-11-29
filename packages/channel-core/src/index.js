@@ -16,6 +16,7 @@ import { RuntimeState } from './runtime.js';
 import { ChannelStores } from './stores.js';
 import { createTranscriber } from './stt.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
+import { startWatchdog } from './watchdog.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
@@ -87,6 +88,40 @@ export function apply(ctx, rawConfig = {}) {
       throw error;
     }
     throw error;
+  }
+
+  /** 看门狗与心跳定时器的句柄在注册 disposer 之后才就位，这里先声明以便 disposer 闭包捕获。 @type {{ stop: () => void, running: boolean } | undefined} */
+  let watchdog;
+  /** @type {() => void} */
+  let stopHeartbeat = () => {};
+  /** 资源收尾（adapter.stop() 等异步清理），由后面的初始化流程在末尾挂上。 @type {(() => Promise<void>) | undefined} */
+  let teardownResources;
+
+  // ── 取锁后立刻注册唯一的清理钩子并起看门狗（契约 §19.3 的启动顺序）────────────
+  // 顺序不能反：取锁之后的**每一次同步磁盘 I/O**（notify.load() 读状态文件、各 store 首次读盘、
+  // 首次心跳原子写）都必须已经在看门狗监控范围内，否则慢盘上第一次读就可能卡死整个进程而无兜底。
+  //
+  // 清理钩子**只能有一个**：基线 Cordis 卸载时用 Promise.all 并发执行同一插件的多个 effect，
+  // 拆成两个的话"释放 pid 锁"会抢在 adapter.stop() 收尾之前跑完，下一个实例可能与收尾中的实例重叠。
+  // 所以唯一这个 effect 里严格串行：停看门狗 →（若有）等资源收尾 → 无论如何释放锁。
+  // 初始化中途抛错时 teardownResources 还是 undefined，此时只需要停看门狗 + 释放锁。
+  ctx.effect(() => async () => {
+    // 先同步解除看门狗（幂等）：一次慢 stop() 不该拖过探针窗口，白挨一次 SIGKILL。
+    watchdog?.stop();
+    try {
+      await teardownResources?.();
+    } finally {
+      lock.release();
+    }
+  }, 'channel-core: lifecycle');
+  watchdog = config.watchdog.enabled ? startWatchdog({ config: config.watchdog, logger }) : undefined;
+  if (watchdog === undefined) {
+    logger.info('看门狗未启用（受管环境由 systemd 注入 DSH_ASSISTANT_WATCHDOG=1）');
+  } else {
+    logger.info(
+      '看门狗已启用：探针每 ' + String(config.watchdog.intervalMs) + 'ms 一次，单轮等 ' + String(config.watchdog.timeoutMs)
+      + 'ms，连续 ' + String(config.watchdog.maxStrikes) + ' 次无回包即 SIGKILL（systemd 按 on-failure 拉起）'
+    );
   }
 
   const state = new RuntimeState({ clock });
@@ -397,6 +432,7 @@ export function apply(ctx, rawConfig = {}) {
       未投递: state.droppedCount,
       通知路由: describeNotify(notify.effective()),
       语音转写: transcriber.enabled ? transcriber.mode : '未启用',
+      看门狗: describeWatchdog(config.watchdog, watchdog),
 
       待答提问: questions.activeCount(),
       心跳年龄: `${Math.round(ageMs / 1000)}s`,
@@ -406,9 +442,7 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
-  // ── 心跳 ──────────────────────────────────────────────────────────────────
-  const stopHeartbeat = heartbeat.start();
-  heartbeat.update({ inFlight: 0, queueDepth: 0 });
+  // 心跳与看门狗的启动顺序见下面 disposer 之后（先看门狗、后心跳）。
 
   ctx.provide('channelCore', {
     version: VERSION,
@@ -447,7 +481,9 @@ export function apply(ctx, rawConfig = {}) {
     rateLimited: (/** @type {number} */ retryAfterMs, /** @type {string} */ detail) => new RateLimitedError(retryAfterMs, detail)
   });
 
-  ctx.effect(() => async () => {
+  // 收尾逻辑**挂到取锁后那个唯一的 effect 上**，不再新增 effect（并发 dispose 的理由见那里）。
+  // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
+  teardownResources = async () => {
     for (const adapter of adapters.values()) {
       try {
         await adapter.stop();
@@ -459,13 +495,26 @@ export function apply(ctx, rawConfig = {}) {
     questions.dispose();
     outbound.dispose();
     stopHeartbeat();
-    try {
-      await Promise.all([...stores.values()].map(async (store) => await store.settled()));
-      await notify.settled();
-    } finally {
-      lock.release();
-    }
-  }, 'channel-core: lifecycle');
+    await Promise.all([...stores.values()].map(async (store) => await store.settled()));
+    await notify.settled();
+  };
+
+  // ── 心跳（看门狗已在取锁后启动，这里才第一次同步写盘）────────────────────────
+  stopHeartbeat = heartbeat.start();
+  heartbeat.update({ inFlight: 0, queueDepth: 0 });
+}
+
+/**
+ * /status 里「看门狗」一行的人话描述。
+ * @param {import('./watchdog.js').WatchdogConfig} config
+ * @param {{ running: boolean } | undefined} handle
+ * @returns {string}
+ */
+function describeWatchdog(config, handle) {
+  if (!config.enabled || handle === undefined) return '未启用';
+  if (!handle.running) return '已退出（本次运行不再有阻塞保护）';
+  return '运行中（' + String(config.intervalMs) + 'ms 探针 / ' + String(config.timeoutMs) + 'ms 超时 / '
+    + String(config.maxStrikes) + ' 次即强退）';
 }
 
 /**

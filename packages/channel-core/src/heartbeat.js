@@ -20,7 +20,8 @@ import { systemClock } from './util.js';
  * 心跳与诊断面（设计文档 §9.3）。
  *
  * DSH 没有 pidfile，非 Web profile 启动成功完全静默，所以存活必须有自证：
- * 每 `intervalMs` 原子写一次 `$DSH_HOME/run/heartbeat.json`，字段就是 doctor 与健康计时器要读的那几个。
+ * 每 `intervalMs` 原子写一次 `$DSH_HOME/run/heartbeat.json`，字段就是 `--doctor` 与运维观测要读的那几个
+ * （它不再驱动任何定时重启；主线程阻塞由进程内看门狗发现）。
  * 定时器**不 unref**：它本身就是常驻进程的 ref 句柄之一。
  */
 export class Heartbeat {

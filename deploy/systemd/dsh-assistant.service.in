@@ -1,4 +1,4 @@
-# 个人 AI 助理的 systemd 用户单元模板。
+# 个人 AI 助理的 systemd 用户单元模板（唯一的单元：单主服务 + 进程内 Worker 看门狗）。
 #
 # 由 deploy/install.sh 渲染出 ~/.config/systemd/user/dsh-assistant.service：
 #   @REPO_ROOT@    本仓库的绝对路径（ExecStartPre 的启动快照脚本）
@@ -18,9 +18,19 @@
 # Web 控制台由本单元内的 dsh 进程提供，只监听 127.0.0.1:3080（DSH_ASSISTANT_WEB_PORT 可改，
 # 见 EnvironmentFile）。远程访问用 SSH 端口转发，不要改成对外地址：
 #   ssh -N -L 3080:127.0.0.1:3080 <本机>   →   http://127.0.0.1:3080/
+#
+# 存活自证分两层，都由本单元承担，**不再有独立的 health service/timer**：
+#  - DSH_ASSISTANT_WATCHDOG=1：channel-core 在**进程内**起一个 Worker 探针。主线程被同步阻塞
+#    （工具调用/流解析卡死）时 Worker 仍在计时，连续 3 次无回包就向本进程发 SIGKILL；
+#  - Restart=on-failure：被 SIGKILL / 异常退出后自动拉起。显式 `systemctl --user stop` 是干净退出
+#    （daemon 没有"以退出码 0 请求重启"的路径），因此停就是停，不会被拉回来。
+# 与 systemd 原生 WatchdogSec 的关系：WatchdogSec 要求进程主动 sd_notify(WATCHDOG=1)，DSH 没有这条
+# 通路；进程内 Worker 看门狗覆盖"主线程事件循环停摆"，Restart=on-failure 覆盖"进程直接消失"。
 [Unit]
 Description=Personal AI Assistant
-StartLimitIntervalSec=0
+# 重启限流：5 分钟内最多 5 次。看门狗强杀 + 反复崩溃时不要无限重拉，留出排障窗口。
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -29,6 +39,8 @@ ExecStart=@DSH_BIN@ --profile assistant
 Environment=DSH_HOME=@ASSISTANT_HOME@
 Environment=HOME=%h
 Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+# 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
+Environment=DSH_ASSISTANT_WATCHDOG=1
 EnvironmentFile=@CONFIG_DIR@/env
 # 代理（http_proxy/https_proxy/no_proxy/NODE_USE_ENV_PROXY）放在 EnvironmentFile 里：
 # 地址属于本机环境，不进仓库。
@@ -37,8 +49,10 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 RestrictSUIDSGID=yes
 WorkingDirectory=@ASSISTANT_HOME@/workspace
-Restart=always
+# 只有"非 0 退出/被信号杀死"才重启：显式 stop 后保持停止。
+Restart=on-failure
 RestartSec=5
+# 比 DSH 的清理上限宽一点：给 adapter.stop()/账本 settle 留时间。
 TimeoutStopSec=45
 
 [Install]
