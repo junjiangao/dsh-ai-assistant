@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@junjiangao/channel-core": "file:../channel-core",
-    "@junjiangao/channel-telegram": "file:../channel-telegram"
+    "@junjiangao/channel-telegram": "file:../channel-telegram",
+    "@junjiangao/channel-wecom": "file:../channel-wecom"
   }
 }

@@ -11,6 +11,14 @@ import { identityProblems, loadIdentity } from './identity.js';
  */
 
 /**
+ * 一条通道探活。`probe` 缺失表示该通道未启用：只报告状态，不误报 fail（reviewer #5）。
+ * @typedef {object} ChannelProbe
+ * @property {string} id 通道标识（telegram / wecom …）
+ * @property {() => Promise<{ ok: boolean, detail?: string }>} [probe]
+ * @property {string} [detail] 未启用时的说明
+ */
+
+/**
  * 一页诊断（设计文档 §9.3）。
  *
  * 只读：不取 pid 锁、不启动通道、不写任何状态。因此在助理正在运行时也可以安全地跑。
@@ -21,11 +29,11 @@ import { identityProblems, loadIdentity } from './identity.js';
  * @param {{ dshHome: string, probeTimeoutMs: number }} deps.config
  * @param {NodeJS.ProcessEnv} [deps.env]
  * @param {number} [deps.now]
- * @param {() => Promise<{ ok: boolean, detail?: string }>} [deps.probeTelegram]
+ * @param {ChannelProbe[]} [deps.channels] 通道探活清单（只含实际启用的通道 + 未启用说明）
  * @param {number} [deps.heartbeatStaleMs] 心跳超过这个年龄记 warn（默认 90s）
  * @returns {Promise<{ checks: Check[], ok: boolean, text: string }>}
  */
-export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), probeTelegram, heartbeatStaleMs = 90000 }) {
+export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), channels = [], heartbeatStaleMs = 90000 }) {
   /** @type {Check[]} */
   const checks = [];
   /** @param {string} name @param {'ok'|'warn'|'fail'} status @param {string} detail */
@@ -82,15 +90,23 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   if (env.NODE_USE_ENV_PROXY !== '1') proxyIssues.push('NODE_USE_ENV_PROXY 未设为 1（Node fetch 默认不读代理）');
   add('代理', proxyIssues.length === 0 ? 'ok' : 'warn', proxyIssues.length === 0 ? '已配置出站代理，Node 环境代理已启用' : proxyIssues.join('；'));
 
-  // 6. 通道连通性
-  if (probeTelegram === undefined) {
+  // 6. 通道连通性：按实际启用的通道分条报告（reviewer #5）
+  if (channels.length === 0) {
     add('通道', 'warn', '没有可用的探活实现');
   } else {
-    try {
-      const probe = await probeTelegram();
-      add('通道', probe.ok ? 'ok' : 'fail', probe.detail ?? (probe.ok ? '连通' : '不可用'));
-    } catch (error) {
-      add('通道', 'fail', `探活失败：${error instanceof Error ? error.message : String(error)}`);
+    for (const channel of channels) {
+      const name = `通道 ${channel.id}`;
+      if (typeof channel.probe !== 'function') {
+        // 未启用不是问题：记 ok，避免纯 Telegram 部署天天看到一条"通道不可用"的告警。
+        add(name, 'ok', channel.detail ?? '未启用');
+        continue;
+      }
+      try {
+        const probe = await channel.probe();
+        add(name, probe.ok ? 'ok' : 'fail', probe.detail ?? (probe.ok ? '连通' : '不可用'));
+      } catch (error) {
+        add(name, 'fail', `探活失败：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
 

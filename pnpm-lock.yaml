@@ -49,6 +49,9 @@ importers:
       '@junjiangao/channel-telegram':
         specifier: file:../channel-telegram
         version: link:../channel-telegram
+      '@junjiangao/channel-wecom':
+        specifier: file:../channel-wecom
+        version: link:../channel-wecom
 
   packages/channel-core: {}
 

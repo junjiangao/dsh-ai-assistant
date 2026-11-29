@@ -100,7 +100,7 @@ export function apply(ctx, rawConfig = {}) {
         config,
         env: internals.env,
         now: internals.now(),
-        probeTelegram: async () => await probeTelegram(config)
+        channels: await channelProbes(config)
       });
     })();
     runDoctored
@@ -119,12 +119,36 @@ export function apply(ctx, rawConfig = {}) {
 }
 
 /**
- * 用通道包探活；通道包没装（或只是占位符）都不该让诊断崩掉。
+ * `--doctor` 的通道探活清单（reviewer #5）。
+ *
+ * - Telegram 始终探活：它是默认通道，占位符传输也应如实说明；
+ * - 企业微信只在 `DSH_WECOM_MODE` 已配置时探活，未配置时只标"未启用"，不误报 fail；
+ * - 通道包没装（或只是占位符）都不该让诊断崩掉。
  * @param {{ probeTimeoutMs: number }} config
- * @returns {Promise<{ ok: boolean, detail?: string }>}
+ * @returns {Promise<import('./doctor.js').ChannelProbe[]>}
  */
-async function probeTelegram(config) {
-  const module = await import('@junjiangao/channel-telegram').catch(() => undefined);
-  if (module?.probeFromEnv === undefined) return { ok: false, detail: '未安装 @junjiangao/channel-telegram' };
-  return await module.probeFromEnv({ env: internals.env, timeoutMs: config.probeTimeoutMs });
+async function channelProbes(config) {
+  /** @type {import('./doctor.js').ChannelProbe[]} */
+  const channels = [{
+    id: 'telegram',
+    probe: async () => {
+      const module = await import('@junjiangao/channel-telegram').catch(() => undefined);
+      if (module?.probeFromEnv === undefined) return { ok: false, detail: '未安装 @junjiangao/channel-telegram' };
+      return await module.probeFromEnv({ env: internals.env, timeoutMs: config.probeTimeoutMs });
+    }
+  }];
+  const wecomMode = (internals.env.DSH_WECOM_MODE ?? '').trim();
+  if (wecomMode === '') {
+    channels.push({ id: 'wecom', detail: '未启用（未设置 DSH_WECOM_MODE）' });
+    return channels;
+  }
+  channels.push({
+    id: 'wecom',
+    probe: async () => {
+      const module = await import('@junjiangao/channel-wecom').catch(() => undefined);
+      if (module?.probeFromEnv === undefined) return { ok: false, detail: '未安装 @junjiangao/channel-wecom' };
+      return await module.probeFromEnv({ env: internals.env });
+    }
+  });
+  return channels;
 }

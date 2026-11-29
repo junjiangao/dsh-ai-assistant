@@ -10,13 +10,17 @@
 #
 # --link 用 `link:` 而不是 `file:` 安装 bundle：本地开发时改仓库代码立即生效
 # （生产安装用 file: 快照：pnpm 把包文件硬链接进 profile；就地改内容会同步，新增/改名不会）。
+# link 模式要显式 link 的同级包清单来自 assistant-bundle 的 file: 依赖，不再手写名单。
+#
+# **DSH 版本必须与项目基线一致**（基线写在 deploy/gen-preset.mjs 的 BASELINE_VERSION）：
+# 安装、preset 校验与实际运行共用 `DSH_BIN` 这一份安装树，不允许"用一套校验、用另一套运行"。
 #
 # 它做的事：
 #   1. 建数据根与目录骨架；
 #   2. 从模板落地 SOUL/SYSTEM/AGENTS、长期记忆 MEMORY/USER 与 ~/.config/dsh-assistant/env（仅当缺失）；
 #   3. 生成 preset 快照（会核对 bundle 引用的 row id 与 preset 结构是否随 DSH 升级失效）；
 #   4. 建/更新 profile assistant：bundles = [dsh-base, dsh-web-app, assistant-bundle]；
-#   5. 渲染并安装 systemd 用户单元与健康 timer；
+#   5. 渲染并安装唯一的 systemd 用户单元（单主服务 + 进程内看门狗）；
 #   6. 跑一次 identity-snapshot。
 set -euo pipefail
 
@@ -53,6 +57,21 @@ done
 if [ -n "${DSH_HOME:-}" ] && [ "$DSH_HOME" != "$ASSISTANT_HOME" ]; then
   echo "install: 忽略环境里的 DSH_HOME=$DSH_HOME（那是其它 profile 的数据根）；本助理用 $ASSISTANT_HOME（--home 可改）" >&2
 fi
+# 与 DSH 桌面版的数据根冲突：桌面 App（含 Web 控制台）固定用 ~/.dsh，
+# 把助理也装进去会和桌面 profile/会话混在一起，出问题很难分辨是谁的。
+canonical() {
+  realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"
+}
+if [ "$(canonical "$ASSISTANT_HOME")" = "$(canonical "$HOME/.dsh")" ]; then
+  cat >&2 <<EOF
+install: 拒绝使用 $HOME/.dsh 作为助理数据根
+  那是 DSH 桌面版（含 Web 控制台）的默认数据根；助理的 profile、会话与状态会与它混在一起。
+  请换一个目录，例如：
+    $0 --home "$HOME/.dsh-assistant" ...
+  或者不传 --home，使用默认的 ~/.dsh-assistant。
+EOF
+  exit 2
+fi
 # 子进程（dsh plugin / identity-snapshot / gen-preset）都按这个数据根工作。
 export DSH_HOME="$ASSISTANT_HOME"
 PROFILE_DIR="$ASSISTANT_HOME/profiles/assistant"
@@ -84,8 +103,35 @@ else
 fi
 PNPM_BIN_DIR="$(dirname "$(readlink -f "$PNPM_BIN")")"
 
+# ── 0.1 基线核对：安装、校验、运行必须是同一份 DSH ──────────────────────────────
+# 基线只写在 gen-preset.mjs 一处，这里读出来，避免两处版本号漂移。
+BASELINE_VERSION="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
+[ -n "$BASELINE_VERSION" ] || { echo "install: 无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION" >&2; exit 1; }
+DSH_VERSION="$("$DSH_BIN" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+[ -n "$DSH_VERSION" ] || { echo "install: 无法执行 `$DSH_BIN --version`；请确认 DSH_BIN 指向可用的 dsh" >&2; exit 1; }
+if [ "$DSH_VERSION" != "$BASELINE_VERSION" ]; then
+  cat >&2 <<EOF
+install: DSH 版本不匹配，拒绝继续（安装/校验/运行必须用同一套 DSH）
+  DSH_BIN       = $DSH_BIN
+  dsh --version = $DSH_VERSION
+  项目基线      = $BASELINE_VERSION（deploy/gen-preset.mjs）
+
+两种解决方式：
+  1. 升级全局 dsh：pnpm add -g @deepseek-ai/dsh@$BASELINE_VERSION
+  2. 指向已安装的匹配版本：
+     DSH_BIN=/path/to/dsh@$BASELINE_VERSION $0 ...
+EOF
+  exit 1
+fi
+# preset 校验也必须用同一棵树：把 DSH_BIN 解析出的 dsh-web-app 显式传下去。
+if ! WEB_APP_DIR="$(node "$REPO_ROOT/deploy/gen-preset.mjs" --print-web-app --dsh-bin "$DSH_BIN")"; then
+  echo "install: 无法定位 $DSH_BIN 所属安装树里的 dsh-web-app（需要 @deepseek-ai/dsh-web-app@$BASELINE_VERSION）" >&2
+  exit 1
+fi
+
 say "install: DSH_HOME=$DSH_HOME"
-say "install: dsh=$DSH_BIN"
+say "install: dsh=$DSH_BIN（$DSH_VERSION）"
+say "install: dsh-web-app=$WEB_APP_DIR"
 say "install: node=$NODE_BIN_DIR"
 
 # ── 1. 目录骨架 ────────────────────────────────────────────────────────────────
@@ -120,11 +166,12 @@ if [ -f "$CONFIG_DIR/env" ] && [ "$(stat -c '%a' "$CONFIG_DIR/env")" != "600" ];
 fi
 
 # ── 3. preset 快照 ────────────────────────────────────────────────────────────
-say "install: 生成 preset 快照并核对 row 引用"
+say "install: 生成 preset 快照并核对 row 引用（--web-app $WEB_APP_DIR）"
+# --strict：本 bundle 引用的 row id / 包名必须全部命中（安装时不允许"悄悄失效"的补丁）。
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "  + node $REPO_ROOT/deploy/gen-preset.mjs"
+  say "  + node $REPO_ROOT/deploy/gen-preset.mjs --strict --web-app $WEB_APP_DIR"
 else
-  node "$REPO_ROOT/deploy/gen-preset.mjs"
+  node "$REPO_ROOT/deploy/gen-preset.mjs" --strict --web-app "$WEB_APP_DIR"
 fi
 
 # ── 4. profile ────────────────────────────────────────────────────────────────
@@ -133,32 +180,82 @@ if [ ! -f "$PROFILE_DIR/package.json" ]; then
   say "install: 初始化 profile assistant（首次会创建 package.json 与 pnpm 工作区设置）"
   run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"
 else
+  # 与子依赖同一条口径：协议要对（--link 要求 link:、默认要求 file:），
+  # 且声明目标必须指向**当前仓库**的 packages/assistant-bundle —— 指向旧 checkout 时重新 add 收敛。
+  # （link 模式再核对 node_modules 里的实际链接；file: 是 pnpm 快照，不必同路径。）
   if ! node -e '
 const fs = require("node:fs");
-const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-const deps = manifest.dependencies ?? {};
-const wanted = Object.keys(deps).find((name) => name === "@junjiangao/assistant-bundle");
-process.exit(wanted && /^(file|link):/.test(deps[wanted]) ? 0 : 1);
-' "$PROFILE_DIR/package.json"; then
-    say "install: 补装 assistant-bundle 到 profile"
+const path = require("node:path");
+const manifestPath = process.argv[1];
+const protocol = process.argv[2];
+const wanted = process.argv[3];
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const spec = manifest.dependencies?.["@junjiangao/assistant-bundle"];
+if (typeof spec !== "string" || !spec.startsWith(protocol + ":")) process.exit(1);
+const real = (target) => {
+  try { return fs.realpathSync.native(target); } catch { return undefined; }
+};
+const expected = real(wanted);
+if (expected === undefined) process.exit(1);
+const declared = real(path.resolve(path.dirname(manifestPath), spec.slice(protocol.length + 1)));
+if (declared !== expected) process.exit(1);
+if (protocol === "link") {
+  const installed = real(path.join(path.dirname(manifestPath), "node_modules", "@junjiangao", "assistant-bundle"));
+  if (installed !== expected) process.exit(1);
+}
+' "$PROFILE_DIR/package.json" "$BUNDLE_PROTOCOL" "$REPO_ROOT/packages/assistant-bundle" 2>/dev/null; then
+    say "install: assistant-bundle 协议或目标与当前仓库不一致，重新 add 收敛（$BUNDLE_PROTOCOL:$REPO_ROOT/packages/assistant-bundle）"
     run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"
   fi
 fi
 
 # `link:` 安装不会展开 bundle 包的依赖（pnpm 只链接它本身），因此开发模式要把
-# 三个同级包显式 link 进 profile，否则通道插件在 profile 里 import 不到。
+# **bundle 声明为本地依赖的全部同级包**显式 link 进 profile。
+# 清单从 assistant-bundle/package.json 的 file:/link: 依赖推导：新增通道/工具包不会再漏（reviewer #1）。
 if [ "$BUNDLE_PROTOCOL" = "link" ]; then
-  for package_name in channel-core channel-telegram assistant-startup; do
+  LOCAL_PACKAGES="$(node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const manifestPath = process.argv[1];
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const deps = manifest.dependencies ?? {};
+for (const [name, spec] of Object.entries(deps)) {
+  const text = String(spec);
+  if (!/^(file|link):/.test(text)) continue;
+  const dir = path.resolve(path.dirname(manifestPath), text.replace(/^(file|link):/, ""));
+  process.stdout.write(name + "\t" + dir + "\n");
+}
+' "$REPO_ROOT/packages/assistant-bundle/package.json")"
+  [ -n "$LOCAL_PACKAGES" ] || { echo "install: assistant-bundle 没有声明任何本地依赖，link 模式无事可做" >&2; exit 1; }
+  while IFS=$'\t' read -r package_name package_dir; do
+    [ -n "$package_name" ] || continue
+    if [ ! -f "$package_dir/package.json" ]; then
+      echo "install: bundle 依赖 $package_name 指向 $package_dir，但那里没有 package.json" >&2
+      exit 1
+    fi
+    # 不只看"包名在不在"：协议必须是 link:，且声明目标与 node_modules 里的实际链接
+    # 都要指向**当前仓库**——否则会静默用着旧仓库/旧协议（file: 快照）跑开发模式。
     if ! node -e '
 const fs = require("node:fs");
-const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-const deps = manifest.dependencies ?? {};
-process.exit(deps["@junjiangao/" + process.argv[2]] === undefined ? 1 : 0);
-' "$PROFILE_DIR/package.json" "$package_name"; then
-      say "install: link 模式补装 @junjiangao/$package_name"
-      run "$DSH_BIN" plugin --profile assistant add "link:$REPO_ROOT/packages/$package_name"
+const path = require("node:path");
+const manifestPath = process.argv[1];
+const name = process.argv[2];
+const wanted = process.argv[3];
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const spec = manifest.dependencies?.[name];
+if (typeof spec !== "string" || !spec.startsWith("link:")) process.exit(1);
+const real = (target) => {
+  try { return fs.realpathSync.native(target); } catch { return undefined; }
+};
+const expected = real(wanted);
+if (expected === undefined) process.exit(1);
+if (real(path.resolve(path.dirname(manifestPath), spec.slice("link:".length))) !== expected) process.exit(1);
+if (real(path.join(path.dirname(manifestPath), "node_modules", name)) !== expected) process.exit(1);
+' "$PROFILE_DIR/package.json" "$package_name" "$package_dir" 2>/dev/null; then
+      say "install: link 模式收敛 $package_name → $package_dir"
+      run "$DSH_BIN" plugin --profile assistant add "link:$package_dir"
     fi
-  done
+  done <<< "$LOCAL_PACKAGES"
 fi
 
 say "install: 对齐 bundles 顺序为 [dsh-base, dsh-web-app, assistant-bundle]"
@@ -190,6 +287,7 @@ render() {
   sed -e "s#@REPO_ROOT@#$REPO_ROOT#g" \
       -e "s#@DSH_BIN@#$DSH_BIN#g" \
       -e "s#@ASSISTANT_HOME@#$ASSISTANT_HOME#g" \
+      -e "s#@DSH_HOME@#$DSH_HOME#g" \
       -e "s#@CONFIG_DIR@#$CONFIG_DIR#g" \
       -e "s#@NODE_BIN_DIR@#$NODE_BIN_DIR#g" \
       -e "s#@PNPM_BIN_DIR@#$PNPM_BIN_DIR#g" \
@@ -199,14 +297,15 @@ render() {
 
 if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   run mkdir -p "$UNIT_DIR"
+  # 只有一个单元：存活由单元内的 Restart=on-failure 与 channel-core 的进程内看门狗负责，
+  # 不再安装 dsh-assistant-health.service / .timer。
   render "$REPO_ROOT/deploy/systemd/dsh-assistant.service.in" "$UNIT_DIR/dsh-assistant.service"
-  render "$REPO_ROOT/deploy/systemd/dsh-assistant-health.service.in" "$UNIT_DIR/dsh-assistant-health.service"
-  run install -m 644 "$REPO_ROOT/deploy/systemd/dsh-assistant-health.timer" "$UNIT_DIR/dsh-assistant-health.timer"
   run systemctl --user daemon-reload
-  run systemctl --user enable dsh-assistant.service dsh-assistant-health.timer
+  run systemctl --user enable dsh-assistant.service
   if [ "$START" -eq 1 ]; then
     run systemctl --user restart dsh-assistant.service
-    run systemctl --user start dsh-assistant-health.timer
+  else
+    say "install: 未重启服务；看门狗（Restart=on-failure + DSH_ASSISTANT_WATCHDOG=1）重启后生效"
   fi
 else
   say "install: 跳过 systemd（--no-systemd 或系统没有 systemctl）"

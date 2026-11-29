@@ -45,14 +45,14 @@ describe('doctor', () => {
       config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
       env: /** @type {any} */ (fixture.env),
       now: fixture.now,
-      probeTelegram: async () => ({ ok: true, detail: '占位符传输' })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: true, detail: '占位符传输' }) }]
     });
     assert.equal(report.ok, true);
     assert.equal(report.checks.filter((check) => check.status === 'fail').length, 0);
     assert.match(report.text, /助理诊断（DSH_HOME=/u);
     assert.match(report.text, /结论：可运行/u);
     const names = report.checks.map((check) => check.name);
-    for (const name of ['数据根', '身份', '心跳', '单实例', '代理', '通道', '调度', '预设', '会话', '留痕']) {
+    for (const name of ['数据根', '身份', '心跳', '单实例', '代理', '通道 telegram', '调度', '预设', '会话', '留痕']) {
       assert.ok(names.includes(name), `缺少检查项 ${name}`);
     }
   });
@@ -62,7 +62,7 @@ describe('doctor', () => {
       ctx: { get: () => undefined },
       config: { dshHome: join(tmpdir(), 'doctor-does-not-exist'), probeTimeoutMs: 1000 },
       env: /** @type {any} */ ({}),
-      probeTelegram: async () => ({ ok: false, detail: '未配置' })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: false, detail: '未配置' }) }]
     });
     assert.equal(missing.ok, false);
     assert.equal(missing.checks.find((check) => check.name === '数据根')?.status, 'fail');
@@ -76,7 +76,7 @@ describe('doctor', () => {
       config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
       env: /** @type {any} */ (fixture.env),
       now: fixture.now,
-      probeTelegram: async () => ({ ok: true })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: true }) }]
     });
     assert.equal(report.checks.find((check) => check.name === '单实例')?.status, 'warn');
     assert.equal(report.checks.find((check) => check.name === '心跳')?.status, 'warn');
@@ -108,7 +108,7 @@ describe('doctor', () => {
       config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
       env: /** @type {any} */ (fixture.env),
       now: fixture.now,
-      probeTelegram: async () => ({ ok: true })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: true }) }]
     });
     const memoryCheck = normal.checks.find((check) => check.name === '记忆');
     assert.equal(memoryCheck?.status, 'ok');
@@ -119,7 +119,7 @@ describe('doctor', () => {
       config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
       env: /** @type {any} */ (fixture.env),
       now: fixture.now,
-      probeTelegram: async () => ({ ok: true })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: true }) }]
     });
     assert.equal(truncated.checks.find((check) => check.name === '记忆')?.status, 'warn');
     assert.equal(truncated.ok, true, '截断只是提示，不应判定为失败');
@@ -132,11 +132,62 @@ describe('doctor', () => {
       config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
       env: /** @type {any} */ ({}),
       now: fixture.now,
-      probeTelegram: async () => ({ ok: false, detail: '401 Unauthorized' })
+      channels: [{ id: 'telegram', probe: async () => ({ ok: false, detail: '401 Unauthorized' }) }]
     });
-    assert.equal(report.checks.find((check) => check.name === '通道')?.status, 'fail');
+    assert.equal(report.checks.find((check) => check.name === '通道 telegram')?.status, 'fail');
     assert.equal(report.checks.find((check) => check.name === '预设')?.status, 'warn');
     assert.equal(report.ok, false);
-    assert.match(report.text, /结论：有 1 项需要处理/u);
+    assert.match(report.text, /有 1 项需要处理/u);
+  });
+
+  it('多通道：按启用情况分条探活，未启用的通道不算 fail（reviewer #5）', async () => {
+    const fixture = healthyHome();
+    const both = await runDoctor({
+      ctx: fixture.ctx,
+      config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
+      env: /** @type {any} */ (fixture.env),
+      now: fixture.now,
+      channels: [
+        { id: 'telegram', probe: async () => ({ ok: true, detail: '占位符传输' }) },
+        { id: 'wecom', probe: async () => ({ ok: false, detail: 'gettoken 失败：40013 invalid corpid' }) }
+      ]
+    });
+    assert.equal(both.checks.find((check) => check.name === '通道 telegram')?.status, 'ok');
+    assert.equal(both.checks.find((check) => check.name === '通道 wecom')?.status, 'fail');
+    assert.equal(both.ok, false);
+    assert.match(both.text, /通道 wecom：gettoken 失败/u);
+
+    const onlyTelegram = await runDoctor({
+      ctx: fixture.ctx,
+      config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
+      env: /** @type {any} */ (fixture.env),
+      now: fixture.now,
+      channels: [
+        { id: 'telegram', probe: async () => ({ ok: true, detail: '占位符传输' }) },
+        { id: 'wecom', detail: '未启用（未设置 DSH_WECOM_MODE）' }
+      ]
+    });
+    const wecom = onlyTelegram.checks.find((check) => check.name === '通道 wecom');
+    assert.equal(wecom?.status, 'ok', '未启用不该记成 fail 或 warn');
+    assert.match(wecom?.detail ?? '', /未启用/u);
+    assert.equal(onlyTelegram.ok, true);
+  });
+
+  it('探活抛异常时记 fail，不影响其它通道', async () => {
+    const fixture = healthyHome();
+    const report = await runDoctor({
+      ctx: fixture.ctx,
+      config: { dshHome: fixture.home, probeTimeoutMs: 1000 },
+      env: /** @type {any} */ (fixture.env),
+      now: fixture.now,
+      channels: [
+        { id: 'telegram', probe: async () => ({ ok: true }) },
+        { id: 'wecom', probe: async () => { throw new Error('ECONNREFUSED'); } }
+      ]
+    });
+    assert.equal(report.checks.find((check) => check.name === '通道 telegram')?.status, 'ok');
+    const wecom = report.checks.find((check) => check.name === '通道 wecom');
+    assert.equal(wecom?.status, 'fail');
+    assert.match(wecom?.detail ?? '', /ECONNREFUSED/u);
   });
 });

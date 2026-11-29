@@ -48,20 +48,38 @@ const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
 ]);
 
 /**
+ * @typedef {object} Options
+ * @property {boolean} check
+ * @property {boolean} strict
+ * @property {string | undefined} webApp
+ * @property {string | undefined} dshBin 用于 --print-web-app：定位"这一份" DSH 的 dsh-web-app
+ * @property {boolean} printWebApp 只解析并打印该 DSH 安装树里的 dsh-web-app 目录
+ */
+
+/**
  * @param {string[]} argv
- * @returns {{ check: boolean, strict: boolean, webApp: string | undefined }}
+ * @returns {Options}
  */
 function parseArgs(argv) {
-  /** @type {{ check: boolean, strict: boolean, webApp: string | undefined }} */
-  const options = { check: false, strict: false, webApp: process.env.DSH_WEB_APP_DIR };
+  /** @type {Options} */
+  const options = { check: false, strict: false, webApp: process.env.DSH_WEB_APP_DIR, dshBin: process.env.DSH_BIN, printWebApp: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--check') options.check = true;
     else if (argument === '--strict') options.strict = true;
+    else if (argument === '--print-web-app') options.printWebApp = true;
     else if (argument === '--web-app') options.webApp = argv[++index];
     else if (argument?.startsWith('--web-app=')) options.webApp = argument.slice('--web-app='.length);
+    else if (argument === '--dsh-bin') options.dshBin = argv[++index];
+    else if (argument?.startsWith('--dsh-bin=')) options.dshBin = argument.slice('--dsh-bin='.length);
     else if (argument === '--help' || argument === '-h') {
-      process.stdout.write('用法：node deploy/gen-preset.mjs [--check] [--strict] [--web-app <dsh-web-app 目录>]\n');
+      process.stdout.write([
+        '用法：node deploy/gen-preset.mjs [--check] [--strict] [--web-app <dsh-web-app 目录>]',
+        '      node deploy/gen-preset.mjs --print-web-app [--dsh-bin <dsh 可执行文件>]',
+        '',
+        '--print-web-app  打印该 dsh 安装树里的 dsh-web-app 目录（供 install.sh 与校验共用同一份 DSH）',
+        ''
+      ].join('\n'));
       process.exit(0);
     } else {
       throw new Error('未知参数：' + argument);
@@ -171,6 +189,118 @@ function locateWebApp(explicit) {
       ? '（没有可用目录）'
       : found.map((entry) => dsh_web_app_note(entry)).join('\n  '))
   ].join('\n'));
+}
+
+/**
+ * 找**指定那份 DSH 可执行文件**所属安装树里的 `dsh-web-app`。
+ *
+ * 为什么不能直接用 `locateWebApp()` 的自动发现：那会挑"机器上任意一份版本匹配的 dsh-web-app"，
+ * 于是可能用 A 的 preset 校验、却用 B 去安装/运行（reviewer 的 #1）。
+ * 这里只认 `dshBin` 自己的线索：
+ *  1. 可执行文件直接在 `node_modules/@deepseek-ai/dsh/` 下（桌面随包构建、直接 node 调用都属这类）；
+ *  2. shim 脚本里写死的 `NODE_PATH` / `# cmd-shim-target=` / `dsh_runtime=`（pnpm、harness 自己的启动器）；
+ *  3. 可执行文件同级的 `node_modules` 与上一级 `node_modules`。
+ * 全部候选都要求版本等于基线，找不到就报错并列出找到的版本。
+ * @param {string | undefined} dshBin
+ * @returns {string}
+ */
+function locateWebAppForBin(dshBin) {
+  if (typeof dshBin !== 'string' || dshBin.trim() === '') {
+    throw new Error('需要 --dsh-bin <dsh 可执行文件> 或环境变量 DSH_BIN，才能定位"这一份" DSH 的 dsh-web-app');
+  }
+  const bin = resolve(dshBin.trim());
+  if (!existsSync(bin)) throw new Error('--dsh-bin 指向的文件不存在：' + bin);
+  const real = safeRealpath(bin);
+
+  /** @param {string} dir */
+  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  /** @param {string} dir @returns {string | undefined} */
+  const versionOf = (dir) => {
+    const manifest = readPackageJson(join(dir, 'package.json'));
+    return typeof manifest?.version === 'string' ? manifest.version : undefined;
+  };
+
+  /** @type {string[]} */
+  const candidates = [];
+  // 1. 可执行文件就在 @deepseek-ai/dsh 包内：向上找到作用域目录。
+  for (const path of [real, bin]) {
+    let dir = dirname(path);
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (dirname(dir).endsWith(join('node_modules', '@deepseek-ai'))) {
+        candidates.push(join(dirname(dir), 'dsh-web-app'));
+        break;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  // 2. 从脚本内容里读"DSH 自己怎么找插件"。
+  /** @type {string[]} */
+  const searchPaths = [];
+  try {
+    const text = readFileSync(real, 'utf8');
+    for (const match of text.matchAll(/NODE_PATH='([^']+)'/gu)) {
+      if (match[1]) searchPaths.push(...match[1].split(':'));
+    }
+    const target = /# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
+    if (target) searchPaths.push(join(dirname(target), '..'));
+    const runtime = /dsh_runtime="?\$\{?HOME\}?([^"\s]+)"?/u.exec(text)?.[1]
+      ?? /dsh_runtime="([^"]+)"/u.exec(text)?.[1]
+      ?? /dsh_runtime=(\S+)/u.exec(text)?.[1];
+    if (runtime) searchPaths.push(runtime.replace(/^\$HOME/u, process.env.HOME ?? ''));
+  } catch {
+    /* 不是文本脚本（例如 ELF）：用路径线索就够 */
+  }
+  // 2b. shell 包装脚本（如 ~/.local/bin/dsh-desktop-cli → <版本>/resources/runtime/cli/bin/dsh）：
+  //     它把 Electron 随包挂在 <resources>/app.asar.unpacked/dsh，脚本里没有 NODE_PATH。
+  //     沿脚本所在目录向上找 app.asar.unpacked/dsh / app.asar/dsh（resources 通常在上 3 层内）。
+  try {
+    const text = readFileSync(real, 'utf8');
+    if (text.includes('app.asar')) {
+      let dir = dirname(real);
+      for (let depth = 0; depth < 8; depth += 1) {
+        candidates.push(join(dir, 'app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+        candidates.push(join(dir, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+  } catch {
+    /* 读不了脚本就只靠路径线索 */
+  }
+  // 3. 可执行文件同级与上两级的 node_modules。
+  searchPaths.push(join(dirname(real), 'node_modules'), join(dirname(real), '..', 'node_modules'), join(dirname(real), '..', '..', 'node_modules'));
+  for (const dir of searchPaths) candidates.push(join(dir, '@deepseek-ai', 'dsh-web-app'));
+
+  /** @type {{ dir: string, version: string | undefined }[]} */
+  const found = [];
+  for (const candidate of [...new Set(candidates)].filter(usable)) {
+    found.push({ dir: candidate, version: versionOf(candidate) });
+  }
+  const matched = found.find((entry) => entry.version === BASELINE_VERSION);
+  if (matched !== undefined) return matched.dir;
+  throw new Error([
+    'DSH_BIN=' + bin + ' 所属安装树里没有 dsh-web-app@' + BASELINE_VERSION + '（接口基线）。',
+    '安装、校验与运行必须用同一份 DSH：把 DSH_BIN 指向匹配版本的 dsh，或先升级全局 dsh：',
+    '  pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
+    '该可执行文件附近找到的候选：\n  ' + (found.length === 0
+      ? '（没有 dsh-web-app 目录）'
+      : found.map((entry) => dsh_web_app_note(entry)).join('\n  '))
+  ].join('\n'));
+}
+
+/**
+ * @param {string} path
+ * @returns {string}
+ */
+function safeRealpath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
 }
 
 /**
@@ -344,7 +474,40 @@ function validateReferences(layers) {
 }
 
 const options = parseArgs(process.argv.slice(2));
-const webApp = locateWebApp(options.webApp);
+// --print-web-app：只解析"这一份 DSH"的安装树，供 install.sh 与校验共用同一份 DSH（reviewer #1）。
+if (options.printWebApp) {
+  try {
+    process.stdout.write(locateWebAppForBin(options.dshBin) + '\n');
+    process.exit(0);
+  } catch (error) {
+    process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+    process.exit(1);
+  }
+}
+/**
+ * 选哪一棵 dsh-web-app：
+ *  - 显式 `--web-app` 优先；
+ *  - 否则若给了 `DSH_BIN`（环境变量或 `--dsh-bin`），**只认它自己的安装树**——安装、校验、运行必须同一份；
+ *    这里不静默回退到其它匹配版本的目录，配置错误就应该失败。
+ *  - 都没有才用自动发现（CI / 纯校验场景）。
+ * @param {Options} options
+ * @returns {string}
+ */
+function resolveWebApp(options) {
+  if (options.webApp !== undefined) return locateWebApp(options.webApp);
+  if (typeof options.dshBin === 'string' && options.dshBin.trim() !== '') return locateWebAppForBin(options.dshBin);
+  return locateWebApp(undefined);
+}
+
+/** @type {string} */
+let webApp;
+try {
+  webApp = resolveWebApp(options);
+} catch (error) {
+  // 安装树定位失败是配置问题，不该甩一屏栈：给一句人话 + 退出码即可。
+  process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+  process.exit(1);
+}
 const sourcePath = join(webApp, 'presets', 'standard.patch.yml');
 const source = readFileSync(sourcePath, 'utf8');
 const version = JSON.parse(readFileSync(join(webApp, 'package.json'), 'utf8')).version;
