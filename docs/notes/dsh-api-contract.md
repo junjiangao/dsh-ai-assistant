@@ -349,12 +349,12 @@ capabilities = { edit: false }
 
 - 回调是**扁平 XML**：`<xml><Key><![CDATA[value]]></Key>…</xml>`，没有属性与嵌套业务字段
   （`packages/channel-wecom/src/xml.js` 只实现这个子集；不展开实体，天然免疫实体膨胀攻击）。
-- 企业微信只等 **5 秒**：本项目先回 `success`，再异步处理；不使用被动回复（模型回合远不止 5 秒）。
+- 企业微信只等 **5 秒**：本项目按「验签解密 → 落盘收件箱 → ACK」处理，不做被动回复（见 §18.6）。
 - 消息类型：`text` / `image` / `voice` / `video` / `file`；`event`、位置、链接等一律判为 unsupported 只记日志。
 - 媒体只给 `MediaId`：`cgi-bin/media/get` 取字节（错误时返回 JSON，需要按 errcode 判失败）。
 - 文本上限 **2048 字节**；`message/send` 用 `touser`（成员 UserID），自建应用是"应用 ↔ 成员"一对一。
 - 频控错误码 45009 / 45033 等视为可重试：异常上带 `retryAfterMs`，由 core 的限速器重排队。
-- **没有消息编辑 API**，也没有 inline keyboard —— 这两点直接决定了 §18.1 与编号化按钮的实现。
+- **没有消息编辑 API**，也没有 inline keyboard —— 这两点直接决定了 §18.1 与「请求短号」的实现（见 §18.6）。
 
 ### 18.4 桥接协议（`bridge` 模式）
 
@@ -366,6 +366,131 @@ capabilities = { edit: false }
 
 ### 18.5 与 schedule 推送的关系
 
-企业微信没有"游标"可回退：入站失败时本项目在适配器内**重试 3 次**再放弃并上报错误，
-不依赖平台重投（Telegram 才有 offset 回退）。定时任务的主动推送仍走 §7.6 的默认通知路由，
+企业微信没有"游标"可回退：入站先落盘收件箱（§18.6），由后台循环**持续退避重试**直到 core 受理
+（1s→60s 封顶；一条持久失败的消息不会阻塞队列），平台侧重投由收件箱按 id 去重，不依赖 offset。
+定时任务的主动推送仍走 §7.6 的默认通知路由，
 目标可以是 wecom（`/notify here` 写在企业微信聊天里即可）。
+
+### 18.6 持久化收件箱与"短号"交互（reviewer #2 / #3 的实现依据）
+
+**收件箱**（`packages/channel-wecom/src/inbox-store.js`）：
+
+| 文件 | 内容 | 语义 |
+|---|---|---|
+| `inbox-queue.jsonl` | 未结算事件（一行一条，追加写 + `fsync`） | 只有落到这里的记录才算"已接收"；ACK 在它之后 |
+| `inbox-done.json` | 已结算 id 的收据（有界 FIFO） | 跨重启去重：同一 id 再入队判 duplicate |
+
+- 目录 `0700`、文件 `0600`；队列有上限（默认 2000），满了抛 `InboxFullError` → 服务回 5xx 让平台重试，不静默丢。
+- 加载时坏行被跳过并计数，随后压缩掉；`settle` 写收据 + 移除内存记录，累计 32 次结算压缩一次队列文件。
+- 写盘边界：追加与重写都用"循环写满 + fsync"（`writeSync` 允许短写）；加载时若队列末尾缺少换行
+  （崩溃截断），先把已恢复的有效记录原子重写并补上换行，**再**允许追加——否则新记录会与旧尾巴拼成一行，两条都丢。
+- 运行期失败回滚：append 前记下 `fstatSync(fd).size`；短写/ENOSPC 等写入或 fsync 失败时立刻
+  `ftruncateSync` 回滚到写入前的干净行尾（并 fsync），半行不会污染下一条成功入队的消息；
+  回滚本身失败则置 `poisoned`，拒绝后续追加直到重新 `load()`（会修复尾部）。
+- `load()` 期间同样默认 `poisoned`（**构造时初始即为 true**）：只有读盘 + 尾部修复 + fsync 全部成功后才会解禁。
+  `load()` 抛错时实例保持有毒、内存状态被清空，后续 `enqueue()` 一律抛错（HTTP 回 5xx），绝不会"修尾失败还回 200"。
+- 启动顺序（**先恢复后开门**）：`adapter.start()` 先 `bumpEpoch()` 再 `inbox.load()`，两步成功后才 `ready = true`；
+  HTTP 回调服务只在这之后才 `listen()`。任一步失败 ⇒ 不监听、`accept()` 抛"尚未完成启动恢复"（回调 5xx），
+  端口始终不开。
+- 消费是**串行**的（同一时刻只有一个事件在 `host.ingest` 里），但每轮从队首扫一遍并**跳过仍在退避窗口内的记录**，
+  继续处理后面的：一条持久失败的消息不会把整个队列卡住。失败留队列、指数退避（1s→60s 封顶），成功才结算。
+  重启时 `start()` 调 `load()` 继续消费，已结算的不会重复提交。
+
+**请求短号**（`render.js` + `adapter.js`）：
+
+- 渲染：`A1-1 · 1. 批准一次` / `A1-1 · 2. 拒绝`，末尾提示回复格式；审批前缀 `A`、提问前缀 `Q`，
+  依据是 callback data 的前缀（`ap:` vs `v1|`）。形状是 `<A|Q><epoch>-<seq>`：`epoch` 来自
+  `channels/wecom/<account>/choice-epoch.json`（每次 `start()` 原子 +1 并 fsync，拿不到就拒绝启动），
+  `seq` 进程内递增并查重。**不能**用 A1/A2 这种"每次启动从 1 开始"的递增：重启后计数器归零，
+  迟到的 "A1 1" 会误命中新审批；随机码也只是概率上不撞——epoch 是数学保证。
+  前提是**保留该账号的状态目录**：epoch 文件与收件箱同目录，只要它还在，短号就跨重启永不复用；
+  文件被删而历史状态还在时（见下）会拒绝启动，而不是重新从 `A1-1` 开始。
+- 登记时机：**transport.sendMessage 成功之后**才把 `code → { options, expiresAt }` 放进该聊天的待办表；
+  发送抛错则不登记（用户没看到那条请求）。
+- 匹配：只接受 `<code> <index>` 两段（`A1-1 1`、`a2-1 2`、全角 `Ａ１－１　１` 也认），命中后合成 callback 事件；
+  纯数字回复按普通文本处理。**消耗时机在 core 确认受理之后**：denied（非 owner）与 failed 都保留待办，
+  否则别人能把 owner 的审批点掉、临时失败也会白白消耗用户的一次回复。
+- 多选题刷新：core 的 `questions.redrawQuestion` 走 `adapter.edit(chat, messageId, text, { buttons })`；
+  wecom 的 `edit` 记住"messageId → 短号"，刷新时沿用同一短号并刷新选项与过期时间（找不到才新分配），
+  用户可以连续按短号完成多选与提交。
+- 过期：默认 600 秒（与 core 的审批超时对齐），每次交互与每 60 秒的定时器各清理一次。
+- 跨代次隔离（P1）：适配器每次启动生成一个 `bootId`（`crypto.randomUUID()`），收件箱记录入队时带上它；
+  消费时**只有 `record.bootId === 当前 bootId` 的记录**才允许用内存待办表解析短号，旧代次（含旧版本文件里没有
+  `bootId` 的记录）一律按普通消息处理。这样重启后即使短号碰巧复用，迟到的旧回复也不可能命中新审批——
+  这是确定性隔离，不依赖概率。
+- 代次 epoch（P1 最终收口）：`choice-epoch.json` **严格 fail-closed** —— 只有文件不存在（`ENOENT`）才按 0；
+  读盘错误（EIO/EACCES…）、JSON 损坏、epoch 非正整数一律抛 `WECOM_EPOCH_INVALID` 拒绝启动，绝不静默回退到 0
+  （那会让新进程重新分配 `A1-1` 并复用历史短号）。更极端的情形：`choice-epoch.json` 缺失时用
+  `readdirSync(dir)` 判断"是否真首次初始化"——
+  · 目录不存在或**完全为空** ⇒ 按 0 生成 `epoch = 1`（真首次）；
+  · 目录存在且**除孤儿临时文件外非空**（`.initialized` 标记、`inbox-queue.jsonl` / `inbox-done.json`，或任何其它状态文件）
+    ⇒ 抛 `WECOM_EPOCH_MISSING` 拒绝启动；
+  · 目录里**只有** `choice-epoch.json.tmp-*`（上次首次初始化在 rename 前被 SIGKILL/断电，临时文件从未生效）
+    ⇒ 按"首次初始化未完成"返回 0，`bumpEpoch()` 写入前会顺手清理这些孤儿临时文件；
+  · `readdirSync` 抛 `EIO`/`EACCES` 等 ⇒ 直接拒启（绝不吞错按 0 处理）。
+  落盘顺序（首次中断必须可安全重试）：**先**原子写 `choice-epoch.json`（临时文件写满 + fsync + rename，失败清理临时文件）
+  → **再**原子写 `.initialized`（`0600`，已存在则跳过，同样失败清理临时文件）→ **最后** `fsyncDir(dir)`。
+  两类中断都安全：epoch 写失败时标记尚未创建、目录干净，恢复后重试仍是 `epoch = 1`；epoch 成功但标记失败时，
+  重启读到 `epoch = 1` 并推进到 `epoch = 2`、同时补写标记。`start()` 只在两步都落盘且 `fsyncDir` 之后才放行出站，
+  因此**任何发过短号的账号必有 `.initialized`**；此后 epoch 文件丢失、而目录里还有任何内容，依然严格触发
+  `WECOM_EPOCH_MISSING` 拒启。
+  目录 fsync（`fsync.js`）的错误容忍与代码逐项一致：**open 阶段**容忍 `EINVAL`/`EBADF`/`EPERM`/`EISDIR`
+  （平台不允许按只读打开目录），**fsync 阶段**只容忍 `EINVAL`/`EBADF`（平台/文件系统不支持目录 fsync）；
+  `EIO`/`ENOSPC`/`EACCES` 等真实持久化错误一律向上抛（带 `code`/`cause`）。短号里的 `epoch` 由该文件持久单调 +1 保证；
+  因此**重启后才首次送达**的旧回复（不进收件箱、`bootId` 拦不住）也一定对不上——旧 epoch 的短号在新进程里
+  永不会被分配。收件箱恢复的旧回复由 `bootId` 拦截，两条路径都覆盖。
+- 生命周期（P2）：待办条目带 `revision`（初始 1），`edit()` 刷新选项时 +1。消费短号时先记下
+  `matchedRevision`，`host.ingest()` 成功后只有在"条目还在 && revision 未变"时才删除；回调期间被 `edit()`
+  刷新过（多选还在进行）就保留，用户可以继续用同一短号选择/提交。
+- 待办只在内存：重启后旧短号失效——core 侧的审批/提问本来也会超时失效，语义一致。
+
+## 19. 存活自证：单主服务 + 进程内 Worker 看门狗（0.2.3-alpha.3）
+
+### 19.1 为什么不是 systemd health timer
+
+旧的 `dsh-assistant-health.timer` 每 5 分钟跑一次 `health.sh`，读 `heartbeat.json` 过期就 `systemctl restart`。
+它也能发现主线程被同步阻塞（工具调用/流解析卡死）：进程还活着但不再写心跳，timer 到期照样会重启。
+差别在检出速度与维护成本——5 分钟量级的检测间隔比进程内看门狗（约 90–120s）更长，事件循环停摆要等到下一次
+timer 才被看见；而且要额外维护一个 timer 单元，以及一套独立的 `DSH_HOME` 渲染与路径回退。
+现在只有 `dsh-assistant.service` 一个单元。
+
+### 19.2 两层分工
+
+| 层 | 覆盖 | 不覆盖 |
+| --- | --- | --- |
+| 进程内 Worker 看门狗（`DSH_ASSISTANT_WATCHDOG=1`） | 主线程事件循环停摆（同步阻塞、死循环、卡在某个不可中断调用） | 进程直接消失；"主线程活着但某个异步任务永不返回"；整机卡死 |
+| systemd `Restart=on-failure` | 被 SIGKILL / 非 0 退出 / 被信号杀死 | 显式 `systemctl --user stop`（干净退出，本来就不该重启） |
+
+与原生 `WatchdogSec` 的关系：`WatchdogSec` 要求进程周期性 `sd_notify(WATCHDOG=1)`，DSH 没有这条通路，
+所以用 Worker 探针自证，再由 `Restart=on-failure` 完成"重拉"。`StartLimitIntervalSec=300` 与
+`StartLimitBurst=5` 限制反复崩溃的重启风暴（原来写的是 `StartLimitIntervalSec=0`，等于关掉限流）。
+
+### 19.3 探针协议（`watchdog-probe.js`）
+
+- Worker 是**计时与判定方**：主线程同步阻塞时，主线程上的定时器也不会跑，所以判定必须在 Worker 里。
+- 主线程只在内存里回同一个 seq（不碰磁盘、不做异步等待）：`worker.on('message') → postMessage({type:'pong', seq})`。
+- 一轮 = 发一个递增 seq 的探针，`timeoutMs`（默认 10s）内等**精确匹配**的回包：
+  - 匹配 ⇒ 本轮成功、`strikes = 0`、等 `intervalMs`（默认 30s）再发下一轮；
+  - 不匹配（上一轮迟到）⇒ 忽略，不能替当前轮通过，也不清零 `strikes`；
+  - 超时 ⇒ `strikes + 1`，达到 `maxStrikes`（默认 3，约 90–120s）触发；
+  - 超时回调来得远晚于预期（> `timeoutMs + intervalMs`）⇒ 说明**探针自己**被挂起/失调度，本轮作废并重新采样，
+    不补算成连续失败；
+  - `startupGraceMs`（默认 20s）内的超时不计 `strikes`（启动阶段本来就会长时间同步加载）。
+- 触发动作全部在 Worker 内完成，不依赖主线程，且**强杀不以日志写出去为前提**（`watchdog-trip.js`）：
+  - 诊断用**异步** `fs.write(2, buffer, cb)` 直写 fd 2（`console.error` 要等主线程转发，不能用；
+    同步 `writeSync` 在 stderr 写不动时会把 **Worker 线程**一起卡住，反而阻止强杀）；
+  - 同时挂一个 **500ms 兜底定时器**，写完成、写失败、定时器到点三条路径都汇到幂等的 `killOnce()`：
+    即使 stderr 管道写满且无读者（回调永远不来），**最多 500ms 必然 `process.kill(process.pid, 'SIGKILL')`**；
+  - **不能**用 Worker 里的 `process.exit()`（那只退线程）；刻意不删 pid 锁，下次启动按既有"接管已死进程遗留锁"
+    的规则处理，与崩溃恢复同一条路径。
+- Worker 用 `execArgv: []`：不继承宿主的调试/加载旗标（`--inspect` 会争用端口、`--input-type=module -e`
+  对文件 Worker 直接报错）。`unref()` **必须在所有 `on('message'/'error'/'exit')` 监听器注册之后**调用——
+  注册 `message` 监听器会让消息端口重新 ref，先 unref 再 listen 等于没 unref，空闲 daemon 会因此无法自然退出。
+- 启动顺序（P2）：**取 pid 锁 → 注册清理钩子 → 起看门狗 → 才第一次写心跳**。首次心跳是同步原子写，
+  慢盘/卡住的文件系统上它自己就可能是卡点，必须落在监控范围内；`--once` / `--doctor` 在 `apply` 开头就 return，
+  走不到这段代码，绝不会创建 Worker。
+  disposer **第一件事**就是停看门狗（同步、幂等），之后才 `await adapter.stop()` 等异步清理。
+
+### 19.4 心跳
+
+`$DSH_HOME/run/heartbeat.json` 保留，只作为 `--doctor` 与运维观测数据，不再驱动任何定时重启。

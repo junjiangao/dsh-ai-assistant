@@ -11,7 +11,7 @@
 - `assistant-memory` 维护长期记忆文件（MEMORY.md / USER.md）、注入提示词并提供读写工具。
 - 定时任务可以主动把结果推到指定聊天；语音消息可选自动转写；`/usage`、`/retry`、`/notify` 是常用快捷命令。
 - `channel-wecom` 提供企业微信/微信通道（回调加解密、官方 API、本机桥接三种传输），默认关闭。
-- `deploy/` 提供安装、健康检查、诊断、身份快照及 systemd 用户单元模板。
+- `deploy/` 提供安装、诊断、身份快照及 systemd 用户单元模板（只有一个单元：单主服务 + 进程内看门狗）。
 
 ## 仓库结构
 
@@ -51,7 +51,30 @@ pnpm install
 systemctl --user restart dsh-assistant.service
 ```
 
-安装脚本支持 `--link` 本地开发模式。默认安装将工作区软件包接入 DSH profile；更新代码后重新安装并重启服务，使 profile 和运行进程加载新版本。
+安装脚本支持 `--link` 本地开发模式（会自动 link bundle 声明的全部本地包）。默认安装将工作区软件包接入 DSH profile；更新代码后重新安装并重启服务，使 profile 和运行进程加载新版本。
+
+安装脚本会先核对 `DSH_BIN --version` 与项目基线（`deploy/gen-preset.mjs` 里的 `BASELINE_VERSION`，当前 `0.2.3-alpha.3`）：不一致直接失败，并提示升级全局 `dsh` 或改用匹配版本的 `DSH_BIN`。preset 校验与实际运行都用这一份安装树，避免"一套校验、另一套运行"。
+
+## 存活与崩溃恢复
+
+只有一个 systemd 单元 `dsh-assistant.service`（不再有独立的 health service/timer），存活自证分两层：
+
+- **进程内看门狗**：单元注入 `DSH_ASSISTANT_WATCHDOG=1`，daemon 在取得 pid 锁、注册好清理钩子之后起一个
+  `node:worker_threads` Worker。Worker 每 30s 发一个带递增序号的探针，主线程只在内存里回同一个序号；
+  连续 3 次（约 90–120s）拿不到有效回包，Worker 直接向 stderr 写诊断并 `SIGKILL` 本进程。
+  判定放在 Worker 里是因为主线程被同步阻塞时，主线程上的定时器自己也不会跑。`--once` / `--doctor` 不创建 Worker；
+  `DSH_ASSISTANT_WATCHDOG=0` 可临时关掉排障。`/status` 的「看门狗」一行会显示当前节拍。
+- **`Restart=on-failure`**：被 SIGKILL / 异常退出后自动拉起；显式 `systemctl --user stop` 是干净退出，停就是停。
+  `StartLimitIntervalSec=300` + `StartLimitBurst=5` 限制反复崩溃的重启风暴。
+
+覆盖范围与局限：Worker 看门狗只看"主线程事件循环是否在转"，覆盖同步阻塞/死循环；覆盖不到"进程直接消失"
+（由 `Restart=on-failure` 兜）、"主线程活着但某个异步任务永不返回"、以及整机卡死。
+systemd 原生 `WatchdogSec` 需要进程主动 `sd_notify`，DSH 没有这条通路，所以用 Worker 自证 + on-failure 重拉。
+心跳文件 `$DSH_HOME/run/heartbeat.json` 保留供 `--doctor` 与运维观测，不再驱动定时重启。
+
+从旧版本升级（曾装过 `dsh-assistant-health.service`/`.timer`）：安装脚本不再安装它们，
+如仍有残留单元，手工 `systemctl --user disable --now dsh-assistant-health.timer` 并删除对应单元文件后
+`systemctl --user daemon-reload`（本轮不做自动迁移）。
 
 ## Web 控制台
 
@@ -121,8 +144,26 @@ Telegram 附件只在 owner 检查通过后下载。网络配置中的 Telegram 
 - `bridge`：对接独立运行的个人微信协议桥接进程（JSON 收发，可选共享密钥），掉线/风控不拖累主进程。
 
 入站 HTTP 服务只监听 `127.0.0.1`（默认 8787，路径 `/wecom/callback`），公网入口由本机反代或隧道提供。
-owner 白名单 `DSH_WECOM_ALLOWED_USERS` 必填；没有 inline keyboard，审批/提问会渲染成"回复数字"的编号列表，
-回复数字即等价于点击按钮。
+owner 白名单 `DSH_WECOM_ALLOWED_USERS` 必填。没有 inline keyboard，审批/提问会渲染成带**请求短号**的列表
+（`A1-1 · 1. 批准一次`），回复 `A1-1 1` 才算点击第 1 项。短号形如 `<A|Q><epoch>-<seq>`：epoch 是持久化的进程代次
+（每次启动原子 +1，存于 `channels/wecom/<account>/choice-epoch.json`）。只要**保留该账号的状态目录**，短号就跨重启
+永不复用。该目录同时写入一个 `.initialized` 初始化标记：如果 `choice-epoch.json` 丢了、而目录里还有任何内容
+（标记、`inbox-queue.jsonl` / `inbox-done.json`，甚至只发过出站审批的账号），或者目录本身无法读取，
+进程就**拒绝启动**而不是重新从 `A1-1` 开始。写入顺序是"先 epoch、后标记、再 fsync 目录"，
+因此首次初始化中途断电/写盘失败可以安全重试（不会留下半截标记，临时文件失败时会被清理，目录里最多残留一个孤儿临时
+文件，重启时自动清理）；若首次初始化在 rename 前被强杀、
+目录里只剩 `choice-epoch.json.tmp-*`，重启会按首次初始化继续并自动清理这些孤儿临时文件。
+单独回 `1` 不再匹配任何审批。
+
+入站回调**先落盘再 ACK**（`$DSH_HOME/channels/wecom/<account>/inbox-queue.jsonl`），后台串行消费、失败退避重试、
+进程重启从未结算处继续——企业微信没有游标可回退，这一步是"崩溃不丢消息"的前提；写入失败会回滚到干净的
+行尾，半行不会污染后续消息。收件箱记录带进程代次（`bootId`），重启前的迟到回复绝不会命中当前审批短号；
+多选刷新（`edit()`）沿用同一短号并推进 revision，回调期间被刷新时短号保留，可以继续选择/提交。
+
+启动顺序是**先恢复、后开门**：`adapter.start()` 先原子 +1 落盘 `choice-epoch.json`、再 `load()` 收件箱，
+两步都成功后才开始监听回调；任一失败则拒绝启动、入站端口不打开（`accept()` 也会立即抛错，回调得 5xx）。
+`choice-epoch.json` 严格 fail-closed：只有"文件不存在"才按 0（首次启动），读盘错误/JSON 损坏/epoch 非正整数
+一律拒绝启动——静默回退会让短号重新从 `A1-1` 开始并复用历史编号。
 
 ## MCP
 
