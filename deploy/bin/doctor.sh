@@ -7,6 +7,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # 沿用它会读错/写错目录。--home / --dsh-bin 或同名环境变量可覆盖。
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help)
+      printf '%s\n' '用法：doctor.sh [--home <数据根>] [--dsh-bin <dsh 路径>]'
+      exit 0 ;;
     --home)
       [ "$#" -ge 2 ] || { echo "doctor: --home 需要目录参数" >&2; exit 2; }
       ASSISTANT_HOME="$2"; shift ;;

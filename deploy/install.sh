@@ -199,12 +199,14 @@ const expected = real(wanted);
 if (expected === undefined) process.exit(1);
 const declared = real(path.resolve(path.dirname(manifestPath), spec.slice(protocol.length + 1)));
 if (declared !== expected) process.exit(1);
+const installed = path.join(path.dirname(manifestPath), "node_modules", "@junjiangao", "assistant-bundle");
+// 恢复备份会保留 profile 清单，但需要重新安装被排除的依赖。
+if (!fs.existsSync(path.join(installed, "package.json"))) process.exit(1);
 if (protocol === "link") {
-  const installed = real(path.join(path.dirname(manifestPath), "node_modules", "@junjiangao", "assistant-bundle"));
-  if (installed !== expected) process.exit(1);
+  if (real(installed) !== expected) process.exit(1);
 }
 ' "$PROFILE_DIR/package.json" "$BUNDLE_PROTOCOL" "$REPO_ROOT/packages/assistant-bundle" 2>/dev/null; then
-    say "install: assistant-bundle 协议或目标与当前仓库不一致，重新 add 收敛（$BUNDLE_PROTOCOL:$REPO_ROOT/packages/assistant-bundle）"
+    say "install: assistant-bundle 缺失或与当前仓库不一致，重新安装（$BUNDLE_PROTOCOL:$REPO_ROOT/packages/assistant-bundle）"
     run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"
   fi
 fi
@@ -327,7 +329,7 @@ cat <<EOF
   2. 诊断：$REPO_ROOT/deploy/bin/doctor.sh
   3. 一次性自检：DSH_HOME=$DSH_HOME $DSH_BIN --profile assistant --once "报一下今天的日期"
   4. 常驻：systemctl --user restart dsh-assistant.service
-  5. 无登录也常驻：sudo loginctl enable-linger $USER
+  5. 无登录也常驻：sudo loginctl enable-linger "\$(id -un)"
   6. Web 控制台（仅 loopback）：ssh -N -L ${DSH_ASSISTANT_WEB_PORT:-3080}:127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080} <本机>
      然后打开 http://127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080}/
 占位符模式：把一行 JSON 追加到 $DSH_HOME/channels/telegram/sim/inbox.jsonl 即可对话。

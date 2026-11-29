@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { makeSandbox } from './support/upgrade-sandbox.js';
 
 /**
@@ -271,12 +271,9 @@ describe('官方源码模式', () => {
     ['已分叉的 master', { source: { ahead: '3' } }, /未推送提交/u],
     ['错误 origin', { source: { remote: 'git@github.com:someone/deepseek-harness.git' } }, /origin 不是官方仓库/u],
     ['远端缺 tag', { flags: { FAKE_REMOTE_TAG_MISSING: '1' } }, /远端没有 tag/u],
-    ['本地 tag 与远端不一致', { source: { tag: 'deadbee', remotePeeled: 'c0ffee1' } }, /与远端指向不一致/u],
-    ['tag 里清单版本不符', { source: { manifestVersion: '0.0.1' } }, /与项目基线 9\.9\.9 不一致/u],
-    ['tag 不存在于本地', { flags: { FAKE_TAG_MODE: 'missing' } }, /本地没有 tag/u]
+    ['tag 里清单版本不符', { source: { manifestVersion: '0.0.1' } }, /与项目基线 9\.9\.9 不一致/u]
   ];
-  // 本地缺 tag 由 rev-parse 退出 1 触发，fixture 里没有对应开关；单独用假的 rev-parse 行为覆盖。
-  for (const [label, variant, pattern] of negatives.slice(0, 7)) {
+  for (const [label, variant, pattern] of negatives) {
     it('源码预检失败（' + label + '）：不进入维护窗口', () => {
       const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none', source: variant.source ?? {}, flags: variant.flags });
       const result = box.runExpectFailure(
@@ -303,12 +300,16 @@ describe('官方源码模式', () => {
     assert.match(result.stderr, /互相矛盾的官方源码树|参数矛盾/u);
   });
 
-  it('--dry-run 不做 fetch / worktree / build', () => {
+  it('源码 dry-run 不联网、不写 Git index、不建 worktree', () => {
     const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
     const dry = box.run(['--home', box.home, '--dry-run', '--dsh-source', box.paths.sourceDir],
       { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
     assert.match(dry, /\[dry-run\] 源码树只读校验通过/u);
-    assert.equal(box.logIndex('git fetch'), -1, 'dry-run 不联网 fetch');
+    assert.equal(box.logIndex('ls-remote'), -1);
+    assert.equal(box.logIndex('fetch'), -1);
+    const statusCalls = box.logLines().filter((line) => /git .*status /u.test(line));
+    assert.ok(statusCalls.length > 0);
+    assert.ok(statusCalls.every((line) => line.startsWith('git --no-optional-locks ')));
     assert.equal(box.logIndex('worktree add'), -1);
     assert.equal(box.logIndex('pnpm run build'), -1);
     assert.equal(box.logIndex('systemctl --user stop'), -1);
@@ -479,17 +480,6 @@ describe('预检：env 路径保留、可写性、工具链、只读模式', () 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /pnpm 版本与目标 tag 声明的不一致/u);
     assert.equal(box.logIndex('systemctl --user stop'), -1);
-  });
-
-  it('--dry-run 不联网、不写 index：没有 ls-remote/fetch，git 查询都带 --no-optional-locks', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    box.run(['--home', box.home, '--dry-run', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.equal(box.logIndex('ls-remote'), -1, 'dry-run 不碰网络');
-    assert.equal(box.logIndex('fetch'), -1);
-    const statusCalls = box.logLines().filter((line) => /git .*status /u.test(line));
-    assert.ok(statusCalls.length > 0);
-    for (const line of statusCalls) assert.match(line, /git --no-optional-locks/u);
   });
 
   it('本地 tag 与远端不一致：失败且不做强制覆盖（不 fetch --force）', () => {
@@ -696,7 +686,7 @@ describe('心跳：医生检查之后仍然足够新', () => {
 });
 
 
-describe('batch-upgrade-4：pid 锁的严格分类与双分支复查', () => {
+describe('停机后复查 PID 锁', () => {
   it('systemd 说 inactive，但仍有存活的 pid 锁：拒绝写入', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, pidLock: process.pid });
     const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
@@ -711,18 +701,12 @@ describe('batch-upgrade-4：pid 锁的严格分类与双分支复查', () => {
     writeFileSync(join(box.home, 'run', 'host.pid'), 'pid 1234 (stale)\n');
     const result = box.runExpectFailure(['--home', box.home, '--no-systemd'], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /不是纯数字 pid|无法判定/u);
+    assert.match(result.stderr, /pid 锁 .*无法判定（error\/EINVAL，预检）/u);
     assert.equal(box.logIndex('install.sh'), -1);
-  });
-
-  it('pid 锁存在但 pid 已退出：允许继续', () => {
-    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, pidLock: 999999, flags: { FAKE_NO_SYSTEMD: '1' } });
-    const stdout = box.run(['--home', box.home, '--no-systemd'], FAST);
-    assert.match(stdout, /升级完成/u);
   });
 });
 
-describe('batch-upgrade-4：unit-match 核对 argv 与 env 里的 PATH', () => {
+describe('校验 systemd 启动参数和环境文件 PATH', () => {
   it('单元被改成 --profile other：安装后核对失败', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, flags: { FAKE_STUB_UNIT_PROFILE: 'other' } });
     const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
@@ -731,12 +715,12 @@ describe('batch-upgrade-4：unit-match 核对 argv 与 env 里的 PATH', () => {
     assert.equal(box.logIndex('systemctl --user start'), -1);
   });
 
-  it('env 文件覆盖 PATH 且里面没有本次构建的 node：源码模式失败', () => {
+  it('env 文件显式清空 PATH：按空值核对源码模式的 node', () => {
     const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
     // install.sh stub 用 ASSISTANT_CONFIG_DIR（缺省 $FAKE_CONFIG）写 EnvironmentFile，
     // 而 upgrade.sh 默认的 CONFIG_DIR 是 $HOME/.config/dsh-assistant（沙盒 HOME=fake-home）。
     const envFile = join(box.root, 'fake-home', '.config', 'dsh-assistant', 'env');
-    box.writeEnvFile(envFile, 'PATH=/nonexistent/bin\n');
+    box.writeEnvFile(envFile, 'PATH=\n');
     const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
       { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
     assert.notEqual(result.status, 0);

@@ -1019,9 +1019,11 @@ export function readEffectiveUnit({ unit = UNIT_NAME } = {}) {
   }
   const exec = props.ExecStart ?? '';
   const execPath = /path=([^;]+?)\s*;/u.exec(exec)?.[1]?.trim() ?? '';
-  // argv[]：systemd 用空格分隔、超过 5 个参数会以 "..." 结尾。只用来核对"启动的是哪个 profile"。
   const argvRaw = /argv\[\]=([^;]*)/u.exec(exec)?.[1]?.trim() ?? '';
-  const argv = argvRaw === '' || argvRaw === '...' ? [] : argvRaw.split(/\s+/u);
+  // systemctl show 把 argv 平铺为文本。先用 path 字段认出 argv[0]，避免拆开路径中的空格。
+  const argv = argvRaw.startsWith(execPath + ' ') && execPath !== ''
+    ? [execPath, ...argvRaw.slice(execPath.length).trim().split(/\s+/u)]
+    : [];
   /** @param {string} key */
   const environment = (key) => {
     const match = new RegExp('(?:^|\\s)' + key + '=("([^"]*)"|\\S+)', 'u').exec(props.Environment ?? '');
@@ -1172,9 +1174,8 @@ export function verifyEnvFileTargets({ file, home = '', dshBin = '' }) {
     if (match === null) continue;
     const key = match[1];
     const raw = match[2].trim().replace(/^["']|["']$/gu, '');
-    if (raw === '') continue;
     const unexpanded = /[$~\u0060]/u.test(raw);
-    const actual = unexpanded ? raw : realpathOrResolve(raw);
+    const actual = raw === '' || unexpanded ? raw : realpathOrResolve(raw);
     if (key === 'DSH_BIN') {
       if (wantBin === '' || actual === wantBin) continue;
       conflicts.push(key + '=' + raw + '（期望 ' + wantBin + '）');
@@ -1242,20 +1243,22 @@ export function unitMatchesTarget({ unit = UNIT_NAME, dshBin, home, nodeBin = un
     const got = value === '' ? '' : realpathOrResolve(value);
     if (got !== wantHome) problems.push(name + ' 实际是 ' + (got || '（未设置）') + '，期望 ' + wantHome);
   }
+  const { envFile } = verifyEnvFileLayout({ envFiles: effective.envFiles });
+  if (envFile !== '') {
+    const { conflicts } = verifyEnvFileTargets({ file: envFile, home, dshBin });
+    problems.push(...conflicts.map((conflict) => envFile + ' 中的 ' + conflict));
+  }
   // argv 核对：同一个可执行文件也能被 drop-in 改去启动别的 profile。
   const argv = effective.argv;
   if (argv.length === 0) {
     problems.push('读不到 ExecStart 的 argv[]，无法确认启动的是哪个 profile');
-  } else {
-    const index = argv.indexOf('--profile');
-    if (index < 0 || argv[index + 1] !== PROFILE_NAME) {
-      problems.push('argv 不是 --profile ' + PROFILE_NAME + '（实际：' + argv.join(' ') + '）');
-    }
+  } else if (argv.length !== 3 || argv[1] !== '--profile' || argv[2] !== PROFILE_NAME) {
+    problems.push('argv 不是 --profile ' + PROFILE_NAME);
   }
   // PATH 的最终来源：EnvironmentFile 优先于 Environment=。
   const fromEnv = envFilePath({ envFiles: effective.envFiles });
-  const effectivePath = fromEnv.path !== '' ? fromEnv.path : effective.envPath;
-  const pathSource = fromEnv.path !== '' ? fromEnv.source : (effective.envPath === '' ? '' : 'Environment=PATH');
+  const effectivePath = fromEnv.source !== '' ? fromEnv.path : effective.envPath;
+  const pathSource = fromEnv.source || (effective.envPath === '' ? '' : 'Environment=PATH');
   if (nodeBin !== undefined) {
     const wantNode = realpathOrResolve(nodeBin);
     const onPath = effectivePath === '' ? undefined : findOnPath(effectivePath, 'node');
@@ -1291,7 +1294,13 @@ export function findOnPath(pathEnv, name) {
   for (const dir of pathEnv.split(':')) {
     if (dir === '') continue;
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return realpathOrResolve(candidate);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      return realpathOrResolve(candidate);
+    } catch {
+      // 和 PATH 查找一样，跳过当前不可执行的候选项。
+    }
   }
   return undefined;
 }
@@ -1498,7 +1507,7 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
   let npmprefix = '';
   if (classified.kind === 'pnpm') writepath = run('pnpm', ['root', '-g']).out;
   else if (classified.kind === 'npm') {
-    npmprefix = npmInstall?.prefix ?? '';
+    npmprefix = classified.prefix ?? '';
     writepath = npmprefix;
   }
 
@@ -1584,6 +1593,7 @@ export function pidState({ pidFile }) {
   /** @type {string} */
   let text;
   try {
+    if (!statSync(pidFile).isFile()) return { state: 'error', pid: 0, code: 'EINVAL' };
     text = readFileSync(pidFile, 'utf8');
   } catch (error) {
     const code = String(/** @type {any} */ (error)?.code ?? '');

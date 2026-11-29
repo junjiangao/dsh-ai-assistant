@@ -19,6 +19,7 @@
 
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
 - **运行时**：Node.js >= 22.18、pnpm 10
+- **运维 CLI 构建**：Rust >= 1.74
 - **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.3`（安装脚本会校验本机 DSH 版本与项目基线一致）
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
 
@@ -29,10 +30,11 @@
 ```sh
 pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
 pnpm install
-./deploy/install.sh
+cargo install --path . --locked
+dsh-assistant install
 ```
 
-> 本地开发可使用 `./deploy/install.sh --link` 挂载工作区本地包。更新代码后重新执行安装脚本并重启服务即可生效。
+> 本地开发可使用 `dsh-assistant install --link` 挂载工作区本地包。更新代码后重新安装并重启服务即可生效。
 
 ### 2. 配置环境变量
 
@@ -41,8 +43,8 @@ pnpm install
 ### 3. 自检并启动服务
 
 ```sh
-./deploy/bin/doctor.sh
-systemctl --user restart dsh-assistant.service
+dsh-assistant doctor
+dsh-assistant service restart
 ```
 
 ### 4. 访问 Web 控制台
@@ -85,9 +87,26 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 ### 运维与诊断
 
-- 运行 `./deploy/bin/doctor.sh` 检查运行环境、通道配置、记忆容量与服务健康状态。
-- 通过 `systemctl --user status dsh-assistant.service` 或 `journalctl --user -u dsh-assistant.service` 查看服务状态与日志。
-- 版本升级用 `./deploy/upgrade.sh`：先 `--dry-run` 只读预检并打印计划，确认后加 `--maintenance` 执行；源码模式再加 `--dsh-source <官方仓库目录>`，其它开关见 `--help`。三种失败结果含义不同——预检失败不会碰正在运行的进程，安装阶段失败则保持停机等修好重跑，拉起后的自检失败会返回非零并保留现场（不做重启循环）。
+```sh
+dsh-assistant service status
+dsh-assistant upgrade --dry-run
+dsh-assistant upgrade --maintenance
+```
+
+在 checkout 外执行安装、升级或诊断时，使用 `dsh-assistant --repo <checkout> <命令>` 或设置 `DSH_ASSISTANT_REPO`。
+安装、升级和诊断沿用现有部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。
+升级预检跳过安装和停启服务，仍会查询本地工具链。日志可用 `journalctl --user -u dsh-assistant.service` 查看。
+
+先停止目标实例及同一数据根的一次性任务，再使用 GNU tar 备份。示例使用默认数据根，备份目标目录须已存在。
+
+```sh
+dsh-assistant service stop
+dsh-assistant backup --output ./assistant-backup.tar.gz
+```
+
+备份包含会话、调度状态、工作区和 profile 清单，跳过运行锁、发布构建和已安装依赖。
+设置 `--include-env` 才归档外部环境文件。数据根本身也可能包含凭据，应按敏感文件保存归档。
+自定义实例可传 `--home`，外部环境文件从 `ASSISTANT_CONFIG_DIR` 读取。恢复演练步骤见 [运维 CLI 设计](docs/design/rust-operations-cli.md)。
 
 ## 仓库结构
 
@@ -100,6 +119,7 @@ packages/
   assistant-memory/   # 长期记忆管理与读写工具
   assistant-bundle/   # DSH bundle 与 preset 快照
 deploy/               # 安装脚本、preset 生成器、诊断脚本与 systemd 模板
+src/                  # Rust 运维 CLI 和离线备份
 docs/                 # 架构设计与接口文档
 ```
 
@@ -108,6 +128,7 @@ docs/                 # 架构设计与接口文档
 ```sh
 pnpm install
 pnpm verify          # 类型检查 + 单元测试 + preset 快照校验
+cargo test --locked  # Rust CLI 转发与备份恢复回归
 pnpm test            # 仅运行单元测试
 pnpm typecheck       # TypeScript 类型检查
 pnpm check:preset    # 核对 preset 快照

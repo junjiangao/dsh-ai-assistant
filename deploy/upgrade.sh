@@ -6,7 +6,7 @@
 # 把「识别来源 -> 只读预检 -> 停服务 -> 换 DSH -> 重装 profile -> 拉起并验收」做成一条链路。
 #
 # 三种失败结果，含义不同：
-#   预检失败   —— 一个字节都没写，原来在跑的进程照旧（服务没被动过）。
+#   预检失败   —— 不进入安装阶段，原来在跑的服务照旧。
 #   安装失败   —— 已进入维护窗口但不完整，**保持停机**，修好后重跑本脚本。
 #   验收失败   —— 已经拉起但自检不过，返回非零并保留现场（不做重启循环），按提示看 journalctl。
 #
@@ -14,7 +14,7 @@
 #   deploy/upgrade.sh [--dry-run] [--maintenance] [--home <dir>] [--dsh-source <dir>]
 #                     [--no-restart] [--no-systemd]
 #
-#   --dry-run        只读预检并打印升级计划（不写文件、不联网、不跑 doctor）
+#   --dry-run        预检并打印计划，跳过安装、Git 联网和 doctor（仍查询本地工具链）
 #   --maintenance    授权进入维护窗口（服务正在运行却没传它，会在任何写入/停服之前失败）
 #   --home <dir>     助理数据根（默认 ~/.dsh-assistant；与 install.sh 同源）
 #   --dsh-source     官方 deepseek-harness 源码仓库目录（也可用 DSH_SOURCE_DIR）
@@ -110,13 +110,13 @@ UNIT_STATE=""
 PID_LOCK="${ASSISTANT_HOME}/run/host.pid"
 PID_LOCK_DETAIL=""
 
-# 没有 systemd 时的"停稳"判据：pid 锁必须不存在，或锁里的进程已经退出。
+# 不论是否由 systemd 管理，pid 锁都必须不存在，或锁里的进程已经退出。
 # 锁读不出来（格式坏了/权限不足）一律当成异常：宁可拒绝写入，也不要在手工实例还在跑时动安装树。
 # 返回值：0=锁文件不存在或进程已退出，1=进程还在跑，2=锁存在但读不出来/内容不合法/无法判定。
 # 只有"锁不存在"与"严格纯数字 pid 的 ESRCH"算停：其它一律按异常，由调用方拒写。
 pid_lock_stopped() {
   local out state code
-  [ -f "$PID_LOCK" ] || return 0
+  PID_LOCK_DETAIL=""
   out="$(lib pid --file "$PID_LOCK" 2>/dev/null)" || return 2
   state="$(kv "$out" state)"
   code="$(kv "$out" code)"
@@ -127,19 +127,19 @@ pid_lock_stopped() {
   esac
 }
 
-# 轮询用的非致命版本：0=停稳，1=还在跑/过渡态，2=查询失败。
-unit_safe() {
-  local out
-  if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
-    out="$(lib unit-state --unit "$UNIT_NAME" 2>/dev/null)" || return 2
-    [ "$(kv "$out" safe)" = "yes" ] || return 1
+require_pid_lock_stopped() {
+  local stage="$1" lock=0
+  pid_lock_stopped || lock=$?
+  if [ "$lock" -eq 1 ]; then
+    die "检测到助理进程仍在运行（pid 锁 $PID_LOCK：${PID_LOCK_DETAIL:-未知}，$stage）：先停掉它并确认锁文件消失后重跑"
   fi
-  # 两种分支都要复查 pid 锁：systemd 说停了，仍可能有手工拉起的实例握着锁。
-  pid_lock_stopped
+  if [ "$lock" -ne 0 ]; then
+    die "pid 锁 $PID_LOCK 无法判定（${PID_LOCK_DETAIL:-未知}，$stage）：锁文件读不出来或内容不是纯数字 pid，拒绝在这些情况下写入"
+  fi
 }
 
 require_stopped() {
-  local stage="$1" out state lock
+  local stage="$1" out state
   if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
     if ! out="$(lib unit-state --unit "$UNIT_NAME")"; then
       die "无法读取 $UNIT_NAME 的运行状态（$stage）：拒绝在状态未知时写入"
@@ -151,28 +151,16 @@ require_stopped() {
     fi
   fi
   # 不论有没有 systemd，都再核对一次 pid 锁：预检之后被手工拉起的实例同样会踩踏安装树。
-  PID_LOCK_DETAIL=""
-  # 注意：不能直接写 "pid_lock_stopped" 再取 $? —— set -e 会在非零返回时立刻退出（连消息都打不出来）。
-  lock=0
-  pid_lock_stopped || lock=$?
-  if [ "$lock" -eq 1 ]; then
-    die "检测到助理进程仍在运行（pid 锁 $PID_LOCK：${PID_LOCK_DETAIL:-未知}，$stage）：先停掉它并确认锁文件消失后重跑"
-  fi
-  if [ "$lock" -ne 0 ]; then
-    die "pid 锁 $PID_LOCK 无法判定（${PID_LOCK_DETAIL:-未知}，$stage）：锁文件读不出来或内容不是纯数字 pid，拒绝在这些情况下写入"
-  fi
+  require_pid_lock_stopped "$stage"
 }
 
 UNIT_RUNNING=0
 if [ "$SYSTEMD_AVAILABLE" -eq 1 ] && systemctl --user is-active --quiet "$UNIT_NAME"; then
   UNIT_RUNNING=1
 fi
-if [ "$UNIT_RUNNING" -eq 0 ] && [ -f "$PID_LOCK" ]; then
+if [ "$UNIT_RUNNING" -eq 0 ]; then
   # systemd 说没跑，但 pid 锁还在：可能是手工起的实例，同样必须先停。
-  pid_state="$(lib pid --file "$PID_LOCK" | awk -F'\t' '$1=="state"{print $2}')"
-  if [ "$pid_state" != "gone" ]; then
-    die "检测到助理进程可能仍在运行（pid 锁状态 $pid_state），但它不在 systemd 管理下：请先手工停掉并确认 $PID_LOCK 消失后重跑"
-  fi
+  require_pid_lock_stopped "预检"
 fi
 
 if [ "$UNIT_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$MAINTENANCE" -eq 0 ]; then
@@ -269,14 +257,14 @@ if [ "$(kv "$preset_git" clean)" != "yes" ] || [ "$(kv "$preset_git" tracked)" !
   die "生成的 preset 快照被本地改过（或未被跟踪）：$(kv "$preset_git" status)
 upgrade: 先在仓库里跑 node deploy/gen-preset.mjs 并 review diff，把生成文件恢复到与仓库一致"
 fi
-PRESET_CLEAN="是（Git 校验）"
+PRESET_CHECK="通过（Git 校验）"
 # 当前 DSH 就是目标版本时，再让生成器核对一遍 row 引用（版本不同时它只能比较"另一棵树"的快照）。
 if [ "$VERSIONMATCH" = "yes" ]; then
   if ! preset_message="$(gen_preset --check --dsh-bin "$DSHBIN" 2>&1)"; then
     die "$preset_message
 upgrade: 生成的 preset 快照与仓库不一致（本地手改或引用缺失）：先在仓库里跑 node deploy/gen-preset.mjs 并 review diff"
   fi
-  PRESET_CLEAN="是（Git + 生成器校验）"
+  PRESET_CHECK="通过（Git + 生成器校验）"
 fi
 
 # link 模式的仓库就是运行中的代码：预检阶段确认它与 profile 声明的目标一致。
@@ -374,10 +362,10 @@ else
   say "upgrade: 服务状态    已停止"
 fi
 say "upgrade: 单元来源    $([ "$UNITEFFECTIVE" = "yes" ] && echo "systemctl 生效属性" || echo "磁盘模板")"
-say "upgrade: preset 快照 本地手改：$PRESET_CLEAN"
+say "upgrade: preset 校验 $PRESET_CHECK"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "upgrade: [dry-run] 计划如上；未写入任何文件、未联网、未调用 doctor"
+  say "upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor"
   exit 0
 fi
 
@@ -387,14 +375,10 @@ if [ "$UNIT_RUNNING" -eq 1 ]; then
   systemctl --user stop "$UNIT_NAME" || die "无法停止 $UNIT_NAME"
   # 等到"确实停稳"：inactive/dead 且 MainPID、ControlPID 都为 0；过渡态一律继续等。
   deadline=$(( $(date +%s) + WAIT_SECONDS ))
-  stopped=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
-      if unit_safe; then stopped=1; break; fi
-    else
-      if [ ! -f "$ASSISTANT_HOME/run/host.pid" ]; then stopped=1; break; fi
-      pid_state="$(lib pid --file "$ASSISTANT_HOME/run/host.pid" | awk -F'\t' '$1=="state"{print $2}')"
-      if [ "$pid_state" != "running" ]; then stopped=1; break; fi
+    if out="$(lib unit-state --unit "$UNIT_NAME" 2>/dev/null)" \
+      && [ "$(kv "$out" safe)" = "yes" ] && pid_lock_stopped; then
+      break
     fi
     sleep 1
   done

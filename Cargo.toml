@@ -1,0 +1,9 @@
+[package]
+name = "dsh-assistant"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT"
+description = "Linux service management CLI for dsh-ai-assistant"
+repository = "https://github.com/junjiangao/dsh-ai-assistant"
+publish = false
