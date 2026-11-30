@@ -5,12 +5,24 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 
 | 命令 | 当前职责 |
 | --- | --- |
-| `install`、`upgrade`、`doctor` | 传递参数、环境和退出码给已有部署脚本，保留安装基线、升级门禁和渠道诊断。 |
+| `install`、`doctor` | 调用现有部署脚本完成安装和诊断。 |
+| `upgrade` | Rust 探测安装来源。部署脚本核对 systemd 与 preset 并执行升级。 |
 | `service status\|start\|stop\|restart` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
 | `backup --output <路径>` | Rust 管理人可读的命令入口、运行锁、归档范围和原子发布，调用 GNU tar 生成 gzip 归档。 |
 
 安装、升级和诊断需要可读的项目 checkout。CLI 从 `--repo`、`DSH_ASSISTANT_REPO` 或当前目录向上定位。
 服务管理和离线备份可独立运行。数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
+
+## 升级探测
+
+从 `dsh-assistant upgrade` 进入时，Rust 根据 npm 全局前缀、pnpm 全局 shim 与依赖清单、或 DSH 源码 checkout 识别安装。
+pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与清单里的 bin 入口相互确认。
+探测读取 `PNPM_HOME` 以及环境变量或用户配置中的绝对全局目录和 bin 路径。
+从 PATH 探测且发现 npm、pnpm 两份全局安装时，需要明确指定 `--dsh-bin`。
+
+`--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。源码校验只读本地 Git，继续检查目标 tag 与 preset。
+正式升级核对 `dsh --version`；即将更新 pnpm 全局包时，还核对当前 pnpm 返回的 bin 与全局根和磁盘探测一致。
+直接运行 `deploy/upgrade.sh` 会走原有兼容路径，其 dry-run 仍可能调用 pnpm。
 
 ## 备份与恢复演练
 
@@ -42,5 +54,4 @@ ASSISTANT_CONFIG_DIR="$recovery/config" dsh-assistant install --home "$recovery/
 
 ## 后续迁移
 
-下一阶段由 Rust 接管升级来源探测、停机门禁和执行顺序。先把 npm、pnpm 和源码布局的探测改为只读文件操作，
-再移植执行阶段，并用现有三路升级回归核对行为。DSH 需要的 Node.js 启动与插件接口保留在宿主侧。
+下一阶段由 Rust 接管停机门禁、包更新、profile 刷新和启动后验收。保留现有三路升级回归，逐一核对执行顺序与失败处理。

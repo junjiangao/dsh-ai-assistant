@@ -12,7 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const OFFICIAL_REMOTE = 'https://github.com/deepseek-ai/deepseek-harness';
@@ -186,7 +186,7 @@ export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMism
   if (expectedVersion !== undefined && base.version !== expectedVersion && !allowVersionMismatch) {
     fail(BASE_NAME + ' 版本是 ' + String(base.version) + '，期望 ' + expectedVersion + '：' + base.dir);
   }
-  // 同树判定要覆盖两种真实布局：
+  // 同树判定覆盖实际解析作用域及两种 pnpm 虚拟 store。
   //  1. npm 全局 / 源码树：两个包 realpath 后是同一个作用域目录下的兄弟目录；
   //  2. pnpm：两个包各自链进同一个 store（<root>/node_modules/.pnpm/<pkg>@.../...），
   //     共同祖先的目录名就是 .pnpm。
@@ -195,8 +195,13 @@ export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMism
   const baseScope = dirname(baseReal);
   const common = commonAncestor(webApp, baseReal);
   const siblings = webAppScope === baseScope;
-  const sharedStore = common !== undefined && basename(common) === '.pnpm';
-  if (!siblings && !sharedStore) {
+  const sharedStore = common !== undefined && basename(common) === '.pnpm' ? common : undefined;
+  // pnpm 11 的依赖作用域也位于全局虚拟 store。两个链接目标都必须落在该作用域所属的 links 下。
+  const modulesReal = realpathOrUndefined(dirname(scopeDir)) ?? dirname(scopeDir);
+  const links = /^(.*\/v11\/links)\//u.exec(modulesReal)?.[1];
+  const v11Store = links !== undefined && isInside(links, webApp) && isInside(links, baseReal) ? links : undefined;
+  const treeRoot = siblings ? webAppScope : (sharedStore ?? v11Store);
+  if (treeRoot === undefined) {
     fail([
       WEB_APP_NAME + ' 与 ' + BASE_NAME + ' 不在同一棵树里（跨树链接）：',
       '  dsh-web-app -> ' + webApp,
@@ -215,7 +220,7 @@ export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMism
     baseDir: base.dir,
     baseReal,
     baseVersion: String(base.version),
-    treeRoot: siblings ? webAppScope : String(common)
+    treeRoot
   };
 }
 
@@ -652,7 +657,7 @@ export function verifySourceCheckout({ sourceDir, baseline, fetch = true, checkR
   }
 
   // --no-optional-locks：git status 否则会写 index 的 stat 缓存（dry-run 要求零写入）。
-  const status = run('git', ['--no-optional-locks', '-C', dir, 'status', '--porcelain', '--untracked-files=normal']);
+  const status = run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, 'status', '--porcelain', '--untracked-files=normal']);
   if (!status.ok) fail('git status 失败：' + status.err);
   if (status.out !== '') {
     fail(['源码工作区不干净（含未跟踪文件），拒绝在它之上构建发布版本：',
@@ -856,12 +861,6 @@ function collectFiles(dir, into, budget = 4000) {
 }
 
 /**
- * file: 快照是否真的被刷新过：pnpm 把包文件硬链接进 profile，就地改内容会同步，
- * 但新增/改名的文件不会 —— 所以判断依据是"源包里的每个文件在快照里都存在"。
- * @param {{ home: string, repoRoot: string }} input
- * @returns {{ state: 'fresh'|'stale'|'missing', missing: string[] }}
- */
-/**
  * 比较两个目录的文件集合与内容：名字相同但内容陈旧、以及"快照里多出来的残留文件"都要检出。
  * @param {string} source
  * @param {string} installed
@@ -874,15 +873,28 @@ export function compareTrees(source, installed) {
   const installedFiles = [];
   collectFiles(source, sourceFiles);
   collectFiles(installed, installedFiles);
+  const manifest = readJson(join(source, 'package.json'));
+  const bin = typeof manifest?.bin === 'string' ? [manifest.bin] : Object.values(manifest?.bin ?? {});
+  const packPaths = Array.isArray(manifest?.files)
+    ? [...manifest.files, manifest.main, ...bin]
+      .filter((pattern) => typeof pattern === 'string' && pattern !== '')
+      .map((pattern) => pattern.replace(/^\.\//u, '').replace(/\/+$/u, ''))
+    : undefined;
+  // 本地包声明 files 时，快照没有开发测试和工具文件。只限制期望清单，仍检查安装端的残留文件。
+  const expectedFiles = packPaths === undefined ? sourceFiles : sourceFiles.filter((file) => {
+    const name = relative(source, file);
+    return /^(?:package\.json|(?:readme|licen[cs]e|copying)(?:\.[^/]*)?)$/iu.test(name)
+      || packPaths.some((pattern) => pattern === '.' || name.startsWith(pattern + '/') || matchesGlob(name, pattern));
+  });
   /** @param {string} root @param {string} file */
   const relativeOf = (root, file) => file.slice(root.length + 1);
   const installedSet = new Set(installedFiles.map((file) => relativeOf(installed, file)));
-  const sourceSet = new Set(sourceFiles.map((file) => relativeOf(source, file)));
+  const sourceSet = new Set(expectedFiles.map((file) => relativeOf(source, file)));
   /** @type {string[]} */
   const missing = [];
   /** @type {string[]} */
   const changed = [];
-  for (const file of sourceFiles) {
+  for (const file of expectedFiles) {
     const relative = relativeOf(source, file);
     if (!installedSet.has(relative)) {
       missing.push(relative);
@@ -1105,7 +1117,7 @@ export function checkWritable({ path }) {
  * @returns {{ clean: 'yes'|'no', status: string, tracked: 'yes'|'no' }}
  */
 export function presetCleanInGit({ repoRoot, relative = 'packages/assistant-bundle/generated/preset-standard.patch.yml' }) {
-  const status = run('git', ['--no-optional-locks', '-C', repoRoot, 'status', '--porcelain', '--untracked-files=all', '--', relative]);
+  const status = run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repoRoot, 'status', '--porcelain', '--untracked-files=all', '--', relative]);
   if (!status.ok) fail('git status 失败（无法判断生成的 preset 是否被本地手改）：' + status.err);
   const tracked = run('git', ['-C', repoRoot, 'ls-files', '--', relative]);
   return {
@@ -1348,10 +1360,10 @@ export function readUnitInfo({ unitFile }) {
  *     显式 --dsh-source 仍然优先，允许指向另一个干净、尚未构建的 checkout。
  *
  * @param {{ baseline: string, dshBin?: string, dshSource?: string, unitFile?: string,
- *   unitName?: string, systemd?: boolean }} input
+ *   unitName?: string, systemd?: boolean, dryRun?: boolean, probe?: string }} input
  * @returns {Record<string, string>}
  */
-export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = UNIT_NAME, systemd = undefined }) {
+export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = UNIT_NAME, systemd = undefined, dryRun = false, probe }) {
   const systemdAvailable = systemd ?? (run('systemctl', ['--user', 'show-environment']).ok);
   // 生效单元（含 drop-in / EnvironmentFile）优先；读不到才退回磁盘模板。
   /** @type {ReturnType<typeof readUnitInfo> | undefined} */
@@ -1379,6 +1391,16 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
   }
   if (unit === undefined && unitFile !== undefined) unit = readUnitInfo({ unitFile });
 
+  /** @param {string} path @param {string} [mode]
+   * @returns {ReturnType<typeof classifyDshBin> & {entry?: string, globalRoot?: string}} */
+  const classify = (path, mode = 'explicit') => {
+    if (!probe) return classifyDshBin(path);
+    const bin = resolve(path);
+    const result = run(probe, ['__upgrade-probe', bin, process.execPath, mode]);
+    if (!result.ok) fail(result.err || '无法读取 DSH 安装来源：' + bin);
+    return { ...JSON.parse(result.out), bin };
+  };
+
   /** @param {string} dir @returns {{ dir: string, common: string }} */
   const signalOf = (dir) => {
     const absolute = resolve(dir);
@@ -1388,11 +1410,11 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
   const sourceSignals = [];
   if (typeof dshSource === 'string' && dshSource !== '') sourceSignals.push(signalOf(dshSource));
   if (typeof dshBin === 'string' && dshBin !== '') {
-    const classified = classifyDshBin(dshBin);
+    const classified = classify(dshBin);
     if (classified.kind === 'source') sourceSignals.push(signalOf(/** @type {string} */ (classified.root)));
   }
   if (unit !== undefined && unit.dshBin !== '') {
-    const classified = classifyDshBin(unit.dshBin);
+    const classified = classify(unit.dshBin);
     if (classified.kind === 'source') sourceSignals.push(signalOf(/** @type {string} */ (classified.root)));
   }
   const distinctSources = [...new Set(sourceSignals.map((signal) => signal.common))];
@@ -1419,13 +1441,13 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
     binSource = 'path';
   }
 
-  /** @type {ReturnType<typeof classifyDshBin>} */
+  /** @type {ReturnType<typeof classify>} */
   let classified;
   if (bin === '') {
-    if (distinctSources.length === 1) classified = classifyDshBin(join(sourceSignals[0].dir, 'apps', 'cli', 'lib', 'bin.js'));
+    if (distinctSources.length === 1) classified = classify(join(sourceSignals[0].dir, 'apps', 'cli', 'lib', 'bin.js'));
     else fail('检测不到 dsh：请设置 DSH_BIN、用 --dsh-source 指定官方源码树，或先安装 @deepseek-ai/dsh');
   } else {
-    classified = classifyDshBin(bin);
+    classified = classify(bin, binSource);
   }
 
   if (unit !== undefined && unit.dshBin !== '' && realpathOrUndefined(unit.dshBin) !== classified.real) {
@@ -1485,27 +1507,45 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
     }
   }
 
-  const version = run(classified.bin, ['--version']);
-  const actualVersion = version.ok ? (version.out.split('\n').at(-1)?.trim() ?? '') : '';
-  if (actualVersion === '') fail('无法执行 ' + classified.bin + ' --version：' + (version.err || version.out));
-
-  const pnpmRecord = pnpmGlobalRecord();
-  // npm 侧同样不调用 npm（任何子命令都会初始化缓存目录），直接读全局安装目录。
-  const npmInstall = npmGlobalInstall({ binReal: classified.real });
-  // 只有"按 PATH 猜"的情况才算真冲突：显式 DSH_BIN 或生效单元已经指明了要动哪一份。
-  if (binSource === 'path' && pnpmRecord !== undefined && npmInstall !== undefined) {
-    fail([
-      'pnpm 全局与 npm 全局各装了一份 ' + DSH_NAME + '，无法判断该升级哪一份（双安装冲突）：',
-      '  pnpm 全局：' + pnpmRecord.version + (pnpmRecord.path === undefined ? '' : '（' + pnpmRecord.path + '）'),
-      '  npm 全局 ：' + npmInstall.version + '（' + npmInstall.prefix + '）',
-      '用 DSH_BIN=/绝对/路径/dsh 显式选定其中一份后重跑；另一份建议卸掉。'
-    ].join('\n'));
+  let actualVersion = classified.version ?? '';
+  if (!dryRun || !probe) {
+    const version = run(classified.bin, ['--version']);
+    actualVersion = version.ok ? (version.out.split('\n').at(-1)?.trim() ?? '') : '';
+    if (actualVersion === '') fail('无法执行 ' + classified.bin + ' --version：' + (version.err || version.out));
+    if (probe && actualVersion !== classified.version) {
+      fail(classified.bin + ' 的实际版本 ' + actualVersion + ' 与磁盘清单 ' + classified.version + ' 不一致');
+    }
   }
 
-  // 全局安装目录（写权限预检用）：pnpm 写 store，npm 写 prefix。都不启动包管理器。
+  // 只有"按 PATH 猜"的情况才算真冲突：显式 DSH_BIN 或生效单元已经指明了要动哪一份。
+  if (!probe && binSource === 'path') {
+    const pnpmRecord = pnpmGlobalRecord();
+    const npmInstall = npmGlobalInstall({ binReal: classified.real });
+    if (pnpmRecord !== undefined && npmInstall !== undefined) {
+      fail([
+        'pnpm 全局与 npm 全局各装了一份 ' + DSH_NAME + '，无法判断该升级哪一份（双安装冲突）：',
+        '  pnpm 全局：' + pnpmRecord.version + (pnpmRecord.path === undefined ? '' : '（' + pnpmRecord.path + '）'),
+        '  npm 全局 ：' + npmInstall.version + '（' + npmInstall.prefix + '）',
+        '用 DSH_BIN=/绝对/路径/dsh 显式选定其中一份后重跑；另一份建议卸掉。'
+      ].join('\n'));
+    }
+  }
+
+  // dry-run 使用磁盘布局。执行全局更新前还要确认当前 pnpm 将写入同一个位置。
   let writepath = '';
   let npmprefix = '';
-  if (classified.kind === 'pnpm') writepath = run('pnpm', ['root', '-g']).out;
+  if (classified.kind === 'pnpm') {
+    writepath = classified.globalRoot ?? run('pnpm', ['root', '-g']).out;
+    if (probe && !dryRun && actualVersion !== baseline) {
+      const pnpmBin = run('pnpm', ['bin', '-g']);
+      const pnpmRoot = run('pnpm', ['root', '-g']);
+      if (!pnpmBin.ok || !pnpmRoot.ok
+        || realpathOrUndefined(join(pnpmBin.out, 'dsh')) !== classified.real
+        || realpathOrUndefined(pnpmRoot.out) !== realpathOrUndefined(writepath)) {
+        fail('当前 pnpm 的全局安装目录或 dsh shim 与磁盘预检结果不一致，升级已取消');
+      }
+    }
+  }
   else if (classified.kind === 'npm') {
     npmprefix = classified.prefix ?? '';
     writepath = npmprefix;
@@ -1538,8 +1578,9 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
     webapp: ''
   };
   // 目标版本的 dsh-web-app：源码模式要等构建后才知道，这里先给"当前这份"，供预检的 preset 校验用。
+  plan.presetbin = classified.entry ?? classified.bin;
   try {
-    const tree = verifyInstallTree({ webAppDir: resolveWebAppForBin(classified.bin), expectedVersion: baseline });
+    const tree = verifyInstallTree({ webAppDir: resolveWebAppForBin(plan.presetbin), expectedVersion: baseline });
     plan.webapp = tree.webAppDir;
     plan.webappreal = tree.webAppReal;
     plan.basepkg = tree.baseDir;
@@ -1665,7 +1706,9 @@ export function main(argv) {
         ...(flags['dsh-source'] === undefined ? {} : { dshSource: flags['dsh-source'] }),
         ...(flags.unit === undefined ? {} : { unitFile: flags.unit }),
         ...(flags['unit-name'] === undefined ? {} : { unitName: flags['unit-name'] }),
-        ...(flags.systemd === undefined ? {} : { systemd: flags.systemd === 'yes' })
+        ...(flags.systemd === undefined ? {} : { systemd: flags.systemd === 'yes' }),
+        dryRun: flags['dry-run'] === 'true',
+        ...(process.env.DSH_ASSISTANT_UPGRADE_PROBE === undefined ? {} : { probe: process.env.DSH_ASSISTANT_UPGRADE_PROBE })
       }));
       return 0;
     }

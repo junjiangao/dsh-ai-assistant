@@ -151,6 +151,30 @@ describe('verifyInstallTree：同树校验', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('pnpm 11 从 DSH 的作用域解析同一全局虚拟 store', () => {
+    const root = tempDir();
+    try {
+      const links = join(root, 'store', 'v11', 'links');
+      const scope = join(links, '@deepseek-ai', 'dsh', '1.0.0', 'hash', 'node_modules', '@deepseek-ai');
+      mkdirSync(scope, { recursive: true });
+      for (const name of ['dsh-web-app', 'dsh-base']) {
+        const pkg = join(links, '@deepseek-ai', name, '1.0.0', 'hash', 'node_modules', '@deepseek-ai', name);
+        writeJson(join(pkg, 'package.json'), { name: '@deepseek-ai/' + name, version: '1.0.0' });
+        symlinkSync(pkg, join(scope, name));
+      }
+      const webAppDir = join(scope, 'dsh-web-app');
+      assert.equal(verifyInstallTree({ webAppDir }).treeRoot, links);
+
+      const outside = join(root, 'another-store', 'v11', 'links', 'dsh-base');
+      writeJson(join(outside, 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
+      rmSync(join(scope, 'dsh-base'));
+      symlinkSync(outside, join(scope, 'dsh-base'));
+      assert.throws(() => verifyInstallTree({ webAppDir }), /不在同一棵树/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('normalizeRemote：origin 标准化', () => {
@@ -365,6 +389,29 @@ describe('verifySourceBuild：构建产物与同树', () => {
 
 
 describe('compareTrees / bundleFreshness：三种"看起来装好了其实没刷新"', () => {
+  it('忽略清单未打包的源文件，仍检查快照里的残留', () => {
+    const root = tempDir();
+    try {
+      const source = join(root, 'source');
+      const target = join(root, 'installed');
+      for (const dir of [source, target]) {
+        writeJson(join(dir, 'package.json'), { files: ['src/'] });
+        mkdirSync(join(dir, 'src'), { recursive: true });
+        writeFileSync(join(dir, 'src', 'index.js'), 'export {};\n');
+      }
+      writeFileSync(join(source, 'README.md'), '# runtime package\n');
+      writeFileSync(join(source, 'test.js'), '// development only\n');
+      writeFileSync(join(target, 'old.js'), '// stale snapshot\n');
+      assert.deepEqual(compareTrees(source, target), {
+        missing: ['README.md'],
+        extra: ['old.js'],
+        changed: []
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('缺文件 / 多余残留 / 同名文件内容变了都要检出', () => {
     const root = tempDir();
     try {

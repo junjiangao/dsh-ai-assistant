@@ -176,3 +176,211 @@ fn deployment_subcommands_forward_arguments_and_status() {
         assert_eq!(output.stdout, b"--home\ninstance with spaces\n");
     }
 }
+
+#[test]
+fn upgrade_dry_run_reads_npm_pnpm_and_source_without_running_them() {
+    for layout in ["npm", "pnpm10", "pnpm11", "source"] {
+        let fixture = Fixture::new(layout);
+        prepare_upgrade_checkout(&fixture);
+        let home = fixture.0.join("user");
+        fs::create_dir(&home).unwrap();
+        fixture.file(
+            "assistant data/profiles/assistant/package.json",
+            r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/checkout/bundle"}}"#,
+        );
+        for name in ["npm", "pnpm", "corepack"] {
+            write_executable(
+                &fixture,
+                &format!("tools/{name}"),
+                "#!/bin/sh\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
+            );
+        }
+        write_executable(&fixture, "tools/systemctl", "#!/bin/sh\nexit 1\n");
+
+        let (bin, expected) = match layout {
+            "npm" => {
+                write_dsh(&fixture, "npm/lib/node_modules/@deepseek-ai/dsh");
+                fs::create_dir(fixture.0.join("npm/bin")).unwrap();
+                std::os::unix::fs::symlink(
+                    "../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
+                    fixture.0.join("npm/bin/dsh"),
+                )
+                .unwrap();
+                ("npm/bin/dsh", "npm")
+            }
+            "pnpm10" => {
+                let pkg = "pnpm/global/5/node_modules/@deepseek-ai/dsh";
+                write_dsh(&fixture, pkg);
+                fixture.file(
+                    "pnpm/global/5/package.json",
+                    r#"{"dependencies":{"@deepseek-ai/dsh":"1.0.0"}}"#,
+                );
+                write_executable(
+                    &fixture,
+                    "pnpm/dsh",
+                    "#!/bin/sh\nexec node  \"$basedir/global/5/node_modules/@deepseek-ai/dsh/lib/bin.js\" \"$@\"\n",
+                );
+                ("pnpm/dsh", "pnpm")
+            }
+            "pnpm11" => {
+                let pkg = "shared store/v11/links/@deepseek-ai/dsh/1.0.0/hash/node_modules/@deepseek-ai/dsh";
+                write_dsh(&fixture, pkg);
+                fixture.file(
+                    "pnpm/global/v11/generation/package.json",
+                    r#"{"dependencies":{"@deepseek-ai/dsh":"1.0.0"}}"#,
+                );
+                let scope = fixture
+                    .0
+                    .join("pnpm/global/v11/generation/node_modules/@deepseek-ai");
+                fs::create_dir_all(&scope).unwrap();
+                std::os::unix::fs::symlink(fixture.0.join(pkg), scope.join("dsh")).unwrap();
+                std::os::unix::fs::symlink("generation", fixture.0.join("pnpm/global/v11/current"))
+                    .unwrap();
+                let target = fixture
+                    .0
+                    .join("pnpm/global/v11/current/node_modules/@deepseek-ai/dsh/lib/bin.js");
+                write_executable(
+                    &fixture,
+                    "pnpm/bin/dsh",
+                    &format!(
+                        "#!/bin/sh\n# cmd-shim-target={}\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
+                        target.display()
+                    ),
+                );
+                ("pnpm/bin/dsh", "pnpm")
+            }
+            _ => {
+                write_dsh(&fixture, "source/apps/cli");
+                let checkout = fixture.0.join("source");
+                init_git(&checkout);
+                run_git(
+                    &checkout,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/deepseek-ai/deepseek-harness",
+                    ],
+                );
+                run_git(
+                    &checkout,
+                    &["update-ref", "refs/remotes/origin/master", "HEAD"],
+                );
+                run_git(&checkout, &["tag", "dsh-v1.0.0"]);
+                ("source/apps/cli/lib/bin.js", "source")
+            }
+        };
+
+        let mut paths = vec![fixture.0.join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let unexpected_call = fixture.0.join("unexpected-call");
+        let result = fixture
+            .cli()
+            .arg("--repo")
+            .arg(fixture.0.join("repo"))
+            .args(["upgrade", "--dry-run", "--no-systemd", "--dsh-bin"])
+            .arg(fixture.0.join(bin))
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("PNPM_HOME", fixture.0.join("pnpm"))
+            .env("npm_config_cache", home.join("cache"))
+            .env("UNEXPECTED_CALL", &unexpected_call)
+            .env_remove("npm_config_global_dir")
+            .env_remove("npm_config_global_bin_dir")
+            .env_remove("NPM_CONFIG_GLOBAL_DIR")
+            .env_remove("NPM_CONFIG_GLOBAL_BIN_DIR")
+            .env_remove("DSH_SOURCE_DIR")
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+        assert_success(result);
+        assert!(
+            stdout.contains(&format!("DSH 来源    {expected}")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("当前版本    1.0.0"), "{stdout}");
+        assert!(stdout.contains("[dry-run] 计划如上"), "{stdout}");
+        assert!(
+            !unexpected_call.exists(),
+            "{layout} executed a package manager or dsh"
+        );
+        assert_eq!(
+            home.read_dir().unwrap().count(),
+            0,
+            "{layout} wrote to HOME"
+        );
+    }
+}
+
+fn write_executable(fixture: &Fixture, path: &str, content: &str) {
+    fixture.file(path, content);
+    fs::set_permissions(fixture.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_dsh(fixture: &Fixture, path: &str) {
+    fixture.file(
+        &format!("{path}/package.json"),
+        r#"{"name":"@deepseek-ai/dsh","version":"1.0.0","bin":{"dsh":"lib/bin.js"}}"#,
+    );
+    write_executable(
+        fixture,
+        &format!("{path}/lib/bin.js"),
+        "#!/bin/sh\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
+    );
+}
+
+fn prepare_upgrade_checkout(fixture: &Fixture) {
+    for script in ["upgrade.sh", "upgrade-lib.mjs"] {
+        fixture.file(
+            &format!("repo/deploy/{script}"),
+            &fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("deploy")
+                    .join(script),
+            )
+            .unwrap(),
+        );
+    }
+    fixture.file("repo/deploy/install.sh", "");
+    fixture.file("repo/deploy/bin/doctor.sh", "");
+    fixture.file(
+        "repo/deploy/gen-preset.mjs",
+        "const BASELINE_VERSION = '1.0.0';\n",
+    );
+    fixture.file(
+        "repo/packages/assistant-bundle/generated/preset-standard.patch.yml",
+        "# fixture\n",
+    );
+    init_git(&fixture.0.join("repo"));
+}
+
+fn init_git(checkout: &Path) {
+    run_git(checkout, &["init", "--initial-branch=master"]);
+    run_git(checkout, &["add", "."]);
+    run_git(
+        checkout,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "test fixture",
+        ],
+    );
+}
+
+fn run_git(checkout: &Path, args: &[&str]) {
+    assert_success(
+        Command::new("git")
+            .current_dir(checkout)
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+}

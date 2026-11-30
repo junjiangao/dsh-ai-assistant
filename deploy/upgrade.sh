@@ -14,7 +14,7 @@
 #   deploy/upgrade.sh [--dry-run] [--maintenance] [--home <dir>] [--dsh-source <dir>]
 #                     [--no-restart] [--no-systemd]
 #
-#   --dry-run        预检并打印计划，跳过安装、Git 联网和 doctor（仍查询本地工具链）
+#   --dry-run        预检并打印计划，跳过安装、Git 联网和 doctor（Rust CLI 仅从磁盘识别 DSH）
 #   --maintenance    授权进入维护窗口（服务正在运行却没传它，会在任何写入/停服之前失败）
 #   --home <dir>     助理数据根（默认 ~/.dsh-assistant；与 install.sh 同源）
 #   --dsh-source     官方 deepseek-harness 源码仓库目录（也可用 DSH_SOURCE_DIR）
@@ -86,6 +86,9 @@ esac
 RELEASES_ROOT="$ASSISTANT_HOME/dsh-releases"
 export ASSISTANT_HOME
 export DSH_HOME="$ASSISTANT_HOME"
+if [ "$DRY_RUN" -eq 1 ]; then
+  export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 NODE_DISABLE_COMPILE_CACHE=1
+fi
 
 lib() { "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" "$@"; }
 gen_preset() { "$NODE_BIN" "$REPO_ROOT/deploy/gen-preset.mjs" "$@"; }
@@ -179,6 +182,7 @@ plan_args=(plan --baseline "$BASELINE" --unit "$UNIT_FILE" --unit-name "$UNIT_NA
   --systemd "$([ "$SYSTEMD_AVAILABLE" -eq 1 ] && echo yes || echo no)")
 [ -n "$DSH_BIN_ARG" ] && plan_args+=(--dsh-bin "$DSH_BIN_ARG")
 [ -n "$DSH_SOURCE_ARG" ] && plan_args+=(--dsh-source "$DSH_SOURCE_ARG")
+[ "$DRY_RUN" -eq 1 ] && plan_args+=(--dry-run)
 
 if ! plan_out="$(lib "${plan_args[@]}")"; then
   exit 1
@@ -189,6 +193,7 @@ DSHVERSION="$(kv "$plan_out" dshversion)"
 VERSIONMATCH="$(kv "$plan_out" versionmatch)"
 TREE="$(kv "$plan_out" tree)"
 WEBAPP="$(kv "$plan_out" webapp)"
+PRESET_BIN="$(kv "$plan_out" presetbin)"
 UNITDSH="$(kv "$plan_out" unitdsh)"
 UNITDSHHOME="$(kv "$plan_out" unitdshhome)"
 UNITASSISTANTHOME="$(kv "$plan_out" unitassistanthome)"
@@ -260,7 +265,7 @@ fi
 PRESET_CHECK="通过（Git 校验）"
 # 当前 DSH 就是目标版本时，再让生成器核对一遍 row 引用（版本不同时它只能比较"另一棵树"的快照）。
 if [ "$VERSIONMATCH" = "yes" ]; then
-  if ! preset_message="$(gen_preset --check --dsh-bin "$DSHBIN" 2>&1)"; then
+  if ! preset_message="$(gen_preset --check --dsh-bin "${PRESET_BIN:-$DSHBIN}" 2>&1)"; then
     die "$preset_message
 upgrade: 生成的 preset 快照与仓库不一致（本地手改或引用缺失）：先在仓库里跑 node deploy/gen-preset.mjs 并 review diff"
   fi

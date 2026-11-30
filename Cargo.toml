@@ -7,3 +7,6 @@ license = "MIT"
 description = "Linux service management CLI for dsh-ai-assistant"
 repository = "https://github.com/junjiangao/dsh-ai-assistant"
 publish = false
+
+[dependencies]
+serde_json = "1"

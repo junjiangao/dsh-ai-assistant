@@ -1,4 +1,5 @@
 mod backup;
+mod upgrade;
 
 use std::env;
 use std::ffi::OsString;
@@ -53,6 +54,7 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
+        Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("service") => {
             if args
                 .get(1)
@@ -78,13 +80,14 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 _ => "deploy/bin/doctor.sh",
             };
             let root = repo_root(repo.as_deref())?;
-            exit_status(
-                Command::new("bash")
-                    .arg(root.join(script))
-                    .args(&args[1..])
-                    .status(),
-                script,
-            )
+            let mut child = Command::new("bash");
+            child.arg(root.join(script)).args(&args[1..]);
+            if command == "upgrade" {
+                let probe =
+                    env::current_exe().map_err(|error| format!("无法定位运维 CLI：{error}"))?;
+                child.env("DSH_ASSISTANT_UPGRADE_PROBE", probe);
+            }
+            exit_status(child.status(), script)
         }
         _ => Err("未知命令，请运行 dsh-assistant --help".into()),
     }

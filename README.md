@@ -94,8 +94,9 @@ dsh-assistant upgrade --maintenance
 ```
 
 在 checkout 外执行安装、升级或诊断时，使用 `dsh-assistant --repo <checkout> <命令>` 或设置 `DSH_ASSISTANT_REPO`。
-安装、升级和诊断沿用现有部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。
-升级预检跳过安装和停启服务，仍会查询本地工具链。日志可用 `journalctl --user -u dsh-assistant.service` 查看。
+安装、诊断和升级执行阶段沿用部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。
+`dsh-assistant upgrade --dry-run` 从磁盘读取当前 DSH 的安装来源和版本，运行本地 Git、systemd 与 preset 校验。
+日志可用 `journalctl --user -u dsh-assistant.service` 查看。
 
 先停止目标实例及同一数据根的一次性任务，再使用 GNU tar 备份。示例使用默认数据根，备份目标目录须已存在。
 

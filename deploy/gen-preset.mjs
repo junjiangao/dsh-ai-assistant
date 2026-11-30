@@ -224,7 +224,8 @@ function locateWebAppForBin(dshBin) {
   /** @type {string[]} */
   const candidates = [];
   // 1. 可执行文件就在 @deepseek-ai/dsh 包内：向上找到作用域目录。
-  for (const path of [real, bin]) {
+  /** @param {string} path */
+  const addPackageScope = (path) => {
     let dir = dirname(path);
     for (let depth = 0; depth < 6; depth += 1) {
       if (dirname(dir).endsWith(join('node_modules', '@deepseek-ai'))) {
@@ -235,17 +236,22 @@ function locateWebAppForBin(dshBin) {
       if (parent === dir) break;
       dir = parent;
     }
-  }
+  };
+  addPackageScope(real);
+  addPackageScope(bin);
   // 2. 从脚本内容里读"DSH 自己怎么找插件"。
   /** @type {string[]} */
   const searchPaths = [];
   try {
     const text = readFileSync(real, 'utf8');
-    for (const match of text.matchAll(/NODE_PATH='([^']+)'/gu)) {
-      if (match[1]) searchPaths.push(...match[1].split(':'));
+    for (const match of text.matchAll(/NODE_PATH=(?:'([^']+)'|"([^"]+)")/gu)) {
+      searchPaths.push(...(match[1] ?? match[2]).split(':'));
     }
     const target = /# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
-    if (target) searchPaths.push(join(dirname(target), '..'));
+    if (target) {
+      addPackageScope(safeRealpath(resolve(dirname(real), target)));
+      searchPaths.push(join(dirname(target), '..'));
+    }
     const runtime = /dsh_runtime="?\$\{?HOME\}?([^"\s]+)"?/u.exec(text)?.[1]
       ?? /dsh_runtime="([^"]+)"/u.exec(text)?.[1]
       ?? /dsh_runtime=(\S+)/u.exec(text)?.[1];
