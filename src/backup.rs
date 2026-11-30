@@ -1,0 +1,187 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const HELP: &str =
+    "用法：dsh-assistant backup --output <文件.tar.gz> [--home <数据根>] [--include-env]";
+
+pub fn run(args: &[OsString]) -> Result<(), String> {
+    let mut home = nonempty_env("ASSISTANT_HOME");
+    let mut output = None;
+    let mut include_env = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some("--home") => home = Some(path_arg(args.next(), "--home")?),
+            Some("--output" | "-o") => output = Some(path_arg(args.next(), "--output")?),
+            Some("--include-env") => include_env = true,
+            _ => return Err(format!("未知备份参数 {}。{HELP}", arg.to_string_lossy())),
+        }
+    }
+    let output = output.ok_or_else(|| HELP.to_owned())?;
+    let home = home
+        .map(Ok)
+        .unwrap_or_else(|| user_home().map(|path| path.join(".dsh-assistant")))?;
+    let config = if include_env {
+        let dir = nonempty_env("ASSISTANT_CONFIG_DIR")
+            .map(Ok)
+            .unwrap_or_else(|| user_home().map(|path| path.join(".config/dsh-assistant")))?;
+        let path = dir.join("env");
+        let metadata = fs::symlink_metadata(&path).map_err(|error| path_error(&path, error))?;
+        if !metadata.is_file() {
+            return Err(format!("配置文件 {} 必须是普通文件", path.display()));
+        }
+        Some(
+            dir.canonicalize()
+                .map_err(|error| path_error(&dir, error))?,
+        )
+    } else {
+        None
+    };
+    let output = create_backup(&home, &output, config.as_deref())?;
+    println!("备份完成：{}", output.display());
+    Ok(())
+}
+
+fn path_arg(value: Option<&OsString>, flag: &str) -> Result<PathBuf, String> {
+    value
+        .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{flag} 需要路径"))
+}
+
+fn nonempty_env(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn user_home() -> Result<PathBuf, String> {
+    nonempty_env("HOME").ok_or_else(|| "无法读取 HOME，请用 --home 指定数据根".into())
+}
+
+fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let home = home
+        .canonicalize()
+        .map_err(|error| path_error(home, error))?;
+    if !home.is_dir() || !home.join("profiles/assistant").is_dir() {
+        return Err(format!("{} 缺少 profiles/assistant", home.display()));
+    }
+    let name = output
+        .file_name()
+        .ok_or_else(|| format!("无效的备份文件路径 {}", output.display()))?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|error| path_error(parent, error))?;
+    if parent.starts_with(&home) {
+        return Err("备份文件必须位于数据根外".into());
+    }
+    let output = parent.join(name);
+    if output.symlink_metadata().is_ok() {
+        return Err(format!("备份文件已存在：{}", output.display()));
+    }
+
+    // 现有 DSH 插件也以独占创建 host.pid 为准。归档期间占用同一锁，阻止该实例启动。
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir).map_err(|error| path_error(&run_dir, error))?;
+    let lock_path = run_dir.join("host.pid");
+    let mut lock = match CreatedFile::new(&lock_path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "PID 锁已存在（{}），请先停止实例并确认锁已释放",
+                lock_path.display()
+            ));
+        }
+        result => result.map_err(|error| path_error(&lock_path, error))?,
+    };
+    writeln!(lock.file, "{}", std::process::id()).map_err(|error| path_error(&lock_path, error))?;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("无法读取系统时间：{error}"))?
+        .as_nanos();
+    let temporary = parent.join(format!(".dsh-assistant-{}-{stamp}.tmp", std::process::id()));
+    let archive = CreatedFile::new(&temporary).map_err(|error| path_error(&temporary, error))?;
+    let stream = archive
+        .file
+        .try_clone()
+        .map_err(|error| path_error(&temporary, error))?;
+    let mut tar = Command::new("tar");
+    tar.env_remove("TAR_OPTIONS").env_remove("GZIP").args([
+        "--create",
+        "--gzip",
+        "--file=-",
+        "--hard-dereference",
+        "--anchored",
+        "--exclude=./run",
+        "--exclude=./backups",
+        "--exclude=./dsh-releases",
+        "--exclude=./profiles/*/node_modules",
+        "--exclude=./sessions/*/session.lock",
+        r"--transform=flags=r;s|^\./|data/|;s|^\.$|data|;s|^env$|config/env|",
+    ]);
+    tar.arg("-C").arg(&home).arg(".");
+    if let Some(config_dir) = config_dir {
+        tar.arg("-C").arg(config_dir).arg("env");
+    }
+    let status = tar
+        .stdout(Stdio::from(stream))
+        .status()
+        .map_err(|error| format!("无法启动 tar：{error}"))?;
+    if !status.success() {
+        return Err(format!("tar 归档失败（{status}）"));
+    }
+    archive
+        .file
+        .sync_all()
+        .map_err(|error| path_error(&temporary, error))?;
+    // 原子发布，保留并发创建的同名备份。
+    fs::hard_link(&temporary, &output).map_err(|error| path_error(&output, error))?;
+    Ok(output)
+}
+
+struct CreatedFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl CreatedFile {
+    fn new(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+}
+
+impl Drop for CreatedFile {
+    fn drop(&mut self) {
+        if let (Ok(current), Ok(owned)) = (self.path.symlink_metadata(), self.file.metadata()) {
+            if current.dev() == owned.dev() && current.ino() == owned.ino() {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn path_error(path: &Path, error: io::Error) -> String {
+    format!("{}：{error}", path.display())
+}

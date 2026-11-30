@@ -1,24 +1,18 @@
-# DSH 升级流程收尾 TODO（交接清单）
+# DSH 升级流程收尾
 
-记录时间：2026-11-29  
-当前进度：`deploy/upgrade.sh` 与 `deploy/upgrade-lib.mjs` 三路升级（pnpm 全局 / npm 全局 / 官方源码）主体实现已完成，经历 3 轮 `reviewer` 静态审查，第 4 轮（`batch-upgrade-4`）代码已落地但尚未跑完最后 2 条测试断言与最终签核。
+2026-11-30 更新。[Rust 运维 CLI](rust-operations-cli.md) 已接管三路安装来源探测。升级执行阶段沿用 Shell 和 Node.js。
 
-## 下次续做清单
+## 已完成
 
-### 1. 修复 `batch-upgrade-4` 最后 2 条测试断言并跑通 `pnpm verify`
-当前 `bash -n deploy/*.sh deploy/bin/*.sh` 与 `git diff --check` 已通过，仅剩 2 处测试断言需对齐：
-- `deploy/test/upgrade-lib.test.js`：`pidState()` 返回对象包含 `code: ''` 字段，与旧断言 `{ state: 'running', pid }` 的 `deepStrictEqual` 不匹配。
-- `deploy/test/upgrade-script.test.js`（约第 714 行）：`pid 锁内容不是纯数字` 用例断言正则 `/不是纯数字 pid|无法判定/u`，与 `upgrade.sh` 实际报错文案（`pid 锁状态 error`）不一致。
+- 对齐 PID 状态断言和停机诊断，合并重复的源码 dry-run、tag 冲突和陈旧 PID 锁用例。
+- P1-4：有无 systemd 都使用同一套 PID 锁分类。只有缺失或有效 PID 已退出可以放行。
+- P1-5：核对生效单元的完整 `--profile assistant` 启动参数，按 `EnvironmentFile` 覆盖读取 `PATH`，缺失或不可执行的 node 无法通过验收。
+- P1-6：从 bundle 的真实路径定位依赖，并用顶层符号链接和虚拟 store 内的同级依赖复现 pnpm 布局。
+- P2-2：CLI dry-run 读盘识别 npm、pnpm 10/11 和源码安装，跳过包管理器、Corepack 与 DSH 可执行文件。
 
-### 2. 精简过度设计的单元测试
-- 按「**只覆盖现实使用场景和真实可达故障，不为理论极端情况堆砌无意义测试**」原则，审查并精简 `deploy/test/` 中过于琐碎的模拟用例，保持测试集简洁、好维护。
+## 待做
 
-### 3. 送 `reviewer` 做 `batch-upgrade-4` 最终静态签核（只读，不重跑测试）
-重点确认上一轮遗留的 4 点已闭合：
-- `P1-4`：`pidState()` 严格错误分类（仅 `ENOENT` 或纯数字合法 PID 的 `ESRCH` 判 `gone`）+ 有无 systemd 双分支复查 `run/host.pid` 锁。
-- `P1-5`：`unit-match` 校验 `ExecStart` 的 `argv[]`（含 `--profile assistant`）及 `EnvironmentFile` 中的 `PATH` 覆盖。
-- `P1-6`：`resolvePackageDir()` 先对已安装 bundle 自身做 `realpathSync` 再向上查找，覆盖真实 pnpm 虚拟 store 布局。
-- `P2-2`：`--dry-run` 真正零写入（不触发 npm 初始化缓存目录）。
-
-### 4. 真机验收（可选，部署到目标服务器时执行）
-- 在目标 Linux 主机上按实际 DSH 安装方式跑一遍 `./deploy/upgrade.sh --dry-run` → `--maintenance`，验证真实 `systemctl --user` 停启、心跳验收与 `doctor.sh`。
+- 把升级停机门禁、包更新、profile 刷新与启动验收迁入 Rust。
+- 在目标 Linux 实例上按实际安装来源执行 `dsh-assistant upgrade --dry-run` 和 `dsh-assistant upgrade --maintenance`，
+  验证真实 `systemctl --user` 停启、心跳与 doctor。
+- 验证恢复实例可以读取历史会话、profile 和调度状态。

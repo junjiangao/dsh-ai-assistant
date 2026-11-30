@@ -334,6 +334,7 @@ export function makeSandbox(options = {}) {
   script(join(bin, 'git'), [
     'printf "git %s (cwd=%s)\\n" "$*" "$PWD" >> "$FAKE_LOG"',
     'if [ "${1:-}" = "--no-optional-locks" ]; then shift; fi',
+    'if [ "${1:-}" = "-c" ]; then shift 2; fi',
     'dir="$PWD"',
     'if [ "${1:-}" = "-C" ]; then dir="$2"; shift 2; fi',
     'cmd="${1:-}"; shift || true',
