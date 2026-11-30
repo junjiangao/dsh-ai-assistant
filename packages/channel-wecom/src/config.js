@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 /** 支持的传输模式。空串表示"未配置"（插件整行 disabled，不会占端口）。 */
-export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bridge']);
+export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bot', 'bridge']);
 
 /** 企业微信文本消息的字节上限（官方限制 2048 字节，中文按 3 字节算）。 */
 export const DEFAULT_MAX_TEXT_BYTES = 2048;
@@ -11,7 +11,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @typedef {object} WecomConfig
  * @property {string} dshHome
  * @property {string} account
- * @property {''|'simulated'|'wecom'|'bridge'} mode
+ * @property {''|'simulated'|'wecom'|'bot'|'bridge'} mode
  * @property {boolean} enabled mode 非空
  * @property {string} simulateDir
  * @property {string} apiBase
@@ -20,6 +20,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @property {number | undefined} agentId
  * @property {string} token 回调签名 token
  * @property {string} encodingAESKey 回调加密 key
+ * @property {{ id: string, secret: string, url: string }} bot 智能机器人长连接配置
  * @property {string} host 入站 HTTP 监听地址（默认 127.0.0.1）
  * @property {number} port 入站 HTTP 端口
  * @property {string} path 回调路径
@@ -42,7 +43,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   const dshHome = resolve(rawHome ?? env.DSH_HOME ?? join(home, '.dsh-assistant'));
   const mode = stringOrUndefined(raw.mode) ?? stringOrUndefined(env.DSH_WECOM_MODE) ?? '';
   if (mode !== '' && !WECOM_MODES.includes(mode)) {
-    throw new Error('channel-wecom: DSH_WECOM_MODE 只能是 simulated / wecom / bridge，收到 ' + JSON.stringify(mode));
+    throw new Error('channel-wecom: DSH_WECOM_MODE 只能是 simulated / wecom / bot / bridge');
   }
   const account = stringOrUndefined(raw.account) ?? 'default';
   const apiBase = stringOrUndefined(raw.apiBase) ?? stringOrUndefined(env.DSH_WECOM_API_BASE) ?? 'https://qyapi.weixin.qq.com';
@@ -66,7 +67,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   const config = {
     dshHome,
     account,
-    mode: /** @type {''|'simulated'|'wecom'|'bridge'} */ (mode),
+    mode: /** @type {''|'simulated'|'wecom'|'bot'|'bridge'} */ (mode),
     enabled: mode !== '',
     simulateDir: stringOrUndefined(raw.simulateDir) === undefined
       ? join(dshHome, 'channels', 'wecom', 'sim')
@@ -77,6 +78,11 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
     agentId: agentIdRaw === undefined || agentIdRaw === '' ? undefined : parseAgentId(agentIdRaw),
     token,
     encodingAESKey,
+    bot: {
+      id: stringOrUndefined(raw.botId) ?? stringOrUndefined(env.DSH_WECOM_BOT_ID) ?? '',
+      secret: stringOrUndefined(raw.botSecret) ?? stringOrUndefined(env.DSH_WECOM_BOT_SECRET) ?? '',
+      url: stringOrUndefined(raw.botUrl) ?? stringOrUndefined(env.DSH_WECOM_BOT_URL) ?? 'wss://openws.work.weixin.qq.com'
+    },
     host,
     port,
     path: basePath.startsWith('/') ? basePath : '/' + basePath,
@@ -87,6 +93,14 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   };
 
   if (!config.enabled) return Object.freeze(config);
+  if (config.mode === 'bot') {
+    if (config.bot.id === '' || config.bot.secret === '') {
+      throw new Error('channel-wecom: bot 模式需要 DSH_WECOM_BOT_ID 和 DSH_WECOM_BOT_SECRET');
+    }
+    if (!URL.canParse(config.bot.url) || new URL(config.bot.url).protocol !== 'wss:') {
+      throw new Error('channel-wecom: DSH_WECOM_BOT_URL 必须是 wss:// 地址');
+    }
+  }
   if (config.mode === 'wecom') {
     const missing = [];
     if (config.corpId === '') missing.push('DSH_WECOM_CORP_ID');

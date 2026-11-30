@@ -133,6 +133,9 @@
     - id: assistant-startup
       name: '@junjiangao/assistant-startup'
 
+    - id: assistant-model-fallback
+      name: '@junjiangao/assistant-startup/model-fallback'
+
     # 长期记忆：$DSH_HOME/memory/{MEMORY,USER}.md 的原子读写、prompt section 注入，
     # 以及 memory_read / memory_update 两个工具。
     # 三种模式都挂着：--once 要用同一份记忆，--doctor 要能读 assistantMemory 状态。
@@ -158,7 +161,7 @@
       inject: [assistantStartup, channelCore]
       disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
 
-    # 企业微信 / 微信通道（simulated / wecom / bridge 三种传输）。
+    # 企业微信 / 微信通道（simulated / wecom / bot / bridge 四种传输）。
     # **没配置 DSH_WECOM_MODE 就整行关闭**：不起回调服务器、不占端口，纯 Telegram 部署完全不受影响。
     # 与其它通道行一致，--once / --doctor / --help 下也不挂。
     - id: channel-wecom

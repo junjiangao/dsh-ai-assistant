@@ -1,3 +1,5 @@
+import { routeKey } from './util.js';
+
 /**
  * 命令面（设计文档 §7.5/§8）。
  *
@@ -19,6 +21,8 @@ const REGISTRY = Object.freeze([
   { name: 'sessions', input: '[条数]', description: '列出最近会话' },
   { name: 'resume', input: '<序号|session-id>', description: '把当前聊天接回已有会话' },
   { name: 'model', input: '[provider/model] [effort]', description: '查看或切换模型（同时改默认）' },
+  { name: 'agent', input: 'list | use <角色>', description: '查看或切换对话角色' },
+  { name: 'task', input: 'start | list | status | reply | cancel', description: '管理后台任务' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
   { name: 'goal', input: '<目标描述>', description: '创建或更新目标' },
@@ -66,17 +70,21 @@ export function parseCommand(text) {
  *   modelCatalog?: () => Promise<any>
  * }} deps.sessionController
  * @param {() => any} deps.agentPresets
+ * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
+ * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{sessionId: string, agentPreset?: string}>} [deps.createRoleSession]
+ * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
+ * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {() => any} deps.commandsService DSH 的 `commands` 服务（未挂载时返回 undefined）
- * @param {{ skip: (routeKey: string, stores: import('./stores.js').ChannelStores) => Promise<number> }} deps.questions
+ * @param {{ skip: (routeKey: string, stores: import('./stores.js').ChannelStores) => Promise<number>, tryAnswer?: (event: import('./protocol.js').InboundEvent, route: any) => Promise<{handled: boolean}> }} deps.questions
  * @param {{ skip: (routeKey: string) => number }} deps.approvals
  * @param {(context?: { routeKey?: string }) => Promise<Record<string, unknown>>} deps.report
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, sessionController, agentPresets, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, sessionController, agentPresets, agentRouting, createRoleSession, tasks, fallbackProviders, commandsService, questions, approvals, report, sendDirect, notify }) {
   /**
    * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string } }} event
-   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
+   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
    * @returns {Promise<{ handled: boolean }>}
    */
   async function handle(event, context) {
@@ -113,6 +121,21 @@ export function createCommands({ logger, audit, state, sessionController, agentP
           return { handled: true };
         case 'model':
           await reply(await modelCommand(event, context));
+          return { handled: true };
+        case 'agent': {
+          const args = event.command.args.trim();
+          if (!agentRouting?.enabled) await reply('当前未配置多 Agent 模式。');
+          else if (args === '' || args === 'list') {
+            await reply([...agentRouting.roles.keys()].map((id) => (id === context.role?.id ? '当前 · ' : '') + id).join('\n'));
+          } else {
+            const id = /^use\s+(\S+)$/u.exec(args)?.[1];
+            const switched = id !== undefined && await agentRouting.select(event, id);
+            await reply(switched ? '已切换到角色 ' + id : '用法：/agent list 或 /agent use <角色>。');
+          }
+          return { handled: true };
+        }
+        case 'task':
+          await reply(await taskCommand(event, context));
           return { handled: true };
         case 'new':
           await reply(await newSession(event, context, event.command.args));
@@ -164,7 +187,47 @@ export function createCommands({ logger, audit, state, sessionController, agentP
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores }} context
+   * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('./agent-routing.js').AgentRole}} context
+   */
+  async function taskCommand(event, context) {
+    if (tasks === undefined || agentRouting === undefined) return '当前未配置后台委派。';
+    const [, action, reference, text] = /^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]*))?$/u.exec(event.command?.args.trim() ?? '') ?? [];
+    const owned = tasks.list(context.route, event.userId);
+    if (action === 'list' || action === undefined) {
+      return owned.slice(-10).reverse().map((task) => task.id + ' · ' + task.role.id + ' · ' + task.state).join('\n') || '当前话题没有后台任务。';
+    }
+    if (action === 'start') {
+      const role = reference === undefined ? undefined : agentRouting.roles.get(reference);
+      if (role === undefined || !text?.trim() || text.length > 12000 || createRoleSession === undefined) return '用法：/task start <角色> <任务说明>。';
+      let parentId = context.stores.routes.get(context.routeKey)?.sessionId;
+      if (parentId === undefined) {
+        const created = await createRoleSession({}, context.role);
+        parentId = created.sessionId;
+        await context.stores.routes.bind(context.routeKey, { sessionId: parentId, userId: event.userId,
+          ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) });
+      }
+      const id = tasks.enqueue({ parentId, owner: event.userId, route: context.route, role, prompt: text.trim(),
+        requestId: JSON.stringify([event.channel, event.account, event.rawId]) });
+      return '已接受任务 ' + id + '。可用 /task status ' + id + ' 查看状态。';
+    }
+    const task = owned.find((item) => item.id === reference);
+    if (task === undefined) return '当前话题未找到该任务。';
+    if (action === 'status') return task.id + ' · ' + task.state + (task.result ? '\n' + task.result : '');
+    if (action === 'cancel') return await tasks.cancel(task) ? '已请求取消 ' + task.id : '任务已经结束。';
+    if (action === 'reply' && text?.trim() && text.length <= 12000) {
+      const answer = await questions.tryAnswer?.({ ...event, text: text.trim() }, {
+        ...context, routeKey: routeKey(task.route) + ':task:' + task.id
+      });
+      if (answer?.handled) return '已回答任务 ' + task.id;
+      await tasks.reply(task, text.trim());
+      return '已提交给任务 ' + task.id;
+    }
+    return '用法：/task list、/task status <任务>、/task reply <任务> <内容> 或 /task cancel <任务>。';
+  }
+
+  /**
+   * @param {import('./protocol.js').InboundEvent} event
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
    * @param {string} args
    * @returns {Promise<string>}
    */
@@ -179,10 +242,11 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     const cwd = event.topic?.cwd ?? binding?.cwd;
     const topicName = event.topic?.name ?? binding?.topic;
     try {
-      const created = await sessionController.create({
+      const request = {
         ...(preset === undefined ? {} : { agentPreset: preset }),
         ...(cwd === undefined ? {} : { cwd })
-      });
+      };
+      const created = createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, context.role);
       await context.stores.routes.bind(context.routeKey, {
         sessionId: created.sessionId,
         userId: event.userId,
@@ -279,7 +343,8 @@ export function createCommands({ logger, audit, state, sessionController, agentP
   async function sessionsText(event, context) {
     if (typeof sessionController.list !== 'function') return '当前组合不支持会话列表。';
     const limit = clampCount(event.command?.args, 10, 50);
-    const items = await sessionItems();
+    const visible = new Set(context.stores.routes.knownSessions(context.routeKey));
+    const items = (await sessionItems()).filter((item) => !agentRouting?.enabled || visible.has(item.sessionId));
     if (items.length === 0) return '还没有会话；直接发一条消息就会新建。';
     const binding = context.stores.routes.get(context.routeKey);
     const shown = items.slice(0, limit);
@@ -306,7 +371,8 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     if (reference === '') return '用法：/resume <序号|session-id>。';
     if (state.inFlight.has(context.routeKey)) return '当前回合仍在运行；先 /stop 或等它结束再切换会话。';
     if (typeof sessionController.list !== 'function') return '当前组合不支持会话列表，无法按序号接回。';
-    const items = await sessionItems();
+    const visible = new Set(context.stores.routes.knownSessions(context.routeKey));
+    const items = (await sessionItems()).filter((item) => !agentRouting?.enabled || visible.has(item.sessionId));
     const target = /^\d+$/u.test(reference)
       ? items[Number(reference) - 1]
       : items.find((item) => item.sessionId === reference);
@@ -337,7 +403,12 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     const target = /** @type {string} */ (tokens[0]);
     const effort = tokens[1];
     const catalog = typeof sessionController.modelCatalog === 'function' ? await sessionController.modelCatalog() : undefined;
-    const slash = target.lastIndexOf('/');
+    const knownProvider = (Array.isArray(catalog?.groups) ? catalog.groups : [])
+      .map((/** @type {{id: string}} */ group) => group.id)
+      .filter((/** @type {string} */ id) => target.startsWith(id + '/'))
+      .sort((/** @type {string} */ a, /** @type {string} */ b) => b.length - a.length)[0];
+    // 模型 ID 也可能带命名空间，已登记的 provider 前缀优先。
+    const slash = knownProvider?.length ?? target.lastIndexOf('/');
     const provider = slash > 0 ? target.slice(0, slash) : catalog?.default?.provider;
     const model = slash > 0 ? target.slice(slash + 1) : target;
     if (typeof provider !== 'string' || provider === '' || model === '') {
@@ -382,6 +453,8 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     if (catalog?.default !== undefined) {
       lines.push(`部署默认：${catalog.default.provider}/${catalog.default.model}${catalog.default.reasoningEffort === undefined ? '' : `（effort ${catalog.default.reasoningEffort}）`}`);
     }
+    const fallback = fallbackProviders?.() ?? [];
+    if (fallback.length > 0) lines.push('备用顺序：' + fallback.map(({ provider, model }) => provider + '/' + model).join(' → '));
     const groups = Array.isArray(catalog?.groups) ? catalog.groups.slice(0, 8) : [];
     if (groups.length > 0) {
       lines.push('', '可用模型：');

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { resolveMemoryConfig } from './config.js';
 import { MEMORY_ORDER, MEMORY_SECTION, renderMemorySection } from './prompt.js';
 import { MemoryStore, TARGETS } from './store.js';
@@ -32,6 +34,13 @@ export const VERSION = '0.1.0';
 export function apply(ctx, rawConfig = {}) {
   const config = resolveMemoryConfig(rawConfig);
   const store = new MemoryStore(config);
+  /** @param {string | undefined} sessionId */
+  function storeFor(sessionId) {
+    const scope = sessionId === undefined ? undefined : ctx.get?.('channelCore')?.memoryScope?.(sessionId);
+    if (typeof scope !== 'string') return store;
+    const directory = createHash('sha256').update(scope).digest('hex');
+    return new MemoryStore({ ...config, dir: join(config.dir, 'agents', directory) });
+  }
   const logger = {
     info: (/** @type {string} */ message) => ctx.logger.info('[assistant-memory] ' + message)
   };
@@ -52,10 +61,13 @@ export function apply(ctx, rawConfig = {}) {
     order: MEMORY_ORDER,
     // 记忆是人写的散文，任何花括号都应原样保留（与身份 section 同一条理由）。
     interpolate: false,
-    text: () => renderMemorySection(TARGETS.map((target) => store.readForPrompt(target)))
+    text: (/** @type {{session?: {id?: string}}} */ context = {}) => {
+      const scoped = storeFor(context.session?.id);
+      return renderMemorySection(TARGETS.map((target) => scoped.readForPrompt(target)));
+    }
   }), 'assistant-memory: prompt section');
 
-  for (const tool of createMemoryTools({ store, logger })) {
+  for (const tool of createMemoryTools({ store, storeFor, logger })) {
     ctx.effect(() => ctx.tools.register(tool), 'assistant-memory: ' + tool.name);
   }
 

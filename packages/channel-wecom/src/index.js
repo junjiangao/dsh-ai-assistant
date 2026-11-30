@@ -4,6 +4,7 @@ import { resolveWecomConfig } from './config.js';
 import { WecomInbox } from './inbox-store.js';
 import { normalizeBridgeMessage, normalizeWecomMessage } from './normalize.js';
 import { createInboundServer } from './server.js';
+import { createWecomBotTransport } from './bot-transport.js';
 import { createBridgeTransport, createSimulatedTransport, createWecomTransport } from './transport.js';
 
 /** 稳定插件名。 */
@@ -50,11 +51,12 @@ export function apply(ctx, rawConfig = {}) {
     error: (/** @type {string} */ message) => ctx.logger.error('[channel-wecom] ' + message)
   };
 
-  const transport = config.mode === 'wecom'
+  const bot = config.mode === 'bot' ? createWecomBotTransport({ config }) : undefined;
+  const transport = bot ?? (config.mode === 'wecom'
     ? createWecomTransport({ config, logger })
     : config.mode === 'bridge'
       ? createBridgeTransport({ config })
-      : createSimulatedTransport({ dir: config.simulateDir });
+      : createSimulatedTransport({ dir: config.simulateDir }));
 
   // 持久化收件箱：回调先落盘再 ACK，进程重启后从未结算处继续（reviewer #2）。
   const inbox = new WecomInbox({
@@ -70,7 +72,7 @@ export function apply(ctx, rawConfig = {}) {
     maxTextBytes: config.maxTextBytes,
     pollIntervalMs: config.mode === 'simulated' ? 100 : 500,
     logger,
-    normalize: config.mode === 'wecom'
+    normalize: bot !== undefined ? (/** @type {any} */ event) => event : config.mode === 'wecom'
       ? (/** @type {any} */ fields) => normalizeWecomMessage(fields, { channel: 'wecom', account: config.account })
       : (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: 'wecom', account: config.account })
   });
@@ -81,7 +83,7 @@ export function apply(ctx, rawConfig = {}) {
   // 入站服务：只有真实模式才需要（占位符靠轮询 inbox.jsonl）。
   // 注意顺序（reviewer #2 最终收口）：这里只**创建**（不监听），监听放到启动恢复成功之后。
   // 如果 epoch 落盘或收件箱加载失败，HTTP 入口根本不会打开，也就不可能对回调回 200。
-  const server = config.mode === 'simulated'
+  const server = config.mode !== 'wecom' && config.mode !== 'bridge'
     ? undefined
     : createInboundServer({
       mode: /** @type {'wecom'|'bridge'} */ (config.mode),
@@ -102,6 +104,13 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       ctx.logger.error('channel-wecom: 通道启动失败（未开放入站回调）：' + (error instanceof Error ? error.message : String(error)));
       return;
+    }
+    if (bot !== undefined) {
+      bot.start(adapter.accept, (health) => {
+        host.reportHealth(health);
+        if (health.ok) logger.info(health.detail);
+        else logger.warn(health.detail);
+      });
     }
     if (server === undefined) return;
     try {

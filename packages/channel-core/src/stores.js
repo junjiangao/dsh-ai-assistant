@@ -138,6 +138,17 @@ export class ChannelStores {
     return {
       /** @param {string} key @returns {RouteEntry | undefined} */
       get: entryOf,
+      /** @param {string} key @returns {string[]} */
+      knownSessions(key) {
+        const prior = /** @type {any} */ (self.#routeStore.data).history?.[key] ?? [];
+        const active = entryOf(key)?.sessionId;
+        return active === undefined ? prior : [...new Set([active, ...prior])];
+      },
+      /** @param {string} sessionId @returns {string | undefined} */
+      ownerKeyOf(sessionId) {
+        const data = /** @type {{routes: Record<string, RouteEntry>, history?: Record<string, string[]>}} */ (self.#routeStore.data);
+        return Object.keys(data.routes).find((key) => data.routes[key]?.sessionId === sessionId || data.history?.[key]?.includes(sessionId));
+      },
       /** @param {string} sessionId @returns {{key: string, entry: RouteEntry} | undefined} */
       bySession(sessionId) {
         const routes = /** @type {Record<string, RouteEntry>} */ (/** @type {any} */ (self.#routeStore.data).routes);
@@ -163,6 +174,10 @@ export class ChannelStores {
             updatedAt: now
           };
           data.routes[key] = entry;
+          if (previous?.sessionId !== undefined && previous.sessionId !== entry.sessionId && previous.userId === entry.userId) {
+            const history = (data.history ??= {});
+            history[key] = [...new Set([previous.sessionId, ...(history[key] ?? [])])].slice(0, 50);
+          }
           return entry;
         });
       },

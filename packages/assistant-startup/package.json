@@ -7,10 +7,15 @@
   "type": "module",
   "main": "./src/index.js",
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./model-fallback": "./src/model-fallback.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
   },
+  "dsh": { "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-settings-models"] } },
   "files": [
-    "src/"
+    "src/",
+    "client.js"
   ],
   "engines": {
     "node": ">=22.18.0"

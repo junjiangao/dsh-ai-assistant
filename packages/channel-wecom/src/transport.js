@@ -21,10 +21,11 @@ const TOKEN_ERRCODES = new Set([40014, 42001, 40001]);
  * @typedef {object} WecomTransport
  * @property {string} id
  * @property {(input: { chatId: string, text: string }) => Promise<{ message_id: string }>} sendMessage
- * @property {(input: { chatId: string, path: string, caption?: string }) => Promise<{ message_id: string }>} sendDocument
+ * @property {(input: { chatId: string, path: string, caption?: string }) => Promise<{ message_id: string }>} [sendDocument]
  * @property {(input: { fileId: string }) => Promise<{ bytes: Buffer, name?: string }>} downloadFile
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  * @property {(() => Promise<any[]>) | undefined} [pull]
+ * @property {() => void} [stop]
  */
 
 /**

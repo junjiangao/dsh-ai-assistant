@@ -3,6 +3,7 @@ import { helpText, parseArgs } from './argv.js';
 import { runDoctor } from './doctor.js';
 import { identityProblems, loadIdentity, registerIdentitySections } from './identity.js';
 import { runOnce } from './once.js';
+import { registerFallbackSettings } from './fallback-settings.js';
 
 /** 稳定插件名。 */
 export const name = 'assistant-startup';
@@ -115,6 +116,7 @@ export function apply(ctx, rawConfig = {}) {
     return;
   }
 
+  registerFallbackSettings(ctx);
   ctx.logger.info(`assistant-startup: daemon 模式（DSH_HOME=${config.dshHome}）`);
 }
 

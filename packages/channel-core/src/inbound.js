@@ -18,13 +18,16 @@ import { routeKey, truncate } from './util.js';
  * @param {import('./heartbeat.js').Heartbeat} deps.heartbeat
  * @param {(channel: string) => import('./stores.js').ChannelStores} deps.storeFor
  * @param {{ prompt: (request: any, signal: AbortSignal) => Promise<unknown>, create: (request: any) => Promise<{ sessionId: string, agentPreset?: string }> }} deps.sessionController
+ * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
+ * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{ sessionId: string, agentPreset?: string }>} [deps.createRoleSession]
+ * @param {(event: import('./protocol.js').InboundEvent) => string[]} [deps.questionScopes]
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, clock, logger, audit, state, heartbeat, storeFor, sessionController, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, questionScopes, questions, commands, approvals, transcribe }) {
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -80,13 +83,14 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
     // 转写排在落盘之后、命令与提交之前：它只影响这一条消息的正文，失败也只是降级。
     await transcribeVoice(event);
 
-    const rk = routeKey(event);
+    const selected = agentRouting?.current(event, stores);
+    const rk = selected?.key ?? routeKey(event);
     const route = { channel: event.channel, account: event.account, chatId: event.chatId, ...(event.threadId === undefined ? {} : { threadId: event.threadId }) };
 
     // 3. 命令拦截：不进模型上下文。
     const command = event.command ?? commands.parse(event.text);
     if (command !== undefined) {
-      const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores });
+      const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
       if (handled.handled) return await settle(event, 'command', { detail: command.name });
     }
 
@@ -96,7 +100,8 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
     }
 
     // 4. 待答提问：该聊天有未答问题时，文字/按钮就是答案。
-    const pending = await questions.tryAnswer(event, { ...route, routeKey: rk, stores });
+    const pending = await questions.tryAnswer(event, { route, routeKey: rk, stores,
+      ...(event.callback === undefined ? {} : { extraRouteKeys: questionScopes?.(event) }) });
     if (pending.handled) return await settle(event, 'answered', { detail: pending.detail });
 
     // 5. 路由：无绑定则建会话并持久化绑定（幂等：先建后绑，崩溃最多留一个空会话）。
@@ -105,7 +110,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
     let repaired = false;
     let createdNow = false;
     if (sessionId === undefined) {
-      const created = await createSession(event.topic);
+      const created = await createSession(event.topic, selected?.role);
       if ('error' in created) {
         state.recordError(created.error);
         audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
@@ -144,7 +149,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
         const code = codeOf(error);
         if (code === 'session/not-found' && !repaired) {
           repaired = true;
-          const created = await createSession(event.topic);
+          const created = await createSession(event.topic, selected?.role);
           if ('error' in created) {
             failure = created.error;
             break;
@@ -208,17 +213,19 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
   /**
    * 按话题规则建会话；规则里的 preset/cwd 坏了就回退默认，而不是让这个聊天永久失败。
    * @param {{ name?: string, preset?: string, cwd?: string } | undefined} topic
+   * @param {import('./agent-routing.js').AgentRole} [role]
    * @returns {Promise<{ sessionId: string, agentPreset?: string } | { error: unknown }>}
    */
-  async function createSession(topic) {
+  async function createSession(topic, role) {
     /** @type {{ agentPreset?: string, cwd?: string }} */
     const request = {
       ...(typeof topic?.preset === 'string' ? { agentPreset: topic.preset } : {}),
       ...(typeof topic?.cwd === 'string' ? { cwd: topic.cwd } : {})
     };
     try {
-      return await sessionController.create(request);
+      return createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
     } catch (error) {
+      if (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model)) return { error };
       if (request.agentPreset === undefined && request.cwd === undefined) return { error };
       logger.warn(`channel-core: 话题规则建会话失败（${messageOf(error)}），回退默认配置`);
       audit.record('topic-role-fallback', { channel: 'inbound', topic: topic?.name, error: messageOf(error) });

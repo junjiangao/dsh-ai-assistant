@@ -66,7 +66,7 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 | **模型与权限** | `DEEPSEEK_API_KEY`、`DSH_PERMISSION_MODE` | 模型凭据（留空可复用 DSH 凭据库）与 DSH 文件写入策略（默认工作区受限模式） |
 | **Web 控制台** | `DSH_ASSISTANT_WEB_PORT` | 本机回环监听端口 |
 | **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | Bot 凭据与 owner 授权白名单 |
-| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS` | 默认关闭；启用时须配置运行模式、授权白名单及对应凭据，入站回调仅监听回环地址 |
+| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS` | 智能机器人使用 `bot` 长连接；企业应用和桥接使用仅监听回环地址的 HTTP 回调 |
 | **定时推送** | `DSH_ASSISTANT_NOTIFY_ROUTE` | 独立定时任务的默认 IM 推送路由（可由 `/notify` 覆盖） |
 | **语音转写（STT）** | `DSH_ASSISTANT_STT_URL` / `DSH_ASSISTANT_STT_CMD` | 可选；二选一，留空则仅保留音频附件 |
 
@@ -75,9 +75,37 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 ### 常用聊天命令
 
 - `/status`：查看服务运行状态与通道健康概况
+- `/model [provider/model] [effort]`：查看模型，或同时切换当前会话和宿主默认模型
+- `/agent list`、`/agent use <角色>`：在当前聊天切换角色
+- `/task start <角色> <任务>`、`/task list`、`/task status <ID>`：分派和查看后台任务
+- `/task reply <ID> <内容>`、`/task cancel <ID>`：补充说明、回答任务提问或取消任务
 - `/usage`：查看当前会话用量统计
 - `/retry`：重试最近一次失败或中断的请求
 - `/notify here | off | auto | status`：管理定时任务结果的 IM 推送目标
+
+### 模型回退、角色与企业微信智能机器人
+
+主模型由 DSH 的 `agent-default-model` 保存，`/model` 始终选择真实 provider 和 model。参照 Hermes，在同一 profile 的 `cordis.patch.yml` 中另配按顺序使用的 `fallback_providers`。以下两条路由需要已在 DSH 的 provider 配置中登记。
+
+在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 模型」，在「备用模型」添加、移除和排序，然后保存。保存立即应用到运行中的服务。备用路由从已配置的模型目录中选择。
+
+```yaml
+- id: agent-default-model
+  config:
+    provider: primary-provider
+    model: vendor/main-model
+- id: assistant-model-fallback
+  config:
+    fallback_providers:
+      - provider: backup-provider
+        model: vendor/backup-model
+```
+
+出现限流、超时等错误时，已配置的备用路由可在主模型产生内容前接管该请求。回退完成后，会话的模型选择和部署默认值仍为主模型。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
+
+给 `channel-core` 配置 `config.agents` 启用角色。以角色名为键，可设置 `preset`、`cwd` 和初始 `model: {provider, model}`。配置本地补丁时一并保留 `config.owners`。角色切换会回到该用户在当前聊天和话题的角色会话，后台任务调用 DSH 子代理，结果回到发起任务的聊天。
+
+启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。同一机器人迁移时先停止旧客户端，再启动新服务。当前长连接支持文本、混合消息中的文本及语音转写文本，媒体文件收发使用企业应用或桥接模式。
 
 ### 权限与安全模型
 
@@ -89,6 +117,7 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 ```sh
 dsh-assistant service status
+dsh-assistant web
 dsh-assistant upgrade --dry-run
 dsh-assistant upgrade --maintenance
 ```

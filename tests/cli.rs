@@ -154,6 +154,44 @@ fn backup_refuses_an_instance_with_a_pid_lock() {
 }
 
 #[test]
+fn web_starts_the_unit_and_opens_its_current_private_url() {
+    let fixture = Fixture::new("web-launch");
+    for (name, script) in [
+        (
+            "systemctl",
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> calls\nif [ \"$2\" = show ]; then printf '%s\n' bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; fi\n",
+        ),
+        (
+            "journalctl",
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> calls\nprintf '%s\n' 'dsh web: http://127.0.0.1:3091/?token=fake-test-token'\n",
+        ),
+        (
+            "xdg-open",
+            "#!/bin/sh\nprintf '%s\n' \"$1\" > opened\nprintf '%s\n' \"$1\" >&2\n",
+        ),
+    ] {
+        fixture.file(name, script);
+        fs::set_permissions(fixture.0.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let outcome = fixture
+        .cli()
+        .env("PATH", &fixture.0)
+        .arg("web")
+        .output()
+        .unwrap();
+    assert!(outcome.status.success());
+    assert!(outcome.stderr.is_empty());
+    assert!(!String::from_utf8_lossy(&outcome.stdout).contains("fake-test-token"));
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("opened")).unwrap(),
+        "http://127.0.0.1:3091/?token=fake-test-token\n"
+    );
+    let calls = fs::read_to_string(fixture.0.join("calls")).unwrap();
+    assert!(calls.starts_with("--user start dsh-assistant.service\n"));
+    assert!(calls.contains("_SYSTEMD_INVOCATION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+}
+
+#[test]
 fn deployment_subcommands_forward_arguments_and_status() {
     let fixture = Fixture::new("deployment");
     for script in [

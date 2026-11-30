@@ -61,7 +61,8 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
         : req.reason ?? '此操作需要确认';
     void Promise.resolve().then(async () => {
       if (entry.settled) return;
-      const sent = await sendDirect(route, `⚠️ 请求批准：${tool}\n${reason}\n\n仅批准本次操作。`, {
+      const task = resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n';
+      const sent = await sendDirect(route, task + `⚠️ 请求批准：${tool}\n${reason}\n\n仅批准本次操作。`, {
         buttons: [[{ label: '批准一次', data: data('y') }, { label: '拒绝', data: data('n') }]]
       });
       if (sent?.messageId === undefined) settle('unavailable');
@@ -82,7 +83,8 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
       return { handled: true, detail: 'approval-expired' };
     }
     const current = resolveRoute(entry.sessionId);
-    if (current === undefined || current.routeKey !== entry.routeKey || route.routeKey !== entry.routeKey
+    const matchesOwner = current?.owner === undefined ? route.routeKey === entry.routeKey : current.owner === event.userId;
+    if (current === undefined || current.routeKey !== entry.routeKey || !matchesOwner
       || event.channel !== entry.route.channel || event.account !== entry.route.account
       || event.chatId !== entry.route.chatId || event.threadId !== entry.route.threadId) {
       entry.settle?.('cancelled');

@@ -50,10 +50,11 @@ const UPDATE_DESCRIPTION = [
  * 造两个注册就绪的工具定义。
  * @param {object} deps
  * @param {import('./store.js').MemoryStore} deps.store
+ * @param {(sessionId: string | undefined) => import('./store.js').MemoryStore} [deps.storeFor]
  * @param {{ info?: (message: string) => void, warn?: (message: string) => void }} [deps.logger]
  * @returns {any[]} `memory_read` 与 `memory_update`
  */
-export function createMemoryTools({ store, logger }) {
+export function createMemoryTools({ store, storeFor = () => store, logger }) {
   /**
    * 统一的参数拒绝：抛出而不是静默降级，模型能从错误里学会正确调用。
    * @param {unknown} message
@@ -107,9 +108,10 @@ export function createMemoryTools({ store, logger }) {
       },
       /**
        * @param {{ target?: unknown }} args
+       * @param {{ agent?: {id?: string} }} [exec]
        * @returns {{ files: any[] }}
        */
-      execute(args) {
+      execute(args, exec) {
         const requested = args?.target;
         /** @type {import('./store.js').MemoryTarget[]} */
         const targets = requested === undefined || requested === 'all'
@@ -117,7 +119,8 @@ export function createMemoryTools({ store, logger }) {
           : requested === 'memory' || requested === 'user'
             ? [requested]
             : reject('target 必须是 memory、user 或 all，收到 ' + JSON.stringify(requested));
-        return { files: targets.map((each) => store.readForTool(each)) };
+        const scoped = storeFor(exec?.agent?.id);
+        return { files: targets.map((each) => scoped.readForTool(each)) };
       }
     },
     {
@@ -164,9 +167,10 @@ export function createMemoryTools({ store, logger }) {
       },
       /**
        * @param {{ target?: unknown, mode?: unknown, content?: unknown }} args
+       * @param {{ agent?: {id?: string} }} [exec]
        * @returns {{ target: string, mode: string, files: any[] }}
        */
-      execute(args) {
+      execute(args, exec) {
         const target = args?.target;
         if (target !== 'memory' && target !== 'user') {
           reject('target 必须是 memory 或 user（"all" 会让同一段内容同时写进两份记忆，故不支持），收到 ' + JSON.stringify(target));
@@ -177,7 +181,7 @@ export function createMemoryTools({ store, logger }) {
         if (typeof args?.content !== 'string') {
           reject('content 必须是字符串');
         }
-        const stat = store.update(target, args.mode, args.content);
+        const stat = storeFor(exec?.agent?.id).update(target, args.mode, args.content);
         logger?.info?.('记忆已写入 ' + stat.path + '（' + String(stat.bytes) + ' 字节）');
         return { target, mode: args.mode, files: [stat] };
       }

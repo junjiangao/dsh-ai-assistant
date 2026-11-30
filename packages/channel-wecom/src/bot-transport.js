@@ -1,0 +1,228 @@
+import { randomUUID } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+
+const CALLBACKS = new Set(['aibot_msg_callback', 'aibot_callback']);
+
+// 企业微信接受 RFC 6455 的基本握手。Node 的默认 Fetch 握手附带一组浏览器请求头，
+// 会被该端点拒绝。只定制 HTTP 升级，帧解析和 Accept 校验仍由 Node WebSocket 完成。
+const botDispatcher = {
+  dispatch(/** @type {any} */ options, /** @type {any} */ handler) {
+    const url = new URL(options.path, options.origin);
+    const request = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = request(url, { method: 'GET', headers: {
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Key': options.headers['sec-websocket-key'],
+      'Sec-WebSocket-Version': '13'
+    } });
+    req.once('upgrade', (response, socket, head) => {
+      if (head.length > 0) socket.unshift(head);
+      handler.onUpgrade(response.statusCode, response.rawHeaders.map((header) => Buffer.from(header)), socket);
+    });
+    req.once('response', (response) => {
+      response.destroy();
+      handler.onError(new Error('WebSocket upgrade HTTP ' + String(response.statusCode)));
+    });
+    req.once('error', (error) => handler.onError(error));
+    handler.onConnect((/** @type {Error | undefined} */ error) => req.destroy(error));
+    req.end();
+    return true;
+  }
+};
+
+/** @param {any} frame @param {string} account @returns {import('@junjiangao/channel-core').InboundEvent | undefined} */
+export function normalizeWecomBotMessage(frame, account) {
+  const body = frame?.body;
+  const userId = typeof body?.from?.userid === 'string' ? body.from.userid : '';
+  const rawId = body?.msgid ?? frame?.headers?.req_id;
+  const group = body?.chattype === 'group';
+  const chatId = typeof body?.chatid === 'string' && body.chatid !== '' ? body.chatid : group ? '' : userId;
+  const plain = body?.text?.content ?? body?.voice?.content;
+  const mixed = body?.mixed?.msg_item;
+  const text = Array.isArray(mixed)
+    ? mixed.map((item) => typeof item?.text?.content === 'string' ? item.text.content : '').filter(Boolean).join('\n')
+    : typeof plain === 'string' ? plain : '';
+  if (!userId || !chatId || typeof rawId !== 'string' || !rawId || !text.trim()) return undefined;
+  const receivedAt = Date.now();
+  return { channel: 'wecom', account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
+    kind: 'message', text: group ? text.replace(/^@\S+\s+/u, '') : text, nextCursor: receivedAt, receivedAt };
+}
+
+/**
+ * 智能机器人通过订阅回执确认连接，出站消息也以对应 req_id 的回执为准。
+ * @param {object} options
+ * @param {import('./config.js').WecomConfig} options.config
+ * @param {typeof WebSocket} [options.WebSocketImpl]
+ * @param {number} [options.heartbeatMs]
+ */
+export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000 }) {
+  /** @type {WebSocket | undefined} */
+  let socket;
+  let subscribed = false;
+  let running = false;
+  let backoff = 1000;
+  /** @type {NodeJS.Timeout | undefined} */
+  let reconnect;
+  /** @type {NodeJS.Timeout | undefined} */
+  let heartbeat;
+  /** @type {NodeJS.Timeout | undefined} */
+  let deadline;
+  /** @type {(event: import('@junjiangao/channel-core').InboundEvent) => Promise<unknown>} */
+  let accept;
+  /** @type {(health: {ok: boolean, detail: string}) => void} */
+  let report;
+  /** @type {Map<string, { resolve: (value: string) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }>} */
+  const awaiting = new Map();
+  /** @type {Map<string, string>} */
+  const groupReplies = new Map();
+  /** @type {Map<string, Promise<unknown>>} */
+  const sends = new Map();
+  const allowed = new Set(config.allowedUsers);
+
+  /** @param {string} detail */
+  function disconnect(detail) {
+    clearTimeout(deadline);
+    clearInterval(heartbeat);
+    const old = socket;
+    socket = undefined;
+    subscribed = false;
+    groupReplies.clear();
+    for (const item of awaiting.values()) {
+      clearTimeout(item.timer);
+      item.reject(new Error('channel-wecom: ' + detail));
+    }
+    awaiting.clear();
+    old?.close();
+    report?.({ ok: false, detail });
+    if (!running || reconnect !== undefined) return;
+    reconnect = setTimeout(() => {
+      reconnect = undefined;
+      connect();
+    }, backoff);
+    reconnect.unref();
+    backoff = Math.min(backoff * 2, 30000);
+  }
+
+  /** @param {WebSocket} ws @param {string} cmd @param {object} body @param {string} [id] */
+  function request(ws, cmd, body, id = randomUUID()) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        awaiting.delete(id);
+        reject(new Error('channel-wecom: 等待 ' + cmd + ' 回执超时'));
+      }, config.timeoutMs);
+      timer.unref();
+      awaiting.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ cmd, headers: { req_id: id }, body }));
+      } catch (error) {
+        clearTimeout(timer);
+        awaiting.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  /** @param {unknown} data */
+  function receive(data) {
+    const text = typeof data === 'string' ? data : data instanceof ArrayBuffer ? Buffer.from(data).toString('utf8') : '';
+    let frame;
+    try { frame = JSON.parse(text); } catch { return; }
+    const cmd = frame?.cmd;
+    const id = frame?.headers?.req_id;
+    if (CALLBACKS.has(cmd)) {
+      const event = subscribed ? normalizeWecomBotMessage(frame, config.account) : undefined;
+      if (event === undefined || !allowed.has(event.userId)) return;
+      if (event.chatType === 'group' && typeof id === 'string') {
+        groupReplies.delete(event.chatId);
+        groupReplies.set(event.chatId, id);
+        const oldest = groupReplies.keys().next().value;
+        if (groupReplies.size > 512 && oldest !== undefined) groupReplies.delete(oldest);
+      }
+      void accept(event).catch(() => report({ ok: false, detail: '智能机器人消息写入收件箱失败' }));
+      return;
+    }
+    if (cmd === 'aibot_event_callback') {
+      if ((frame?.body?.event?.eventtype ?? frame?.body?.event_type) === 'disconnected_event') {
+        running = false;
+        disconnect('智能机器人连接被替换，请检查是否运行了另一实例');
+      }
+      return;
+    }
+    const item = awaiting.get(id);
+    if (item === undefined || typeof frame?.errcode !== 'number') return;
+    awaiting.delete(id);
+    clearTimeout(item.timer);
+    if (frame.errcode === 0) item.resolve(id);
+    else {
+      const error = new Error('channel-wecom: 智能机器人接口错误 ' + String(frame.errcode));
+      if (frame.errcode === 846607) Object.assign(error, { code: 'WECOM_RATE_LIMITED', retryAfterMs: 2000 });
+      item.reject(error);
+    }
+  }
+
+  function connect() {
+    let ws;
+    try { ws = new WebSocketImpl(config.bot.url, /** @type {any} */ ({ dispatcher: botDispatcher })); }
+    catch { disconnect('智能机器人连接建立失败'); return; }
+    socket = ws;
+    ws.binaryType = 'arraybuffer';
+    deadline = setTimeout(() => disconnect('智能机器人连接超时'), config.timeoutMs);
+    deadline.unref();
+    ws.addEventListener('message', (event) => { if (socket === ws) receive(event.data); });
+    ws.addEventListener('error', () => { if (socket === ws) disconnect('智能机器人连接错误'); });
+    ws.addEventListener('close', () => { if (socket === ws) disconnect('智能机器人连接关闭'); });
+    ws.addEventListener('open', () => {
+      if (socket !== ws) return;
+      clearTimeout(deadline);
+      void request(ws, 'aibot_subscribe', { bot_id: config.bot.id, secret: config.bot.secret }).then(() => {
+        if (socket !== ws) return;
+        subscribed = true;
+        backoff = 1000;
+        report({ ok: true, detail: '智能机器人长连接已订阅' });
+        heartbeat = setInterval(() => {
+          void request(ws, 'ping', {}).catch(() => { if (socket === ws) disconnect('智能机器人心跳失败'); });
+        }, heartbeatMs);
+        heartbeat.unref();
+      }).catch((error) => { if (socket === ws) disconnect(error.message); });
+    });
+  }
+
+  /** @param {{ chatId: string, text: string }} input */
+  async function sendMessage({ chatId, text }) {
+    const previous = sends.get(chatId);
+    const operation = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
+      if (socket === undefined || !subscribed) throw new Error('channel-wecom: 智能机器人长连接未就绪');
+      const body = { msgtype: 'markdown', markdown: { content: text } };
+      const reply = groupReplies.get(chatId);
+      const id = reply === undefined
+        ? await request(socket, 'aibot_send_msg', { chatid: chatId, ...body })
+        : await request(socket, 'aibot_respond_msg', body, reply);
+      return { message_id: String(id) };
+    });
+    sends.set(chatId, operation);
+    try { return await operation; }
+    finally { if (sends.get(chatId) === operation) sends.delete(chatId); }
+  }
+
+  return {
+    id: 'bot',
+    /** @param {typeof accept} onInbound @param {typeof report} onHealth */
+    start(onInbound, onHealth) {
+      if (running || socket !== undefined) return;
+      accept = onInbound;
+      report = onHealth;
+      running = true;
+      connect();
+    },
+    stop() {
+      running = false;
+      clearTimeout(reconnect);
+      reconnect = undefined;
+      disconnect('智能机器人长连接已停止');
+    },
+    sendMessage,
+    async downloadFile() { throw new Error('channel-wecom: 智能机器人附件下载未启用'); },
+    async probe() { return { ok: subscribed, detail: subscribed ? '智能机器人长连接已订阅' : '智能机器人长连接未订阅' }; }
+  };
+}

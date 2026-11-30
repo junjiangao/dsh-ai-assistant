@@ -83,7 +83,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
 
     const chat = chatOf(record);
     const rendered = renderQuestions(record);
-    const sent = await sendDirect(chat, rendered.text, { buttons: rendered.buttons });
+    const sent = await sendDirect(chat, (resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n') + rendered.text, { buttons: rendered.buttons });
     if (sent.messageId === undefined) {
       logger.warn(`channel-core: 提问消息未能投递（${record.routeKey}），交还给下一个应答方`);
       return await next();
@@ -155,7 +155,17 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
    * @returns {Promise<{ handled: boolean, detail?: string }>}
    */
   async function tryAnswer(event, route) {
+    const decoded = event.callback === undefined ? undefined : decodeCallback(event.callback.data);
     const pending = route.stores.approvals.pendingForRoute(route.routeKey);
+    if (decoded !== undefined) {
+      for (const key of [route.routeKey, ...(route.extraRouteKeys ?? [])]) {
+        const match = route.stores.approvals.pendingForRoute(key).find((record) => record.shortId === decoded.recordShortId);
+        if (match !== undefined) {
+          const matchedRoute = { ...route, routeKey: key };
+          return match.state === 'expired' ? await answerLate(event, match, matchedRoute) : await answerOpenRecord(match, event, matchedRoute);
+        }
+      }
+    }
     if (pending.length === 0) return { handled: false };
     const record = pending[0];
     if (record.state === 'expired') return await answerLate(event, record, route);
@@ -583,7 +593,9 @@ function createPendingRun() {
  * @typedef {object} RouteResolution
  * @property {string} routeKey
  * @property {{ channel: string, account: string, chatId: string, threadId?: string }} route
- * @property {import('./stores.js').RouteEntry} entry
+ * @property {import('./stores.js').RouteEntry} [entry]
+ * @property {string} [taskId]
+ * @property {string[]} [extraRouteKeys]
  * @property {import('./stores.js').ChannelStores} stores
  */
 

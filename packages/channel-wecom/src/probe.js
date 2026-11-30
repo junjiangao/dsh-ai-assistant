@@ -16,6 +16,7 @@ export async function probeFromEnv({ env = process.env, fetchImpl } = {}) {
   }
   if (!config.enabled) return { ok: true, detail: '未配置 DSH_WECOM_MODE（通道未启用）' };
   if (config.mode === 'simulated') return { ok: true, detail: '占位符传输（未配置真实企业微信凭据）' };
+  if (config.mode === 'bot') return { ok: true, detail: '智能机器人配置已加载；订阅状态由运行中的服务报告' };
   const transport = config.mode === 'wecom'
     ? createWecomTransport({ config, ...(fetchImpl === undefined ? {} : { fetchImpl }) })
     : createBridgeTransport({ config, ...(fetchImpl === undefined ? {} : { fetchImpl }) });

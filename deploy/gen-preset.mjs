@@ -472,9 +472,14 @@ function validateReferences(layers) {
     for (const child of row?.insert ?? []) {
       const name = child?.name;
       if (typeof name !== 'string' || !name.startsWith('@junjiangao/')) continue;
-      const packageDir = join(repoRoot, 'packages', name.slice('@junjiangao/'.length));
+      const [scope, packageName, ...subpath] = name.split('/');
+      const packageDir = join(repoRoot, 'packages', packageName ?? '');
       const manifest = readPackageJson(join(packageDir, 'package.json'));
-      if (manifest?.name !== name) missingPackages.push(name + '（' + packageDir + ' 里没有同名包）');
+      const target = subpath.length === 0 ? undefined : manifest?.exports?.['./' + subpath.join('/')];
+      if (manifest?.name !== scope + '/' + packageName ||
+        (subpath.length > 0 && (typeof target !== 'string' || !existsSync(join(packageDir, target))))) {
+        missingPackages.push(name + '（' + packageDir + ' 未声明对应包或导出）');
+      }
     }
   }
   return { missingRows, missingPackages };

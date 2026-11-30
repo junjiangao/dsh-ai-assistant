@@ -228,6 +228,9 @@ describe('命令面', () => {
 
       await core.host.ingest(inboundEvent({ rawId: 'm-3', text: '/model provider-a/missing' }));
       assert.match(core.adapter.lastText(), /模型不可用/u);
+
+      await core.host.ingest(inboundEvent({ rawId: 'm-4', text: '/model provider-a/vendor/model-b' }));
+      assert.deepEqual(core.fake.modelSelections.at(-1), { sessionId, provider: 'provider-a', model: 'vendor/model-b' });
     });
   });
 

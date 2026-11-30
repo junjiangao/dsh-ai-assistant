@@ -441,6 +441,7 @@ export function createWecomAdapter({
    * @returns {Promise<{ messageId: string }>}
    */
   async function sendDocument(chat, { path, caption }) {
+    if (transport.sendDocument === undefined) throw new Error('channel-wecom: 此传输不支持发送文件');
     const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(caption === undefined ? {} : { caption }) });
     return { messageId: String(sent.message_id) };
   }
@@ -479,7 +480,9 @@ export function createWecomAdapter({
 
   /** @returns {Promise<void>} */
   async function stop() {
+    ready = false;
     running = false;
+    transport.stop?.();
     if (pruneTimer !== undefined) clearInterval(pruneTimer);
     pruneTimer = undefined;
     wakeAll();
@@ -499,7 +502,7 @@ export function createWecomAdapter({
     stop,
     send,
     edit,
-    sendDocument,
+    ...(transport.sendDocument === undefined ? {} : { sendDocument }),
     probe,
     accept,
     feed,

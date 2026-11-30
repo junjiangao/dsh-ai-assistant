@@ -42,7 +42,7 @@ describe('通道配置', () => {
   });
 
   it('未知模式、空白名单、非法端口/超时/agentId 都直接报错', () => {
-    assert.throws(() => resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'wechat' })), /只能是 simulated \/ wecom \/ bridge/u);
+    assert.throws(() => resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'wechat' })), /只能是 simulated \/ wecom \/ bot \/ bridge/u);
     assert.throws(() => resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'simulated' })), /必须显式配置 DSH_WECOM_ALLOWED_USERS/u);
     assert.throws(() => resolveWecomConfig({}, env({ ...FULL, DSH_WECOM_PORT: '-1' })), /非负整数/u);
     assert.throws(() => resolveWecomConfig({}, env({ ...FULL, DSH_WECOM_TIMEOUT_MS: '0' })), /正整数/u);

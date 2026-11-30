@@ -1,5 +1,6 @@
 mod backup;
 mod upgrade;
+mod web;
 
 use std::env;
 use std::ffi::OsString;
@@ -14,6 +15,7 @@ const HELP: &str = "\
   upgrade [参数]        检查或升级 DSH 和助手
   backup [参数]         备份已停止的助手实例
   doctor [参数]         检查实例与通道
+  web                   启动用户服务并在浏览器打开控制台
   service <状态操作>    status / start / stop / restart
 
 install、upgrade、backup、doctor 支持 --help。
@@ -54,6 +56,7 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
+        Some("web") => web::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("service") => {
             if args
