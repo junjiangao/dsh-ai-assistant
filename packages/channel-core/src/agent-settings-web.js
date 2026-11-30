@@ -1,0 +1,172 @@
+import { configuredRoles } from './agent-routing.js';
+import { validateTaskTimeout } from './config.js';
+
+const PATH = '/assistant-settings/agent';
+const MAX_BODY_BYTES = 131072;
+const ROLE_FIELDS = ['name', 'description', 'preset', 'cwd', 'model'];
+
+/** @typedef {ReturnType<import('./agent-settings.js').createAgentSettings>} AgentSettings */
+/** @typedef {Parameters<AgentSettings['save']>[0]} Update */
+/** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
+/** @typedef {{id:string,name?:string}} Choice */
+/** @typedef {Choice & {models: Array<Choice & {efforts:Choice[]}>}} ModelGroup */
+
+/** @param {import('node:http').ServerResponse} response @param {number} status @param {object} value */
+function send(response, status, value) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  response.end(JSON.stringify(value));
+}
+
+/** @param {unknown} value @param {string[]} fields @returns {value is Record<string, unknown>} */
+function hasOnlyFields(value, fields) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).every((field) => fields.includes(field));
+}
+
+/** @param {import('node:http').IncomingMessage} request @returns {Promise<Update>} */
+async function readUpdate(request) {
+  let bytes = 0;
+  /** @type {Buffer[]} */
+  const chunks = [];
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_BODY_BYTES) throw new Error('个人助手配置过大');
+    chunks.push(buffer);
+  }
+  const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (typeof body?.revision !== 'string') throw new Error('配置版本无效，请重新载入');
+  if (body.section === 'tasks' && hasOnlyFields(body, ['section', 'revision', 'taskTimeoutMs'])) {
+    return { section: 'tasks', revision: body.revision, taskTimeoutMs: validateTaskTimeout(body.taskTimeoutMs) };
+  }
+  if (body.section !== 'roles' || !hasOnlyFields(body, ['section', 'revision', 'roles']) || !Array.isArray(body.roles)) {
+    throw new Error('配置格式无效');
+  }
+  /** @type {Map<string, Record<string, unknown>>} */
+  const raw = new Map();
+  for (const role of body.roles) {
+    if (!hasOnlyFields(role, ['id', ...ROLE_FIELDS]) || typeof role.id !== 'string' || raw.has(role.id)) {
+      throw new Error('每个角色须有唯一 ID');
+    }
+    const { id, ...fields } = role;
+    if (fields.model !== undefined && !hasOnlyFields(fields.model, ['provider', 'model', 'reasoningEffort'])) {
+      throw new Error('角色 ' + id + ' 的模型配置无效');
+    }
+    if (typeof fields.cwd === 'string' && /[\x00\r\n]/u.test(fields.cwd)) throw new Error('角色 ' + id + ' 的工作目录无效');
+    raw.set(id, fields);
+  }
+  return { section: 'roles', revision: body.revision, roles: [...configuredRoles(Object.fromEntries(raw)).values()] };
+}
+
+/** @param {()=>any} agentPresets @returns {Promise<Choice[]>} */
+async function loadPresets(agentPresets) {
+  const registry = agentPresets();
+  if (typeof registry?.list !== 'function') throw new Error('预设目录不可用');
+  const rows = await registry.list();
+  return rows.map((/** @type {Choice} */ row) => ({ id: row.id, name: row.name ?? row.id }));
+}
+
+/** @param {any} sessionController @returns {Promise<ModelGroup[]>} */
+async function loadModels(sessionController) {
+  const { groups } = await sessionController.modelCatalog();
+  return groups.map((/** @type {any} */ group) => ({
+    id: group.id, name: group.name,
+    models: group.models.map((/** @type {any} */ model) => ({
+      id: model.id, name: model.name,
+      efforts: (model.reasoning?.efforts ?? []).map((/** @type {Choice} */ effort) => ({ id: effort.id, name: effort.name })
+    ) }))
+  }));
+}
+
+/** @param {AgentRole[]} before @param {AgentRole[]} after */
+function changedReferences(before, after) {
+  const previous = new Map(before.map((role) => [role.id, role]));
+  return {
+    presets: after.filter(({ id, preset }) => preset !== undefined && preset !== previous.get(id)?.preset),
+    models: after.filter(({ id, model }) => model !== undefined && JSON.stringify(model) !== JSON.stringify(previous.get(id)?.model))
+  };
+}
+
+/** @param {{webServer:{protocol:string}, settings:AgentSettings, agentPresets:()=>any, sessionController:any, logger:{warn:(text:string)=>void}}} deps */
+export function createAgentSettingsHandler({ webServer, settings, agentPresets, sessionController, logger }) {
+  /**
+   * @param {import('node:http').IncomingMessage} request
+   * @param {import('node:http').ServerResponse} response
+   * @param {{principal?: {kind?: string}}} [peer]
+   */
+  return async function handle(request, response, peer) {
+    if (peer?.principal?.kind !== 'owner') return send(response, 403, { error: '需要宿主所有者权限' });
+    if (request.method === 'GET') {
+      const [presets, models] = await Promise.allSettled([loadPresets(agentPresets), loadModels(sessionController)]);
+      return send(response, 200, {
+        ...settings.read(),
+        presets: presets.status === 'fulfilled' ? presets.value : null,
+        groups: models.status === 'fulfilled' ? models.value : null
+      });
+    }
+    if (request.method !== 'PUT') {
+      response.setHeader('Allow', 'GET, PUT');
+      return send(response, 405, { error: '此方法不可用' });
+    }
+    if (request.headers.origin !== webServer.protocol + '//' + request.headers.host) {
+      return send(response, 403, { error: '请从控制台页面保存' });
+    }
+    if (request.headers['content-type']?.split(';', 1)[0] !== 'application/json' ||
+        Number(request.headers['content-length'] ?? 0) > MAX_BODY_BYTES) {
+      return send(response, 400, { error: '个人助手配置格式无效' });
+    }
+    let update;
+    try { update = await readUpdate(request); }
+    catch (error) {
+      return send(response, 400, { error: error instanceof SyntaxError ? '无法读取个人助手配置' : /** @type {Error} */ (error).message });
+    }
+    const before = settings.read();
+    const conflict = { error: '此页签的配置已在别处更新，请重新载入' };
+    if (update.revision !== (update.section === 'roles' ? before.roleRevision : before.taskRevision)) {
+      return send(response, 409, conflict);
+    }
+    if (update.section === 'roles') {
+      const changed = changedReferences(before.roles, update.roles);
+      try {
+        const [presets, groups] = await Promise.all([
+          changed.presets.length ? loadPresets(agentPresets) : [],
+          changed.models.length ? loadModels(sessionController) : []
+        ]);
+        for (const role of changed.presets) {
+          if (!presets.some(({ id }) => id === role.preset)) {
+            return send(response, 400, { error: '角色 ' + role.id + ' 的预设已不在目录中' });
+          }
+        }
+        for (const role of changed.models) {
+          const selection = /** @type {NonNullable<AgentRole['model']>} */ (role.model);
+          const model = groups.find(({ id }) => id === selection.provider)?.models.find(({ id }) => id === selection.model);
+          if (!model || (selection.reasoningEffort !== undefined && !model.efforts.some(({ id }) => id === selection.reasoningEffort))) {
+            return send(response, 400, { error: '角色 ' + role.id + ' 的模型或推理强度已不在目录中' });
+          }
+        }
+      } catch {
+        return send(response, 503, { error: '暂时无法核对修改的 DSH 预设或模型' });
+      }
+    }
+    try {
+      const saved = settings.save(update);
+      return saved === undefined ? send(response, 409, conflict) : send(response, 200, saved);
+    } catch {
+      logger.warn('Web 个人助手配置未能应用');
+      return send(response, 503, { error: '保存个人助手配置失败，请重新载入核对' });
+    }
+  };
+}
+
+/** @param {any} ctx @param {AgentSettings} settings */
+export function registerAgentSettings(ctx, settings) {
+  ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
+    child.effect(() => child.webServer.register({
+      kind: 'exact', path: PATH, auth: 'required',
+      handler: createAgentSettingsHandler({
+        webServer: child.webServer, settings, agentPresets: () => child.get('agentPresets'),
+        sessionController: child.get('sessionController'), logger: child.logger
+      })
+    }), 'channel-core: agent settings');
+  });
+}

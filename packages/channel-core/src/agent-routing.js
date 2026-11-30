@@ -16,8 +16,8 @@ function optionalLabel(input, limit) {
     input.trim().length <= limit && !/[\r\n]/u.test(input.trim()));
 }
 
-/** @param {unknown} raw @param {string} workspaceDir @returns {Map<string, AgentRole>} */
-function configuredRoles(raw, workspaceDir) {
+/** @param {unknown} raw @param {string} [workspaceDir] @returns {Map<string, AgentRole>} */
+export function configuredRoles(raw, workspaceDir) {
   /** @type {Map<string, AgentRole>} */
   const roles = new Map([['default', { id: 'default' }]]);
   if (raw === undefined) return roles;
@@ -42,18 +42,26 @@ function configuredRoles(raw, workspaceDir) {
       ...(name === undefined ? {} : { name: name.trim() }),
       ...(description === undefined ? {} : { description: description.trim() }),
       ...(preset === undefined ? {} : { preset }),
-      ...(cwd === undefined ? {} : { cwd: resolve(workspaceDir, cwd) }),
-      ...(model === undefined ? {} : { model })
+      ...(cwd === undefined ? {} : { cwd: workspaceDir === undefined ? cwd : resolve(workspaceDir, cwd) }),
+      ...(model === undefined ? {} : { model: {
+        provider: model.provider, model: model.model,
+        ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort })
+      } })
     });
   }
   return roles;
 }
 
-/** @param {{raw: unknown, dir: string, workspaceDir: string, owners: Readonly<Record<string, readonly string[]>>, logger: {warn:(message:string)=>void}}} options */
-export function createAgentRouting({ raw, dir, workspaceDir, owners, logger }) {
-  const roles = configuredRoles(raw, workspaceDir);
+/** @param {{policy: () => { enabled: boolean, roles: Map<string, AgentRole> }, dir: string, owners: Readonly<Record<string, readonly string[]>>, logger: {warn:(message:string)=>void}}} options */
+export function createAgentRouting({ policy, dir, owners, logger }) {
   const store = new JsonStore({ path: join(dir, 'agents.json'), initial: () => ({ selections: {} }), logger });
-  if (raw !== undefined) store.load();
+  let loaded = false;
+  function loadSelections() {
+    if (loaded) return;
+    store.load();
+    loaded = true;
+  }
+  if (policy().enabled) loadSelections();
   /** @param {import('./protocol.js').InboundEvent} event */
   const actor = (event) => routeKey(event) + ':' + Buffer.from(event.userId).toString('base64url');
 
@@ -64,9 +72,11 @@ export function createAgentRouting({ raw, dir, workspaceDir, owners, logger }) {
    * @param {import('./stores.js').ChannelStores} stores
    */
   function current(event, stores) {
+    const { enabled, roles } = policy();
     const base = routeKey(event);
     const defaultRole = /** @type {AgentRole} */ (roles.get('default'));
-    if (raw === undefined) return { key: base, role: defaultRole };
+    if (!enabled) return { key: base, role: defaultRole };
+    loadSelections();
     const id = /** @type {any} */ (store.data).selections?.[actor(event)];
     const role = roles.get(id) ?? defaultRole;
     const existing = stores.routes.get(base);
@@ -76,12 +86,14 @@ export function createAgentRouting({ raw, dir, workspaceDir, owners, logger }) {
   }
 
   return {
-    enabled: raw !== undefined,
-    roles,
+    get enabled() { return policy().enabled; },
+    get roles() { return policy().roles; },
     current,
     /** @param {import('./protocol.js').InboundEvent} event @param {string} id */
     async select(event, id) {
-      if (raw === undefined || !roles.has(id)) return false;
+      const { enabled, roles } = policy();
+      if (!enabled || !roles.has(id)) return false;
+      loadSelections();
       await store.update((data) => { (data.selections ??= {})[actor(event)] = id; });
       return true;
     }

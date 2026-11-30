@@ -503,3 +503,10 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 - 补充消息调用 `sendMessage(parent, childId, blocks, { signal })`，第四个参数必填。请求接受前可由信号取消。
 
 来源：`@deepseek-ai/dsh-subagent@0.2.3-alpha.3/lib/index.js` 的 `startActivation`、`startLocalNamed`、`resolveDirectory`、`finishDisposal`、`notifySettlement` 和 `sendMessage`。
+
+## 21. 个人助手 Web 设置（0.2.3-alpha.3）
+
+- `dsh-client-ui-settings-general` 声明 `settings.section`，注册项通过 `id`、`order` 和 `label` 显示在原生设置导航。浏览器入口继续由 `assistant-startup` 的 `dsh.client` 投递。
+- Host 用 `webServer.register({ kind: 'exact', path, auth: 'required', handler })` 注册设置路由。处理器还要求 `peer.principal.kind === 'owner'`，写入验证同源请求。
+- `ctx.get('profileContext').dir` 是当前 Profile 的目录。角色与任务期限独立落盘，由通道层热更新。直接编辑 `channel-core` 的普通 Loader 配置会触发插件生命周期，因而备用模型继续用 `configEditor.edit`，角色策略变更走通道层的原子状态文件。
+- `agentPresets.list()` 提供预设 ID 与显示名。模型目录由 `sessionController.modelCatalog()` 提供，推理强度来自 `groups[].models[].reasoning.efforts`。

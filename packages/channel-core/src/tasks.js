@@ -13,7 +13,7 @@ import { truncate } from './util.js';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed-out', 'unknown']);
 
-/** @param {{dir:string,timeoutMs:number,ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,logger:{warn:(text:string)=>void}}} deps */
+/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,logger:{warn:(text:string)=>void}}} deps */
 export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger }) {
   const path = join(dir, 'tasks.json');
   /** @type {Task[]} */
@@ -81,12 +81,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   /** @param {Task} task @param {TaskRun} run */
   async function execute(task, run) {
     const signal = run.controller.signal;
-    const deadline = timeoutMs === 0 ? undefined : setTimeout(() => {
+    const limit = typeof timeoutMs === 'number' ? timeoutMs : timeoutMs();
+    const deadline = limit === 0 ? undefined : setTimeout(() => {
       if (signal.aborted) return;
       try { set(task.id, { state: 'cancelling' }); }
       catch { logger.warn('任务 ' + task.id + ' 的超时状态未能写入台账'); }
       abortRun(run, 'timed-out');
-    }, timeoutMs).unref();
+    }, limit).unref();
     /** @type {TaskState} */
     let state = 'failed';
     let result = '任务启动失败';

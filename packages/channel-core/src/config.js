@@ -72,8 +72,7 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
   }
 
   const owners = resolveOwners(raw.owners);
-  const taskTimeoutMs = integer('taskTimeoutMs', 1800000, 0);
-  if (taskTimeoutMs > 86400000) throw new Error('channel-core: taskTimeoutMs 不能超过 86400000');
+  const taskTimeoutMs = validateTaskTimeout(raw.taskTimeoutMs === undefined ? 1800000 : raw.taskTimeoutMs);
 
   return Object.freeze({
     dshHome,
@@ -98,6 +97,14 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
     stt: resolveSttConfig(env, /** @type {Record<string, unknown>} */ (raw.stt ?? {})),
     watchdog: resolveWatchdogConfig(env, /** @type {Record<string, unknown>} */ (raw.watchdog ?? {}))
   });
+}
+
+/** @param {unknown} value */
+export function validateTaskTimeout(value) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 86400000) {
+    throw new Error('任务期限必须是 0 至 86400000 毫秒的整数');
+  }
+  return value;
 }
 
 /**

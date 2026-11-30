@@ -6,6 +6,8 @@ import { createCommands } from './commands.js';
 import { resolveCoreConfig } from './config.js';
 import { Heartbeat } from './heartbeat.js';
 import { createAgentRouting, createRoleSession, describeRole } from './agent-routing.js';
+import { createAgentSettings } from './agent-settings.js';
+import { registerAgentSettings } from './agent-settings-web.js';
 import { createInbound } from './inbound.js';
 import { isAlive, LockHeldError, PidLock } from './lock.js';
 import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
@@ -214,16 +216,21 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify });
-  const agentRouting = createAgentRouting({ raw: rawConfig.agents, dir: config.channelsDir, workspaceDir: config.workspaceDir, owners: config.owners, logger });
-  const tasks = !agentRouting.enabled ? undefined : createTasks({
-    dir: config.channelsDir, timeoutMs: config.taskTimeoutMs, ctx, logger,
-    authorized: (task) => (config.owners[task.route.channel] ?? []).includes(task.owner),
+  const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
+  const agentSettings = createAgentSettings({
+    path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
+    taskTimeoutMs: config.taskTimeoutMs, workspaceDir: config.workspaceDir
+  });
+  const agentRouting = createAgentRouting({ policy: agentSettings.routing, dir: config.channelsDir, owners: config.owners, logger });
+  const tasks = createTasks({
+    dir: config.channelsDir, timeoutMs: () => agentSettings.read().taskTimeoutMs, ctx, logger,
+    authorized: (task) => agentRouting.enabled && (config.owners[task.route.channel] ?? []).includes(task.owner),
     isReachable: async (task) => (await adapterFor(task.route.channel)?.probe())?.ok === true,
     send: (task, text) => outbound.sendDirect(task.route, text, { throws: true })
   });
   /** @param {string} sessionId */
   const resolveInteractionRoute = (sessionId) => {
-    const task = tasks?.runningChild(sessionId);
+    const task = tasks.runningChild(sessionId);
     if (task === undefined) return resolveRoute(sessionId);
     if (!(config.owners[task.route.channel] ?? []).includes(task.owner)) return undefined;
     return { routeKey: routeKeyOf(task.route) + ':task:' + task.id, route: task.route,
@@ -272,8 +279,8 @@ export function apply(ctx, rawConfig = {}) {
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
     agentRouting,
     createRoleSession: createForRole,
-    questionScopes: (event) => (tasks?.list(event, event.userId) ?? [])
-      .filter((task) => tasks?.runningChild(task.childId) !== undefined)
+    questionScopes: (event) => tasks.list(event, event.userId)
+      .filter((task) => tasks.runningChild(task.childId) !== undefined)
       .map((task) => routeKeyOf(task.route) + ':task:' + task.id),
     questions,
     approvals,
@@ -285,12 +292,12 @@ export function apply(ctx, rawConfig = {}) {
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
-    if (tasks?.findChild(session?.id) !== undefined) return;
+    if (tasks.findChild(session?.id) !== undefined) return;
     void outbound.onSessionEvent(session, event).catch((error) => logger.warn(`session/event 处理失败：${String(error)}`));
   }, { global: true });
 
   ctx.on('agent/assistant-stream', (/** @type {any} */ payload) => {
-    if (tasks?.findChild(payload?.agent?.id ?? payload?.agent?.session?.id) !== undefined) return;
+    if (tasks.findChild(payload?.agent?.id ?? payload?.agent?.session?.id) !== undefined) return;
     try {
       outbound.onAssistantStream(payload);
     } catch (error) {
@@ -300,8 +307,8 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => questions.handleRequest(request, next), { global: true });
 
-  if (tasks !== undefined) {
-    const tools = ctx.get('tools');
+  const tools = ctx.get('tools');
+  if (tools?.register !== undefined) ctx.effect(() => {
     /** @param {unknown} sessionId */
     const taskOrigin = (sessionId) => {
       if (typeof sessionId !== 'string' || tasks.findChild(sessionId) !== undefined) return undefined;
@@ -310,7 +317,7 @@ export function apply(ctx, rawConfig = {}) {
       if (origin === undefined || owner === undefined || !(config.owners[origin.route.channel] ?? []).includes(owner)) return undefined;
       return { sessionId, owner, route: origin.route };
     };
-    if (tools?.register !== undefined) ctx.effect(() => tools.register({
+    const registerDelegate = () => tools.register({
       name: 'assistant_delegate',
       description: '向已配置的角色分派后台任务，返回任务 ID。用 assistant_task_results 回读结果。\n可选角色：\n' +
         [...agentRouting.roles.values()].map(describeRole).join('\n'),
@@ -329,8 +336,8 @@ export function apply(ctx, rawConfig = {}) {
         return { task: tasks.enqueue({ parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
           prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
       }
-    }), 'channel-core: assistant_delegate');
-    if (tools?.register !== undefined) ctx.effect(() => tools.register({
+    });
+    const registerResults = () => tools.register({
       name: 'assistant_task_results',
       description: '按任务 ID 回读本会话委派的后台任务状态与结果，每次最多 5 项。按已完成、未完成和失败情况汇总。读取不会启动任务。',
       parameters: { type: 'object', additionalProperties: false, required: ['tasks'],
@@ -362,8 +369,24 @@ export function apply(ctx, rawConfig = {}) {
           }) };
         }) };
       }
-    }), 'channel-core: assistant_task_results');
-  }
+    });
+    /** @type {Array<()=>void>} */
+    let registered = [];
+    function refresh() {
+      for (const dispose of registered) dispose();
+      registered = [];
+      if (agentRouting.enabled) {
+        registered.push(registerDelegate());
+        registered.push(registerResults());
+      }
+    }
+    refresh();
+    const unsubscribe = agentSettings.onRolesChanged(refresh);
+    return () => {
+      unsubscribe();
+      for (const dispose of registered) dispose();
+    };
+  }, 'channel-core: delegation tools');
 
   // ── 服务面 ────────────────────────────────────────────────────────────────
   /**
@@ -545,9 +568,9 @@ export function apply(ctx, rawConfig = {}) {
     registerAdapter,
     /** @param {string} sessionId */
     memoryScope(sessionId) {
-      if (!agentRouting.enabled) return undefined;
-      const task = tasks?.findChild(sessionId);
+      const task = tasks.findChild(sessionId);
       if (task !== undefined) return JSON.stringify(['task', task.id]);
+      if (!agentRouting.enabled) return undefined;
       for (const store of stores.values()) {
         const key = store.routes.ownerKeyOf(sessionId);
         const parts = key?.split(':');
@@ -593,7 +616,7 @@ export function apply(ctx, rawConfig = {}) {
   teardownResources = async () => {
     approvals.dispose();
     questions.dispose();
-    const pendingTasks = tasks?.stop();
+    const pendingTasks = tasks.stop();
     for (const adapter of adapters.values()) {
       try {
         await adapter.stop();
@@ -607,6 +630,8 @@ export function apply(ctx, rawConfig = {}) {
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();
   };
+
+  registerAgentSettings(ctx, agentSettings);
 
   // ── 心跳（看门狗已在取锁后启动，这里才第一次同步写盘）────────────────────────
   stopHeartbeat = heartbeat.start();

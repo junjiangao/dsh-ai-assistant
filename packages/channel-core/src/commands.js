@@ -192,7 +192,7 @@ export function createCommands({ logger, audit, state, sessionController, agentP
    * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('./agent-routing.js').AgentRole}} context
    */
   async function taskCommand(event, context) {
-    if (tasks === undefined || agentRouting === undefined) return '当前未配置后台委派。';
+    if (tasks === undefined || !agentRouting?.enabled) return '当前未配置后台委派。';
     const [, action, reference, text] = /^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]*))?$/u.exec(event.command?.args.trim() ?? '') ?? [];
     const owned = tasks.list(context.route, event.userId);
     if (action === 'list' || action === undefined) {
