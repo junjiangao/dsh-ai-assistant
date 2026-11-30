@@ -20,6 +20,7 @@ import { resolveWatchdogConfig } from './watchdog.js';
  * @property {number} maxMessageChars 平台单条消息长度上限（超出的终稿分条发送）
  * @property {number} heartbeatIntervalMs 心跳写盘间隔
  * @property {number} questionTimeoutMs 阻塞式提问的兜底超时
+ * @property {number} taskTimeoutMs 后台任务执行期限，0 表示不限时
  * @property {{perMinute: number, burst: number}} rate 每 chat 令牌桶
  * @property {Readonly<Record<string, readonly string[]>>} owners 通道 → 允许的用户 id 白名单
  * @property {boolean} pushIdentityDiff 启动时把身份变更推给 owner
@@ -71,6 +72,8 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
   }
 
   const owners = resolveOwners(raw.owners);
+  const taskTimeoutMs = integer('taskTimeoutMs', 1800000, 0);
+  if (taskTimeoutMs > 86400000) throw new Error('channel-core: taskTimeoutMs 不能超过 86400000');
 
   return Object.freeze({
     dshHome,
@@ -87,6 +90,7 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
     maxMessageChars: integer('maxMessageChars', 4000, 200),
     heartbeatIntervalMs: integer('heartbeatIntervalMs', 30000, 1000),
     questionTimeoutMs: integer('questionTimeoutMs', 600000, 1000),
+    taskTimeoutMs,
     rate: Object.freeze({ perMinute, burst }),
     owners,
     pushIdentityDiff: raw.pushIdentityDiff === undefined ? true : raw.pushIdentityDiff === true,

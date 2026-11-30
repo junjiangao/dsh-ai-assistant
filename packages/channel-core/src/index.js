@@ -5,7 +5,7 @@ import { createApprovals } from './approvals.js';
 import { createCommands } from './commands.js';
 import { resolveCoreConfig } from './config.js';
 import { Heartbeat } from './heartbeat.js';
-import { createAgentRouting, createRoleSession } from './agent-routing.js';
+import { createAgentRouting, createRoleSession, describeRole } from './agent-routing.js';
 import { createInbound } from './inbound.js';
 import { isAlive, LockHeldError, PidLock } from './lock.js';
 import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
@@ -216,7 +216,7 @@ export function apply(ctx, rawConfig = {}) {
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify });
   const agentRouting = createAgentRouting({ raw: rawConfig.agents, dir: config.channelsDir, workspaceDir: config.workspaceDir, owners: config.owners, logger });
   const tasks = !agentRouting.enabled ? undefined : createTasks({
-    dir: config.channelsDir, workspaceDir: config.workspaceDir, ctx, logger,
+    dir: config.channelsDir, timeoutMs: config.taskTimeoutMs, ctx, logger,
     authorized: (task) => (config.owners[task.route.channel] ?? []).includes(task.owner),
     isReachable: async (task) => (await adapterFor(task.route.channel)?.probe())?.ok === true,
     send: (task, text) => outbound.sendDirect(task.route, text, { throws: true })
@@ -285,12 +285,12 @@ export function apply(ctx, rawConfig = {}) {
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
-    if (tasks?.ownsChild(session?.id)) return;
+    if (tasks?.findChild(session?.id) !== undefined) return;
     void outbound.onSessionEvent(session, event).catch((error) => logger.warn(`session/event 处理失败：${String(error)}`));
   }, { global: true });
 
   ctx.on('agent/assistant-stream', (/** @type {any} */ payload) => {
-    if (tasks?.ownsChild(payload?.sessionId)) return;
+    if (tasks?.findChild(payload?.agent?.id ?? payload?.agent?.session?.id) !== undefined) return;
     try {
       outbound.onAssistantStream(payload);
     } catch (error) {
@@ -302,26 +302,67 @@ export function apply(ctx, rawConfig = {}) {
 
   if (tasks !== undefined) {
     const tools = ctx.get('tools');
+    /** @param {unknown} sessionId */
+    const taskOrigin = (sessionId) => {
+      if (typeof sessionId !== 'string' || tasks.findChild(sessionId) !== undefined) return undefined;
+      const origin = resolveRoute(sessionId);
+      const owner = origin?.entry.userId;
+      if (origin === undefined || owner === undefined || !(config.owners[origin.route.channel] ?? []).includes(owner)) return undefined;
+      return { sessionId, owner, route: origin.route };
+    };
     if (tools?.register !== undefined) ctx.effect(() => tools.register({
       name: 'assistant_delegate',
-      description: '向已配置的角色分派后台任务，返回任务 ID。可选角色：' + [...agentRouting.roles.keys()].join('、'),
+      description: '向已配置的角色分派后台任务，返回任务 ID。用 assistant_task_results 回读结果。\n可选角色：\n' +
+        [...agentRouting.roles.values()].map(describeRole).join('\n'),
       parameters: { type: 'object', additionalProperties: false, required: ['role', 'prompt'],
         properties: { role: { type: 'string' }, prompt: { type: 'string' } } },
       output: { schema: { type: 'object', additionalProperties: false, required: ['task'],
         properties: { task: { type: 'string' } } },
         render: (/** @type {unknown} */ _args, /** @type {{task:string}} */ result) => [{ type: 'text', text: '已接受后台任务 ' + result.task }] },
       execute(/** @type {{role:string,prompt:string}} */ args, /** @type {any} */ exec) {
-        const origin = typeof exec.agent?.id === 'string' ? resolveRoute(exec.agent.id) : undefined;
+        const origin = taskOrigin(exec.agent?.id);
         const role = agentRouting.roles.get(args.role);
-        const owner = origin?.entry.userId;
-        if (origin === undefined || owner === undefined || !(config.owners[origin.route.channel] ?? []).includes(owner) ||
+        if (origin === undefined || typeof exec.callId !== 'string' || !exec.callId ||
             role === undefined || typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.length > 12000) {
           throw new Error('后台委派需要已绑定且受授权的聊天、已配置角色和有效任务描述');
         }
-        return { task: tasks.enqueue({ parentId: exec.agent.id, owner, route: origin.route, role,
-          prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', exec.agent.id, exec.callId]) }) };
+        return { task: tasks.enqueue({ parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
+          prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
       }
     }), 'channel-core: assistant_delegate');
+    if (tools?.register !== undefined) ctx.effect(() => tools.register({
+      name: 'assistant_task_results',
+      description: '按任务 ID 回读本会话委派的后台任务状态与结果，每次最多 5 项。按已完成、未完成和失败情况汇总。读取不会启动任务。',
+      parameters: { type: 'object', additionalProperties: false, required: ['tasks'],
+        properties: { tasks: { type: 'array', items: { type: 'string' }, description: 'assistant_delegate 返回的任务 ID' } } },
+      output: {
+        schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
+          results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
+            properties: { id: { type: 'string' }, state: { type: 'string' }, role: { type: 'string' }, result: { type: 'string' } } } }
+        } },
+        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,role?:string,result?:string}>}} */ { results }) =>
+          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state].filter(Boolean).join(' · ') +
+            (item.result === undefined ? '' : '\n' + item.result) }))
+      },
+      execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
+        const origin = taskOrigin(exec.agent?.id);
+        if (origin === undefined) throw new Error('任务回读需要已绑定且受授权的原会话');
+        if (!Array.isArray(args.tasks) || args.tasks.length < 1 || args.tasks.length > 5 ||
+            args.tasks.some((id) => typeof id !== 'string' || !/^[a-f0-9]{12}$/u.test(id))) {
+          throw new Error('请提供 1 至 5 个有效任务 ID');
+        }
+        const ids = [...new Set(args.tasks)];
+        return { results: ids.map((id) => {
+          const task = tasks.get(id);
+          if (task === undefined || task.parentId !== origin.sessionId || task.owner !== origin.owner ||
+              routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
+          const result = task.result;
+          return { id, role: task.role.id, state: task.state, ...(result === undefined ? {} : {
+            result: ids.length > 1 && result.length > 4000 ? result.slice(0, 4000) + '\n（可单独读取此任务。）' : result
+          }) };
+        }) };
+      }
+    }), 'channel-core: assistant_task_results');
   }
 
   // ── 服务面 ────────────────────────────────────────────────────────────────
@@ -505,7 +546,7 @@ export function apply(ctx, rawConfig = {}) {
     /** @param {string} sessionId */
     memoryScope(sessionId) {
       if (!agentRouting.enabled) return undefined;
-      const task = tasks?.runningChild(sessionId);
+      const task = tasks?.findChild(sessionId);
       if (task !== undefined) return JSON.stringify(['task', task.id]);
       for (const store of stores.values()) {
         const key = store.routes.ownerKeyOf(sessionId);

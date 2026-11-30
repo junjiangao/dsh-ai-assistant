@@ -2,7 +2,19 @@ import { join, resolve } from 'node:path';
 import { JsonStore } from './json-store.js';
 import { routeKey } from './util.js';
 
-/** @typedef {{id: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
+/** @typedef {{id: string, name?: string, description?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
+
+/** @param {AgentRole} role */
+export function describeRole(role) {
+  const label = role.name === undefined ? role.id : `${role.id}（${role.name}）`;
+  return role.description === undefined ? label : `${label} · ${role.description}`;
+}
+
+/** @param {unknown} input @param {number} limit @returns {input is string | undefined} */
+function optionalLabel(input, limit) {
+  return input === undefined || (typeof input === 'string' && input.trim().length > 0 &&
+    input.trim().length <= limit && !/[\r\n]/u.test(input.trim()));
+}
 
 /** @param {unknown} raw @param {string} workspaceDir @returns {Map<string, AgentRole>} */
 function configuredRoles(raw, workspaceDir) {
@@ -14,7 +26,10 @@ function configuredRoles(raw, workspaceDir) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('agents 包含无效角色');
     }
-    const { preset, cwd, model } = value;
+    const { name, description, preset, cwd, model } = value;
+    if (!optionalLabel(name, 60) || !optionalLabel(description, 240)) {
+      throw new Error('角色 ' + id + ' 的显示名或职责无效');
+    }
     if ((preset !== undefined && (typeof preset !== 'string' || !preset.trim())) ||
       (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim())) ||
       (model !== undefined && (!model || typeof model.provider !== 'string' || !model.provider ||
@@ -23,7 +38,10 @@ function configuredRoles(raw, workspaceDir) {
       throw new Error('角色 ' + id + ' 的预设、目录或模型无效');
     }
     roles.set(id, {
-      id, ...(preset === undefined ? {} : { preset }),
+      id,
+      ...(name === undefined ? {} : { name: name.trim() }),
+      ...(description === undefined ? {} : { description: description.trim() }),
+      ...(preset === undefined ? {} : { preset }),
       ...(cwd === undefined ? {} : { cwd: resolve(workspaceDir, cwd) }),
       ...(model === undefined ? {} : { model })
     });

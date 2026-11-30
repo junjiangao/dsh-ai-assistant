@@ -494,3 +494,12 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 ### 19.4 心跳
 
 `$DSH_HOME/run/heartbeat.json` 保留，只作为 `--doctor` 与运维观测数据，不再驱动任何定时重启。
+
+## 20. 后台委派（0.2.3-alpha.3）
+
+- `ctx.get('subagents').startActivation(spec)` 的 `spawn` 后端支持预留 `childId`。参数包括 live `parent`、`prompt`、`signal` 和可选的 `cwd`、`agentPreset`、`agentOptions`。未指定 `cwd` 时，宿主解析父会话的实际工作目录。
+- 返回的 `result` 在 activation 结算时给出 `stopReason` 与 `output`。设 `delivery: 'caller'` 时，宿主由调用方接收结果，跳过给父会话发送结算消息。台账与 IM 投递由项目处理。
+- `signal` 管理启动阶段；已获 activation 后用 `dispose()` 请求停止。宿主会等本地子代理 idle，保存最终状态并释放 activation。应用等待结算后才释放任务占用的调度名额。
+- 补充消息调用 `sendMessage(parent, childId, blocks, { signal })`，第四个参数必填。请求接受前可由信号取消。
+
+来源：`@deepseek-ai/dsh-subagent@0.2.3-alpha.3/lib/index.js` 的 `startActivation`、`startLocalNamed`、`resolveDirectory`、`finishDisposal`、`notifySettlement` 和 `sendMessage`。
