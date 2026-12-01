@@ -1,6 +1,8 @@
 import { join } from 'node:path';
 import { createWecomAdapter } from './adapter.js';
-import { resolveWecomConfig } from './config.js';
+import {
+  DEFAULT_INSTANCE, envForInstance, resolveInstanceNames, resolveWecomConfig
+} from './config.js';
 import { WecomInbox } from './inbox-store.js';
 import { normalizeBridgeMessage, normalizeWecomMessage } from './normalize.js';
 import { createInboundServer } from './server.js';
@@ -29,8 +31,11 @@ export { registerWecomSettingsOverview } from './settings.js';
 /**
  * 企业微信 / 微信通道（设计文档 §8）。
  *
- * 三种传输由 `DSH_WECOM_MODE` 选择；**没配置时整行被 patch 关掉**，这里再兜底一次：
+ * 两种传输由 `DSH_WECOM_MODE` 选择；**没配置时整行被 patch 关掉**，这里再兜底一次：
  * 不注册适配器、不起 HTTP 服务、不占端口，纯 Telegram 部署完全不受影响。
+ *
+ * **多实例**：`DSH_WECOM_INSTANCES` 列出的每个实例各挂一个适配器（id = 实例名），
+ * 凭据读 `DSH_WECOM_<NAME>_<KEY>`。未设置该变量时只有单个默认实例 `wecom`，行为与原来完全一致。
  *
  * @param {any} ctx
  * @param {Record<string, unknown>} [rawConfig]
@@ -41,9 +46,35 @@ export function apply(ctx, rawConfig = {}) {
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
 
-  const config = resolveWecomConfig(rawConfig);
+  const env = process.env;
+  const instances = resolveInstanceNames(env);
+  // 实例名只有一个来源（env）。patch 里手写 instance 会与它分叉，宁可在启动时喊出来。
+  const declared = typeof rawConfig.instance === 'string' ? rawConfig.instance : undefined;
+  if (declared !== undefined && declared !== '' && !instances.includes(declared)) {
+    throw new Error('channel-wecom: patch 里的 instance=' + JSON.stringify(declared) + ' 与 env 不符；'
+      + '实例名请用 DSH_WECOM_INSTANCE 或 DSH_WECOM_INSTANCES 设置（当前：' + instances.join(',') + '）');
+  }
+  for (const instance of instances) {
+    // 只有默认实例接受 patch 里的配置：raw 里的 port/凭据是单份值，套到每个实例上会撞端口。
+    // 其它实例一律来自 env 前缀，这样多实例不需要在 patch 里新增行（新增行本来也不生效）。
+    const raw = instance === DEFAULT_INSTANCE
+      ? { ...rawConfig, instance }
+      : { ...(typeof rawConfig.home === 'string' ? { home: rawConfig.home } : {}), instance };
+    mountInstance(ctx, raw, envForInstance(env, instance));
+  }
+}
+
+/**
+ * 挂载单个实例：适配器、收件箱、入站服务与设置页各自独立。
+ * @param {any} ctx
+ * @param {Record<string, unknown>} rawConfig
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {void}
+ */
+function mountInstance(ctx, rawConfig, env) {
+  const config = resolveWecomConfig(rawConfig, env);
   if (!config.enabled) {
-    ctx.logger.info('channel-wecom: 未设置 DSH_WECOM_MODE，通道未启用');
+    ctx.logger.info('channel-wecom: 实例 ' + config.instance + ' 未启用（未配置 DSH_WECOM_MODE），跳过');
     return;
   }
 
@@ -62,12 +93,13 @@ export function apply(ctx, rawConfig = {}) {
 
   // 持久化收件箱：回调先落盘再 ACK，进程重启后从未结算处继续（reviewer #2）。
   const inbox = new WecomInbox({
-    dir: join(config.dshHome, 'channels', 'wecom', config.account),
+    dir: join(config.dshHome, 'channels', config.instance, config.account),
     logger
   });
 
   const adapter = createWecomAdapter({
-    id: 'wecom',
+    // 适配器 id = 实例名：core 的 registerAdapter 按 id 去重，多实例各占一个 id 才都能注册。
+    id: config.instance,
     account: config.account,
     transport,
     inbox,
@@ -147,10 +179,15 @@ export function apply(ctx, rawConfig = {}) {
     }
   })();
 
-  ctx.logger.info('channel-wecom: 传输=' + config.mode
+  ctx.logger.info('channel-wecom: 实例=' + config.instance + '；传输=' + config.mode
     + (config.mode === 'simulated' ? '（占位符，' + config.simulateDir + '）' : '')
     + '；owner 白名单 ' + String(config.allowedUsers.length) + ' 人'
     + '；收件箱 ' + inbox.dir);
+  // 多实例最容易踩的坑：core 的 owner 白名单按**适配器 id**索引，非默认实例若没在
+  // channel-core 的 owners 里登记同名键，这里会静默拒收所有人的消息。
+  if (config.allowedUsers.length === 0) {
+    logger.warn('owner 白名单为空（owners[' + config.instance + ']），该实例会拒绝所有入站消息');
+  }
 
   ctx.effect(() => async () => {
     await adapter.stop();

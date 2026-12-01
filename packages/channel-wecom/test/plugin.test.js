@@ -102,6 +102,29 @@ function createCtx({ services = {} } = {}) {
   };
 }
 
+/**
+ * 临时设置 process.env 并在 restore 时还原：多实例的实例名与前缀凭据都由 env 驱动，
+ * 而插件读的是 process.env（与 systemd EnvironmentFile 一致），只能这样喂。
+ */
+class EnvScope {
+  /** @param {Record<string, string>} values */
+  constructor(values) {
+    /** @type {Map<string, string | undefined>} */
+    this.saved = new Map();
+    for (const [key, value] of Object.entries(values)) {
+      this.saved.set(key, process.env[key]);
+      process.env[key] = value;
+    }
+  }
+
+  restore() {
+    for (const [key, value] of this.saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 /** @param {Record<string, string>} [overrides] */
 const baseEnv = (overrides = {}) => ({
   DSH_WECOM_ALLOWED_USERS: 'zhangsan',
@@ -285,6 +308,7 @@ describe('channel-wecom 插件', () => {
     const overview = settingsOverview(host);
     assert.deepEqual(overview, {
       mode: 'simulated',
+      instance: 'wecom',
       account: 'default',
       allowedUserCount: 2,
       health: { ok: true, state: 'ready', detail: '本地模拟传输已就绪' }
@@ -338,6 +362,71 @@ describe('channel-wecom 插件', () => {
       await host.disposeAll();
     } finally {
       await new Promise((/** @type {(value?: unknown) => void} */ resolve) => blocker.close(resolve));
+    }
+  });
+
+  it('DSH_WECOM_INSTANCES 列两个实例：适配器 id、收件箱目录与设置页路径互不冲突', async () => {
+    // 一次 apply 挂两个实例，复现"一个宿主进程里两个企业微信账号"的真实形态。
+    // 凭据走 DSH_WECOM_<NAME>_* 前缀，因此不需要在 patch 里新增行。
+    const multi = new EnvScope({
+      DSH_WECOM_INSTANCES: 'work,home',
+      DSH_WECOM_WORK_MODE: 'simulated',
+      DSH_WECOM_WORK_ALLOWED_USERS: 'zhangsan',
+      DSH_WECOM_HOME_MODE: 'simulated',
+      DSH_WECOM_HOME_ALLOWED_USERS: 'lisi'
+    });
+    const host = createCtx();
+    const home = mkdtempSync(join(tmpdir(), 'wecom-multi-'));
+    try {
+      apply(host.ctx, { home });
+      assert.equal(host.adapters.length, 2);
+      assert.deepEqual(host.adapters.map((/** @type {any} */ adapter) => adapter.id), ['work', 'home']);
+      // 非默认实例挂子路径：两个 exact 路由不会互相覆盖。
+      assert.deepEqual(host.webRoutes.map((/** @type {any} */ route) => route.path).sort(), [
+        '/assistant-settings/wecom/home',
+        '/assistant-settings/wecom/work'
+      ]);
+      // 收件箱目录按实例隔离：各自的队列与收据不能共享。
+      await sleep(60);
+      for (const name of ['work', 'home']) {
+        assert.equal(existsSync(join(home, 'channels', name, 'default')), true, name);
+      }
+      assert.equal(host.logs.some((line) => line.includes('实例=work')), true, host.logs.join('\n'));
+      assert.equal(host.logs.some((line) => line.includes('实例=home')), true, host.logs.join('\n'));
+      await host.disposeAll();
+    } finally {
+      multi.restore();
+    }
+  });
+
+  it('某实例没配 mode 时只跳过该实例，其它实例照常启动', async () => {
+    const multi = new EnvScope({
+      DSH_WECOM_INSTANCES: 'work,home',
+      DSH_WECOM_WORK_MODE: 'simulated',
+      DSH_WECOM_WORK_ALLOWED_USERS: 'zhangsan'
+    });
+    const host = createCtx();
+    try {
+      apply(host.ctx, { home: mkdtempSync(join(tmpdir(), 'wecom-multi-skip-')) });
+      assert.deepEqual(host.adapters.map((/** @type {any} */ adapter) => adapter.id), ['work']);
+      assert.equal(host.logs.some((line) => line.includes('实例 home 未启用')), true, host.logs.join('\n'));
+      await host.disposeAll();
+    } finally {
+      multi.restore();
+    }
+  });
+
+  it('默认实例名仍是 wecom，且非法实例名在启动时就报错', () => {
+    const host = start({ mode: 'simulated', allowedUsers: ['zhangsan'], simulateDir: mkdtempSync(join(tmpdir(), 'wecom-sim-')) });
+    assert.equal(host.adapters[0].id, 'wecom');
+    assert.equal(host.webRoutes[0]?.path, '/assistant-settings/wecom');
+    // 实例名只认 env：patch 里手写一个与 env 分叉的 instance 必须在启动时喊出来。
+    assert.throws(() => start({ mode: 'simulated', instance: 'Bad/Name', allowedUsers: ['zhangsan'] }), /实例名/u);
+    const bad = new EnvScope({ DSH_WECOM_INSTANCES: 'Bad/Name' });
+    try {
+      assert.throws(() => start({ mode: 'simulated', allowedUsers: ['zhangsan'] }), /实例名/u);
+    } finally {
+      bad.restore();
     }
   });
 

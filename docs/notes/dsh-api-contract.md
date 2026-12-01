@@ -355,6 +355,48 @@ capabilities = { edit: false }
 - 频控错误码 45009 / 45033 等视为可重试：异常上带 `retryAfterMs`，由 core 的限速器重排队。
 - **没有消息编辑 API**，也没有 inline keyboard —— 这两点直接决定了 §18.1 与「请求短号」的实现（见 §18.6）。
 
+### 18.3a 实例（同进程多账号）
+
+core 的 `registerAdapter` 以 `adapter.id` 为键去重，重复即抛错；账本、路由与收件箱目录也都按这个 id 分。
+因此"一个进程接多个企业微信账号"必须靠**实例名**区分，而不是只靠 `account`：
+
+| 项 | 来源 | 默认 |
+|---|---|---|
+| 实例名 = `adapter.id` | `config.instance` → `DSH_WECOM_INSTANCE` → `'wecom'` | `wecom` |
+| 字符集 | `^[a-z0-9][a-z0-9_-]{0,31}$`（同时用作目录名与 URL 路径段） | — |
+| 收件箱与 sim 目录 | `$DSH_HOME/channels/<instance>/<account>/`、`…/channels/<instance>/sim/` | — |
+| 设置页 | `wecom` → `/assistant-settings/wecom`；其它 → `/assistant-settings/wecom/<instance>` | — |
+
+默认实例名固定为 `wecom`，既有数据目录、设置页路径与文档引用因此不受影响。
+
+**多实例由 env 驱动，不靠 patch 行数。** 原因：`applyPatches` 只按**已存在的顶层行 id** 覆盖 config，
+实例 profile 补丁里新增的 id 会被跳过（只告警），所以"每个实例一行 patch"根本不生效。
+现在的做法是一行插件按 `DSH_WECOM_INSTANCES` 循环挂载：
+
+```sh
+# 列出的就是全部实例；默认实例要一起写进去，不做隐式包含
+DSH_WECOM_INSTANCES=wecom,work
+# 默认实例：无前缀
+DSH_WECOM_MODE=wecom
+DSH_WECOM_CORP_ID=...
+DSH_WECOM_PORT=28790
+# 非默认实例：前缀 = DSH_WECOM_<实例名大写，- 变 _>_
+DSH_WECOM_WORK_MODE=bot
+DSH_WECOM_WORK_BOT_ID=...
+DSH_WECOM_WORK_BOT_SECRET=...
+DSH_WECOM_WORK_ALLOWED_USERS=gaojunjian
+```
+
+- 实例名只认 env；patch 里手写不一致的 `instance` 会在启动时直接报错，而不是被静默改写。
+- `raw` 配置（patch 里的 `config` 块）**只作用于默认实例**：里面的 `port` 与凭据是单份值，
+  套到每个实例上会撞端口。其余实例一律来自 env 前缀。
+- 某实例没配 `MODE` 时只跳过该实例，其它实例照常启动。
+- `wecom`/`bridge` 模式各占一个监听端口，多实例要各自分配（例如 28790 / 28791）。
+
+还有一处不在插件里、但漏了就"静默失败"：**`channel-core` 的 `owners` 按适配器 id 索引**。
+非默认实例必须在 `owners` 里出现同名键，否则 `(owners[channel] ?? [])` 为空会让该实例拒收所有人的消息
+（插件启动时会 warn，但不会阻止启动）。
+
 ### 18.4 桥接协议（`bridge` 模式）
 
 - 入站：`POST <path>`（默认 `/bridge/inbound`），JSON 形状

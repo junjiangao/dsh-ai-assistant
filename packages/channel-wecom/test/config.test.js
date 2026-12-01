@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { DEFAULT_MAX_TEXT_BYTES, parseUsers, resolveWecomConfig } from '../src/config.js';
+import {
+  DEFAULT_MAX_TEXT_BYTES, envForInstance, instanceEnvPrefix, parseUsers,
+  resolveInstanceNames, resolveWecomConfig
+} from '../src/config.js';
 
 /** @param {Record<string, string>} env */
 const env = (env) => /** @type {any} */ (env);
@@ -32,6 +35,43 @@ describe('通道配置', () => {
     assert.equal(config.port, 8787);
     assert.equal(config.path, '/wecom/callback');
     assert.deepEqual(config.allowedUsers, ['zhangsan', 'lisi']);
+  });
+
+  it('实例名默认 wecom，可显式指定，非法值直接拒绝', () => {
+    assert.equal(resolveWecomConfig({}, env(FULL), '/home/me').instance, 'wecom');
+    assert.equal(resolveWecomConfig({ instance: 'work' }, env(FULL), '/home/me').instance, 'work');
+    assert.equal(resolveWecomConfig({}, env({ ...FULL, DSH_WECOM_INSTANCE: 'prod-2' }), '/home/me').instance, 'prod-2');
+    // 实例名要当目录名与 URL 路径段用，斜杠、大写与超长都不能放过。
+    for (const bad of ['Bad', 'a/b', '-lead', 'x'.repeat(33), 'a b']) {
+      assert.throws(() => resolveWecomConfig({ instance: bad }, env(FULL), '/home/me'), /实例名/u, bad);
+    }
+    // 空串等同于"没配"，回落到默认实例，而不是变成一个空目录名。
+    assert.equal(resolveWecomConfig({ instance: '' }, env(FULL), '/home/me').instance, 'wecom');
+  });
+
+  it('实例列表与 env 前缀：默认实例读无前缀键，非默认实例读 DSH_WECOM_<NAME>_*', () => {
+    assert.deepEqual(resolveInstanceNames(env({})), ['wecom']);
+    assert.deepEqual(resolveInstanceNames(env({ DSH_WECOM_INSTANCE: 'solo' })), ['solo']);
+    assert.deepEqual(resolveInstanceNames(env({ DSH_WECOM_INSTANCES: 'work, home work' })), ['work', 'home']);
+    assert.throws(() => resolveInstanceNames(env({ DSH_WECOM_INSTANCES: 'Bad' })), /实例名/u);
+    assert.throws(() => resolveInstanceNames(env({ DSH_WECOM_INSTANCES: ' , ' })), /至少要列出/u);
+
+    // 前缀折算：prod-2 → DSH_WECOM_PROD_2_*
+    const shared = env({ DSH_WECOM_MODE: 'wecom', DSH_WECOM_PROD_2_MODE: 'bot', DSH_WECOM_PROD_2_BOT_ID: 'bid' });
+    const prod = envForInstance(shared, 'prod-2');
+    assert.equal(prod.DSH_WECOM_MODE, 'bot');
+    assert.equal(prod.DSH_WECOM_BOT_ID, 'bid');
+    // 默认实例原样返回，不会被某个实例前缀串味。
+    assert.equal(envForInstance(shared, 'wecom').DSH_WECOM_MODE, 'wecom');
+    assert.equal(envForInstance(shared, 'wecom').DSH_WECOM_BOT_ID, undefined);
+    assert.equal(instanceEnvPrefix('prod-2'), 'DSH_WECOM_PROD_2_');
+  });
+
+  it('占位符目录跟着实例走，默认实例仍是 channels/wecom/sim', () => {
+    const base = resolveWecomConfig({ mode: 'simulated', allowedUsers: ['zhangsan'] }, env({}), '/home/me');
+    assert.equal(base.simulateDir, '/home/me/.dsh-assistant/channels/wecom/sim');
+    const other = resolveWecomConfig({ mode: 'simulated', instance: 'work', allowedUsers: ['zhangsan'] }, env({}), '/home/me');
+    assert.equal(other.simulateDir, '/home/me/.dsh-assistant/channels/work/sim');
   });
 
   it('bridge 模式要出站地址；默认路径与 wecom 不同', () => {

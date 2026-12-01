@@ -13,6 +13,16 @@
  */
 
 /**
+ * 设置页路径。默认实例沿用 `/assistant-settings/wecom`（既有前端、文档与脚本都指着它），
+ * 其余实例挂在子路径下——同一进程注册两个相同 path 会互相覆盖，也会让"看的是哪一个"失去意义。
+ * @param {string} instance
+ * @returns {string}
+ */
+export function wecomSettingsPath(instance) {
+  return instance === 'wecom' ? '/assistant-settings/wecom' : '/assistant-settings/wecom/' + instance;
+}
+
+/**
  * @param {any} ctx
  * @param {Readonly<import('./config.js').WecomConfig>} config
  * @param {() => WecomHealth} getHealth 每次请求时取当前状态（启动是异步的，注册时还没有结论）
@@ -21,7 +31,7 @@
 export function registerWecomSettingsOverview(ctx, config, getHealth) {
   ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
     child.effect(() => child.webServer.register({
-      kind: 'exact', path: '/assistant-settings/wecom', auth: 'required',
+      kind: 'exact', path: wecomSettingsPath(config.instance), auth: 'required',
       /**
        * @param {import('node:http').IncomingMessage} request
        * @param {import('node:http').ServerResponse} response
@@ -37,6 +47,7 @@ export function registerWecomSettingsOverview(ctx, config, getHealth) {
           const health = getHealth();
           response.writeHead(200, headers).end(JSON.stringify({
             mode: config.mode,
+            instance: config.instance,
             account: config.account,
             allowedUserCount: config.allowedUsers.length,
             // 逐字段挑而不是整对象透传：将来 transport 在 health 上附加诊断字段也不会漏出去。

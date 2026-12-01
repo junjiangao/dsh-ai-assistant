@@ -38,6 +38,7 @@ function createCtx() {
 /** 配置里塞满不该外泄的字段：接口只允许返回模式、账号、人数与健康状态。 */
 const config = {
   mode: /** @type {const} */ ('wecom'),
+  instance: 'wecom',
   account: 'default',
   allowedUsers: Object.freeze(['zhangsan', 'lisi']),
   corpId: 'ww-corp-id',
@@ -52,11 +53,11 @@ const config = {
 /**
  * 同步驱动注册好的 handler：这些接口不读写请求流，不需要真开端口。
  * @param {{ routes: any[] }} host
- * @param {{ method?: string, principal?: string }} [options]
+ * @param {{ method?: string, principal?: string, path?: string }} [options]
  */
-function call(host, { method = 'GET', principal = 'owner' } = {}) {
-  const route = host.routes.find((entry) => entry.path === '/assistant-settings/wecom');
-  assert.ok(route !== undefined, '未注册 /assistant-settings/wecom');
+function call(host, { method = 'GET', principal = 'owner', path = '/assistant-settings/wecom' } = {}) {
+  const route = host.routes.find((entry) => entry.path === path);
+  assert.ok(route !== undefined, '未注册 ' + path);
   /** @type {any} */
   const response = {
     status: 0,
@@ -86,6 +87,16 @@ describe('channel-wecom 控制台状态接口', () => {
     assert.equal(route.kind, 'exact');
     assert.equal(route.path, '/assistant-settings/wecom');
     assert.equal(route.auth, 'required');
+  });
+
+  it('非默认实例挂到子路径，并在响应里自报实例名', () => {
+    const host = createCtx();
+    registerWecomSettingsOverview(host.ctx, /** @type {any} */ ({ ...config, instance: 'prod' }), () => ({ ok: true, state: 'listening', detail: 'ok' }));
+    const route = host.routes[0];
+    assert.equal(route.path, '/assistant-settings/wecom/prod');
+    const response = call(host, { path: '/assistant-settings/wecom/prod' });
+    const body = JSON.parse(String(response.body));
+    assert.equal(body.instance, 'prod');
   });
 
   it('非 owner 返回 403，不泄露任何配置', () => {
@@ -118,6 +129,7 @@ describe('channel-wecom 控制台状态接口', () => {
     assert.equal(response.headers['Content-Type'], 'application/json; charset=utf-8');
     assert.deepEqual(JSON.parse(response.body), {
       mode: 'wecom',
+      instance: 'wecom',
       account: 'default',
       allowedUserCount: 2,
       health: { ok: true, state: 'listening', detail: '入站回调服务已就绪' }

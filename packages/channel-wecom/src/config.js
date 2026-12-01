@@ -5,12 +5,88 @@ import { parseProxyUrl } from '@junjiangao/channel-core';
 /** 支持的传输模式。空串表示"未配置"（插件整行 disabled，不会占端口）。 */
 export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bot', 'bridge']);
 
+/**
+ * 默认实例名。**必须保持 `wecom`**：它是适配器 id，也是 `$DSH_HOME/channels/` 下的目录名，
+ * 单实例部署的数据目录与设置页路径都依赖它，改名会让既有收件箱与路由账本失联。
+ */
+export const DEFAULT_INSTANCE = 'wecom';
+
+/** 实例名同时用作适配器 id、目录名与设置页路径段，因此限制在安全字符集内。 */
+const INSTANCE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+
+/**
+ * 多实例列表的环境变量名（逗号或空白分隔）。
+ *
+ * 为什么不用"每实例一行 patch"：`applyPatches` 只按**已存在的顶层行 id** 覆盖 config，
+ * 实例的 profile 补丁里新增的 id 会被跳过（只告警），多写一行根本不会生效。
+ * 所以多实例由一行插件按 env 循环挂载，patch 结构不变。
+ */
+export const INSTANCES_ENV = 'DSH_WECOM_INSTANCES';
+
+/**
+ * 非默认实例的 env 前缀，例如实例 `prod-2` 的 Mode 是 `DSH_WECOM_PROD_2_MODE`。
+ * @param {string} instance
+ * @returns {string}
+ */
+export function instanceEnvPrefix(instance) {
+  return 'DSH_WECOM_' + instance.toUpperCase().replaceAll('-', '_') + '_';
+}
+
+/**
+ * 把共享 env 折成某实例的等效 env：`DSH_WECOM_PROD_MODE` → `DSH_WECOM_MODE`。
+ *
+ * 这样 `resolveWecomConfig` 不必感知多实例，凭据仍然只存在 env 文件里（不写进 patch）。
+ * 默认实例原样返回——它永远读无前缀的键，因此不会被某个实例前缀串味。
+ *
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} instance
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function envForInstance(env, instance) {
+  if (instance === DEFAULT_INSTANCE) return env;
+  const prefix = instanceEnvPrefix(instance);
+  /** @type {Record<string, string | undefined>} */
+  const out = { ...env };
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && key.startsWith(prefix)) out['DSH_WECOM_' + key.slice(prefix.length)] = value;
+  }
+  return out;
+}
+
+/**
+ * 解析要挂载的实例名列表。
+ *
+ * - 设了 `DSH_WECOM_INSTANCES`：它列出的就是**全部**实例（默认实例要一起写进去，不做隐式包含）；
+ * - 否则只有单个实例：`DSH_WECOM_INSTANCE` ?? `wecom`，与单实例部署完全一致。
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[]}
+ */
+export function resolveInstanceNames(env = process.env) {
+  const raw = (env[INSTANCES_ENV] ?? '').trim();
+  /** @type {string[]} */
+  const names = raw === ''
+    ? [((env.DSH_WECOM_INSTANCE ?? '').trim() === '' ? DEFAULT_INSTANCE : String(env.DSH_WECOM_INSTANCE).trim())]
+    : raw.split(/[\s,]+/u).filter((name) => name !== '');
+  const unique = [...new Set(names)];
+  if (unique.length === 0) {
+    throw new Error('channel-wecom: ' + INSTANCES_ENV + ' 至少要列出一个实例名');
+  }
+  for (const name of unique) {
+    if (!INSTANCE_PATTERN.test(name)) {
+      throw new Error('channel-wecom: 实例名（' + INSTANCES_ENV + ' / DSH_WECOM_INSTANCE）只能是 1-32 位小写字母、数字、下划线或连字符，且以字母或数字开头：' + JSON.stringify(name));
+    }
+  }
+  return unique;
+}
+
 /** 企业微信文本消息的字节上限（官方限制 2048 字节，中文按 3 字节算）。 */
 export const DEFAULT_MAX_TEXT_BYTES = 2048;
 
 /**
  * @typedef {object} WecomConfig
  * @property {string} dshHome
+ * @property {string} instance 实例名，同时是适配器 id（默认 wecom；多实例时每行 patch 各给一个）
  * @property {string} account
  * @property {''|'simulated'|'wecom'|'bot'|'bridge'} mode
  * @property {boolean} enabled mode 非空
@@ -48,6 +124,12 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
     throw new Error('channel-wecom: DSH_WECOM_MODE 只能是 simulated / wecom / bot / bridge');
   }
   const account = stringOrUndefined(raw.account) ?? 'default';
+  // 实例名决定适配器 id 与数据目录：core 的 registerAdapter 按 id 去重，同 id 第二次注册直接抛错，
+  // 所以"同进程多账号"必须靠这里区分，而不是靠 account。
+  const instance = stringOrUndefined(raw.instance) ?? stringOrUndefined(env.DSH_WECOM_INSTANCE) ?? DEFAULT_INSTANCE;
+  if (!INSTANCE_PATTERN.test(instance)) {
+    throw new Error('channel-wecom: 实例名（DSH_WECOM_INSTANCE）只能是 1-32 位小写字母、数字、下划线或连字符，且以字母或数字开头');
+  }
   const apiBase = stringOrUndefined(raw.apiBase) ?? stringOrUndefined(env.DSH_WECOM_API_BASE) ?? 'https://qyapi.weixin.qq.com';
   // 与 token/白名单不同，代理在 enabled 判定之前就解析：写错的代理必须在启动时暴露，
   // 而不是等到第一次出站（甚至只在掉线重连时才用到）。
@@ -71,11 +153,12 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   /** @type {WecomConfig} */
   const config = {
     dshHome,
+    instance,
     account,
     mode: /** @type {''|'simulated'|'wecom'|'bot'|'bridge'} */ (mode),
     enabled: mode !== '',
     simulateDir: stringOrUndefined(raw.simulateDir) === undefined
-      ? join(dshHome, 'channels', 'wecom', 'sim')
+      ? join(dshHome, 'channels', instance, 'sim')
       : resolve(/** @type {string} */ (stringOrUndefined(raw.simulateDir))),
     apiBase,
     ...(proxy === undefined ? {} : { proxy }),

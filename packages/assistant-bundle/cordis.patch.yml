@@ -174,6 +174,11 @@
     # 企业微信 / 微信通道（simulated / wecom / bot / bridge 四种传输）。
     # **没配置 DSH_WECOM_MODE 就整行关闭**：不起回调服务器、不占端口，纯 Telegram 部署完全不受影响。
     # 与其它通道行一致，--once / --doctor / --help 下也不挂。
+    #
+    # 多实例：**不要复制本行**——applyPatches 只按已存在的行 id 覆盖，新增 id 会被跳过。
+    # 用 DSH_WECOM_INSTANCES 列出全部实例（默认 wecom 也要写上），非默认实例的凭据读
+    # DSH_WECOM_<实例名大写>_<KEY> 前缀。另需在 channel-core 的 owners 里补同名键，
+    # 否则该实例的白名单为空、拒收所有人。详见 dsh-api-contract.md §18.3a。
     - id: channel-wecom
       name: '@junjiangao/channel-wecom'
       inject: [assistantStartup, channelCore]
