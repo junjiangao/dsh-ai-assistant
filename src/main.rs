@@ -101,22 +101,23 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             };
             let rest = &args[1..];
             let home = home_dir(rest)?;
-            // 自举时把已同步的缓存交给 deploy/install.sh，同一次安装不再联网 fetch 第二遍。
-            let mut extra: Vec<OsString> = Vec::new();
+            // 自举时把已同步的缓存交给 deploy/install.sh，同一次安装不再联网 fetch 第二遍，
+            // 同时不篡改 --offline（首次缓存仍需联网安装部署脚本依赖）。
+            let mut skip_repo_sync = false;
             let root = match repo_root(repo.as_deref(), &home)? {
                 Some(root) => root,
                 // 没有本地 checkout 时只有 install 能自举：先把仓库同步到数据根内的缓存。
                 None if command == "install" => {
-                    let root = install_from_remote(rest, &home)?;
-                    if !has_flag(rest, "--offline") {
-                        extra.push(OsString::from("--offline"));
-                    }
-                    root
+                    skip_repo_sync = true;
+                    install_from_remote(rest, &home)?
                 }
                 None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
             };
             let mut child = Command::new("bash");
-            child.arg(root.join(script)).args(rest).args(&extra);
+            child.arg(root.join(script)).args(rest);
+            if skip_repo_sync {
+                child.env("DSH_ASSISTANT_SKIP_REPO_SYNC", "1");
+            }
             exit_status(child.status(), script)
         }
         _ => Err("未知命令，请运行 dsh-assistant --help".into()),

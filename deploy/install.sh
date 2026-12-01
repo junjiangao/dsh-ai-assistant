@@ -124,6 +124,11 @@ sync_repository() {
     say "install: 使用本地 checkout $REPO_ROOT（--local/--link，不拉取）"
     return 0
   fi
+  if [ "${DSH_ASSISTANT_SKIP_REPO_SYNC:-0}" = "1" ]; then
+    REPO_ROOT="$REPO_CACHE"
+    say "install: 复用已同步的本地缓存 $REPO_ROOT"
+    return 0
+  fi
   REPO_ROOT="$REPO_CACHE"
   if [ "$OFFLINE" -eq 1 ]; then
     if [ ! -f "$REPO_ROOT/deploy/install.sh" ]; then
@@ -181,6 +186,16 @@ else
   NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN")")"
 fi
 PNPM_BIN_DIR="$(dirname "$(readlink -f "$PNPM_BIN")")"
+
+# gen-preset.mjs 依赖 js-yaml；首次从 GitHub 克隆的缓存没有 node_modules，按需补齐。
+if [ "$DRY_RUN" -eq 0 ] && [ ! -d "$REPO_ROOT/node_modules/js-yaml" ]; then
+  say "install: 准备 $REPO_ROOT 的部署脚本依赖"
+  if [ "$OFFLINE" -eq 1 ]; then
+    run "$PNPM_BIN" --dir "$REPO_ROOT" install --frozen-lockfile --offline
+  else
+    run "$PNPM_BIN" --dir "$REPO_ROOT" install --frozen-lockfile
+  fi
+fi
 
 # ── 0.1 基线核对：安装、校验、运行必须是同一份 DSH ──────────────────────────────
 # 基线只写在 gen-preset.mjs 一处，这里读出来，避免两处版本号漂移。

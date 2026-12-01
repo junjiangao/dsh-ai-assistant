@@ -274,7 +274,7 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
     let source = fixture.0.join("source");
     fixture.file(
         "source/deploy/install.sh",
-        "printf '%s\n' \"$@\"\nexit 12\n",
+        "printf '%s\n' \"$@\" \"SKIP=${DSH_ASSISTANT_SKIP_REPO_SYNC:-0}\"\nexit 12\n",
     );
     fixture.file("source/deploy/upgrade.sh", "");
     fixture.file("source/deploy/bin/doctor.sh", "");
@@ -300,7 +300,7 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
         assert!(status.success(), "git {args:?}");
     }
     // 当前目录不是 checkout：install 先把远端同步到 $DSH_HOME/repo，再把这份缓存交给
-    // deploy/install.sh（追加 --offline，同一次安装不再联网 fetch 第二遍）。
+    // deploy/install.sh（通过 DSH_ASSISTANT_SKIP_REPO_SYNC=1 避免二次 fetch，但不注入 --offline）。
     let output = fixture
         .cli()
         .args(["install", "--repo-url"])
@@ -310,7 +310,7 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
     assert_eq!(output.status.code(), Some(12));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("--repo-url\n{}\n--offline\n", source.display())
+        format!("--repo-url\n{}\nSKIP=1\n", source.display())
     );
     assert!(fixture
         .0
