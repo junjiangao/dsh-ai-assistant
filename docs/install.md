@@ -135,19 +135,21 @@
 
 ```sh
 DSH_WECOM_INSTANCES=wecom,work
-DSH_WECOM_MODE=bot
-DSH_WECOM_BOT_ID=default-bot-id
-DSH_WECOM_BOT_SECRET=default-bot-secret
-DSH_WECOM_ALLOWED_USERS=owner-id
+DSH_WECOM_WECOM_MODE=bot
+DSH_WECOM_WECOM_BOT_ID=default-bot-id
+DSH_WECOM_WECOM_BOT_SECRET=default-bot-secret
+DSH_WECOM_WECOM_ALLOWED_USERS=owner-id
 DSH_WECOM_WORK_MODE=bot
 DSH_WECOM_WORK_BOT_ID=work-bot-id
 DSH_WECOM_WORK_BOT_SECRET=work-bot-secret
 DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
+DSH_WECOM_WORK_STREAMING=stream
 ```
 
-- 默认实例 `wecom` 读取无实例前缀的配置。Bundle 用非空的 `DSH_WECOM_MODE` 启用整条插件行，即使使用了实例前缀也要配置该变量。
-- 每个命名实例通过 `DSH_WECOM_<实例名大写>_` 覆盖共享变量，实例名中的连字符转为下划线。请为各实例显式写明模式、凭据和白名单。`wecom` 与 `bridge` 实例使用独立回调端口。
-- 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。详见 [Profile 配置示例](design/agent-delegation.md#yaml-默认值)及[多实例接口契约](notes/dsh-api-contract.md#183a-实例同进程多账号)。
+- 非空 `DSH_WECOM_INSTANCES` 以清单为准。每个实例的模式只读对应的 `DSH_WECOM_<实例名大写>_MODE`，包括 `wecom`。模式缺失时诊断指出缺少的变量，空值表示停用。旧多实例配置升级前补齐实例级模式，可运行 `dsh-assistant doctor` 查看迁移提示。全局 `DSH_WECOM_MODE` 用于兼容无清单的单实例。
+- 实例名中的连字符转为下划线。各实例显式填写当前模式所需的凭据和白名单。自建应用与桥接实例使用不同的回调端口。若更换机器人 ID、应用身份或传输模式，使用新实例名并核对需要迁移的角色绑定，保留既有收件箱和投递记录。
+- 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单可从 `DSH_WECOM_WECOM_ALLOWED_USERS` 读取。
+- 智能机器人展示可用 `off`（仅终稿，默认）、`status`（进度与终稿）或 `stream`（原位流式正文）。优先级为实例 Web 覆盖、实例环境变量、全局 `DSH_WECOM_STREAMING`、默认值。通过「设置 → 个人助手 → 消息通道」修改展示或恢复部署默认。传输配置仍通过环境文件重启生效。自建应用与桥接提供终稿投递。
 
 ---
 

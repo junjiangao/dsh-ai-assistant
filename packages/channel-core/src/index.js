@@ -33,6 +33,7 @@ import { canonicalWorkspacePath, createRoleWorkspaces, ensureWorkspace } from '.
  * @typedef {import('./protocol.js').Button} Button
  * @typedef {import('./protocol.js').ChatRef} ChatRef
  * @typedef {import('./protocol.js').InboundEvent} InboundEvent
+ * @typedef {import('./protocol.js').NativeReply} NativeReply
  * @typedef {import('./protocol.js').IngestResult} IngestResult
  * @typedef {import('./stores.js').RouteEntry} RouteEntry
  * @typedef {import('./questions.js').RenderableQuestion} RenderableQuestion
@@ -48,7 +49,7 @@ export const inject = ['sessionController'];
 export const VERSION = '0.1.0';
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
-export { isAlive, LockHeldError, PidLock };
+export { isAlive, LockHeldError, PidLock, writeJsonAtomicSync };
 export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, maskProxyUrl, parseProxyUrl } from './proxy.js';
 
 /**
@@ -285,7 +286,10 @@ export function apply(ctx, rawConfig = {}) {
     sendDirect: outbound.sendDirect
   });
   const approvals = createApprovals({ resolveRoute: resolveInteractionRoute, adapterFor, sendDirect: outbound.sendDirect });
-  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => approvals.request(request, next), { global: true, prepend: true });
+  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => {
+    outbound.waitForReplyInput(request?.agent?.id);
+    return approvals.request(request, next);
+  }, { global: true, prepend: true });
   /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */
   const createForRole = async (request, role) => {
     const snapshot = role ?? { id: 'default' };
@@ -344,6 +348,11 @@ export function apply(ctx, rawConfig = {}) {
   });
   const inbound = createInbound({
     config,
+    nativeReplies: {
+      open: (event, queued) => adapterFor(event.channel)?.openReply?.(event, queued),
+      track: outbound.trackReply,
+      take: outbound.takeReply
+    },
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
     clock,
     logger,
@@ -385,7 +394,12 @@ export function apply(ctx, rawConfig = {}) {
     }
   }, { global: true });
 
-  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => questions.handleRequest(request, next), { global: true, prepend: true });
+  ctx.on('agent/inbox/claimed', outbound.onInputClaim, { global: true });
+  ctx.on('agent/inbox/discarded', outbound.onInputDiscard, { global: true });
+  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => {
+    outbound.waitForReplyInput(request?.agent?.id);
+    return questions.handleRequest(request, next);
+  }, { global: true, prepend: true });
 
   const tools = ctx.get('tools');
   if (tools?.register !== undefined) ctx.effect(() => {

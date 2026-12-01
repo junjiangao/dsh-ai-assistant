@@ -60,6 +60,15 @@
  */
 
 /**
+ * 原始入站请求对应的短期回复，只有精准关联 DSH 输入后才可投递正文。
+ * @typedef {object} NativeReply
+ * @property {'off'|'status'|'stream'} mode
+ * @property {(text:string,stage:string)=>void} update
+ * @property {(text:string)=>Promise<{messageId:string}>} finish
+ * @property {(text:string)=>Promise<void>} cancel
+ */
+
+/**
  * @typedef {object} ChannelAdapter
  * @property {string} id
  * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean, streaming?: boolean }} [capabilities]
@@ -67,13 +76,14 @@
  *   core 只在回合结束时发一条终稿。
  * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅/回调推送）
  * @property {() => Promise<void>} stop 停止收事件
- * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean }) => Promise<{ messageId: string }>} send
+ * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean, proactive?: boolean }) => Promise<{ messageId: string }>} send
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
+ * @property {(event: InboundEvent, queued:boolean) => NativeReply | undefined} [openReply]
  * @property {(chat: ChatRef, draftId: number, text: string) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
  * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
- * @property {(chat: ChatRef, input: { path: string, caption?: string }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
+ * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  */
 

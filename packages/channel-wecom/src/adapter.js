@@ -368,7 +368,7 @@ export function createWecomAdapter({
   /**
    * @param {{ chatId: string }} chat
    * @param {string} text
-   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][] }} [options]
+   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], proactive?:boolean }} [options]
    * @returns {Promise<{ messageId: string }>}
    */
   async function send(chat, text, options = {}) {
@@ -379,7 +379,7 @@ export function createWecomAdapter({
     /** @type {string[]} */
     const ids = [];
     for (const chunk of chunks) {
-      const sent = await transport.sendMessage({ chatId: chat.chatId, text: chunk });
+      const sent = await transport.sendMessage({ chatId: chat.chatId, text: chunk, ...(options.proactive === true ? { proactive: true } : {}) });
       ids.push(String(sent.message_id));
     }
     // 只有**送达之后**才登记短号：发送失败时用户根本没看到这条请求，登记会留下点不中的幽灵条目。
@@ -397,7 +397,7 @@ export function createWecomAdapter({
    * @param {{ chatId: string }} chat
    * @param {string} _messageId 平台消息 id（忽略）
    * @param {string} text
-   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][] }} [options]
+   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], proactive?:boolean }} [options]
    * @returns {Promise<'ok' | 'unchanged'>}
    */
   async function edit(chat, _messageId, text, options = {}) {
@@ -437,12 +437,12 @@ export function createWecomAdapter({
 
   /**
    * @param {{ chatId: string }} chat
-   * @param {{ path: string, caption?: string }} input
+   * @param {{ path: string, caption?: string, proactive?:boolean }} input
    * @returns {Promise<{ messageId: string }>}
    */
-  async function sendDocument(chat, { path, caption }) {
+  async function sendDocument(chat, { path, caption, proactive }) {
     if (transport.sendDocument === undefined) throw new Error('channel-wecom: 此传输不支持发送文件');
-    const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(caption === undefined ? {} : { caption }) });
+    const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(caption === undefined ? {} : { caption }), ...(proactive === true ? { proactive: true } : {}) });
     return { messageId: String(sent.message_id) };
   }
 
@@ -498,6 +498,10 @@ export function createWecomAdapter({
     // core 据此决定"不流式编辑、只发终稿"，以及按钮不当键盘渲染。
     capabilities: { edit: false, buttons: false, typing: false },
     transport,
+    ...(transport.openReply === undefined ? {} : {
+      openReply: transport.openReply,
+      splitFinal: (/** @type {string} */ text) => splitTextByBytes(text, Math.min(20480, maxTextBytes) - 32)
+    }),
     start,
     stop,
     send,

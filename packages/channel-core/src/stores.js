@@ -222,7 +222,7 @@ export class ChannelStores {
       },
       /**
        * @param {string} id
-       * @param {{ messageId?: string | null, messageIds?: string[], text?: string }} patch
+       * @param {{ messageId?: string | null, messageIds?: string[], text?: string, finalPending?: boolean }} patch
        * @returns {Promise<void>}
        */
       async draft(id, patch) {
@@ -232,6 +232,7 @@ export class ChannelStores {
           if (patch.messageId !== undefined) entry.messageId = patch.messageId;
           if (patch.messageIds !== undefined) entry.messageIds = patch.messageIds;
           if (patch.text !== undefined) entry.text = patch.text;
+          if (patch.finalPending !== undefined) entry.finalPending = patch.finalPending;
           entry.updatedAt = self.#clock.now();
         });
       },
@@ -247,6 +248,7 @@ export class ChannelStores {
           if (entry === undefined) return { written: false };
           if (entry.state === 'final' && entry.finalHash === final.finalHash) return { written: false, entry };
           entry.state = 'final';
+          delete entry.finalPending;
           entry.messageId = final.messageId;
           if (final.messageIds !== undefined) entry.messageIds = final.messageIds;
           entry.text = final.text;
@@ -397,6 +399,7 @@ function findEntry(entries, id) {
 
 /**
  * @typedef {object} LedgerEntry
+ * @property {boolean} [finalPending] 原生回复终帧已开始发送，重启后不自动补发
  * @property {string} id
  * @property {string} routeKey
  * @property {string} sessionId

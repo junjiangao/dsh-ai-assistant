@@ -523,6 +523,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null);
       const [absent, setAbsent] = useState(false);
       const [attempt, setAttempt] = useState(0);
+      const [saving, setSaving] = useState('');
+      const [feedback, setFeedback] = useState(null);
       const report = useRef(onAbsent);
       report.current = onAbsent;
       useEffect(() => {
@@ -542,10 +544,33 @@ window.__ModuleLoader__.load({
       }, [attempt]);
       if (absent) return null;
 
+      async function changeReply(entry, mode) {
+        setSaving(entry.instance);
+        setFeedback(null);
+        try {
+          const response = await fetch('/assistant-settings/wecom', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, mode })
+          });
+          const updated = await response.json();
+          if (!response.ok) {
+            if (response.status === 409) setAttempt((value) => value + 1);
+            throw new Error(updated.error ?? '无法保存回复展示');
+          }
+          setData(updated);
+          setFeedback({ text: '已保存，从下一条消息起生效。', error: false });
+        } catch (failure) {
+          setFeedback({ text: failure.message, error: true });
+        } finally {
+          setSaving('');
+        }
+      }
+
+      const replyModes = { off: '仅终稿', status: '显示进度', stream: '流式正文' };
       const modes = { simulated: '本地模拟', wecom: '企业微信应用回调', bot: '智能机器人长连接', bridge: '桥接进程' };
       const states = {
         starting: '正在启动', connected: '长连接已连接', disconnected: '长连接已断开',
-        listening: '入站回调监听中', ready: '已就绪', error: '启动失败'
+        listening: '入站回调监听中', ready: '已就绪', error: '配置或启动失败', disabled: '已停用'
       };
       // 同进程可能有多个实例（wecom 回调 + bot-chat 长连接）：一次全列出来，
       // 只显示默认实例会让另一个实例的断线/失败在控制台里完全隐形。
@@ -554,14 +579,18 @@ window.__ModuleLoader__.load({
         const health = entry?.health ?? {};
         return {
           ok: health.ok === true,
-          label: (health.ok ? '正常 · ' : '异常 · ') + (states[health.state] ?? health.state ?? '未知'),
+          label: (health.state === 'disabled' ? '' : health.ok ? '正常 · ' : '异常 · ') + (states[health.state] ?? health.state ?? '未知'),
           detail: typeof health.detail === 'string' ? health.detail : ''
         };
       };
       return h('div', { className: 'assistant-policy' },
         h('div', { className: 'assistant-policy-heading' },
           h('div', null, h('h3', null, '企业微信'),
-            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的实例、模式与连接状态。'))),
+            h('p', { className: 'assistant-policy-note' }, '查看各实例的连接，调整智能机器人的回复展示。')),
+          data ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
+            onClick: () => setAttempt((value) => value + 1) }, '刷新状态') : null),
+        feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
+          className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-note' }, feedback.text) : null,
         !data ? error
           ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
             h('p', null, error),
@@ -573,13 +602,26 @@ window.__ModuleLoader__.load({
               return h('div', { key: entry.instance, className: 'assistant-policy' },
                 h('h4', { className: 'assistant-channel-heading' }, '实例 ' + entry.instance),
                 h('dl', { className: 'assistant-task-card assistant-channel-details' },
-                  h('dt', null, '模式'), h('dd', null, modes[entry.mode] ?? entry.mode),
+                  h('dt', null, '模式'), h('dd', null, modes[entry.mode] ?? '未启用'),
+                  entry.modeSource ? h('dt', null, '模式来源') : null,
+                  entry.modeSource ? h('dd', null, h('code', null, entry.modeSource)) : null,
                   h('dt', null, '账号'), h('dd', null, entry.account),
                   h('dt', null, '白名单成员'), h('dd', null, String(entry.allowedUserCount) + ' 人'),
-                  h('dt', null, '连接状态'), h('dd', null, status.label)),
-                status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null);
+                  h('dt', null, '连接状态'), h('dd', null, status.label),
+                  h('dt', null, '回复展示'), h('dd', null, replyModes[entry.streaming?.mode] ?? '仅终稿'),
+                  entry.streaming?.source ? h('dt', null, '展示来源') : null,
+                  entry.streaming?.source ? h('dd', null, entry.streaming.source) : null),
+                status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null,
+                ...((entry.notes ?? []).map((note) => h('p', { key: note, className: 'assistant-policy-note' }, note))),
+                entry.streaming?.supported ? h('div', { className: 'assistant-policy-buttons' },
+                  field('调整回复展示 · ' + entry.instance, h('select', {
+                    value: entry.streaming.mode, disabled: saving !== '',
+                    onChange: (event) => void changeReply(entry, event.target.value)
+                  }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
+                  entry.streaming.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm',
+                    disabled: saving !== '', onClick: () => void changeReply(entry, null) }, '恢复部署默认') : null) : null);
             }),
-            h('p', { className: 'assistant-policy-note' }, '修改企业微信通道配置后重启服务。'))
+            h('p', { className: 'assistant-policy-note' }, '连接模式、凭据和端口通过部署配置重启生效。'))
       );
     }
 

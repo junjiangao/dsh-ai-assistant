@@ -113,3 +113,51 @@ test('智能机器人媒体回调解密，分片上传完成后发送文件回�
   assert.deepEqual(Buffer.concat(frames.slice(2, 4).map(({ body }) => Buffer.from(body.base64_data, 'base64'))), outgoing);
   assert.deepEqual(frames.at(-1).body, { msgtype: 'file', file: { media_id: 'media-fixture' } });
 });
+
+test('同群两个入站各自建立回复流，丢失终帧回执时不补发第二份终稿', async (t) => {
+  const frames = [];
+  const accepted = [];
+  let socket;
+  class Socket extends EventTarget {
+    constructor() { super(); socket = this; }
+    receive(frame) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) })); }
+    send(text) {
+      const frame = JSON.parse(text);
+      frames.push(frame);
+      if (frame.headers.req_id === 'r2' && frame.body.stream?.finish) return;
+      queueMicrotask(() => this.receive({ headers: frame.headers, errcode: 0 }));
+    }
+    close() {}
+  }
+  const config = resolveWecomConfig({ mode: 'bot', botId: 'example', botSecret: 'fixture', allowedUsers: ['owner'], timeoutMs: 100 },
+    { DSH_WECOM_STREAMING: 'stream' });
+  const transport = createWecomBotTransport({ config, WebSocketImpl: Socket, replyTiming: { updateMs: 10 } });
+  t.after(() => transport.stop());
+  transport.start(async (event) => accepted.push(event), () => {});
+  socket.dispatchEvent(new Event('open'));
+  await setImmediate();
+  for (const i of [1, 2]) socket.receive({
+    cmd: 'aibot_msg_callback', headers: { req_id: 'r' + i },
+    body: { msgid: 'm' + i, chattype: 'group', chatid: 'shared', from: { userid: 'owner' }, text: { content: '题目 ' + i } }
+  });
+  const first = transport.openReply(accepted[0], false);
+  const second = transport.openReply(accepted[1], true);
+  assert.equal(transport.openReply(accepted[0], false), undefined);
+  first.update('部分正文', '正在执行 check');
+  await new Promise((resolve) => setTimeout(resolve, 28));
+  const pending = second.finish('二号终稿');
+  const checked = assert.rejects(pending, { code: 'WECOM_ACK_UNKNOWN' });
+  await first.finish('一号终稿');
+  await Promise.all([checked, new Promise((resolve) => setTimeout(resolve, 120))]);
+  const one = frames.filter((row) => row.headers.req_id === 'r1').map((row) => row.body.stream);
+  const two = frames.filter((row) => row.headers.req_id === 'r2').map((row) => row.body.stream);
+  assert.equal(one[0].content, '正在处理…');
+  assert.ok(one.some((row) => row.content.includes('部分正文')));
+  assert.equal(one.at(-1).content, '一号终稿');
+  assert.equal(two[0].content, '排队中…');
+  assert.equal(two.at(-1).content, '二号终稿');
+  assert.ok(one.every((row) => row.id === one[0].id));
+  assert.ok(two.every((row) => row.id === two[0].id));
+  assert.notEqual(one[0].id, two[0].id);
+  assert.equal(frames.some((row) => row.cmd === 'aibot_send_msg'), false);
+});

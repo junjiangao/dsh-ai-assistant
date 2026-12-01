@@ -1,14 +1,12 @@
 import { join } from 'node:path';
 import { createWecomAdapter } from './adapter.js';
-import {
-  DEFAULT_INSTANCE, envForInstance, resolveInstanceNames, resolveWecomConfig
-} from './config.js';
+import { resolveInstances, verifyInstanceIdentity } from './instances.js';
 import { WecomInbox } from './inbox-store.js';
 import { normalizeBridgeMessage, normalizeWecomMessage } from './normalize.js';
 import { createInboundServer } from './server.js';
 import { createWecomBotTransport } from './bot-transport.js';
 import { createBridgeTransport, createSimulatedTransport, createWecomTransport } from './transport.js';
-import { registerWecomSettingsOverview } from './settings.js';
+import { createReplySettings, registerWecomSettingsOverview } from './settings.js';
 
 /** 稳定插件名。 */
 export const name = 'channel-wecom';
@@ -31,7 +29,7 @@ export { registerWecomSettingsOverview } from './settings.js';
 /**
  * 企业微信 / 微信通道（设计文档 §8）。
  *
- * 两种传输由 `DSH_WECOM_MODE` 选择；**没配置时整行被 patch 关掉**，这里再兜底一次：
+ * 模式由实例配置选择；无启用实例时：
  * 不注册适配器、不起 HTTP 服务、不占端口，纯 Telegram 部署完全不受影响。
  *
  * **多实例**：`DSH_WECOM_INSTANCES` 列出的每个实例各挂一个适配器（id = 实例名），
@@ -46,53 +44,69 @@ export function apply(ctx, rawConfig = {}) {
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
 
-  const env = process.env;
-  const instances = resolveInstanceNames(env);
-  // 实例名只有一个来源（env）。patch 里手写 instance 会与它分叉，宁可在启动时喊出来。
-  const declared = typeof rawConfig.instance === 'string' ? rawConfig.instance : undefined;
-  if (declared !== undefined && declared !== '' && !instances.includes(declared)) {
-    throw new Error('channel-wecom: patch 里的 instance=' + JSON.stringify(declared) + ' 与 env 不符；'
-      + '实例名请用 DSH_WECOM_INSTANCE 或 DSH_WECOM_INSTANCES 设置（当前：' + instances.join(',') + '）');
-  }
-  /** @type {{ config: Readonly<import('./config.js').WecomConfig>, getHealth: () => import('./settings.js').WecomHealth }[]} */
+  const entries = resolveInstances(rawConfig, process.env);
+  /** @type {import('./settings.js').MountedInstance[]} */
   const mounted = [];
-  for (const instance of instances) {
-    // 只有默认实例接受 patch 里的配置：raw 里的 port/凭据是单份值，套到每个实例上会撞端口。
-    // 其它实例一律来自 env 前缀，这样多实例不需要在 patch 里新增行（新增行本来也不生效）。
-    const raw = instance === DEFAULT_INSTANCE
-      ? { ...rawConfig, instance }
-      : { ...(typeof rawConfig.home === 'string' ? { home: rawConfig.home } : {}), instance };
-    const entry = mountInstance(ctx, raw, envForInstance(env, instance));
-    if (entry !== undefined) mounted.push(entry);
+  const core = ctx.get('channelCore');
+  const settings = new Map();
+  for (const row of entries) {
+    const { config, instance } = row;
+    const metadata = { modeSource: row.modeSource, notes: [...row.notes] };
+    if (config === undefined && row.issue === undefined && !(process.env.DSH_WECOM_INSTANCES ?? '').trim()) {
+      ctx.logger.info('channel-wecom: 未启用企业微信实例');
+      continue;
+    }
+    try {
+      if (row.issue !== undefined) throw new Error(row.issue);
+      if (config === undefined) {
+        mounted.push({ ...metadata, config: { instance, account: 'default', mode: '', allowedUsers: [] },
+          getHealth: () => ({ ok: false, state: 'disabled', detail: '配置已停用' }) });
+        continue;
+      }
+      verifyInstanceIdentity(config, true);
+      if (core.config?.owners !== undefined) {
+        const owners = core.config.owners[instance] ?? [];
+        if (!config.allowedUsers.some((user) => owners.includes(user))) {
+          metadata.notes.push(owners.length === 0 ? 'channel-core 缺少本实例的 owner 白名单' : '传输与核心白名单没有共同成员');
+        }
+      }
+      const profile = ctx.get('profileContext')?.dir ?? join(config.dshHome, 'profiles', 'assistant');
+      let replies = settings.get(profile);
+      if (replies === undefined) {
+        replies = createReplySettings(join(profile, 'assistant-wecom-replies.json'));
+        settings.set(profile, replies);
+      }
+      const streaming = () => config.mode === 'bot'
+        ? replies.read(config.instance, config.streaming, row.replySource ?? '默认')
+        : { mode: /** @type {'off'} */ ('off'), source: '传输模式', revision: 0, override: false };
+      const editStreaming = config.mode === 'bot'
+        ? (/** @type {number} */ revision, /** @type {import('./settings.js').ReplyMode | null} */ mode) =>
+          replies.save(config.instance, revision, mode)
+        : undefined;
+      mounted.push({ ...metadata, ...mountInstance(ctx, config, streaming), streaming, editStreaming });
+    } catch (error) {
+      const detail = row.issue ?? (error instanceof Error && !('syscall' in error) ? error.message : '实例启动失败');
+      ctx.logger.warn('channel-wecom: ' + instance + ' · ' + detail);
+      mounted.push({ ...metadata, config: config ?? { instance, account: 'default', mode: /** @type {import('./config.js').WecomConfig['mode']} */ (row.mode), allowedUsers: [] },
+        getHealth: () => ({ ok: false, state: 'error', detail }) });
+    }
   }
-  // 状态接口只在实例全部挂好之后注册一次：控制台要一次看全所有实例，
-  // 每个实例各注册一次同路径会互相覆盖，只剩最后一个。
   registerWecomSettingsOverview(ctx, mounted);
 }
 
 /**
- * 挂载单个实例：适配器、收件箱与入站服务各自独立。
- * 设置页不在这里注册——它要一次看到全部实例，由 `apply` 收齐后统一挂一次。
  * @param {any} ctx
- * @param {Record<string, unknown>} rawConfig
- * @param {NodeJS.ProcessEnv} env
- * @returns {{ config: Readonly<import('./config.js').WecomConfig>, getHealth: () => import('./settings.js').WecomHealth } | undefined}
- *   未启用时返回 undefined（该实例不参与控制台展示）
+ * @param {Readonly<import('./config.js').WecomConfig>} config
+ * @param {() => import('./settings.js').ReplySetting} streaming
  */
-function mountInstance(ctx, rawConfig, env) {
-  const config = resolveWecomConfig(rawConfig, env);
-  if (!config.enabled) {
-    ctx.logger.info('channel-wecom: 实例 ' + config.instance + ' 未启用（未配置 DSH_WECOM_MODE），跳过');
-    return undefined;
-  }
-
+function mountInstance(ctx, config, streaming) {
   const logger = {
     info: (/** @type {string} */ message) => ctx.logger.info('[channel-wecom] ' + message),
     warn: (/** @type {string} */ message) => ctx.logger.warn('[channel-wecom] ' + message),
     error: (/** @type {string} */ message) => ctx.logger.error('[channel-wecom] ' + message)
   };
 
-  const bot = config.mode === 'bot' ? createWecomBotTransport({ config }) : undefined;
+  const bot = config.mode === 'bot' ? createWecomBotTransport({ config, replyMode: () => streaming().mode }) : undefined;
   const transport = bot ?? (config.mode === 'wecom'
     ? createWecomTransport({ config, logger })
     : config.mode === 'bridge'

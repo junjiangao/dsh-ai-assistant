@@ -163,7 +163,7 @@
         owners:
           telegram: !!js "(process.env.TELEGRAM_OWNER_ID ?? '0').split(',').map((value) => value.trim()).filter((value) => value !== '')"
           # 企业微信/微信通道的 owner 白名单：空白名单 = 拒绝所有人（通道本身也未启用时无所谓）。
-          wecom: !!js "(process.env.DSH_WECOM_ALLOWED_USERS ?? '').split(',').map((value) => value.trim()).filter((value) => value !== '')"
+          wecom: !!js "((process.env.DSH_WECOM_INSTANCES ?? '').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '')).split(',').map((value) => value.trim()).filter((value) => value !== '')"
 
     # Telegram 通道。**没配置真实 TELEGRAM_BOT_TOKEN 就整行关闭**，与下面企业微信的
     # "没配 DSH_WECOM_MODE 就关" 同一条口径：通道不存在（不注册适配器、不建数据目录、
@@ -177,7 +177,7 @@
       disabled: !!js "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"
 
     # 企业微信 / 微信通道（simulated / wecom / bot / bridge 四种传输）。
-    # **没配置 DSH_WECOM_MODE 就整行关闭**：不起回调服务器、不占端口，纯 Telegram 部署完全不受影响。
+    # 常驻模式由插件枚举实例，未启用时不注册适配器或监听。
     # 与其它通道行一致，--once / --doctor / --help 下也不挂。
     #
     # 多实例：**不要复制本行**——applyPatches 只按已存在的行 id 覆盖，新增 id 会被跳过。
@@ -187,4 +187,4 @@
     - id: channel-wecom
       name: '@junjiangao/channel-wecom'
       inject: [assistantStartup, channelCore]
-      disabled: !!js "((process.env.DSH_WECOM_MODE ?? '').trim() === '' || process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"
+      disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"

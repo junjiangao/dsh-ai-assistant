@@ -14,7 +14,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   等它注入后再注册。启动器只 `inject: ['cmdlineArgs']`，daemon 下 apply 时 `systemPrompt`
   通常还没挂上——早先这里直接 `return`，`SOUL.md`/`SYSTEM.md` 整层从未进入 system prompt，
   而日志里没有任何提示。判断"是否注入"以会话的 `system/message` 事件为准，不要只看文件存在。
-- 两条通道在 patch 层按 env 整行门控：企业微信看 `DSH_WECOM_MODE`，Telegram 看
+- Telegram 在 patch 层按 env 整行门控。企微常驻时按实例解析模式，Telegram 看
   `TELEGRAM_BOT_TOKEN`（空或占位符即关闭）。关闭的含义是通道不存在——不注册适配器、
   不建数据目录、控制台不出现卡片，而不是挂一个占位符适配器空转。
   Telegram 的判据必须与 `channel-telegram/src/config.js` 的 `PLACEHOLDER` 保持一致：
@@ -82,7 +82,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   **只在 core 确认受理后消耗**：denied（非 owner）与 failed 都保留，别人点不掉 owner 的审批。
   多选题的 edit() 刷新沿用同一短号（messageId → 短号映射），可以连续按短号完成选择。
 - 短号待办只在内存：重启后旧编号失效。这是刻意的——core 侧的请求本身也会失效，持久化一份"看起来还能点"的编号反而危险。
-- 企业微信没有"编辑消息"API：core 用 `capabilities.edit === false` 对它关掉流式草稿，只在回合结束发终稿。
+- 企业微信智能机器人的原生流按入站请求与宿主回合绑定，默认仅终稿，按实例可启用进度或正文。自建应用与桥接使用普通终稿。真实私聊、群组、断线降级和折叠思考需部署验收。
   这条能力声明缺省即"全支持"，Telegram 行为一行未改。
 - 企业微信没有 inline keyboard：审批/提问的按钮在适配器里翻成"请求短号 + 序号"（`A1-1 · 1. …`），
   用户回 `A1-1 1` 再由适配器还原成 callback 事件（core 的审批只认 callback，纯文本会被当成普通消息）。

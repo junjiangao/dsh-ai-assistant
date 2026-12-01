@@ -17,7 +17,66 @@
  * @property {string} detail 一行说明；不得包含凭据或本机路径
  */
 
+import { readFileSync } from 'node:fs';
+import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 import { DEFAULT_INSTANCE } from './config.js';
+
+/** @typedef {'off'|'status'|'stream'} ReplyMode */
+/** @typedef {{mode:ReplyMode,source:string,revision:number,override:boolean}} ReplySetting */
+/** @typedef {{config:Pick<import('./config.js').WecomConfig,'instance'|'account'|'mode'|'allowedUsers'>,
+ * getHealth:()=>WecomHealth, modeSource?:string, notes?:string[], streaming?:()=>ReplySetting,
+ * editStreaming?:(revision:number,mode:ReplyMode|null)=>boolean}} MountedInstance */
+
+/** @param {unknown} mode @returns {mode is ReplyMode} */
+function validReplyMode(mode) {
+  return mode === 'off' || mode === 'status' || mode === 'stream';
+}
+
+/** @param {string} path */
+export function createReplySettings(path) {
+  /** @type {Record<string,{revision:number,mode:ReplyMode|null}>} */
+  let states = Object.create(null);
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        Object.values(value).some((row) => !row || !Number.isSafeInteger(row.revision) || row.revision < 0 ||
+          (row.mode !== null && !validReplyMode(row.mode)))) throw new Error();
+    states = Object.assign(Object.create(null), value);
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') throw new Error('无法读取企微回复展示配置');
+  }
+  return {
+    /** @param {string} instance @param {ReplyMode} fallback @param {string} source @returns {ReplySetting} */
+    read(instance, fallback, source) {
+      const state = states[instance];
+      if (state?.mode != null) return { mode: state.mode, source: 'Web', revision: state.revision, override: true };
+      return { mode: fallback, source, revision: state?.revision ?? 0, override: false };
+    },
+    /** @param {string} instance @param {number} revision @param {ReplyMode|null} mode */
+    save(instance, revision, mode) {
+      if (revision !== (states[instance]?.revision ?? 0)) return false;
+      const next = Object.assign(Object.create(null), states, { [instance]: { revision: revision + 1, mode } });
+      writeJsonAtomicSync(path, next);
+      states = next;
+      return true;
+    }
+  };
+}
+
+const MAX_BODY_BYTES = 2048;
+
+/** @param {import('node:http').IncomingMessage} request */
+async function readUpdate(request) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    const data = Buffer.from(chunk);
+    size += data.length;
+    if (size > MAX_BODY_BYTES) return undefined;
+    chunks.push(data);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
 
 /**
  * 设置页路径。默认实例沿用 `/assistant-settings/wecom`（既有前端、文档与脚本都指着它），
@@ -32,17 +91,18 @@ export function wecomSettingsPath(instance) {
 /**
  * 单个实例的非敏感视图。逐字段挑而不是整对象透传：
  * 将来 transport 在 health 上附加诊断字段也不会漏出去。
- * @param {Readonly<import('./config.js').WecomConfig>} config
- * @param {() => WecomHealth} getHealth
- * @returns {{ instance: string, mode: string, account: string, allowedUserCount: number, health: WecomHealth }}
+ * @param {MountedInstance} entry
  */
-function instanceView(config, getHealth) {
+function instanceView({ config, getHealth, modeSource, notes, streaming, editStreaming }) {
   const health = getHealth();
   return {
     instance: config.instance,
     mode: config.mode,
     account: config.account,
     allowedUserCount: config.allowedUsers.length,
+    ...(modeSource === undefined ? {} : { modeSource }),
+    ...(notes === undefined ? {} : { notes }),
+    ...(streaming === undefined ? {} : { streaming: { ...streaming(), supported: editStreaming !== undefined } }),
     health: { ok: health.ok === true, state: String(health.state), detail: String(health.detail) }
   };
 }
@@ -54,7 +114,7 @@ function instanceView(config, getHealth) {
  * 一个实例都没启用时不注册任何路由（前端据此显示"当前实例未启用企业微信"）。
  *
  * @param {any} ctx
- * @param {{ config: Readonly<import('./config.js').WecomConfig>, getHealth: () => WecomHealth }[]} mounted
+ * @param {MountedInstance[]} mounted
  * @returns {void}
  */
 export function registerWecomSettingsOverview(ctx, mounted) {
@@ -63,37 +123,68 @@ export function registerWecomSettingsOverview(ctx, mounted) {
     /**
      * @param {string} path
      * @param {() => object} build
+     * @param {MountedInstance[]} editable
      */
-    const serve = (path, build) => child.effect(() => child.webServer.register({
+    const serve = (path, build, editable) => child.effect(() => child.webServer.register({
       kind: 'exact', path, auth: 'required',
       /**
        * @param {import('node:http').IncomingMessage} request
        * @param {import('node:http').ServerResponse} response
        * @param {{principal?:{kind?:string}}} [peer]
        */
-      handler(request, response, peer) {
+      async handler(request, response, peer) {
         const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
         if (peer?.principal?.kind !== 'owner') {
           response.writeHead(403, headers).end(JSON.stringify({ error: '需要宿主所有者权限' }));
-        } else if (request.method !== 'GET') {
-          response.writeHead(405, { ...headers, Allow: 'GET' }).end(JSON.stringify({ error: '此方法不可用' }));
-        } else {
+        } else if (request.method === 'GET') {
           response.writeHead(200, headers).end(JSON.stringify(build()));
+        } else if (request.method === 'PUT' && editable.length > 0) {
+          const error = (/** @type {number} */ status, /** @type {string} */ message) =>
+            response.writeHead(status, headers).end(JSON.stringify({ error: message }));
+          if (request.headers.origin !== child.webServer.protocol + '//' + request.headers.host) {
+            error(403, '请求来源无效');
+            return;
+          }
+          if (request.headers['content-type']?.split(';', 1)[0]?.trim() !== 'application/json' ||
+              Number(request.headers['content-length'] ?? 0) > MAX_BODY_BYTES) {
+            error(400, '请求格式无效');
+            return;
+          }
+          let input;
+          try { input = await readUpdate(request); }
+          catch { error(400, '请求格式无效'); return; }
+          const entry = editable.find((row) => row.config.instance === input?.instance);
+          if (entry?.editStreaming === undefined || !Number.isSafeInteger(input?.revision) || input.revision < 0 ||
+              (input.mode !== null && !validReplyMode(input.mode))) {
+            error(400, '实例、模式或版本无效');
+            return;
+          }
+          try {
+            if (!entry.editStreaming(input.revision, input.mode)) {
+              error(409, '设置已在其他页面更新，请刷新后重试');
+              return;
+            }
+            response.writeHead(200, headers).end(JSON.stringify(build()));
+          } catch {
+            error(500, '无法保存回复展示设置');
+          }
+        } else {
+          response.writeHead(405, { ...headers, Allow: editable.length > 0 ? 'GET, PUT' : 'GET' }).end(JSON.stringify({ error: '此方法不可用' }));
         }
       }
     }), 'channel-wecom: settings ' + path);
 
     // 默认路径：默认实例的字段摊在顶层（兼容旧脚本），另外附全量 instances。
     serve('/assistant-settings/wecom', () => {
-      const instances = mounted.map(({ config, getHealth }) => instanceView(config, getHealth));
+      const instances = mounted.map(instanceView);
       const primary = instances.find((view) => view.instance === DEFAULT_INSTANCE) ?? instances[0];
       return { ...primary, instances };
-    });
+    }, mounted.filter((entry) => entry.editStreaming !== undefined));
 
     // 非默认实例的单实例子路径：运维脚本按实例名直连，不必自己从数组里挑。
-    for (const { config, getHealth } of mounted) {
-      if (config.instance === DEFAULT_INSTANCE) continue;
-      serve(wecomSettingsPath(config.instance), () => instanceView(config, getHealth));
+    for (const entry of mounted) {
+      if (entry.config.instance === DEFAULT_INSTANCE) continue;
+      serve(wecomSettingsPath(entry.config.instance), () => instanceView(entry), entry.editStreaming === undefined ? [] : [entry]);
     }
   });
 }

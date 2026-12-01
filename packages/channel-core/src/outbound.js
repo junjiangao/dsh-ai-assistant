@@ -3,6 +3,7 @@ import { hashText } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
 /** @typedef {import('./stores.js').RouteEntry} RouteEntry */
+/** @typedef {import('./protocol.js').NativeReply} NativeReply */
 
 /**
  * 这次投递的目标：要么是会话已绑定的聊天，要么是默认通知路由（调度会话）。
@@ -42,6 +43,69 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @type {Map<string, Delivery>}
    */
   const deliveries = new Map();
+
+  /** @type {Map<string,{reply:NativeReply,timer:NodeJS.Timeout}>} */
+  const pendingReplies = new Map();
+
+  /** @param {string} sessionId @param {string} requestId */
+  function takeReply(sessionId, requestId) {
+    const key = JSON.stringify([sessionId, requestId]);
+    const entry = pendingReplies.get(key);
+    if (entry !== undefined) {
+      clearTimeout(entry.timer);
+      pendingReplies.delete(key);
+    }
+    return entry?.reply;
+  }
+
+  /** @param {string} sessionId @param {string} requestId @param {NativeReply} reply */
+  function trackReply(sessionId, requestId, reply) {
+    const key = JSON.stringify([sessionId, requestId]);
+    if (pendingReplies.get(key)?.reply === reply) return;
+    const timer = setTimeout(() => {
+      const expired = takeReply(sessionId, requestId);
+      void expired?.cancel('这条消息仍在排队，结果将在完成后发送。').catch(() => undefined);
+    }, 360000).unref();
+    pendingReplies.set(key, { reply, timer });
+  }
+
+  /** @param {{agent?:{id?:string},message?:{source?:{rpcId?:string,kind?:string}},turn?:number}} payload */
+  function onInputClaim({ agent, message, turn }) {
+    const sessionId = agent?.id;
+    const requestId = message?.source?.rpcId;
+    if (message?.source?.kind !== 'user' || typeof sessionId !== 'string' ||
+        typeof requestId !== 'string' || typeof turn !== 'number') return;
+    const resolved = resolveRoute(sessionId);
+    if (resolved === undefined) return;
+    const reply = takeReply(sessionId, requestId);
+    if (reply === undefined) return;
+    const delivery = deliveries.get(keyOf(resolved.routeKey, turn)) ?? beginTurn(resolved, sessionId, turn, 'user');
+    if (delivery === undefined || delivery.sessionId !== sessionId || delivery.finalized || delivery.reply !== undefined) {
+      void reply.cancel('此回复入口已结束。').catch(() => undefined);
+      return;
+    }
+    delivery.reply = reply;
+    delivery.kind = 'user';
+    reply.update('', '正在处理…');
+  }
+
+  /** @param {{agent?:{id?:string},message?:{source?:{rpcId?:string,kind?:string}}}} payload */
+  function onInputDiscard({ agent, message }) {
+    if (message?.source?.kind !== 'user' || typeof agent?.id !== 'string' ||
+        typeof message.source.rpcId !== 'string') return;
+    void takeReply(agent.id, message.source.rpcId)?.cancel('已取消排队中的请求。').catch(() => undefined);
+  }
+
+  /** @param {string|undefined} sessionId */
+  function waitForReplyInput(sessionId) {
+    if (sessionId === undefined) return;
+    const resolved = resolveRoute(sessionId);
+    if (resolved === undefined) return;
+    const delivery = latestOf(resolved.routeKey);
+    if (delivery?.sessionId === sessionId && delivery.reply !== undefined && !delivery.finalized) {
+      delivery.reply.update(draftText(delivery, false), '等待确认…');
+    }
+  }
 
   /**
    * 正在处理终稿的 (session, turn)。
@@ -294,6 +358,12 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   async function flushDraft(delivery) {
     if (delivery.finalized) return;
+    if (delivery.reply !== undefined) {
+      const names = [...delivery.tools.values()].filter((name) => /^[a-zA-Z0-9_-]{1,60}$/u.test(name)).slice(0, 3);
+      const stage = names.length ? '正在执行 ' + names.join('、') : (delivery.text ? '' : '正在处理…');
+      delivery.reply.update(draftText(delivery, false), stage);
+      return;
+    }
     // 不能编辑的通道没有"草稿"这个概念：中间态一旦发出就撤不回来。
     if (!canEdit(delivery.channel)) return;
     if (delivery.sending) {
@@ -382,7 +452,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       noteDrop(sessionId, frame?.turn, isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route');
       return;
     }
-    const delivery = deliveryFor(resolved.routeKey, frame?.turn);
+    const delivery = typeof frame?.turn === 'number' && adapterFor(resolved.route.channel)?.openReply !== undefined
+      ? deliveries.get(keyOf(resolved.routeKey, frame.turn)) : deliveryFor(resolved.routeKey, frame?.turn);
     if (delivery === undefined || delivery.finalized) return;
 
     if (frame?.type === 'start') {
@@ -394,6 +465,9 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     }
     if (frame?.type !== 'chunk') return;
     const chunk = frame.chunk;
+    if (chunk?.type === 'reasoning-delta' && delivery.reply !== undefined && !delivery.text) {
+      delivery.reply.update('', '正在分析…');
+    }
     if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text === '') return;
     const step = typeof frame.step === 'number' ? frame.step : 0;
     delivery.steps.set(step, `${delivery.steps.get(step) ?? ''}${chunk.text}`);
@@ -516,6 +590,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     const chat = { chatId: current.chatId, ...(current.threadId === undefined ? {} : { threadId: current.threadId }) };
     const adapter = adapterFor(current.channel);
     const chatKey = chatKeyOf({ channel: current.channel, ...chat });
+    const nativeChannel = adapter?.openReply !== undefined;
 
     try {
       if (current.timer !== undefined) {
@@ -535,15 +610,22 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       if (adapter === undefined) throw new Error(`通道 ${current.channel} 未注册`);
       // 第一条复用流式那条消息；超长终稿的其余部分作为新消息补发，保证一份终稿不丢内容。
       const first = chunks[0] ?? '';
-      if (current.messageId === null || !canEdit(current.channel)) {
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, adapter.splitFinal === undefined ? {} : { markdown: true }));
+      const options = { ...(adapter.splitFinal === undefined ? {} : { markdown: true }), ...(nativeChannel && current.kind === 'user' ? { proactive: true } : {}) };
+      if (nativeChannel && current.kind === 'user') {
+        const entry = await current.ledgerReady;
+        await current.stores.ledger.draft(entry.id, { finalPending: true, text: finalText });
+      }
+      if (current.reply !== undefined) {
+        current.messageId = (await current.reply.finish(first)).messageId;
+      } else if (current.messageId === null || !canEdit(current.channel)) {
+        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, options));
         current.messageId = sent.messageId;
       } else {
         await pacer.run(chatKey, async () => await adapter.edit(chat, /** @type {string} */ (current.messageId), first, adapter.splitFinal === undefined ? {} : { markdown: true }));
       }
       for (let index = 1; index < chunks.length; index += 1) {
         const prefix = `（${index + 1}/${chunks.length}）\n`;
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, `${prefix}${chunks[index]}`, adapter.splitFinal === undefined ? {} : { markdown: true }));
+        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, `${prefix}${chunks[index]}`, options));
         current.extraMessageIds.push(sent.messageId);
       }
       const ledgerEntry = await current.ledgerReady;
@@ -552,7 +634,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         if (typeof adapter.sendDocument === 'function') {
           for (const file of current.deliverables) {
             try {
-              await pacer.run(`${chatKey}:doc`, async () => await /** @type {any} */ (adapter).sendDocument(chat, { path: file.path, ...(file.description === undefined ? {} : { caption: file.description }) }));
+              await pacer.run(`${chatKey}:doc`, async () => await /** @type {any} */ (adapter).sendDocument(chat, { path: file.path, ...(file.description === undefined ? {} : { caption: file.description }), ...(options.proactive ? { proactive: true } : {}) }));
               audit.record('outbound-deliverable', { channel: current.channel, chatId: current.chatId, sessionId, turn, path: file.path });
             } catch (error) {
               logger.warn(`channel-core: 交付物发送失败（${file.path}）：${messageOf(error)}`);
@@ -585,7 +667,9 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     } catch (error) {
       state.recordError(error);
       logger.error(`channel-core: 终稿投递失败（${chatKey}）：${messageOf(error)}`);
-      await current.ledgerReady.then(async (entry) => await resolved.stores.ledger.abandon(entry.id, `final-failed:${messageOf(error)}`)).catch(() => undefined);
+      const unknown = /** @type {{code?:string}} */ (error)?.code === 'WECOM_ACK_UNKNOWN';
+      await current.ledgerReady.then(async (entry) => await resolved.stores.ledger.abandon(entry.id,
+        unknown ? 'final-ack-unknown' : `final-failed:${messageOf(error)}`)).catch(() => undefined);
     } finally {
       stopTyping(current);
       deliveries.delete(keyOf(resolved.routeKey, turn));
@@ -619,7 +703,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         if (entry.state !== 'open') continue;
         handled += 1;
         const adapter = adapterFor(candidate.route.channel);
-        if (entry.messageId !== null && adapter !== undefined) {
+        if (!entry.finalPending && entry.messageId !== null && adapter !== undefined) {
           const head = splitForDelivery(entry.text, config)[0] ?? '';
           const notice = entry.text.trim() === ''
             ? '⚠️ 上一回合在进程重启时中断（无输出）。'
@@ -633,7 +717,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
             logger.warn(`channel-core: 中断提示投递失败：${messageOf(error)}`);
           }
         }
-        await candidate.stores.ledger.abandon(entry.id, 'process-restart');
+        await candidate.stores.ledger.abandon(entry.id, entry.finalPending ? 'final-ack-unknown' : 'process-restart');
         audit.record('interrupted-sealed', { channel: candidate.route.channel, sessionId: entry.sessionId, ledger: entry.id });
       }
     }
@@ -646,13 +730,24 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     for (const delivery of deliveries.values()) {
       if (delivery.timer !== undefined) clearTimeout(delivery.timer);
       stopTyping(delivery);
+      void delivery.reply?.cancel('服务已停止，本次回复已中断。').catch(() => undefined);
     }
     deliveries.clear();
+    for (const { timer, reply } of pendingReplies.values()) {
+      clearTimeout(timer);
+      void reply.cancel('服务已停止，本次回复已中断。').catch(() => undefined);
+    }
+    pendingReplies.clear();
   }
 
   return {
     onAssistantStream,
     onSessionEvent,
+    onInputClaim,
+    onInputDiscard,
+    waitForReplyInput,
+    trackReply,
+    takeReply,
     recoverInterrupted,
     sendDirect,
     dispose,
@@ -686,6 +781,7 @@ async function draftRecord(delivery, patch) {
  * @property {number} turn
  * @property {'user'|'unattended'} kind
  * @property {string | null} messageId
+ * @property {NativeReply} [reply]
  * @property {number} draftId
  * @property {boolean} previewDisabled
  * @property {string[]} extraMessageIds 终稿分条时补发的消息
@@ -705,14 +801,16 @@ async function draftRecord(delivery, patch) {
 /**
  * 按步拼接草稿：多步回合里逐步旁白与最终结论都保留，重试只覆盖同一步。
  * @param {Delivery} delivery
+ * @param {boolean} [includeTools]
  * @returns {string}
  */
-function draftText(delivery) {
+function draftText(delivery, includeTools = true) {
   const body = [...delivery.steps.entries()]
     .sort(([left], [right]) => left - right)
     .map(([, text]) => text)
     .filter((text) => text.trim() !== '')
     .join('\n\n');
+  if (!includeTools) return body;
   // 工具调用期间给一行状态：否则长命令跑到一半时消息里只有上一段旁白，看起来像卡住。
   const names = [...delivery.tools.values()];
   const status = names.length === 0

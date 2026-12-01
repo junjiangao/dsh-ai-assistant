@@ -12,6 +12,9 @@ import { canonicalWorkspacePath } from './workspace.js';
  *
  * @param {object} deps
  * @param {import('./config.js').CoreConfig} deps.config
+ * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean)=>import('./protocol.js').NativeReply|undefined,
+ * track:(sessionId:string,requestId:string,reply:import('./protocol.js').NativeReply)=>void,
+ * take:(sessionId:string,requestId:string)=>import('./protocol.js').NativeReply|undefined }} [deps.nativeReplies]
  * @param {ReturnType<import('./group-routing.js').createGroupClaims>} [deps.claimGroup]
  * @param {import('./util.js').Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
@@ -33,7 +36,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  *   新会话建好后挂到 cwd 对应的工作区（Web 侧才有归组）；失败不影响收消息
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, claimGroup, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, nativeReplies, claimGroup, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -115,109 +118,126 @@ export function createInbound({ config, claimGroup, clock, logger, audit, state,
     if (event.callback !== undefined) return await settle(event, 'accepted', { detail: 'callback-unhandled' });
     if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
 
-    // 5. 路由：无绑定则建会话并持久化绑定（幂等：先建后绑，崩溃最多留一个空会话）。
-    const binding = stores.routes.get(rk);
-    /** @type {string | undefined} */
-    let sessionId = binding?.sessionId;
-    if (sessionId !== undefined && selected?.role.cwd !== undefined && roleSessionMatches !== undefined) {
-      try {
-        if (!(await roleSessionMatches(sessionId, selected.role))) {
-          if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
-          sessionId = undefined;
-          for (const prior of stores.routes.knownSessions(rk)) {
-            if (prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
-            sessionId = prior;
-            await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(selected.role.cwd) });
-            break;
-          }
-        }
-      } catch (error) {
-        if (codeOf(error) === 'role/workspace') return await rejectRole(event, route, messageOf(error));
-        return { status: 'failed', error };
-      }
-    }
-    let repaired = false;
-    let createdNow = false;
-    if (sessionId === undefined) {
-      const created = await createSession(event.topic, selected?.role);
-      if ('error' in created) {
-        if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error));
-        state.recordError(created.error);
-        audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
-        return { status: 'failed', error: created.error };
-      }
-      sessionId = created.sessionId;
-      createdNow = true;
-      await bindRoute(stores, rk, event, created);
-      logger.info(`channel-core: 为 ${rk} 新建会话 ${sessionId}${event.topic?.name === undefined ? '' : `（话题 ${event.topic.name}）`}`);
-      await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
-    }
-
-    // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
-    await prepareAttachments?.(event);
-    await transcribeVoice(event);
-
-    // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
-    const content = composeContent(event, config.maxPromptChars, createdNow ? event.topic?.name : undefined);
-    if (content === undefined) {
-      logger.warn(`channel-core: ${rk} 的空内容事件已忽略${event.mediaKind === undefined ? '' : `（${event.mediaKind}）`}`);
-      // 保留无法处理的媒体类型，便于区分空消息和不支持的附件类型。
-      return await settle(event, 'accepted', {
-        detail: 'empty',
-        ...(event.mediaKind === undefined ? {} : { mediaKind: event.mediaKind })
-      });
-    }
-
     const requestId = `${event.channel}:${event.rawId}`;
-    // 必须在 submit **之前**置位：turn/start 可能在 prompt() 返回前就同步发出，
-    // 先置位才能把这一轮判定为"用户回合"（编辑同一条消息）而不是"无人值守"（另发一条）。
-    state.markInFlight(rk, sessionId);
-    heartbeat.update({ inFlight: state.inFlightCount, lastError: state.lastError });
-    let failure;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        await sessionController.prompt({ sessionId, content, requestId, mode: 'queue' }, new AbortController().signal);
-        failure = undefined;
-        break;
-      } catch (error) {
-        failure = error;
-        const code = codeOf(error);
-        if (code === 'session/not-found' && !repaired) {
-          repaired = true;
-          const created = await createSession(event.topic, selected?.role);
-          if ('error' in created) {
-            failure = created.error;
-            break;
+    const reply = event.text.trim() || event.attachments?.length
+      ? nativeReplies?.open(event, state.inFlight.has(rk)) : undefined;
+    let submitted = false;
+    let trackedSession;
+    try {
+      // 5. 路由：无绑定则建会话并持久化绑定（幂等：先建后绑，崩溃最多留一个空会话）。
+      const binding = stores.routes.get(rk);
+      /** @type {string | undefined} */
+      let sessionId = binding?.sessionId;
+      if (sessionId !== undefined && selected?.role.cwd !== undefined && roleSessionMatches !== undefined) {
+        try {
+          if (!(await roleSessionMatches(sessionId, selected.role))) {
+            if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
+            sessionId = undefined;
+            for (const prior of stores.routes.knownSessions(rk)) {
+              if (prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
+              sessionId = prior;
+              await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(selected.role.cwd) });
+              break;
+            }
           }
-          sessionId = created.sessionId;
-          await bindRoute(stores, rk, event, created);
-          state.inFlight.delete(rk);
-          state.markInFlight(rk, sessionId);
-          heartbeat.update({ inFlight: state.inFlightCount });
-          logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
-          await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
-          continue;
+        } catch (error) {
+          if (codeOf(error) === 'role/workspace') return await rejectRole(event, route, messageOf(error));
+          return { status: 'failed', error };
         }
-        break;
+      }
+      let repaired = false;
+      let createdNow = false;
+      if (sessionId === undefined) {
+        const created = await createSession(event.topic, selected?.role);
+        if ('error' in created) {
+          if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error));
+          state.recordError(created.error);
+          audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
+          return { status: 'failed', error: created.error };
+        }
+        sessionId = created.sessionId;
+        createdNow = true;
+        await bindRoute(stores, rk, event, created);
+        logger.info(`channel-core: 为 ${rk} 新建会话 ${sessionId}${event.topic?.name === undefined ? '' : `（话题 ${event.topic.name}）`}`);
+        await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
+      }
+
+      // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
+      await prepareAttachments?.(event);
+      await transcribeVoice(event);
+
+      // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
+      const content = composeContent(event, config.maxPromptChars, createdNow ? event.topic?.name : undefined);
+      if (content === undefined) {
+        logger.warn(`channel-core: ${rk} 的空内容事件已忽略${event.mediaKind === undefined ? '' : `（${event.mediaKind}）`}`);
+        // 保留无法处理的媒体类型，便于区分空消息和不支持的附件类型。
+        return await settle(event, 'accepted', {
+          detail: 'empty',
+          ...(event.mediaKind === undefined ? {} : { mediaKind: event.mediaKind })
+        });
+      }
+
+      // 必须在 submit **之前**置位：turn/start 可能在 prompt() 返回前就同步发出，
+      // 先置位才能把这一轮判定为"用户回合"（编辑同一条消息）而不是"无人值守"（另发一条）。
+      state.markInFlight(rk, sessionId);
+      heartbeat.update({ inFlight: state.inFlightCount, lastError: state.lastError });
+      let failure;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          if (reply !== undefined && trackedSession !== sessionId) {
+            if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);
+            nativeReplies?.track(sessionId, requestId, reply);
+            trackedSession = sessionId;
+          }
+          await sessionController.prompt({ sessionId, content, requestId, mode: 'queue' }, new AbortController().signal);
+          submitted = true;
+          failure = undefined;
+          break;
+        } catch (error) {
+          failure = error;
+          const code = codeOf(error);
+          if (code === 'session/not-found' && !repaired) {
+            repaired = true;
+            const created = await createSession(event.topic, selected?.role);
+            if ('error' in created) {
+              failure = created.error;
+              break;
+            }
+            sessionId = created.sessionId;
+            await bindRoute(stores, rk, event, created);
+            state.inFlight.delete(rk);
+            state.markInFlight(rk, sessionId);
+            heartbeat.update({ inFlight: state.inFlightCount });
+            logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
+            await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (failure !== undefined) {
+        // 只回收本次提交占用的那一个名额，别把同路由上排队的其它消息一起抹掉。
+        state.consumeInFlight(rk);
+        heartbeat.update({ inFlight: state.inFlightCount });
+        state.recordError(failure);
+        audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
+        if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure));
+        if (isPermanent(failure)) {
+          // 永久性拒绝（内容不合法等）：吞掉并推进，否则会无限重投。
+          return await settle(event, 'accepted', { sessionId, detail: `dropped:${codeOf(failure) ?? 'unknown'}` });
+        }
+        return { status: 'failed', sessionId, error: failure };
+      }
+
+      audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId });
+      return await settle(event, 'accepted', { sessionId });
+    } finally {
+      if (!submitted && reply !== undefined) {
+        if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);
+        void reply.cancel('本次输入未能开始处理。').catch(() => undefined);
       }
     }
-
-    if (failure !== undefined) {
-      // 只回收本次提交占用的那一个名额，别把同路由上排队的其它消息一起抹掉。
-      state.consumeInFlight(rk);
-      heartbeat.update({ inFlight: state.inFlightCount });
-      state.recordError(failure);
-      audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
-      if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure));
-      if (isPermanent(failure)) {
-        // 永久性拒绝（内容不合法等）：吞掉并推进，否则会无限重投。
-        return await settle(event, 'accepted', { sessionId, detail: `dropped:${codeOf(failure) ?? 'unknown'}` });
-      }
-      return { status: 'failed', sessionId, error: failure };
-    }
-
-    audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId });
-    return await settle(event, 'accepted', { sessionId });
   }
 
   /** @param {import('./protocol.js').InboundEvent} event @param {import('./protocol.js').ChatRef & {channel:string}} route @param {string} message */
