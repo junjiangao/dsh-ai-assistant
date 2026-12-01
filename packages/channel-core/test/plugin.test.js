@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { apply } from '../src/index.js';
-import { createFakeDsh } from './support/fake-dsh.js';
+import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { inboundEvent, nextUpdateId, startCore } from './support/core.js';
 import { eventually, settle } from './support/wait.js';
 
@@ -185,5 +185,69 @@ describe('入站管线', () => {
     const ledger = JSON.parse(readFileSync(ledgerFile, 'utf8'));
     assert.equal(ledger.entries.some((entry) => entry.state === 'aborted'), true);
     await restarted.fake.dispose();
+  });
+
+  it('prepend 优先级：IM 会话的提问与审批优先于先注册的监听，Web 会话放行', async () => {
+    const fake = createFakeDsh();
+    /** @type {string[]} */
+    const interceptedByRemote = [];
+    fake.ctx.on('user-questions/request', async (request) => {
+      interceptedByRemote.push('question:' + String(request?.agent?.id));
+      return { answers: [{ id: 'q1', selected: ['from-remote'] }] };
+    }, { global: true });
+    fake.ctx.on('approval/request', async (request) => {
+      interceptedByRemote.push('approval:' + String(request?.agent?.id));
+      return 'allowed-once';
+    }, { global: true });
+
+    apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] } });
+    const adapter = createFakeAdapter();
+    const host = fake.ctx.get('channelCore').registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+
+    try {
+      await host.ingest(inboundEvent({ rawId: '9101', text: 'hi', nextCursor: 9102 }));
+      await eventually(() => fake.prompts.length === 1);
+      const imSessionId = String(fake.prompts[0].sessionId);
+
+      // 1) IM 会话：应由 channel-core 优先认领并下发带按钮消息，不落入先注册的 remote 监听
+      const qPromise = fake.dispatchWaterfall('user-questions/request', {
+        agent: { id: imSessionId },
+        questions: [{ id: 'q1', question: '选一个', options: [{ label: 'A' }, { label: 'B' }] }]
+      });
+      await eventually(() => adapter.outbox.some((m) => Array.isArray(m.buttons) && m.text.includes('选一个')));
+      const qMsg = adapter.outbox.find((m) => Array.isArray(m.buttons) && m.text.includes('选一个'));
+      await host.ingest(inboundEvent({
+        rawId: '9102', kind: 'callback', callback: { id: 'cb1', data: qMsg.buttons[0][0].data }, nextCursor: 9103
+      }));
+      const qAns = await qPromise;
+      assert.deepEqual(qAns, { answers: [{ id: 'q1', selected: ['A'] }] });
+
+      const aPromise = fake.dispatchWaterfall('approval/request', {
+        agent: { id: imSessionId }, toolName: 'bash', command: 'echo 1'
+      });
+      await eventually(() => adapter.outbox.some((m) => Array.isArray(m.buttons) && m.text.includes('请求批准')));
+      const aMsg = adapter.outbox.find((m) => Array.isArray(m.buttons) && m.text.includes('请求批准'));
+      await host.ingest(inboundEvent({
+        rawId: '9103', kind: 'callback', callback: { id: 'cb2', data: aMsg.buttons[0][0].data }, nextCursor: 9104
+      }));
+      const aRes = await aPromise;
+      assert.equal(aRes, 'allowed-once');
+      assert.deepEqual(interceptedByRemote, []);
+
+      // 2) 非 IM（Web）会话：channel-core 放行给先注册的 remote 监听
+      const webQ = await fake.dispatchWaterfall('user-questions/request', {
+        agent: { id: 'web-only-session' },
+        questions: [{ id: 'q1', question: 'web?' }]
+      });
+      assert.deepEqual(webQ, { answers: [{ id: 'q1', selected: ['from-remote'] }] });
+      const webA = await fake.dispatchWaterfall('approval/request', {
+        agent: { id: 'web-only-session' }, toolName: 'bash'
+      });
+      assert.equal(webA, 'allowed-once');
+      assert.deepEqual(interceptedByRemote, ['question:web-only-session', 'approval:web-only-session']);
+    } finally {
+      await fake.dispose();
+    }
   });
 });

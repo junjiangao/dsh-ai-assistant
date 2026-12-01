@@ -2,6 +2,39 @@
 
 const fencePattern = /^\x60\x60\x60([a-zA-Z0-9_+.-]{0,32})[ \t]*\r?\n([\s\S]*?)^\x60\x60\x60[ \t]*(?=\r?$)/gmu;
 const inlinePattern = /\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gu;
+const hasInlinePattern = new RegExp(inlinePattern.source, 'u');
+
+/** @param {string} line @returns {string[] | null} */
+function splitTableRow(line) {
+  if (!line.includes('|')) return null;
+  let body = line.trim();
+  if (body.startsWith('|')) body = body.slice(1);
+  if (body.endsWith('|') && !body.endsWith('\\|')) body = body.slice(0, -1);
+  /** @type {string[]} */
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\\' && body[i + 1] === '|') {
+      current += '|';
+      i += 1;
+    } else if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+/** @param {string} line @param {number} columns */
+function isTableSeparator(line, columns) {
+  const cells = splitTableRow(line);
+  return cells !== null && cells.length === columns && columns >= 2
+    && cells.every((cell) => /^:?-+:?$/u.test(cell));
+}
 
 /** @param {string} source @returns {{text:string,entities:Entity[]}} */
 export function renderMarkdown(source) {
@@ -13,24 +46,82 @@ export function renderMarkdown(source) {
     if (value.length > 0) entities.push({ type, offset: text.length, length: value.length, ...options });
     text += value;
   }
+  /** @param {string} line */
+  function inline(line) {
+    let cursor = 0;
+    for (const match of line.matchAll(inlinePattern)) {
+      text += line.slice(cursor, match.index);
+      if (match[1] !== undefined) append('code', match[1]);
+      else if (match[2] !== undefined || match[3] !== undefined) append('bold', match[2] ?? match[3] ?? '');
+      else if (match[4] !== undefined) append('strikethrough', match[4]);
+      else if (match[5] !== undefined) append('italic', match[5]);
+      else if (match[6] !== undefined && match[7] !== undefined && URL.canParse(match[7])) append('text_link', match[6], { url: match[7] });
+      else text += match[0];
+      cursor = match.index + match[0].length;
+    }
+    text += line.slice(cursor);
+  }
+  /** @param {string} cell @param {boolean} boldPlain */
+  function appendCell(cell, boldPlain) {
+    if (!cell) return;
+    if (boldPlain && !hasInlinePattern.test(cell)) append('bold', cell);
+    else inline(cell);
+  }
+  /** @param {string[]} headers @param {string[][]} rows */
+  function renderTable(headers, rows) {
+    for (let r = 0; r < rows.length; r += 1) {
+      if (r > 0) text += '\n';
+      const row = rows[r];
+      const first = row[0] ?? '';
+      text += '• ';
+      appendCell(first, true);
+      if (headers.length === 2) {
+        const second = row[1] ?? '';
+        if (second) {
+          text += '：';
+          inline(second);
+        }
+        continue;
+      }
+      for (let c = 1; c < headers.length; c += 1) {
+        const cell = row[c] ?? '';
+        if (!cell) continue;
+        text += '\n  ';
+        const header = headers[c] ?? '';
+        if (header) {
+          appendCell(header, true);
+          text += '：';
+        }
+        inline(cell);
+      }
+    }
+  }
   /** @param {string} value */
   function prose(value) {
-    for (const [index, line] of value.split('\n').entries()) {
-      if (index > 0) text += '\n';
+    const lines = value.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (i > 0) text += '\n';
+      const line = lines[i];
+      const headers = splitTableRow(line);
+      if (headers !== null && headers.length >= 2 && i + 2 < lines.length && isTableSeparator(lines[i + 1], headers.length)) {
+        /** @type {string[][]} */
+        const rows = [];
+        let j = i + 2;
+        for (; j < lines.length; j += 1) {
+          if (lines[j].trim() === '' || !lines[j].includes('|')) break;
+          const row = splitTableRow(lines[j]);
+          if (row === null) break;
+          rows.push(row);
+        }
+        if (rows.length > 0) {
+          renderTable(headers, rows);
+          i = j - 1;
+          continue;
+        }
+      }
       const heading = /^#{1,6} +(.+)$/u.exec(line)?.[1];
       if (heading !== undefined) { append('bold', heading); continue; }
-      let cursor = 0;
-      for (const match of line.matchAll(inlinePattern)) {
-        text += line.slice(cursor, match.index);
-        if (match[1] !== undefined) append('code', match[1]);
-        else if (match[2] !== undefined || match[3] !== undefined) append('bold', match[2] ?? match[3] ?? '');
-        else if (match[4] !== undefined) append('strikethrough', match[4]);
-        else if (match[5] !== undefined) append('italic', match[5]);
-        else if (match[6] !== undefined && match[7] !== undefined && URL.canParse(match[7])) append('text_link', match[6], { url: match[7] });
-        else text += match[0];
-        cursor = match.index + match[0].length;
-      }
-      text += line.slice(cursor);
+      inline(line);
     }
   }
   let cursor = 0;

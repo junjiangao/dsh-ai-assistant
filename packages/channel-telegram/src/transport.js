@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { createProxyFetch } from '@junjiangao/channel-core';
 
 /**
  * 传输层：把"Telegram Bot API 的形状"和"本地占位符"放在同一组方法后面。
@@ -95,6 +96,24 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
+     * @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any }} request
+     * @returns {Promise<{ message_id: number }>}
+     */
+    async sendRichMessage({ chatId, threadId, markdown, keyboard }) {
+      messageCounter += 1;
+      const messageId = messageCounter;
+      append({
+        kind: 'sendRich',
+        chatId,
+        ...(threadId === undefined ? {} : { threadId }),
+        markdown,
+        ...(keyboard === undefined ? {} : { keyboard }),
+        messageId
+      });
+      return { message_id: messageId };
+    },
+
+    /**
      * @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request
      * @returns {Promise<{ unchanged?: boolean }>}
      */
@@ -182,11 +201,12 @@ export function createSimulatedTransport({ dir }) {
 }
 
 /**
- * 真实 Bot API 传输；默认使用官方地址，可由部署配置指定可信服务器。
- * @param {{ token: string, apiBase?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} options
+ * 真实 Bot API 传输；默认使用官方地址，可由部署配置指定可信服务器或独立代理。
+ * @param {{ token: string, apiBase?: string, proxy?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} options
  */
-export function createHttpTransport({ token, apiBase = 'https://api.telegram.org', fetchImpl = fetch, timeoutMs = 40000 }) {
+export function createHttpTransport({ token, apiBase = 'https://api.telegram.org', proxy, fetchImpl, timeoutMs = 40000 }) {
   if (typeof token !== 'string' || token.trim() === '') throw new Error('createHttpTransport: 需要非空 bot token');
+  const resolvedFetch = fetchImpl ?? createProxyFetch(proxy);
 
   /**
    * @param {string} value
@@ -201,7 +221,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
    */
   async function fetchTelegram(url, init) {
     try {
-      return await fetchImpl(url, { ...init, redirect: 'error' });
+      return await resolvedFetch(url, { ...init, redirect: 'error' });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(cleanErrorText(detail));
@@ -255,6 +275,15 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
         ...(threadId === undefined ? {} : { message_thread_id: threadId }),
         ...(keyboard === undefined ? {} : { reply_markup: keyboard }),
         link_preview_options: { is_disabled: true }
+      });
+    },
+    /** @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any }} request */
+    async sendRichMessage({ chatId, threadId, markdown, keyboard }) {
+      return await call('sendRichMessage', {
+        chat_id: chatId,
+        rich_message: { markdown },
+        ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+        ...(keyboard === undefined ? {} : { reply_markup: keyboard })
       });
     },
     /** @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request */

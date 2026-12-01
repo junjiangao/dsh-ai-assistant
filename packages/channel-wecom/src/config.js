@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { parseProxyUrl } from '@junjiangao/channel-core';
 
 /** 支持的传输模式。空串表示"未配置"（插件整行 disabled，不会占端口）。 */
 export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bot', 'bridge']);
@@ -15,6 +16,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @property {boolean} enabled mode 非空
  * @property {string} simulateDir
  * @property {string} apiBase
+ * @property {string} [proxy] 出站 HTTP(S) 代理；未配置时沿用宿主环境的 fetch 行为
  * @property {string} corpId
  * @property {string} corpSecret
  * @property {number | undefined} agentId
@@ -47,6 +49,9 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   }
   const account = stringOrUndefined(raw.account) ?? 'default';
   const apiBase = stringOrUndefined(raw.apiBase) ?? stringOrUndefined(env.DSH_WECOM_API_BASE) ?? 'https://qyapi.weixin.qq.com';
+  // 与 token/白名单不同，代理在 enabled 判定之前就解析：写错的代理必须在启动时暴露，
+  // 而不是等到第一次出站（甚至只在掉线重连时才用到）。
+  const proxy = parseProxyUrl(raw.proxy ?? env.DSH_WECOM_PROXY, 'DSH_WECOM_PROXY');
   const corpId = stringOrUndefined(raw.corpId) ?? stringOrUndefined(env.DSH_WECOM_CORP_ID) ?? '';
   const corpSecret = stringOrUndefined(raw.corpSecret) ?? stringOrUndefined(env.DSH_WECOM_CORP_SECRET) ?? '';
   const token = stringOrUndefined(raw.token) ?? stringOrUndefined(env.DSH_WECOM_TOKEN) ?? '';
@@ -73,6 +78,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
       ? join(dshHome, 'channels', 'wecom', 'sim')
       : resolve(/** @type {string} */ (stringOrUndefined(raw.simulateDir))),
     apiBase,
+    ...(proxy === undefined ? {} : { proxy }),
     corpId,
     corpSecret,
     agentId: agentIdRaw === undefined || agentIdRaw === '' ? undefined : parseAgentId(agentIdRaw),

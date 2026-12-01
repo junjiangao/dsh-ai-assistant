@@ -91,8 +91,10 @@ export function createFakeDsh({ dshHome } = {}) {
      */
     on(name, callback, options = {}) {
       const global = typeof options === 'object' ? options.global === true : false;
+      const prepend = typeof options === 'object' ? options.prepend === true : false;
       const list = listeners.get(name) ?? [];
-      list.push({ callback, global });
+      if (prepend) list.unshift({ callback, global });
+      else list.push({ callback, global });
       listeners.set(name, list);
       return () => {
         const current = listeners.get(name) ?? [];

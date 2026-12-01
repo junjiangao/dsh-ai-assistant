@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { parseProxyUrl } from '@junjiangao/channel-core';
 
 /** 占位符 token 的判定：空、显式占位、或文档里的示例值。 */
 const PLACEHOLDER = /^(|placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu;
@@ -19,6 +20,7 @@ export function isPlaceholderToken(token) {
  * @property {'simulated'|'http'} transport
  * @property {string} token
  * @property {string} apiBase
+ * @property {string} [proxy]
  * @property {number} pollIntervalMs
  * @property {number} timeoutMs
  * @property {string} simulateDir
@@ -40,6 +42,7 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
   if (streaming !== 'auto' && streaming !== 'edit' && streaming !== 'off') {
     throw new Error('channel-telegram: streaming 只能是 auto / edit / off');
   }
+  const proxy = parseProxyUrl(raw.proxy ?? env.DSH_TELEGRAM_PROXY, 'DSH_TELEGRAM_PROXY');
   const requested = raw.transport === undefined || raw.transport === 'auto'
     ? (isPlaceholderToken(token) ? 'simulated' : 'http')
     : raw.transport;
@@ -64,6 +67,7 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
     transport: requested,
     token,
     streaming,
+    ...(proxy === undefined ? {} : { proxy }),
     apiBase: typeof raw.apiBase === 'string' && raw.apiBase !== '' ? raw.apiBase : 'https://api.telegram.org',
     pollIntervalMs: positive('pollIntervalMs', 1000),
     timeoutMs: positive('timeoutMs', 40000),

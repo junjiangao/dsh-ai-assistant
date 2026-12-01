@@ -69,8 +69,8 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 |---|---|---|
 | **模型与权限** | `DEEPSEEK_API_KEY`、`DSH_PERMISSION_MODE` | 模型凭据（留空可复用 DSH 凭据库）与 DSH 文件写入策略（默认工作区受限模式） |
 | **Web 控制台** | `DSH_ASSISTANT_WEB_PORT` | 本机回环监听端口，默认 `18080` |
-| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | Bot 凭据与 owner 授权白名单，连接沿用部署主机的网络环境 |
-| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS` | 智能机器人使用 `bot` 长连接；企业应用和桥接使用仅监听回环地址的 HTTP 回调 |
+| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID`、`DSH_TELEGRAM_PROXY` | Bot 凭据与 owner 授权白名单；可选独立 HTTP/HTTPS 代理，留空沿用宿主网络与全局代理 |
+| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS`、`DSH_WECOM_PROXY` | 智能机器人使用 `bot` 长连接；企业应用和桥接使用仅监听回环地址的 HTTP 回调；可选独立代理，若启用全局代理建议将企业微信域名加入 `NO_PROXY` |
 | **定时推送** | `DSH_ASSISTANT_NOTIFY_ROUTE` | 独立定时任务的默认 IM 推送路由（可由 `/notify` 覆盖） |
 | **语音转写（STT）** | `DSH_ASSISTANT_STT_URL` / `DSH_ASSISTANT_STT_CMD` | 可选；二选一，留空则仅保留音频附件 |
 
@@ -111,9 +111,9 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
-启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。长连接支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。
+启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。长连接兼容 Node 22–26，支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物；可选设置 `DSH_WECOM_PROXY` 指定独立代理，未设置时沿用默认网络。
 
-Telegram 对话终稿支持常用 Markdown。私聊默认使用原生流式草稿，群组和群话题使用消息编辑。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由。
+Telegram 对话终稿优先使用 Bot API 10.1 `sendRichMessage` 原生渲染 Markdown（含表格），在不支持或解析被拒时自动回退至 `sendMessage` + `entities`（含表格列表降级）；可通过 `DSH_TELEGRAM_PROXY` 指定独立 HTTP/HTTPS 代理，未设置时沿用宿主网络环境。私聊默认使用原生流式草稿，群组和群话题使用消息编辑，IM 会话的审批与提问内联按钮按路由归属优先认领，与 Web 控制台互不干扰。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由。
 
 ### 权限与安全模型
 

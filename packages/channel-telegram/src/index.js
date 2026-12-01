@@ -33,7 +33,7 @@ export function apply(ctx, rawConfig = {}) {
   const config = resolveTelegramConfig(rawConfig);
   const settings = loadTelegramSettings(config.settingsPath);
   const transport = config.transport === 'http'
-    ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs })
+    ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs, ...(config.proxy === undefined ? {} : { proxy: config.proxy }) })
     : createSimulatedTransport({ dir: config.simulateDir });
 
   const adapter = createTelegramAdapter({

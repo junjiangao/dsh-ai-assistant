@@ -93,7 +93,7 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 
 ## 6. 提问（`ctx.userQuestions`）
 
-- 应答方注册：`ctx.on('user-questions/request', async (request, next) => …)`，**必须 `{global:true}`**；不认领就 `return next()`（`cordis/lib/index.js:903-918`）。
+- 应答方注册：`ctx.on('user-questions/request', async (request, next) => …)`，**必须 `{ global: true, prepend: true }`**（保证排在 `api-remotes` 之前）；不认领就 `return next()`（`cordis/lib/index.js:903-918`）。
   `request = { questions, agent?, signal?, wait?: { callId, timed } }`；`questions[i] = { id, question, detail?, header?, options?: [{label, description?}], multiSelect?, intent? }`
   （`dsh-user-questions/lib/index.js:680-711`）。
 - 迟到补答：`ctx.userQuestions.answer(agent, callId, { answers: [{id, selected: string[], custom?}] })` → `true` 表示仍是 continued 并可补入；`false` 表示问题已不再等待（`:560-596`）。
@@ -251,9 +251,8 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 
 - `api-remotes` 只 inject `typertGateway`，把 allowlist 里的 Host 事件（含 `approval/request`、`user-questions/request`）
   通过 typert Gateway 转发给浏览器（`dsh-api-remotes/lib/index.js:1-160`）。
-- 它的 waterfall 处理器先看 `carrierKeyOf(this)`：**没有 carrier（IM 会话发起的请求）就 `next()`**（`:178-184`）。
-  ⇒ IM 会话的提问/审批由本项目的 `{global:true}` 监听认领，浏览器会话的请求由 api-remotes 认领；
-  本项目另外只用"该会话是否在本通道路由表里"来判定认领范围，两侧都不会重复挂起同一请求。
+- `dsh-user-questions` 触发 `user-questions/request` 时对所有带 `Agent` 的会话均会传入 `scopeTarget(agent, agent)`；`api-remotes` 只认 `carrierKeyOf(this)`，因此 IM 会话同样会命中先注册的 `api-remotes` 监听器并被转入浏览器队列挂起。
+  ⇒ 本项目的 `approval/request` 与 `user-questions/request` 必须以 `{ global: true, prepend: true }` 注册在 waterfall 最前：本通道路由表内的会话由 `channel-core` 优先认领，其余（Web 控制台）会话立即 `next()` 放行给 `api-remotes`。
 
 ## 16. 工具与提示词注册契约（0.2.3-alpha.3 核对，assistant-memory 的实现依据）
 

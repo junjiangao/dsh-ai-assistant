@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher } from '@junjiangao/channel-core';
 import { botAttachment, downloadBotFile, uploadBotFile } from './bot-media.js';
 
 const CALLBACKS = new Set(['aibot_msg_callback', 'aibot_callback']);
@@ -17,16 +18,16 @@ const botDispatcher = {
       'Sec-WebSocket-Key': options.headers['sec-websocket-key'],
       'Sec-WebSocket-Version': '13'
     } });
+    const bridge = bindUpgradeHandler(handler, (error) => req.destroy(error));
     req.once('upgrade', (response, socket, head) => {
       if (head.length > 0) socket.unshift(head);
-      handler.onUpgrade(response.statusCode, response.rawHeaders.map((header) => Buffer.from(header)), socket);
+      bridge.upgrade(response, socket);
     });
     req.once('response', (response) => {
       response.destroy();
-      handler.onError(new Error('WebSocket upgrade HTTP ' + String(response.statusCode)));
+      bridge.error(new Error('WebSocket upgrade HTTP ' + String(response.statusCode)));
     });
-    req.once('error', (error) => handler.onError(error));
-    handler.onConnect((/** @type {Error | undefined} */ error) => req.destroy(error));
+    req.once('error', (error) => bridge.error(error));
     req.end();
     return true;
   }
@@ -60,7 +61,11 @@ export function normalizeWecomBotMessage(frame, account) {
  * @param {number} [options.heartbeatMs]
  * @param {typeof fetch} [options.fetchImpl]
  */
-export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl = fetch }) {
+export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl }) {
+  // 长连接走 CONNECT 隧道（dispatcher），媒体下载走 HTTP 代理（fetch）；
+  // 未配置代理时两者都退回原实现，行为与改造前一致。
+  const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
+  const dispatcher = createProxyUpgradeDispatcher(config.proxy, botDispatcher);
   /** @type {WebSocket | undefined} */
   let socket;
   let subscribed = false;
@@ -167,7 +172,7 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
 
   function connect() {
     let ws;
-    try { ws = new WebSocketImpl(config.bot.url, /** @type {any} */ ({ dispatcher: botDispatcher })); }
+    try { ws = new WebSocketImpl(config.bot.url, /** @type {any} */ ({ dispatcher })); }
     catch { disconnect('智能机器人连接建立失败'); return; }
     socket = ws;
     ws.binaryType = 'arraybuffer';
@@ -243,7 +248,8 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
     },
     /** @param {{fileId:string}} input */
     async downloadFile({ fileId }) {
-      return await downloadBotFile(fileId, config.timeoutMs, fetchImpl);
+      // 上传走控制通道（aibot_upload_media_*），不经过 fetch，因此代理只在下载侧生效。
+      return await downloadBotFile(fileId, config.timeoutMs, doFetch);
     },
     async probe() { return { ok: subscribed, detail: subscribed ? '智能机器人长连接已订阅' : '智能机器人长连接未订阅' }; }
   };

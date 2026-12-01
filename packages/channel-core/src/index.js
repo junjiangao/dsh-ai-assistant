@@ -47,6 +47,7 @@ export const VERSION = '0.1.0';
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
 export { isAlive, LockHeldError, PidLock };
+export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, maskProxyUrl, parseProxyUrl } from './proxy.js';
 
 /**
  * 通道无关的治理层（设计文档 §7.1）。
@@ -248,7 +249,7 @@ export function apply(ctx, rawConfig = {}) {
     sendDirect: outbound.sendDirect
   });
   const approvals = createApprovals({ resolveRoute: resolveInteractionRoute, adapterFor, sendDirect: outbound.sendDirect });
-  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => approvals.request(request, next), { global: true });
+  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => approvals.request(request, next), { global: true, prepend: true });
   /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */
   const createForRole = (request, role) => createRoleSession(ctx, request, role);
   const commands = createCommands({
@@ -305,7 +306,7 @@ export function apply(ctx, rawConfig = {}) {
     }
   }, { global: true });
 
-  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => questions.handleRequest(request, next), { global: true });
+  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => questions.handleRequest(request, next), { global: true, prepend: true });
 
   const tools = ctx.get('tools');
   if (tools?.register !== undefined) ctx.effect(() => {

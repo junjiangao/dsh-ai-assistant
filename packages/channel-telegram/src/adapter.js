@@ -69,11 +69,28 @@ export function createTelegramAdapter({
    * @returns {Promise<{ messageId: string }>}
    */
   async function send(chat, text, options = {}) {
+    const chatId = numericChatId(chat.chatId);
+    const threadId = threadForSend(chat.threadId);
+    const keyboard = inlineKeyboard(options.buttons);
+    if (options.markdown === true && typeof transport.sendRichMessage === 'function') {
+      try {
+        const result = await transport.sendRichMessage({
+          chatId,
+          threadId,
+          markdown: clampText(text, 32768),
+          keyboard
+        });
+        return { messageId: String(result.message_id) };
+      } catch (error) {
+        const code = /** @type {any} */ (error)?.telegramCode;
+        if (code !== 400 && code !== 404) throw error;
+      }
+    }
     const result = await transmit(text, options.markdown === true, (content) => transport.sendMessage({
-      chatId: numericChatId(chat.chatId),
-      threadId: threadForSend(chat.threadId),
+      chatId,
+      threadId,
       ...content,
-      keyboard: inlineKeyboard(options.buttons)
+      keyboard
     }));
     return { messageId: String(result.message_id) };
   }

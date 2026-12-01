@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { createProxyFetch } from '@junjiangao/channel-core';
 
 /**
  * 三种传输（设计文档 §8.1）。形状对齐 channel-telegram 的 transport：
@@ -133,7 +134,8 @@ export function createSimulatedTransport({ dir }) {
  * @returns {WecomTransport & { invalidateToken: () => void }}
  */
 export function createWecomTransport({ config, fetchImpl, clock = { now: () => Date.now() }, logger }) {
-  const doFetch = fetchImpl ?? globalThis.fetch;
+  // 未显式传入 fetchImpl 时按配置决定：有代理走代理，没有代理就是原来的全局 fetch。
+  const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
   const base = config.apiBase.replace(/\/$/u, '');
   /** @type {{ token: string, expiresAt: number } | undefined} */
   let cached;
@@ -289,7 +291,7 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
  * @returns {WecomTransport}
  */
 export function createBridgeTransport({ config, fetchImpl }) {
-  const doFetch = fetchImpl ?? globalThis.fetch;
+  const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
   const sendUrl = config.bridge.sendUrl;
   const headers = {
     'content-type': 'application/json',
