@@ -12,11 +12,11 @@ const UPDATE_MS = 1000;
 /**
  * A passive reply retains the original request even when other messages from
  * the same chat arrive. Progress and terminal frames share one write queue.
- * @param {{ mode:NativeReply['mode'],receivedAt:number,queued:boolean,maxBytes:number,active:()=>boolean,
+ * @param {{ mode:NativeReply['mode'],showThinking?:boolean,receivedAt:number,queued:boolean,maxBytes:number,active:()=>boolean,
  * respond:(body:object,limit?:number)=>Promise<string>,proactive:(text:string)=>Promise<string>,timing?:Timing }} options
  * @returns {NativeReply}
  */
-export function createBotReply({ mode, receivedAt, queued, maxBytes, active, respond, proactive, timing = {} }) {
+export function createBotReply({ mode, showThinking = true, receivedAt, queued, maxBytes, active, respond, proactive, timing = {} }) {
   const id = randomUUID();
   const firstDeadline = receivedAt + (timing.firstMs ?? INITIAL_WINDOW_MS);
   const interval = timing.updateMs ?? UPDATE_MS;
@@ -27,7 +27,7 @@ export function createBotReply({ mode, receivedAt, queued, maxBytes, active, res
   let deadline;
   /** @type {Promise<unknown>} */
   let chain = Promise.resolve();
-  /** @type {'new'|'open'|'uncertain'|'closed'|'expired'} */
+  /** @type {'new'|'opening'|'open'|'uncertain'|'closed'|'expired'} */
   let state = 'new';
   let last = '';
   let latest = '';
@@ -43,21 +43,26 @@ export function createBotReply({ mode, receivedAt, queued, maxBytes, active, res
     return respond({ msgtype: 'stream', stream: { id, content: splitTextByBytes(text, Math.min(STREAM_BYTES, maxBytes))[0] ?? '', finish } }, limit);
   }
 
-  if (mode !== 'off' && active() && Date.now() < firstDeadline) {
-    const initial = queued ? '排队中…' : '正在处理…';
+  /** @param {string} text */
+  function startFrame(text) {
     const openedAt = Date.now();
+    if (state !== 'new' || !active() || openedAt >= firstDeadline) return;
+    state = 'opening';
     endAt = openedAt + window;
-    chain = frame(initial, false, Math.max(1, firstDeadline - openedAt)).then(() => {
-      last = initial;
+    lastSentAt = openedAt;
+    chain = frame(text, false, firstDeadline - openedAt).then(() => {
+      last = text;
       lastSentAt = Date.now();
       state = 'open';
     }, (error) => { state = error?.code === 'WECOM_ACK_UNKNOWN' ? 'uncertain' : 'expired'; });
     deadline = setTimeout(() => {
-      void seal('处理仍在进行，结果将在完成后发送。').catch(() => undefined);
+      void seal(showThinking ? '处理仍在进行，结果将在完成后发送。' : undefined).catch(() => undefined);
     }, Math.max(1, window - (timing.closeBeforeMs ?? 15000))).unref();
   }
 
-  /** @param {string} text */
+  if (mode !== 'off' && showThinking) startFrame(queued ? '排队中…' : '正在处理…');
+
+  /** @param {string} [text] */
   async function seal(text) {
     clearTimeout(refresh);
     refresh = undefined;
@@ -66,7 +71,7 @@ export function createBotReply({ mode, receivedAt, queued, maxBytes, active, res
       if (state !== 'open') return false;
       state = 'closed';
       if (!active() || Date.now() >= endAt) return false;
-      await frame(text, true);
+      await frame(text ?? last, true);
       return true;
     });
     chain = sending.catch(() => undefined);
@@ -103,7 +108,16 @@ export function createBotReply({ mode, receivedAt, queued, maxBytes, active, res
     mode,
     update(text, stage) {
       if (mode === 'off' || finalizing || state === 'closed' || state === 'expired') return;
-      latest = mode === 'stream' && text.trim() ? text + (stage ? '\n\n' + stage : '') : stage || '正在生成回复…';
+      if (showThinking) {
+        latest = mode === 'stream' && text.trim() ? text + (stage ? '\n\n' + stage : '') : stage || '正在生成回复…';
+      } else {
+        if (mode !== 'stream' || !text.trim()) return;
+        latest = text;
+        if (state === 'new') {
+          startFrame(text);
+          return;
+        }
+      }
       updateLater();
     },
     finish(text) {
@@ -120,7 +134,7 @@ export function createBotReply({ mode, receivedAt, queued, maxBytes, active, res
           } catch (error) {
             if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
             // Close the preview before sending the actual result by another route.
-            await seal('此处的流式回复已结束。').catch(() => undefined);
+            await seal(showThinking ? '此处的流式回复已结束。' : undefined).catch(() => undefined);
           }
         }
         if (state === 'new' && active()) {

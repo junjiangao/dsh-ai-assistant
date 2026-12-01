@@ -77,11 +77,12 @@ export function apply(ctx, rawConfig = {}) {
         settings.set(profile, replies);
       }
       const streaming = () => config.mode === 'bot'
-        ? replies.read(config.instance, config.streaming, row.replySource ?? '默认')
-        : { mode: /** @type {'off'} */ ('off'), source: '传输模式', revision: 0, override: false };
+        ? replies.read(config.instance, config.streaming, row.replySource ?? '默认', config.showThinking)
+        : { mode: /** @type {'off'} */ ('off'), source: '传输模式', revision: 0, override: false,
+          showThinking: false, thinkingOverride: false };
+      /** @type {import('./settings.js').MountedInstance['editStreaming']} */
       const editStreaming = config.mode === 'bot'
-        ? (/** @type {number} */ revision, /** @type {import('./settings.js').ReplyMode | null} */ mode) =>
-          replies.save(config.instance, revision, mode)
+        ? (revision, mode, showThinking) => replies.save(config.instance, revision, mode, showThinking)
         : undefined;
       mounted.push({ ...metadata, ...mountInstance(ctx, config, streaming), streaming, editStreaming });
     } catch (error) {
@@ -106,7 +107,9 @@ function mountInstance(ctx, config, streaming) {
     error: (/** @type {string} */ message) => ctx.logger.error('[channel-wecom] ' + message)
   };
 
-  const bot = config.mode === 'bot' ? createWecomBotTransport({ config, replyMode: () => streaming().mode }) : undefined;
+  const bot = config.mode === 'bot' ? createWecomBotTransport({
+    config, replyMode: () => streaming().mode, showThinking: () => streaming().showThinking
+  }) : undefined;
   const transport = bot ?? (config.mode === 'wecom'
     ? createWecomTransport({ config, logger })
     : config.mode === 'bridge'

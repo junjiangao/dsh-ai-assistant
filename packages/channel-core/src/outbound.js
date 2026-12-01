@@ -294,6 +294,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       kind,
       messageId: null,
       draftId: randomInt(1, 2147483648),
+      showProgress: adapterFor(resolved.route.channel)?.showProgress?.() ?? true,
       previewDisabled: false,
       extraMessageIds: [],
       text: '',
@@ -327,7 +328,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @returns {void}
    */
   function startTyping(delivery) {
-    if (config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined) return;
+    if (!delivery.showProgress || config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined) return;
     const adapter = adapterFor(delivery.channel);
     if (typeof adapter?.typing !== 'function') return;
     const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
@@ -371,7 +372,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       return;
     }
     if (delivery.kind === 'user') startTyping(delivery);
-    const text = draftText(delivery);
+    const text = draftText(delivery, delivery.showProgress);
     if (text.trim() === '') return;
     const adapter = adapterFor(delivery.channel);
     if (adapter === undefined || adapter.capabilities?.streaming === false) return;
@@ -471,7 +472,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text === '') return;
     const step = typeof frame.step === 'number' ? frame.step : 0;
     delivery.steps.set(step, `${delivery.steps.get(step) ?? ''}${chunk.text}`);
-    delivery.text = draftText(delivery);
+    delivery.text = draftText(delivery, false);
 
     const now = clock.now();
     if (!delivery.sending && now - delivery.lastEditAt >= config.editIntervalMs) {
@@ -520,7 +521,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     // 草稿里显示“正在执行 X”，让长工具调用期间不是一片空白。
     if (event.type === 'assistant/message') {
       const current = deliveryFor(resolved.routeKey, event.data?.turn);
-      if (current === undefined || current.finalized) return;
+      if (current === undefined || current.finalized || !current.showProgress) return;
       let added = false;
       for (const block of event.data?.message?.content ?? []) {
         if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
@@ -783,6 +784,7 @@ async function draftRecord(delivery, patch) {
  * @property {string | null} messageId
  * @property {NativeReply} [reply]
  * @property {number} draftId
+ * @property {boolean} showProgress
  * @property {boolean} previewDisabled
  * @property {string[]} extraMessageIds 终稿分条时补发的消息
  * @property {string} text 助手正文（不含工具状态行）

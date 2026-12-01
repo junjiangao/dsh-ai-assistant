@@ -108,6 +108,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @property {ReadonlyArray<string>} allowedUsers owner 白名单（与 core 的 owners 同源）
  * @property {number} timeoutMs 出站/下载超时
  * @property {'off'|'status'|'stream'} streaming 编排普通用户回合的展示方式
+ * @property {boolean} showThinking 是否显示智能机器人的思考与进度提示
  * @property {number} maxTextBytes 单条文本字节上限
  */
 
@@ -149,8 +150,12 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   const port = nonNegativeInt(raw.port ?? env.DSH_WECOM_PORT, 8787, 'DSH_WECOM_PORT');
   if (port > 65535) throw new Error('DSH_WECOM_PORT 必须在 0 至 65535 之间');
   const streaming = stringOrUndefined(env.DSH_WECOM_STREAMING) ?? 'off';
+  const showThinking = stringOrUndefined(env.DSH_WECOM_SHOW_THINKING)?.toLowerCase() ?? 'true';
   if (mode === 'bot' && streaming !== 'off' && streaming !== 'status' && streaming !== 'stream') {
     throw new Error('DSH_WECOM_STREAMING 只能是 off / status / stream');
+  }
+  if (mode === 'bot' && showThinking !== 'true' && showThinking !== 'false') {
+    throw new Error('DSH_WECOM_SHOW_THINKING 只能是 true / false');
   }
   const defaultPath = mode === 'bridge' ? '/bridge/inbound' : '/wecom/callback';
   const basePath = stringOrUndefined(raw.path) ?? stringOrUndefined(env.DSH_WECOM_PATH) ?? defaultPath;
@@ -187,6 +192,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
     allowedUsers: Object.freeze(allowedUsers),
     timeoutMs,
     streaming: mode === 'bot' && (streaming === 'status' || streaming === 'stream') ? streaming : 'off',
+    showThinking: mode === 'bot' && showThinking === 'true',
     maxTextBytes
   };
 

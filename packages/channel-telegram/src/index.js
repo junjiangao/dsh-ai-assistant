@@ -1,7 +1,8 @@
+import { join } from 'node:path';
 import { createTelegramAdapter } from './adapter.js';
 import { resolveTelegramConfig } from './config.js';
 import { normalizeUpdate } from './normalize.js';
-import { attachTopic, loadTelegramSettings, registerTelegramSettingsOverview } from './settings.js';
+import { attachTopic, createTelegramReplySettings, loadTelegramSettings, registerTelegramSettingsOverview } from './settings.js';
 import { createHttpTransport, createSimulatedTransport } from './transport.js';
 
 /** 稳定插件名。 */
@@ -32,6 +33,7 @@ export function apply(ctx, rawConfig = {}) {
   if (startup !== undefined && startup.mode !== 'daemon') return;
   const config = resolveTelegramConfig(rawConfig);
   const settings = loadTelegramSettings(config.settingsPath);
+  const replies = createTelegramReplySettings(join(config.dshHome, 'channels', 'telegram', 'reply-settings.json'), config.showThinking);
   const transport = config.transport === 'http'
     ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs, ...(config.proxy === undefined ? {} : { proxy: config.proxy }) })
     : createSimulatedTransport({ dir: config.simulateDir });
@@ -42,6 +44,7 @@ export function apply(ctx, rawConfig = {}) {
     transport,
     pollIntervalMs: config.pollIntervalMs,
     streaming: config.streaming,
+    showProgress: () => replies.read().showThinking,
     normalize: (/** @type {any} */ update, /** @type {any} */ context) => attachTopic(normalizeUpdate(update, context), settings),
     logger: {
       info: (message) => ctx.logger.info(`[channel-telegram] ${message}`),
@@ -52,7 +55,7 @@ export function apply(ctx, rawConfig = {}) {
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
-  registerTelegramSettingsOverview(ctx, config, settings);
+  registerTelegramSettingsOverview(ctx, config, settings, replies);
   ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
   if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
 

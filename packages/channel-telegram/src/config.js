@@ -26,6 +26,7 @@ export function isPlaceholderToken(token) {
  * @property {string} simulateDir
  * @property {string} settingsPath 群/topic 角色配置（可缺失）
  * @property {'auto'|'edit'|'off'} streaming
+ * @property {boolean} showThinking
  */
 
 /**
@@ -41,6 +42,10 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
   const streaming = raw.streaming ?? env.DSH_TELEGRAM_STREAMING ?? 'auto';
   if (streaming !== 'auto' && streaming !== 'edit' && streaming !== 'off') {
     throw new Error('channel-telegram: streaming 只能是 auto / edit / off');
+  }
+  const showThinking = raw.showThinking ?? env.DSH_TELEGRAM_SHOW_THINKING?.trim().toLowerCase() ?? true;
+  if (typeof showThinking !== 'boolean' && showThinking !== 'true' && showThinking !== 'false') {
+    throw new Error('channel-telegram: DSH_TELEGRAM_SHOW_THINKING 只能是 true / false');
   }
   const proxy = parseProxyUrl(raw.proxy ?? env.DSH_TELEGRAM_PROXY, 'DSH_TELEGRAM_PROXY');
   const requested = raw.transport === undefined || raw.transport === 'auto'
@@ -67,6 +72,7 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
     transport: requested,
     token,
     streaming,
+    showThinking: showThinking === true || showThinking === 'true',
     ...(proxy === undefined ? {} : { proxy }),
     apiBase: typeof raw.apiBase === 'string' && raw.apiBase !== '' ? raw.apiBase : 'https://api.telegram.org',
     pollIntervalMs: positive('pollIntervalMs', 1000),

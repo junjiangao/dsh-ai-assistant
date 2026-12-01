@@ -471,6 +471,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null);
       const [absent, setAbsent] = useState(false);
       const [attempt, setAttempt] = useState(0);
+      const [saving, setSaving] = useState(false);
+      const [feedback, setFeedback] = useState(null);
       const report = useRef(onAbsent);
       report.current = onAbsent;
       useEffect(() => {
@@ -489,11 +491,34 @@ window.__ModuleLoader__.load({
       }, [attempt]);
       if (absent) return null;
 
+      /** @param {boolean|null} showThinking */
+      async function changeThinking(showThinking) {
+        setSaving(true);
+        setFeedback(null);
+        try {
+          const response = await fetch('/assistant-settings/telegram', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ revision: data.replyDisplay.revision, showThinking })
+          });
+          const updated = await response.json();
+          if (!response.ok) {
+            if (response.status === 409) setAttempt((value) => value + 1);
+            throw new Error(updated.error ?? '无法保存回复展示');
+          }
+          setData(updated);
+          setFeedback({ text: '已保存，从下一回合起生效。', error: false });
+        } catch (failure) {
+          setFeedback({ text: failure.message, error: true });
+        } finally {
+          setSaving(false);
+        }
+      }
+
       const streaming = { auto: '私聊原生草稿，群聊编辑消息', edit: '编辑消息', off: '关闭，仅发送终稿' };
       return h('div', { className: 'assistant-policy' },
         h('div', { className: 'assistant-policy-heading' },
           h('div', null, h('h3', null, 'Telegram'),
-            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的流式模式与话题路由。'))),
+            h('p', { className: 'assistant-policy-note' }, '查看流式模式和话题路由，调整回复提示。'))),
         !data ? error
           ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
             h('p', null, error),
@@ -503,6 +528,17 @@ window.__ModuleLoader__.load({
             h('dl', { className: 'assistant-task-card assistant-channel-details' },
               h('dt', null, '传输'), h('dd', null, data.transport === 'http' ? 'Telegram Bot API' : '本地模拟'),
               h('dt', null, '流式输出'), h('dd', null, streaming[data.streaming])),
+            h('div', { className: 'assistant-task-card' },
+              h('div', { className: 'assistant-policy-actions' },
+                h('label', { className: 'assistant-task-toggle' },
+                  h('input', { type: 'checkbox', checked: data.replyDisplay.showThinking, disabled: saving,
+                    onChange: (event) => void changeThinking(event.target.checked) }),
+                  h('span', null, '显示思考与进度提示')),
+                data.replyDisplay.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving,
+                  onClick: () => void changeThinking(null) }, '恢复部署默认') : null),
+              h('p', { className: 'assistant-policy-note' }, '关闭后隐藏输入状态和工具进度。正文按上方的流式模式发送。'),
+              feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
+                className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success' }, feedback.text) : null),
             h('h4', { className: 'assistant-channel-heading' }, '话题路由'),
             data.topics.length === 0
               ? h('p', { className: 'assistant-policy-note' }, '未配置话题路由。')
@@ -544,13 +580,13 @@ window.__ModuleLoader__.load({
       }, [attempt]);
       if (absent) return null;
 
-      async function changeReply(entry, mode) {
+      async function changeReply(entry, change) {
         setSaving(entry.instance);
         setFeedback(null);
         try {
           const response = await fetch('/assistant-settings/wecom', {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, mode })
+            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, ...change })
           });
           const updated = await response.json();
           if (!response.ok) {
@@ -613,13 +649,20 @@ window.__ModuleLoader__.load({
                   entry.streaming?.source ? h('dd', null, entry.streaming.source) : null),
                 status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null,
                 ...((entry.notes ?? []).map((note) => h('p', { key: note, className: 'assistant-policy-note' }, note))),
-                entry.streaming?.supported ? h('div', { className: 'assistant-policy-buttons' },
-                  field('调整回复展示 · ' + entry.instance, h('select', {
-                    value: entry.streaming.mode, disabled: saving !== '',
-                    onChange: (event) => void changeReply(entry, event.target.value)
-                  }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
-                  entry.streaming.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm',
-                    disabled: saving !== '', onClick: () => void changeReply(entry, null) }, '恢复部署默认') : null) : null);
+                entry.streaming?.supported ? h('div', { className: 'assistant-task-card' },
+                  h('div', { className: 'assistant-policy-actions' },
+                    field('调整回复展示 · ' + entry.instance, h('select', {
+                      value: entry.streaming.mode, disabled: saving !== '',
+                      onChange: (event) => void changeReply(entry, { mode: event.target.value })
+                    }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
+                    entry.streaming.override || entry.streaming.thinkingOverride
+                      ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
+                        onClick: () => void changeReply(entry, { mode: null, showThinking: null }) }, '恢复部署默认') : null),
+                  h('label', { className: 'assistant-task-toggle' },
+                    h('input', { type: 'checkbox', checked: entry.streaming.showThinking, disabled: saving !== '',
+                      onChange: (event) => void changeReply(entry, { showThinking: event.target.checked }) }),
+                    h('span', null, '显示思考与进度提示')),
+                  h('p', { className: 'assistant-policy-note' }, '关闭后等待正文。模型推理强度在 DeepSeek Harness 中设置。')) : null);
             }),
             h('p', { className: 'assistant-policy-note' }, '连接模式、凭据和端口通过部署配置重启生效。'))
       );

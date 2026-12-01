@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
+import { createBotReply } from '../src/bot-reply.js';
 import { createWecomBotTransport } from '../src/bot-transport.js';
 import { resolveWecomConfig } from '../src/config.js';
 
@@ -160,4 +161,44 @@ test('同群两个入站各自建立回复流，丢失终帧回执时不补发�
   assert.ok(two.every((row) => row.id === two[0].id));
   assert.notEqual(one[0].id, two[0].id);
   assert.equal(frames.some((row) => row.cmd === 'aibot_send_msg'), false);
+});
+
+test('隐藏思考与进度时只用正文打开流，多次更新共用一个流', async () => {
+  const frames = [];
+  const reply = createBotReply({
+    mode: 'stream', showThinking: false, receivedAt: Date.now(), queued: true, maxBytes: 2048,
+    active: () => true,
+    respond: async (frame) => { frames.push(frame); return 'passive'; },
+    proactive: async () => { throw new Error('不应降级'); }
+  });
+  reply.update('', '正在分析…');
+  assert.deepEqual(frames, []);
+  reply.update('部分正文', '正在执行 check');
+  reply.update('更新正文', '正在执行 check');
+  assert.equal((await reply.finish('终稿')).messageId, 'passive');
+  assert.deepEqual(frames.map(({ msgtype, stream }) => [msgtype, stream.content, stream.finish]), [
+    ['stream', '部分正文', false],
+    ['stream', '终稿', true]
+  ]);
+  assert.equal(frames[0].stream.id, frames[1].stream.id);
+});
+
+test('关闭提示时，超过首帧窗口的正文与进度模式均等待终稿', async () => {
+  for (const options of [
+    { mode: /** @type {const} */ ('stream'), receivedAt: Date.now() - 6000 },
+    { mode: /** @type {const} */ ('status'), receivedAt: Date.now() }
+  ]) {
+    const frames = [];
+    const reply = createBotReply({
+      ...options, showThinking: false, queued: false, maxBytes: 2048,
+      active: () => true,
+      respond: async (frame) => { frames.push(frame); return 'passive'; },
+      proactive: async () => { throw new Error('不应使用主动发送'); }
+    });
+    reply.update('', '正在分析…');
+    reply.update('部分正文', '');
+    assert.deepEqual(frames, []);
+    assert.equal((await reply.finish('终稿')).messageId, 'passive');
+    assert.deepEqual(frames, [{ msgtype: 'markdown', markdown: { content: '终稿' } }]);
+  }
 });
