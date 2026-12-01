@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -21,6 +22,15 @@ function createCtx({ services = {} } = {}) {
   const logs = [];
   /** @type {(() => any)[]} */
   const disposers = [];
+  /** @type {any[]} */
+  const webRoutes = [];
+  const webServer = {
+    /** @param {any} route */
+    register(route) {
+      webRoutes.push(route);
+      return () => {};
+    }
+  };
 
   /** @type {any} */
   const channelCore = {
@@ -55,6 +65,22 @@ function createCtx({ services = {} } = {}) {
       if (typeof dispose === 'function') disposers.push(dispose);
       return dispose;
     },
+    /**
+     * 只模拟 webServer 注入：settings 接口靠它注册路由。
+     * @param {string[]} names
+     * @param {(child: any) => void} callback
+     */
+    inject(names, callback) {
+      if (!names.includes('webServer')) return;
+      callback({
+        effect(/** @type {() => any} */ factory) {
+          const dispose = factory();
+          if (typeof dispose === 'function') disposers.push(dispose);
+          return dispose;
+        },
+        webServer
+      });
+    },
     logger: {
       debug: () => {},
       info: (/** @type {string} */ message) => logs.push(message),
@@ -68,6 +94,7 @@ function createCtx({ services = {} } = {}) {
     provided,
     adapters,
     logs,
+    webRoutes,
     home: '',
     async disposeAll() {
       for (const dispose of [...disposers].reverse()) await dispose();
@@ -98,6 +125,42 @@ function start(raw, options = {}) {
   apply(host.ctx, { port: 0, home, ...raw });
   host.home = home;
   return host;
+}
+
+/**
+ * 直接同步驱动 settings 接口的 handler：这些接口不读写请求流，不需要真开端口。
+ * @param {ReturnType<typeof start>} host
+ * @param {{ method?: string, principal?: string }} [options]
+ */
+function readWecomSettings(host, { method = 'GET', principal = 'owner' } = {}) {
+  const route = host.webRoutes.find((entry) => entry.path === '/assistant-settings/wecom');
+  assert.ok(route !== undefined, '未注册 /assistant-settings/wecom');
+  /** @type {any} */
+  const response = {
+    status: 0,
+    headers: /** @type {Record<string, string>} */ ({}),
+    body: '',
+    /** @param {number} status @param {Record<string, string>} headers */
+    writeHead(status, headers) {
+      this.status = status;
+      this.headers = headers;
+      return this;
+    },
+    /** @param {string} body */
+    end(body) {
+      this.body = body;
+      return this;
+    }
+  };
+  route.handler({ method }, response, { principal: { kind: principal } });
+  return /** @type {{ status: number, headers: Record<string, string>, body: string }} */ (response);
+}
+
+/** @param {ReturnType<typeof start>} host */
+function settingsOverview(host) {
+  const response = readWecomSettings(host);
+  assert.equal(response.status, 200, response.body);
+  return JSON.parse(response.body);
 }
 
 describe('channel-wecom 插件', () => {
@@ -195,7 +258,87 @@ describe('channel-wecom 插件', () => {
     await sleep(80);
     assert.ok(host.logs.some((line) => line.includes('通道启动失败')), host.logs.join('\n'));
     assert.equal(host.logs.some((line) => line.includes('入站回调监听')), false, '启动失败时绝不能开放入站回调');
+    const health = settingsOverview(host).health;
+    assert.equal(health.ok, false);
+    assert.equal(health.state, 'error');
+    assert.match(health.detail, /^通道启动失败/u);
+    assert.equal(health.detail.includes(root), false, health.detail);
     await host.disposeAll();
+  });
+
+  it('未启用通道时不注册 settings 接口（控制台得到 404）', async () => {
+    const host = start({});
+    assert.equal(host.webRoutes.length, 0);
+    await host.disposeAll();
+  });
+
+  it('占位符模式：health 从 starting 变为 ready，接口只返回非敏感字段', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-plugin-'));
+    const host = start({ mode: 'simulated', allowedUsers: ['zhangsan', 'lisi'], simulateDir: dir });
+    // apply 返回时适配器还在异步启动：如实报告 starting，而不是假装就绪。
+    const initial = settingsOverview(host);
+    assert.equal(initial.health.state, 'starting');
+    assert.equal(initial.health.ok, false);
+    assert.equal(initial.health.detail, '正在启动企业微信通道');
+
+    await sleep(60);
+    const overview = settingsOverview(host);
+    assert.deepEqual(overview, {
+      mode: 'simulated',
+      account: 'default',
+      allowedUserCount: 2,
+      health: { ok: true, state: 'ready', detail: '本地模拟传输已就绪' }
+    });
+    assert.equal(JSON.stringify(overview).includes('zhangsan'), false);
+    assert.equal(readWecomSettings(host, { principal: 'guest' }).status, 403);
+    assert.equal(readWecomSettings(host, { method: 'POST' }).status, 405);
+    await host.disposeAll();
+  });
+
+  it('wecom 模式：入站服务就绪后 health.state 变为 listening', async () => {
+    const host = start({
+      mode: 'wecom',
+      allowedUsers: ['zhangsan'],
+      corpId: 'ww-corp',
+      corpSecret: 'secret',
+      agentId: '1000002',
+      token: 'token',
+      encodingAESKey: AES_KEY,
+      apiBase: 'http://127.0.0.1:1',
+      port: 0
+    });
+    await sleep(80);
+    assert.deepEqual(settingsOverview(host).health, { ok: true, state: 'listening', detail: '入站回调服务已就绪' });
+    await host.disposeAll();
+  });
+
+  it('入站服务起不来时 health.state 变为 error，detail 不带本机路径', async () => {
+    // 先占住端口：插件的 server.start() 会拿到 EADDRINUSE。
+    const blocker = createServer(() => {});
+    await new Promise((/** @type {(value?: unknown) => void} */ resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    const address = /** @type {import('node:net').AddressInfo} */ (blocker.address());
+    try {
+      const host = start({
+        mode: 'wecom',
+        allowedUsers: ['zhangsan'],
+        corpId: 'ww-corp',
+        corpSecret: 'secret',
+        agentId: '1000002',
+        token: 'token',
+        encodingAESKey: AES_KEY,
+        apiBase: 'http://127.0.0.1:1',
+        port: address.port
+      });
+      await sleep(120);
+      const health = settingsOverview(host).health;
+      assert.equal(health.ok, false);
+      assert.equal(health.state, 'error');
+      assert.match(health.detail, /^入站回调启动失败/u);
+      assert.equal(health.detail.includes(host.home), false, health.detail);
+      await host.disposeAll();
+    } finally {
+      await new Promise((/** @type {(value?: unknown) => void} */ resolve) => blocker.close(resolve));
+    }
   });
 
   it('插件导出与 core 契约一致', async () => {

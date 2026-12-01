@@ -47,6 +47,10 @@ export function createFakeDsh({ dshHome } = {}) {
   const prompts = [];
   /** @type {Array<Record<string, unknown>>} */
   const creates = [];
+  /** @type {Array<{ id: string, path: string, title: string }>} */
+  const workspaces = [];
+  /** @type {Array<{ path: string, title?: string }>} */
+  const workspaceCreates = [];
   /** @type {Array<Record<string, unknown>>} */
   const cancels = [];
   /** @type {Array<{ sessionId: string, callId: string, batch: any }>} */
@@ -293,6 +297,29 @@ export function createFakeDsh({ dshHome } = {}) {
       return { turn: 0, step: 0, openTurnStartSeq: open?.type === 'turn/start' ? open.seq : null, lastTurn: 0 };
     }
   });
+  // 工作区注册表：list/create 两个面足够覆盖"幂等登记默认工作区"。
+  // create 对同一路径复用已有条目，与真实宿主一致（plugin 侧仍会先 list 再决定是否 create）。
+  services.set('workspaceRegistry', {
+    list() {
+      return workspaces.map((workspace) => ({ ...workspace }));
+    },
+    /**
+     * @param {string} path
+     * @param {string} [title]
+     */
+    async create(path, title) {
+      workspaceCreates.push({ path, ...(title === undefined ? {} : { title }) });
+      const existing = workspaces.find((workspace) => workspace.path === path);
+      if (existing !== undefined) return { ...existing };
+      const workspace = {
+        id: `workspace-${workspaces.length + 1}`,
+        path,
+        title: title ?? path
+      };
+      workspaces.push(workspace);
+      return { ...workspace };
+    }
+  });
   services.set('appExit', (/** @type {number} */ code) => exits.push(code));
   services.set('agentPresets', {
     /** @returns {Promise<Array<{ id: string, name?: string, isDefault?: boolean }>>} */
@@ -337,6 +364,8 @@ export function createFakeDsh({ dshHome } = {}) {
     exits,
     prompts,
     creates,
+    workspaces,
+    workspaceCreates,
     cancels,
     questionAnswers,
     presetSelections,
@@ -363,6 +392,10 @@ export function createFakeDsh({ dshHome } = {}) {
     },
     /** @param {string} sessionId @param {string} [cwd] */
     makeSession,
+    /** @param {string} path @param {string} [title] 预置已有工作区（验证"不覆盖"用） */
+    seedWorkspace(path, title) {
+      workspaces.push({ id: `workspace-${workspaces.length + 1}`, path, title: title ?? path });
+    },
     appendSessionEvent,
     dispatch,
     dispatchWaterfall,

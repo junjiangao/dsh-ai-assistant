@@ -9,13 +9,13 @@ import { eventually } from './support/wait.js';
 
 /**
  * 跑 `--once` 并在提示提交后按脚本推进回合。
- * @param {{ finish: (host: any, sessionId: string) => void, timeoutMs?: number }} options
+ * @param {{ finish: (host: any, sessionId: string) => void, timeoutMs?: number, workspaceDir?: string }} options
  */
-async function runScripted({ finish, timeoutMs = 5000 }) {
+async function runScripted({ finish, timeoutMs = 5000, workspaceDir }) {
   const host = createStartupHost({ dshHome: mkdtempSync(join(tmpdir(), 'once-')) });
   const stdout = capture();
   const stderr = capture();
-  const promise = runOnce({ ctx: host.ctx, task: '报一下时间', timeoutMs, stdout, stderr });
+  const promise = runOnce({ ctx: host.ctx, task: '报一下时间', timeoutMs, workspaceDir, stdout, stderr });
   const sessionId = await eventually(() => host.prompts.at(0)?.sessionId, { label: 'prompt submitted' });
   finish(host, /** @type {string} */ (sessionId));
   const outcome = await promise;
@@ -38,6 +38,18 @@ describe('一次性回合', () => {
     assert.equal(host.creates.length, 1);
     assert.equal(host.prompts[0].content[0].text, '报一下时间');
     assert.match(host.prompts[0].requestId, /^once-/u);
+  });
+
+  it('新会话落在默认工作区（workspaceDir）', async () => {
+    const workspaceDir = join(mkdtempSync(join(tmpdir(), 'once-ws-')), 'workspace');
+    const { host } = await runScripted({
+      workspaceDir,
+      finish: (fake, sessionId) => {
+        fake.append(sessionId, { type: 'turn/start', data: { turn: 0 } });
+        fake.append(sessionId, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+      }
+    });
+    assert.equal(host.creates[0]?.cwd, workspaceDir);
   });
 
   it('多步文本按步拼接，重试只覆盖同一步', async () => {

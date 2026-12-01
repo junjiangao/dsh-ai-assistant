@@ -455,7 +455,9 @@ fi
 
 # 4.3 重装/刷新 profile（绝不传 --start：拉起由第 5 步统一负责）。
 require_stopped "重装 profile 前"
-install_args=(--home "$ASSISTANT_HOME")
+# --local：升级管理的是当前 checkout 自己（预检、源码构建与单元都按它核对），
+# 不允许重装阶段再按远端 main 拉一份缓存把刚验过的东西换掉。
+install_args=(--home "$ASSISTANT_HOME" --local)
 if [ "$NO_SYSTEMD" -eq 1 ]; then install_args+=(--no-systemd); fi
 if [ "$PROTOCOL" = "link" ]; then install_args+=(--link); fi
 say "upgrade: deploy/install.sh ${install_args[*]}（DSH_BIN=$DSH_TARGET）"

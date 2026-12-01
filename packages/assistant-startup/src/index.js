@@ -81,6 +81,7 @@ export function apply(ctx, rawConfig = {}) {
       ctx,
       task: /** @type {string} */ (parsed.task),
       timeoutMs: config.onceTimeoutMs,
+      workspaceDir: config.workspaceDir,
       stdout: internals.stdout,
       stderr: internals.stderr
     })

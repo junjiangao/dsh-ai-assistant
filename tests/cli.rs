@@ -58,6 +58,8 @@ fn backup_round_trip_and_no_overwrite() {
         ("profiles/assistant/node_modules/pkg.js", "cached"),
         ("sessions/workspace/session/session.lock", "transient"),
         ("dsh-releases/release/lib/bin.js", "built"),
+        // install.sh 同步下来的代码缓存：可从远端重新拉取，不该进备份。
+        ("repo/deploy/install.sh", "cached-checkout"),
         ("run/heartbeat.json", "{}"),
     ] {
         fixture.file(&format!("assistant data/{path}"), content);
@@ -104,6 +106,7 @@ fn backup_round_trip_and_no_overwrite() {
     for path in [
         "data/run",
         "data/dsh-releases",
+        "data/repo",
         "data/profiles/assistant/node_modules",
         "data/sessions/workspace/session/session.lock",
     ] {
@@ -214,6 +217,105 @@ fn deployment_subcommands_forward_arguments_and_status() {
         assert_eq!(output.status.code(), Some(12));
         assert_eq!(output.stdout, b"--home\ninstance with spaces\n");
     }
+}
+
+#[test]
+fn deployment_subcommands_use_the_home_repo_cache_without_a_checkout() {
+    let fixture = Fixture::new("repo-cache");
+    for script in [
+        "deploy/install.sh",
+        "deploy/upgrade.sh",
+        "deploy/bin/doctor.sh",
+    ] {
+        fixture.file(
+            &format!("assistant data/repo/{script}"),
+            "printf '%s\\n' \"$@\"\nexit 12\n",
+        );
+    }
+    // 当前目录不是 checkout，--repo / DSH_ASSISTANT_REPO 也没给：应回落到 $DSH_HOME/repo。
+    for command in ["install", "doctor"] {
+        let output = fixture
+            .cli()
+            .args([command, "--home", "assistant data", "--local"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(12), "{command}");
+        assert_eq!(
+            output.stdout,
+            b"--home\nassistant data\n--local\n",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn install_without_a_checkout_refuses_offline_and_local() {
+    let fixture = Fixture::new("no-checkout");
+    fs::create_dir_all(fixture.0.join("assistant data")).unwrap();
+    for flag in ["--offline", "--local", "--link"] {
+        let output = fixture
+            .cli()
+            .args(["install", "--home", "assistant data", flag])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{flag}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("没有本地 checkout"), "{flag}: {stderr}");
+    }
+}
+
+#[test]
+fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("跳过：本机没有 git");
+        return;
+    }
+    let fixture = Fixture::new("bootstrap");
+    let source = fixture.0.join("source");
+    fixture.file(
+        "source/deploy/install.sh",
+        "printf '%s\n' \"$@\"\nexit 12\n",
+    );
+    fixture.file("source/deploy/upgrade.sh", "");
+    fixture.file("source/deploy/bin/doctor.sh", "");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    // 当前目录不是 checkout：install 先把远端同步到 $DSH_HOME/repo，再把这份缓存交给
+    // deploy/install.sh（追加 --offline，同一次安装不再联网 fetch 第二遍）。
+    let output = fixture
+        .cli()
+        .args(["install", "--repo-url"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(12));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("--repo-url\n{}\n--offline\n", source.display())
+    );
+    assert!(fixture
+        .0
+        .join("assistant data/repo/deploy/install.sh")
+        .is_file());
 }
 
 #[test]

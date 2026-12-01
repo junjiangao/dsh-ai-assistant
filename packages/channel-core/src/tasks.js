@@ -105,6 +105,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
         prompt: [{ type: 'text', text: prompt }],
         label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
         signal,
+        // 角色没写 cwd 时不传：子代理继承父会话的工作目录（父会话默认落在 $DSH_HOME/workspace）。
         ...(role.cwd === undefined ? {} : { cwd: role.cwd }),
         ...(role.preset === undefined ? {} : { agentPreset: role.preset }),
         ...(role.model === undefined ? {} : { agentOptions: role.model })

@@ -61,6 +61,7 @@ export function parseCommand(text) {
  * @param {{ info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
  * @param {import('./audit.js').AuditLog} deps.audit
  * @param {import('./runtime.js').RuntimeState} deps.state
+ * @param {string} deps.workspaceDir 新会话的默认工作目录（`$DSH_HOME/workspace`）
  * @param {{
  *   create: (request: any) => Promise<{ sessionId: string, agentPreset?: string }>,
  *   prompt: (request: any, signal: AbortSignal) => Promise<unknown>,
@@ -82,7 +83,7 @@ export function parseCommand(text) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, sessionController, agentPresets, agentRouting, createRoleSession, tasks, fallbackProviders, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, tasks, fallbackProviders, commandsService, questions, approvals, report, sendDirect, notify }) {
   /**
    * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string } }} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
@@ -245,7 +246,8 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     // 无参时优先用**当前配置**里的话题角色，其次才是路由记录：
     // 改了 settings.json 之后，正是靠这一条让老话题的 /new 采纳新 preset/cwd。
     const preset = args === '' ? (event.topic?.preset ?? binding?.agentPreset) : args.split(/\s+/u)[0];
-    const cwd = event.topic?.cwd ?? binding?.cwd;
+    // 与入站建会话同一条口径：话题/绑定都没指定 cwd 时，落在默认工作区。
+    const cwd = event.topic?.cwd ?? binding?.cwd ?? workspaceDir;
     const topicName = event.topic?.name ?? binding?.topic;
     try {
       const request = {

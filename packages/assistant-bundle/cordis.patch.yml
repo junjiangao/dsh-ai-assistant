@@ -43,6 +43,16 @@
     path: !!js "(process.env.DSH_HOME ?? ((process.env.HOME ?? '.') + '/.dsh-assistant')) + '/storages/session-query.sqlite'"
     openAt: first-search
 
+# ── 会话日志：默认关闭官方 API 的 Session Log 上传 ──────────────────────────────
+#
+# dsh-base 里 session-log-deepseek 默认 enabled: true，会把会话内容作为请求字段
+# 随模型调用发给官方 API。个人助理的会话里有身份、记忆与工作区内容，默认不上传；
+# 需要排查官方 API 问题时可在 Web「设置 → 通用 → 在使用官方模型 API 时上传 Session Log」
+# 临时开启：该开关写入 profile 层，加载顺序在本补丁层之后，因此能覆盖这里的默认值。
+- id: session-log-deepseek
+  config:
+    enabled: false
+
 # ── Web 控制台：保留 dsh-web-app 的表现层，只把监听钉在 loopback ─────────────────
 #
 # 为什么要覆盖 webserver / web-runtime：

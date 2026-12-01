@@ -10,17 +10,19 @@ import { systemClock } from './clock.js';
  * @param {any} deps.ctx
  * @param {string} deps.task
  * @param {number} deps.timeoutMs
+ * @param {string} [deps.workspaceDir] 新会话的默认工作目录（`$DSH_HOME/workspace`）
  * @param {{ write: (chunk: string) => void }} deps.stdout
  * @param {{ write: (chunk: string) => void }} deps.stderr
  * @param {{ now: () => number }} [deps.clock]
  * @returns {Promise<{ exitCode: number, text: string, sessionId: string, reason?: any, timedOut?: boolean }>}
  */
-export async function runOnce({ ctx, task, timeoutMs, stdout, stderr, clock = systemClock }) {
+export async function runOnce({ ctx, task, timeoutMs, workspaceDir, stdout, stderr, clock = systemClock }) {
   // 插件 apply 是同步的；其余行（session-controller 等）可能还没挂上。等 Loader 收敛再取服务。
   await ctx.get('loader')?.await?.();
   const sessionController = ctx.get('sessionController');
   if (sessionController === undefined) throw new Error('assistant-startup: --once 需要 sessionController 服务；当前组合没有它');
-  const created = await sessionController.create({});
+  // 与常驻模式的入站/命令同一条口径：一次性回合也用默认工作区，不落到家目录。
+  const created = await sessionController.create({ ...(workspaceDir === undefined ? {} : { cwd: workspaceDir }) });
   const sessionId = /** @type {string} */ (created.sessionId);
   stderr.write(`dsh: 一次性回合（session ${sessionId}）\n`);
 

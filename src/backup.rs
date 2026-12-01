@@ -129,6 +129,8 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         "--exclude=./run",
         "--exclude=./backups",
         "--exclude=./dsh-releases",
+        // repo 是 install.sh 同步下来的代码缓存（可从 GitHub 重新拉取），不进归档。
+        "--exclude=./repo",
         "--exclude=./profiles/*/node_modules",
         "--exclude=./sessions/*/session.lock",
         r"--transform=flags=r;s|^\./|data/|;s|^\.$|data|;s|^env$|config/env|",

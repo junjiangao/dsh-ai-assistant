@@ -11,6 +11,8 @@
 | **多通道接入** | 内置 **Telegram**（Bot API 长轮询，支持群组话题与流式回复）及可选的 **企业微信 / 微信** 通道，统一受 owner 白名单与投递治理约束。 |
 | **本机 Web 控制台** | daemon 模式下同步提供 DSH Web UI，仅绑定回环地址，远程维护通过 SSH 端口转发访问；IM 与 Web 会话审批自动隔离分流。 |
 | **跨会话长期记忆** | 维护长期事实与用户偏好两类记忆文档，按需注入对话上下文并提供受控读写工具。 |
+| **会话全文检索** | 默认启用 sqlite 会话索引（`openAt: first-search`，首次搜索才打开），跨重启可检索历史会话内容。 |
+| **会话日志不上传** | 默认关闭官方 API 的 Session Log 上传（`session-log-deepseek`），会话内容不随模型请求外发。 |
 | **定时推送与指令** | 支持将独立定时任务的产出推送至指定聊天，提供 `/status`、`/usage`、`/retry`、`/notify` 等快捷命令。 |
 | **语音消息转写** | 可选接入兼容的外部转写接口或本地命令，自动转写语音内容并保留原始附件。 |
 | **常驻与自愈** | 单一 systemd 用户服务托管，内置进程健康监测与异常自动恢复机制。 |
@@ -29,12 +31,25 @@
 
 ```sh
 pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
-pnpm install
 cargo install --path . --locked
 dsh-assistant install
 ```
 
-> 本地开发可使用 `dsh-assistant install --link` 挂载工作区本地包。更新代码后重新安装并重启服务即可生效。
+安装默认从 GitHub 拉取代码：把 `--repo-url`（默认 `https://github.com/junjiangao/dsh-ai-assistant.git`）的
+`--ref`（默认 `main`）同步到数据根内的本地缓存 `~/.dsh-assistant/repo`（首次 `git clone --depth 1`，
+之后 `git fetch` 后强制对齐）。安装、preset 生成与 systemd 单元渲染都用这份缓存，
+单元里的 `ExecStartPre` 因此指向 `~/.dsh-assistant/repo/deploy/bin/identity-snapshot.sh`。
+
+| 场景 | 用法 |
+|---|---|
+| 默认（从 GitHub 安装/更新） | `dsh-assistant install` |
+| 用当前 checkout（不联网） | 在 checkout 内：`dsh-assistant install --local`；在 checkout 外：`dsh-assistant --repo <目录> install --local` |
+| 只用已有缓存（不联网） | `dsh-assistant install --offline` |
+| 本地开发（`link:` 挂载） | `dsh-assistant install --link`，改代码后重装并重启生效 |
+| 指定仓库/分支 | `--repo-url <url>` `--ref <tag-or-branch>`，或 `DSH_ASSISTANT_REPO_URL` / `DSH_ASSISTANT_REPO_REF` |
+
+> 升级（`dsh-assistant upgrade`）始终使用它所在的 checkout（等价于 `--local`），不会再按远端分支换代码。
+> 缓存目录由安装器维护（会被强制对齐到远端 ref），不要在里面改代码；删除它会让单元的 `ExecStartPre` 找不到脚本，重跑一次安装即可恢复。
 
 ### 2. 配置环境变量
 
@@ -113,7 +128,22 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。长连接兼容 Node 22–26，支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。
 
-Telegram 对话终稿优先使用 Bot API 10.1 `sendRichMessage` 原生渲染 Markdown（含表格），在不支持或解析被拒时自动回退至 `sendMessage` + `entities`（含表格列表降级）。私聊默认使用原生流式草稿，群组和群话题使用消息编辑，IM 会话的审批与提问内联按钮按路由归属优先认领，与 Web 控制台互不干扰。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由。
+Telegram 对话终稿优先使用 Bot API 10.1 `sendRichMessage` 原生渲染 Markdown（含表格），在不支持或解析被拒时自动回退至 `sendMessage` + `entities`（含表格列表降级）。私聊默认使用原生流式草稿，群组和群话题使用消息编辑，IM 会话的审批与提问内联按钮按路由归属优先认领，与 Web 控制台互不干扰。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由；企业微信通道的模式与连接状态在同一页展示。
+
+### 默认工作区与新建会话
+
+助理的所有新会话默认落在 `~/.dsh-assistant/workspace`（话题规则、角色配置或请求里显式指定 `cwd` 时以其为准）。
+daemon 启动时会把该目录幂等登记为名为 **Assistant** 的工作区，Web 控制台据此把这些会话归到同一组；
+已有同路径条目时保留原有标题，不覆盖。工作区内的文件就是助理可见的默认目录，
+上传的附件在 `workspace/inbox/` 下按日期归档。
+
+### 会话检索与会话日志
+
+- **会话全文检索默认开启（推荐）**：sqlite 索引位于 `~/.dsh-assistant/storages/session-query.sqlite`，
+  `openAt: first-search` 让它在第一次搜索时才打开，启动阶段不额外占用资源。
+- **Session Log 上传默认关闭**：`session-log-deepseek` 被显式设为 `enabled: false`，会话内容不会作为请求字段
+  随模型调用发往官方 API。需要排查官方 API 问题时，可在 Web「设置 → 通用 → 在使用官方模型 API 时上传 Session Log」
+  按需开启；该开关写入 profile 层，加载顺序在 bundle 补丁之后，因此能覆盖默认值。
 
 ### 权限与安全模型
 

@@ -474,6 +474,49 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function WecomSettingsOverview() {
+      const [data, setData] = useState(null);
+      const [error, setError] = useState(null);
+      const [attempt, setAttempt] = useState(0);
+      useEffect(() => {
+        const controller = new AbortController();
+        (async () => {
+          const response = await fetch('/assistant-settings/wecom', { signal: controller.signal });
+          if (response.status === 404) throw new Error('当前实例未启用企业微信。');
+          if (!response.ok) throw new Error('暂时无法读取企业微信状态。');
+          const overview = await response.json();
+          if (!controller.signal.aborted) setData(overview);
+        })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
+        return () => controller.abort();
+      }, [attempt]);
+
+      const modes = { simulated: '本地模拟', wecom: '企业微信应用回调', bot: '智能机器人长连接', bridge: '桥接进程' };
+      const states = {
+        starting: '正在启动', connected: '长连接已连接', disconnected: '长连接已断开',
+        listening: '入站回调监听中', ready: '已就绪', error: '启动失败'
+      };
+      const health = data?.health ?? {};
+      const state = states[health.state] ?? health.state ?? '未知';
+      return h('div', { className: 'assistant-policy' },
+        h('div', { className: 'assistant-policy-heading' },
+          h('div', null, h('h3', null, '企业微信'),
+            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的模式与连接状态。'))),
+        !data ? error
+          ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
+            h('p', null, error),
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
+          : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取通道状态…')
+          : h('div', { className: 'assistant-policy' },
+            h('dl', { className: 'assistant-task-card assistant-channel-details' },
+              h('dt', null, '模式'), h('dd', null, modes[data.mode] ?? data.mode),
+              h('dt', null, '账号'), h('dd', null, data.account),
+              h('dt', null, '白名单成员'), h('dd', null, String(data.allowedUserCount) + ' 人'),
+              h('dt', null, '连接状态'), h('dd', null, (health.ok ? '正常 · ' : '异常 · ') + state)),
+            health.detail ? h('p', { className: 'assistant-policy-note' }, health.detail) : null,
+            h('p', { className: 'assistant-policy-note' }, '修改企业微信通道配置后重启服务。'))
+      );
+    }
+
     function PersonalAssistantSettings() {
       const [active, setActive] = useState(0);
       const [data, setData] = useState(null);
@@ -511,7 +554,9 @@ window.__ModuleLoader__.load({
         data ? h(AgentRoleSettings, { initial: data }) : placeholder,
         data ? h(AgentTaskSettings, { initial: data }) : placeholder,
         h(ModelFallbackSettings),
-        h(TelegramSettingsOverview)
+        h('div', { className: 'assistant-policy' },
+          h(TelegramSettingsOverview),
+          h(WecomSettingsOverview))
       ];
 
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },

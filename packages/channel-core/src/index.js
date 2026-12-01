@@ -21,6 +21,7 @@ import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
+import { ensureWorkspace } from './workspace.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
@@ -78,6 +79,22 @@ export function apply(ctx, rawConfig = {}) {
   for (const dir of [config.runDir, config.channelsDir, config.auditDir, config.workspaceDir]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+
+  // 默认工作区：把 $DSH_HOME/workspace 登记成「Assistant」，Web 控制台才能按工作区归组。
+  // 幂等（已有同路径条目就不动），且不阻塞通道接线：workspaceRegistry 要等 Loader 收敛才挂上。
+  void (async () => {
+    await /** @type {any} */ (ctx.get('loader'))?.await?.();
+    try {
+      const result = await ensureWorkspace({
+        registry: ctx.get('workspaceRegistry'),
+        workspaceDir: config.workspaceDir
+      });
+      if (result.created) logger.info('channel-core: 已登记默认工作区 ' + config.workspaceDir + '（Assistant）');
+    } catch (error) {
+      // 登记失败不影响会话：没有工作区条目时宿主仍按目录建会话，只是 Web 侧看不到归组。
+      logger.warn('channel-core: 登记默认工作区失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+  })();
 
   // ── 单实例锁 ────────────────────────────────────────────────────────────────
   const lock = new PidLock({ path: join(config.runDir, 'host.pid') });
@@ -256,6 +273,7 @@ export function apply(ctx, rawConfig = {}) {
     logger,
     audit,
     state,
+    workspaceDir: config.workspaceDir,
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
     agentPresets: () => /** @type {any} */ (ctx.get('agentPresets')),
     agentRouting,

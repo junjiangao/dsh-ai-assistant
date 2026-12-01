@@ -108,6 +108,7 @@ export async function createRoleSession(ctx, request, role) {
   const controller = ctx.get('sessionController');
   const selection = role?.model;
   if (selection !== undefined) await ctx.get('llm').resolveCallConfig(selection);
+  // cwd 的优先级：角色配置 > 请求（入站/命令已把"话题显式 cwd 或默认工作区"写进 request）。
   const created = await controller.create({
     ...request, ...(role?.cwd === undefined ? {} : { cwd: role.cwd }),
     ...(role?.preset === undefined ? {} : { agentPreset: role.preset })

@@ -217,20 +217,25 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
    * @returns {Promise<{ sessionId: string, agentPreset?: string } | { error: unknown }>}
    */
   async function createSession(topic, role) {
-    /** @type {{ agentPreset?: string, cwd?: string }} */
+    // 话题规则里的 cwd 优先；没写就用默认工作区（$DSH_HOME/workspace），
+    // 这样每个新会话都落在同一个被 Web 归组的工作区里，而不是各自以家目录为根。
+    const topicCwd = typeof topic?.cwd === 'string' ? topic.cwd : undefined;
+    const topicPreset = typeof topic?.preset === 'string' ? topic.preset : undefined;
+    /** @type {{ agentPreset?: string, cwd: string }} */
     const request = {
-      ...(typeof topic?.preset === 'string' ? { agentPreset: topic.preset } : {}),
-      ...(typeof topic?.cwd === 'string' ? { cwd: topic.cwd } : {})
+      ...(topicPreset === undefined ? {} : { agentPreset: topicPreset }),
+      cwd: topicCwd ?? config.workspaceDir
     };
     try {
       return createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
     } catch (error) {
       if (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model)) return { error };
-      if (request.agentPreset === undefined && request.cwd === undefined) return { error };
+      // 只有话题里真的写了东西才值得回退重试：否则这次失败与"话题规则"无关。
+      if (topicPreset === undefined && topicCwd === undefined) return { error };
       logger.warn(`channel-core: 话题规则建会话失败（${messageOf(error)}），回退默认配置`);
       audit.record('topic-role-fallback', { channel: 'inbound', topic: topic?.name, error: messageOf(error) });
       try {
-        return await sessionController.create({});
+        return await sessionController.create({ cwd: config.workspaceDir });
       } catch (fallbackError) {
         return { error: fallbackError };
       }

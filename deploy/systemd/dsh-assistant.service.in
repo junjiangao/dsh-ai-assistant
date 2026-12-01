@@ -40,14 +40,15 @@ ExecStart=@DSH_BIN@ --profile assistant
 Environment=DSH_HOME=@ASSISTANT_HOME@
 Environment=ASSISTANT_HOME=@ASSISTANT_HOME@
 Environment=HOME=%h
-Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
 Environment=DSH_ASSISTANT_WATCHDOG=1
 EnvironmentFile=@CONFIG_DIR@/env
 # 基础进程约束：禁止提权并隔离 /tmp；文件写入策略由 DSH 配置决定。
+# 不启用 RestrictSUIDSGID=yes：NoNewPrivileges=yes 已阻止提权，而 RestrictSUIDSGID 的 seccomp 规则
+# 会导致部分 Linux 内核下 bubblewrap（bwrap）沙箱打开根路径返回 ENOSYS，使 workspace-write 下的 bash 不可用。
 NoNewPrivileges=yes
 PrivateTmp=yes
-RestrictSUIDSGID=yes
 WorkingDirectory=@ASSISTANT_HOME@/workspace
 # 只有"非 0 退出/被信号杀死"才重启：显式 stop 后保持停止。
 Restart=on-failure

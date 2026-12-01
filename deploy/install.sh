@@ -4,6 +4,17 @@
 # 幂等：重复执行只补齐缺失项，不覆盖已有的身份文件与 env。
 # 用法：
 #   deploy/install.sh [--dry-run] [--start] [--no-systemd] [--link] [--home <dir>]
+#                     [--local] [--offline] [--repo-url <url>] [--ref <ref>]
+#
+# 代码来源（默认从 GitHub 同步到数据根内的本地缓存）：
+#   默认：把 --repo-url（默认 https://github.com/junjiangao/dsh-ai-assistant.git）的 --ref
+#        （默认 main）同步到 $DSH_HOME/repo（首次 git clone --depth 1，之后 fetch + checkout），
+#        再用这份缓存做 file: 快照安装、preset 生成与 systemd 单元渲染。单元里的
+#        ExecStartPre 因此指向 $DSH_HOME/repo/deploy/bin/identity-snapshot.sh。
+#   --local：用当前 checkout，不联网（升级、本地开发与 CI 用）。
+#   --offline：不联网，直接复用已有的 $DSH_HOME/repo。
+#   --link：本地开发，link: 挂载当前 checkout（隐含不拉取）。
+#   仓库地址/分支也可用环境变量 DSH_ASSISTANT_REPO_URL / DSH_ASSISTANT_REPO_REF。
 #
 # 数据根固定为 ~/.dsh-assistant（不沿用环境里的 DSH_HOME：从 dsh 里跑脚本时它指向 ~/.dsh，
 # 那是桌面 Web 的数据根）。--home 可覆盖到别的目录。
@@ -24,7 +35,14 @@
 #   6. 跑一次 identity-snapshot。
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 当前 checkout（脚本自己所在的那份）：--local/--link 用它，默认模式下只作为兜底。
+SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$SOURCE_ROOT"
+DEFAULT_REPO_URL="https://github.com/junjiangao/dsh-ai-assistant.git"
+REPO_URL="${DSH_ASSISTANT_REPO_URL:-$DEFAULT_REPO_URL}"
+REPO_REF="${DSH_ASSISTANT_REPO_REF:-main}"
+OFFLINE=0
+LOCAL=0
 # 助理固定用独立数据根。注意：从 dsh 进程里跑本脚本时环境里常常带着 DSH_HOME=~/.dsh
 # （桌面 Web 的数据根），直接沿用会把 assistant profile 装进桌面数据根，所以这里只认自己的变量。
 ASSISTANT_HOME="${ASSISTANT_HOME:-$HOME/.dsh-assistant}"
@@ -41,12 +59,23 @@ while [ "$#" -gt 0 ]; do
     --start) START=1 ;;
     --no-systemd) USE_SYSTEMD=0 ;;
     --link) BUNDLE_PROTOCOL="link" ;;
+    --local) LOCAL=1 ;;
+    --offline) OFFLINE=1 ;;
+    --repo-url)
+      [ "$#" -ge 2 ] || { echo "install: --repo-url 需要仓库地址" >&2; exit 2; }
+      REPO_URL="$2"; shift ;;
+    --repo-url=*) REPO_URL="${1#--repo-url=}" ;;
+    --ref)
+      [ "$#" -ge 2 ] || { echo "install: --ref 需要分支或标签" >&2; exit 2; }
+      REPO_REF="$2"; shift ;;
+    --ref=*) REPO_REF="${1#--ref=}" ;;
     --home)
       [ "$#" -ge 2 ] || { echo "install: --home 需要目录参数" >&2; exit 2; }
       ASSISTANT_HOME="$2"; shift ;;
     --home=*) ASSISTANT_HOME="${1#--home=}" ;;
     -h|--help)
-      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+      # 用法说明就是文件头的注释块：按"到 set -euo pipefail 为止"截取，加参数时不用同步改行号。
+      sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "install: 未知参数 $1" >&2; exit 2 ;;
@@ -84,6 +113,56 @@ run() {
     "$@"
   fi
 }
+
+# ── 0. 代码来源：默认同步 GitHub 到数据根内的本地缓存 ───────────────────────────
+# 缓存放在数据根里（$DSH_HOME/repo），这样单元里的 ExecStartPre 与后续升级都不依赖
+# 当初在哪份 checkout 里跑的安装；--local/--link 才用调用者自己的那一份。
+REPO_CACHE="$ASSISTANT_HOME/repo"
+sync_repository() {
+  if [ "$LOCAL" -eq 1 ] || [ "$BUNDLE_PROTOCOL" = "link" ]; then
+    REPO_ROOT="$SOURCE_ROOT"
+    say "install: 使用本地 checkout $REPO_ROOT（--local/--link，不拉取）"
+    return 0
+  fi
+  REPO_ROOT="$REPO_CACHE"
+  if [ "$OFFLINE" -eq 1 ]; then
+    if [ ! -f "$REPO_ROOT/deploy/install.sh" ]; then
+      echo "install: --offline 需要已有的本地缓存 $REPO_ROOT；先联网安装一次，或改用 --local" >&2
+      exit 1
+    fi
+    say "install: --offline 复用本地缓存 $REPO_ROOT（不联网）"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ] && [ ! -d "$REPO_ROOT" ]; then
+    say "  + 同步 $REPO_URL（$REPO_REF）到 $REPO_ROOT（dry-run 不执行；后续计划按当前 checkout 打印）"
+    REPO_ROOT="$SOURCE_ROOT"
+    return 0
+  fi
+  command -v git >/dev/null 2>&1 || {
+    echo "install: 需要 git 才能同步 $REPO_URL；或改用 --local（当前 checkout）" >&2
+    exit 1
+  }
+  if [ -d "$REPO_ROOT/.git" ]; then
+    say "install: 更新本地缓存 $REPO_ROOT（$REPO_URL $REPO_REF）"
+    # 直接按目标 URL 拉取而不是 fetch origin：缓存目录里的 origin 可能是上一次安装的仓库，
+    # 改用 --repo-url 换仓库时必须真的从新地址取代码，不能静默沿用旧 remote。
+    run git -C "$REPO_ROOT" fetch --depth 1 "$REPO_URL" "$REPO_REF"
+    # 缓存目录归安装器所有：强制对齐到远端 ref，绝不留本地改动（改代码请用 --link/--local）。
+    run git -C "$REPO_ROOT" checkout --force --detach FETCH_HEAD
+  elif [ -e "$REPO_ROOT" ]; then
+    echo "install: $REPO_ROOT 已存在但不是 git 仓库；移走它，或改用 --local" >&2
+    exit 1
+  else
+    say "install: 首次克隆 $REPO_URL（$REPO_REF）到 $REPO_ROOT"
+    run git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$REPO_ROOT"
+  fi
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$REPO_ROOT/deploy/install.sh" ]; then
+    echo "install: $REPO_ROOT 不是有效的项目 checkout（缺少 deploy/install.sh）" >&2
+    exit 1
+  fi
+}
+sync_repository
+say "install: 代码来源 $REPO_ROOT"
 
 # ── 0. 前置检查 ────────────────────────────────────────────────────────────────
 DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
