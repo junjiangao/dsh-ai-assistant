@@ -97,7 +97,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 - `/status`：查看服务运行状态与通道健康概况
 - `/model [provider/model] [effort]`：查看模型，或同时切换当前会话和宿主默认模型
-- `/agent list`、`/agent use <角色>`：在当前聊天切换角色
+- `/agent list`、`/agent use <角色>`、`/agent reset`：查看、切换或恢复当前入口的默认角色
 - `/task start <角色> <任务>`、`/task list`、`/task status <ID>`：分派和查看后台任务
 - `/task reply <ID> <内容>`、`/task cancel <ID>`：补充说明、回答任务提问或取消任务
 - `/usage`：查看当前会话用量统计
@@ -108,7 +108,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 主模型由 DSH 的 `agent-default-model` 保存，`/model` 始终选择真实 provider 和 model。参照 Hermes，在同一 profile 的 `cordis.patch.yml` 中另配按顺序使用的 `fallback_providers`。以下两条路由需要已在 DSH 的 provider 配置中登记。
 
-在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 个人助手」。在「Agent 角色」编辑职责、工作目录、预设和模型，在「后台任务」调整执行期限，在「备用模型」添加、移除或排序。各页签独立保存，设置会应用到运行中的服务。
+在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 个人助手」。在「Agent 角色」编辑职责、多行人格、工作目录、预设和模型，在「消息通道」管理角色绑定，在「后台任务」调整执行期限并查看最近任务，在「备用模型」管理模型回退顺序。各页签独立保存，设置会应用到运行中的服务。
 
 ```yaml
 - id: agent-default-model
@@ -124,9 +124,9 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 出现限流、超时等错误时，已配置的备用路由可在主模型产生内容前接管该请求。回退完成后，会话的模型选择和部署默认值仍为主模型。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
 
-角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。用 `/agent list` 查看职责，用 `/agent use <角色>` 切换当前聊天和话题的角色会话。
+角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。具名角色默认有独立目录 `$DSH_HOME/role-workspaces/<roleId>`。各入口中的角色会话独立延续，在 DSH Web 中归到同一个角色工作区。
 
-后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
+后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派目标、约束、验收项和前置任务，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
 ### 消息通道
 
@@ -134,11 +134,11 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 Telegram 新发的 Markdown 终稿可用 `sendRichMessage` 渲染表格，接口不支持或解析被拒时回退至 `sendMessage` + `entities`，表格以列表呈现。默认 `auto` 模式下，私聊优先使用原生流式草稿，群聊与话题使用消息编辑。`edit` 统一使用消息编辑，`off` 只发终稿。IM 的审批与提问按会话路由优先认领。
 
-在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 增加 `role`，例如 `"role": "researcher"`，重启后生效。「消息通道」页签以只读方式展示已启用通道的配置。没有启用任何通道时显示空态。
+在「消息通道 → 角色入口绑定」可绑定 Telegram Topic、企微实例或某个聊天，也可用 `channel-core.config.roleBindings` 提供部署默认值。无统一绑定时沿用现有 Telegram `topics[].role`。多机器人群可设置首响、点名上限和轮询，详见[多角色入口与协作](docs/design/multi-role-routing.md)。
 
 ### 默认工作区与新建会话
 
-助理的所有新会话默认落在 `~/.dsh-assistant/workspace`（话题规则、角色配置或请求里显式指定 `cwd` 时以其为准）。
+默认角色的新会话落在 `~/.dsh-assistant/workspace`，兼容已有话题目录。具名角色或显式绑定到默认工作区的入口用该角色的有效目录。
 daemon 启动时会把该目录幂等登记为名为 **Assistant** 的工作区，Web 控制台据此把这些会话归到同一组；
 已有同路径条目时保留原有标题，不覆盖。工作区内的文件就是助理可见的默认目录，
 上传的附件在 `workspace/inbox/` 下按日期归档。

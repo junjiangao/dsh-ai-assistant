@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { apply } from '../src/index.js';
+import { configuredGroupRouting, createGroupClaims } from '../src/group-routing.js';
+import { createRoleWorkspaces } from '../src/workspace.js';
+import { inboundEvent } from './support/core.js';
+import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
+import { eventually } from './support/wait.js';
+
+const chatId = '-1001234';
+const topic = { chatId, threadId: '42', chatType: 'supergroup', isForum: true };
+
+async function attach(fake, id) {
+  const adapter = createFakeAdapter({ id });
+  const host = fake.ctx.get('channelCore').registerAdapter(adapter.adapter);
+  await adapter.adapter.start(host);
+  return { adapter, host };
+}
+
+test('Telegram Topic 和企微实例分别建会话，共用原生角色工作区和人格配置', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  let section;
+  fake.ctx.provide('systemPrompt', { section(spec) { section = spec; return () => {}; } });
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'], 'wecom-ops': ['7'] },
+    agents: { ops: { name: '运维', persona: '先核对症状。\n再给结论，保留 {{literal}}。' } },
+    roleBindings: [
+      { channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'ops', mode: 'fixed' },
+      { channel: 'wecom-ops', account: 'default', roleId: 'ops', mode: 'fixed' }
+    ]
+  });
+  const tg = await attach(fake, 'telegram');
+  const wecom = await attach(fake, 'wecom-ops');
+  const first = await tg.host.ingest(inboundEvent({ ...topic, topic: { cwd: '/ignored-legacy-topic' } }));
+  const second = await wecom.host.ingest(inboundEvent({ channel: 'wecom-ops', chatId: '7' }));
+  assert.notEqual(first.sessionId, second.sessionId);
+  assert.ok(first.sessionId && second.sessionId);
+  const cwd = join(fake.home, 'role-workspaces', 'ops');
+  assert.deepEqual(fake.creates.map((row) => row.cwd), [cwd, cwd]);
+  const workspace = fake.workspaces.find((row) => row.path === cwd);
+  assert.deepEqual(workspace.sessionIds, [first.sessionId, second.sessionId]);
+  assert.equal(workspace.title, '运维');
+  assert.equal(section.interpolate, false);
+  assert.equal(section.text({ session: { id: second.sessionId } }), '## 当前角色人格\n\n先核对症状。\n再给结论，保留 {{literal}}。');
+  assert.equal(section.text({ session: { id: 'web-session' } }), '');
+  await tg.host.ingest(inboundEvent({ ...topic, text: '/agent use default' }));
+  assert.match(tg.adapter.lastText(), /固定/u);
+  const continued = await tg.host.ingest(inboundEvent(topic));
+  assert.equal(continued.sessionId, first.sessionId);
+  const general = await tg.host.ingest(inboundEvent({ chatId, isForum: true }));
+  assert.notEqual(general.sessionId, first.sessionId);
+  assert.equal(fake.creates.at(-1).cwd, join(fake.home, 'workspace'));
+});
+
+test('同入口跨角色切换后，审批按原始 owner 处理，复制按钮不能取消原审批', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7', '8'] }, agents: { ops: {}, review: {} },
+    roleBindings: [{ channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'ops', mode: 'default' }]
+  });
+  const { adapter, host } = await attach(fake, 'telegram');
+  const first = await host.ingest(inboundEvent(topic));
+  const waiting = fake.dispatchWaterfall('approval/request', { agent: { id: first.sessionId }, toolName: 'test' });
+  const outbound = await eventually(() => adapter.outbox.find((row) => row.buttons?.[0]?.[0]?.data?.startsWith('ap:')));
+  await host.ingest(inboundEvent({ ...topic, text: '/agent use review' }));
+  const review = await host.ingest(inboundEvent(topic));
+  assert.notEqual(review.sessionId, first.sessionId);
+  const reply = { ...topic, text: '', kind: 'callback', callback: { id: 'approval', data: outbound.buttons[0][0].data } };
+  assert.equal((await host.ingest(inboundEvent({ ...reply, userId: '8' }))).status, 'denied');
+  assert.equal((await host.ingest(inboundEvent(reply))).detail, 'approval-decided');
+  assert.equal(await waiting, 'allowed-once');
+  await host.ingest(inboundEvent({ ...topic, text: '/agent reset' }));
+  assert.equal((await host.ingest(inboundEvent(topic))).sessionId, first.sessionId);
+});
+
+test('注册表恢复后补挂旧记录，重复符号链接路径被拒绝', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-role-workspace-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'workspace'));
+  const role = { id: 'ops', cwd: join(dir, 'role-workspaces', 'ops'), persona: '旧人格' };
+  const roles = new Map([[role.id, role]]);
+  let registry;
+  const options = { dshHome: dir, dir, roles: () => roles, registry: () => registry, warn() {} };
+  const first = createRoleWorkspaces(options);
+  const cwd = first.prepare(role, dir);
+  await first.record('session-1', role, cwd);
+  assert.equal(first.get('session-1').pending, true);
+  const created = [];
+  const attached = [];
+  registry = {
+    list: () => created,
+    create(path, title) { const item = { id: 'w', path, title }; created.push(item); return item; },
+    resolveByPath: () => ({ attachSession: (id) => attached.push(id) })
+  };
+  const recovered = createRoleWorkspaces(options);
+  await recovered.retry();
+  await recovered.record('session-1', { ...role, persona: '新人格' }, cwd);
+  assert.deepEqual(attached, ['session-1']);
+  assert.equal(recovered.get('session-1').persona, '旧人格');
+  assert.equal(recovered.get('session-1').pending, false);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'role-sessions.json'), 'utf8'))['session-1'].cwd, cwd);
+  symlinkSync(cwd, join(dir, 'alias'));
+  roles.set('review', { id: 'review', cwd: join(dir, 'alias') });
+  assert.throws(() => recovered.prepare(role, dir), /目录已被角色 review 使用/u);
+});
+
+test('群首响、点名额度和持久化轮询对多个机器人得出一致认领', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-group-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const names = ['总台', '运维', '审查'];
+  const channels = ['wecom-main', 'wecom-ops', 'wecom-review'];
+  const policy = { chatId: 'group-id', primary: names[0], maxResponders: 2, botUsers: ['bot-user'],
+    members: channels.map((channel, index) => ({ channel, account: 'default', alias: names[index] })) };
+  const options = (mode) => ({ dir, warn: assert.fail, policies: configuredGroupRouting([{ ...policy, mode }]) });
+  const list = (claim, messageId, fields) => channels.map((channel) => claim(inboundEvent({
+    channel, chatId: 'group-id', chatType: 'group', groupMessageId: messageId, ...fields
+  })).accepted);
+  const primary = createGroupClaims(options('primary'));
+  assert.deepEqual(list(primary, 'a'), [true, false, false]);
+  assert.deepEqual(list(primary, 'b', { groupMentions: ['审查', '运维', '总台'] }), [false, true, true]);
+  assert.deepEqual(list(primary, 'c', { userId: 'bot-user' }), [false, false, false]);
+  let rotate = createGroupClaims(options('round-robin'));
+  assert.deepEqual(list(rotate, 'a'), [true, false, false]);
+  assert.deepEqual(list(rotate, 'b'), [false, true, false]);
+  rotate = createGroupClaims(options('round-robin'));
+  assert.deepEqual(list(rotate, 'b'), [false, true, false]);
+  assert.deepEqual(list(rotate, 'c'), [false, false, true]);
+  assert.deepEqual(list(rotate, undefined), [true, false, false]);
+});

@@ -317,6 +317,8 @@ describe('channel-wecom 插件', () => {
       instance: 'wecom',
       account: 'default',
       allowedUserCount: 2,
+      modeSource: 'Profile', notes: [],
+      streaming: { mode: 'off', source: '传输模式', revision: 0, override: false, supported: false },
       health: { ok: true, state: 'ready', detail: '本地模拟传输已就绪' }
     };
     // 单实例时 instances 里就它自己：控制台按数组渲染，旧脚本仍读顶层字段。
@@ -429,7 +431,7 @@ describe('channel-wecom 插件', () => {
     try {
       apply(host.ctx, { home: mkdtempSync(join(tmpdir(), 'wecom-multi-skip-')) });
       assert.deepEqual(host.adapters.map((/** @type {any} */ adapter) => adapter.id), ['work']);
-      assert.equal(host.logs.some((line) => line.includes('实例 home 未启用')), true, host.logs.join('\n'));
+      assert.equal(host.logs.some((line) => line.includes('home · 缺少 DSH_WECOM_HOME_MODE')), true, host.logs.join('\n'));
       await host.disposeAll();
     } finally {
       multi.restore();

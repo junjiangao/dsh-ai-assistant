@@ -103,3 +103,47 @@ describe('通道配置', () => {
     assert.deepEqual(parseUsers(undefined), []);
   });
 });
+
+it('显式名单中只有实例级模式生效，诊断个别错误及端口和身份冲突', async () => {
+  const { resolveInstances } = await import('../src/instances.js');
+  const sources = env({
+    DSH_WECOM_INSTANCES: 'wecom,empty,missing,work,ops-prod,ops_prod',
+    DSH_WECOM_MODE: 'bot', DSH_WECOM_WECOM_MODE: 'simulated',
+    DSH_WECOM_ALLOWED_USERS: 'owner', DSH_WECOM_EMPTY_MODE: ' ',
+    DSH_WECOM_WORK_MODE: 'wrong', DSH_WECOM_OPS_PROD_MODE: 'simulated'
+  });
+  const rows = Object.fromEntries(resolveInstances({ mode: 'wecom' }, sources).map((row) => [row.instance, row]));
+  assert.equal(rows.wecom.config.mode, 'simulated');
+  assert.equal(rows.wecom.modeSource, 'DSH_WECOM_WECOM_MODE');
+  assert.equal(rows.empty.config, undefined);
+  assert.equal(rows.empty.issue, undefined);
+  assert.match(rows.missing.issue, /DSH_WECOM_MISSING_MODE.*bot/u);
+  assert.match(rows.work.issue, /只能是/u);
+  assert.match(rows['ops-prod'].issue, /前缀冲突/u);
+  assert.match(rows.ops_prod.issue, /前缀冲突/u);
+
+  const clashes = resolveInstances({}, env({
+    ...FULL, DSH_WECOM_INSTANCES: 'a,b,c,d',
+    DSH_WECOM_A_MODE: 'wecom', DSH_WECOM_B_MODE: 'bridge',
+    DSH_WECOM_BRIDGE_URL: 'http://localhost/send', DSH_WECOM_ALLOWED_USERS: 'owner',
+    DSH_WECOM_C_MODE: 'bot', DSH_WECOM_D_MODE: 'bot', DSH_WECOM_BOT_ID: 'shared', DSH_WECOM_BOT_SECRET: 'example'
+  }));
+  assert.match(clashes[0].issue, /端口冲突/u);
+  assert.match(clashes[1].issue, /端口冲突/u);
+  assert.match(clashes[2].issue, /身份重复/u);
+  assert.match(clashes[3].issue, /身份重复/u);
+});
+
+it('同一企微身份允许 Secret 轮换，拒绝实例名称复用或模式切换', async (t) => {
+  const { verifyInstanceIdentity } = await import('../src/instances.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const home = mkdtempSync(join(tmpdir(), 'wecom-identity-test-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const raw = { home, mode: 'bot', botId: 'example', botSecret: 'initial', allowedUsers: ['owner'] };
+  verifyInstanceIdentity(resolveWecomConfig(raw, env({})), true);
+  verifyInstanceIdentity(resolveWecomConfig({ ...raw, botSecret: 'rotated' }, env({})), false);
+  assert.throws(() => verifyInstanceIdentity(resolveWecomConfig({ ...raw, botId: 'other' }, env({})), true), /新的实例名/u);
+  assert.throws(() => verifyInstanceIdentity(resolveWecomConfig({ ...raw, mode: 'simulated' }, env({})), true), /新的实例名/u);
+});

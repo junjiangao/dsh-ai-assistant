@@ -141,7 +141,8 @@ async function channelProbes(config) {
     }
   }];
   const wecomMode = (internals.env.DSH_WECOM_MODE ?? '').trim();
-  if (wecomMode === '') {
+  const namedPrefix = 'DSH_WECOM_' + (internals.env.DSH_WECOM_INSTANCE ?? '').trim().toUpperCase().replaceAll('-', '_') + '_MODE';
+  if (!wecomMode && !(internals.env.DSH_WECOM_INSTANCES ?? '').trim() && !(internals.env[namedPrefix] ?? '').trim()) {
     channels.push({ id: 'wecom', detail: '未启用（未设置 DSH_WECOM_MODE）' });
     return channels;
   }

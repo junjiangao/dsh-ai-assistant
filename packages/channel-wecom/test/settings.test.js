@@ -9,6 +9,7 @@ function createCtx() {
   /** @type {(() => any)[]} */
   const disposers = [];
   const webServer = {
+    protocol: 'http:',
     /** @param {any} route */
     register(route) {
       routes.push(route);
@@ -197,4 +198,40 @@ describe('channel-wecom 控制台状态接口', () => {
     assert.deepEqual(body.instances[0].health, body.health);
     assert.equal(response.body.includes('/home/user'), false);
   });
+});
+
+it('owner 可并发编辑不同 Bot 的展示设置，同实例旧版本冲突且可恢复默认', async (t) => {
+  const { Readable } = await import('node:stream');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createReplySettings } = await import('../src/settings.js');
+  const root = await mkdtemp(join(tmpdir(), 'wecom-reply-setting-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'reply.json');
+  const model = createReplySettings(path);
+  const host = createCtx();
+  register(host, ['ops', 'work'].map((instance) => ({
+    config: { ...config, instance, mode: 'bot' },
+    getHealth: okHealth,
+    streaming: () => model.read(instance, 'off', '部署'),
+    editStreaming: (revision, mode) => model.save(instance, revision, mode)
+  })));
+  async function save(instance, mode, revision = 0, origin = 'http://local') {
+    const route = host.routes.find(({ path }) => path === '/assistant-settings/wecom');
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ instance, revision, mode }))]), {
+      method: 'PUT', headers: { origin, host: 'local', 'content-type': 'application/json' }
+    });
+    let status;
+    await route.handler(req, { writeHead(value) { status = value; return this; }, end() {} }, { principal: { kind: 'owner' } });
+    return status;
+  }
+  assert.equal(await save('ops', 'stream', 0, 'https://another.example'), 403);
+  assert.equal(await save('ops', 'stream'), 200);
+  assert.equal(await save('work', 'status'), 200);
+  assert.equal(await save('ops', 'off'), 409);
+  assert.equal(createReplySettings(path).read('ops', 'off', '部署').mode, 'stream');
+  assert.equal(await save('ops', null, 1), 200);
+  assert.equal(model.read('ops', 'off', '部署').mode, 'off');
+  assert.equal(model.read('work', 'off', '部署').mode, 'status');
 });

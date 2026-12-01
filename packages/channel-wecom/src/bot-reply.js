@@ -1,0 +1,143 @@
+import { randomUUID } from 'node:crypto';
+import { splitTextByBytes } from './render.js';
+
+const STREAM_BYTES = 20480;
+const INITIAL_WINDOW_MS = 5000;
+const STREAM_WINDOW_MS = 360000;
+const UPDATE_MS = 1000;
+
+/** @typedef {import('@junjiangao/channel-core').NativeReply} NativeReply */
+/** @typedef {{firstMs?:number, windowMs?:number, updateMs?:number, closeBeforeMs?:number}} Timing */
+
+/**
+ * A passive reply retains the original request even when other messages from
+ * the same chat arrive. Progress and terminal frames share one write queue.
+ * @param {{ mode:NativeReply['mode'],receivedAt:number,queued:boolean,maxBytes:number,active:()=>boolean,
+ * respond:(body:object,limit?:number)=>Promise<string>,proactive:(text:string)=>Promise<string>,timing?:Timing }} options
+ * @returns {NativeReply}
+ */
+export function createBotReply({ mode, receivedAt, queued, maxBytes, active, respond, proactive, timing = {} }) {
+  const id = randomUUID();
+  const firstDeadline = receivedAt + (timing.firstMs ?? INITIAL_WINDOW_MS);
+  const interval = timing.updateMs ?? UPDATE_MS;
+  const window = timing.windowMs ?? STREAM_WINDOW_MS;
+  /** @type {NodeJS.Timeout|undefined} */
+  let refresh;
+  /** @type {NodeJS.Timeout|undefined} */
+  let deadline;
+  /** @type {Promise<unknown>} */
+  let chain = Promise.resolve();
+  /** @type {'new'|'open'|'uncertain'|'closed'|'expired'} */
+  let state = 'new';
+  let last = '';
+  let latest = '';
+  let endAt = 0;
+  let lastSentAt = 0;
+  let updating = false;
+  let finalizing = false;
+  /** @type {Promise<{messageId:string}>|undefined} */
+  let result;
+
+  /** @param {string} text @param {boolean} finish @param {number} [limit] */
+  function frame(text, finish, limit) {
+    return respond({ msgtype: 'stream', stream: { id, content: splitTextByBytes(text, Math.min(STREAM_BYTES, maxBytes))[0] ?? '', finish } }, limit);
+  }
+
+  if (mode !== 'off' && active() && Date.now() < firstDeadline) {
+    const initial = queued ? '排队中…' : '正在处理…';
+    const openedAt = Date.now();
+    endAt = openedAt + window;
+    chain = frame(initial, false, Math.max(1, firstDeadline - openedAt)).then(() => {
+      last = initial;
+      lastSentAt = Date.now();
+      state = 'open';
+    }, (error) => { state = error?.code === 'WECOM_ACK_UNKNOWN' ? 'uncertain' : 'expired'; });
+    deadline = setTimeout(() => {
+      void seal('处理仍在进行，结果将在完成后发送。').catch(() => undefined);
+    }, Math.max(1, window - (timing.closeBeforeMs ?? 15000))).unref();
+  }
+
+  /** @param {string} text */
+  async function seal(text) {
+    clearTimeout(refresh);
+    refresh = undefined;
+    clearTimeout(deadline);
+    const sending = chain.then(async () => {
+      if (state !== 'open') return false;
+      state = 'closed';
+      if (!active() || Date.now() >= endAt) return false;
+      await frame(text, true);
+      return true;
+    });
+    chain = sending.catch(() => undefined);
+    return await sending;
+  }
+
+  function updateLater() {
+    if (finalizing || updating || refresh !== undefined || latest === last) return;
+    const delay = Math.max(1, lastSentAt + interval - Date.now());
+    refresh = setTimeout(() => {
+      refresh = undefined;
+      updating = true;
+      let attempted = latest;
+      const next = chain.then(async () => {
+        if (finalizing || state !== 'open' || !active() || latest === last || Date.now() >= endAt) return;
+        const text = latest;
+        attempted = text;
+        lastSentAt = Date.now();
+        try {
+          await frame(text, false);
+          last = text;
+        } catch (error) {
+          if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') state = 'uncertain';
+        }
+      });
+      chain = next.catch(() => undefined).finally(() => {
+        updating = false;
+        if (latest !== attempted && state === 'open') updateLater();
+      });
+    }, delay).unref();
+  }
+
+  return {
+    mode,
+    update(text, stage) {
+      if (mode === 'off' || finalizing || state === 'closed' || state === 'expired') return;
+      latest = mode === 'stream' && text.trim() ? text + (stage ? '\n\n' + stage : '') : stage || '正在生成回复…';
+      updateLater();
+    },
+    finish(text) {
+      result ??= (async () => {
+        finalizing = true;
+        clearTimeout(refresh);
+        clearTimeout(deadline);
+        await chain;
+        if (state === 'open' && active() && Date.now() < endAt) {
+          try {
+            const messageId = await frame(text, true);
+            state = 'closed';
+            return { messageId };
+          } catch (error) {
+            if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+            // Close the preview before sending the actual result by another route.
+            await seal('此处的流式回复已结束。').catch(() => undefined);
+          }
+        }
+        if (state === 'new' && active()) {
+          try {
+            return { messageId: await respond({ msgtype: 'markdown', markdown: { content: text } }) };
+          } catch (error) {
+            if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+          }
+        }
+        return { messageId: await proactive(text) };
+      })();
+      return result;
+    },
+    async cancel(text) {
+      if (finalizing) return;
+      finalizing = true;
+      await seal(text).catch(() => undefined);
+    }
+  };
+}

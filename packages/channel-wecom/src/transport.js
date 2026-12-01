@@ -21,8 +21,9 @@ const TOKEN_ERRCODES = new Set([40014, 42001, 40001]);
 /**
  * @typedef {object} WecomTransport
  * @property {string} id
- * @property {(input: { chatId: string, text: string }) => Promise<{ message_id: string }>} sendMessage
- * @property {(input: { chatId: string, path: string, caption?: string }) => Promise<{ message_id: string }>} [sendDocument]
+ * @property {(event: import('@junjiangao/channel-core').InboundEvent, queued:boolean) => import('@junjiangao/channel-core').NativeReply | undefined} [openReply]
+ * @property {(input: { chatId: string, text: string, proactive?:boolean }) => Promise<{ message_id: string }>} sendMessage
+ * @property {(input: { chatId: string, path: string, caption?: string, proactive?:boolean }) => Promise<{ message_id: string }>} [sendDocument]
  * @property {(input: { fileId: string }) => Promise<{ bytes: Buffer, name?: string }>} downloadFile
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  * @property {(() => Promise<any[]>) | undefined} [pull]

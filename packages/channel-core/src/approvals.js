@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 const MAX_WAIT_MS = 600_000;
 /** @typedef {'allowed-once'|'rejected'|'cancelled'|'unavailable'} ApprovalOutcome */
-/** @typedef {{nonce:string,sessionId:string,routeKey:string,route:any,timer?:ReturnType<typeof setTimeout>,signal?:AbortSignal,resolve:(outcome:ApprovalOutcome)=>void,settled:boolean,settle?:(outcome:ApprovalOutcome)=>boolean}} PendingApproval */
+/** @typedef {{nonce:string,sessionId:string,routeKey:string,route:any,owner?:string,timer?:ReturnType<typeof setTimeout>,signal?:AbortSignal,resolve:(outcome:ApprovalOutcome)=>void,settled:boolean,settle?:(outcome:ApprovalOutcome)=>boolean}} PendingApproval */
 
 /**
  * Telegram 审批桥：只在当前进程等待，旧进程的按钮不会恢复成有效授权。
@@ -24,12 +24,12 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     if (resolved === undefined) return await next();
     const route = resolved.route;
     const adapter = adapterFor(route.channel);
-    if (adapter?.send === undefined || disposed) return 'unavailable';
+    if (resolved.denied || adapter?.send === undefined || disposed) return 'unavailable';
     const nonce = randomBytes(12).toString('base64url');
     const data = (/** @type {'y'|'n'} */ decision) => `ap:${nonce}:${decision}`;
     /** @type {PendingApproval} */
     const entry = {
-      nonce, sessionId, routeKey: resolved.routeKey, route: { ...route },
+      nonce, sessionId, routeKey: resolved.routeKey, route: { ...route }, owner: resolved.owner,
       signal: req.signal,
       resolve: /** @type {(outcome:ApprovalOutcome)=>void} */ (() => {}), settled: false
     };
@@ -83,10 +83,14 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
       return { handled: true, detail: 'approval-expired' };
     }
     const current = resolveRoute(entry.sessionId);
-    const matchesOwner = current?.owner === undefined ? route.routeKey === entry.routeKey : current.owner === event.userId;
-    if (current === undefined || current.routeKey !== entry.routeKey || !matchesOwner
-      || event.channel !== entry.route.channel || event.account !== entry.route.account
-      || event.chatId !== entry.route.chatId || event.threadId !== entry.route.threadId) {
+    const owner = entry.owner ?? current?.owner;
+    const matchesOwner = owner === undefined ? route.routeKey === entry.routeKey : owner === event.userId;
+    if (!matchesOwner || event.channel !== entry.route.channel || event.account !== entry.route.account ||
+        event.chatId !== entry.route.chatId || event.threadId !== entry.route.threadId) {
+      await adapter?.ackCallback?.(event.callback.id, '此审批已失效');
+      return { handled: true, detail: 'approval-owner-mismatch' };
+    }
+    if (current === undefined || current.denied || current.routeKey !== entry.routeKey || (owner !== undefined && current.owner !== owner)) {
       entry.settle?.('cancelled');
       await adapter?.ackCallback?.(event.callback.id, '此审批已失效');
       return { handled: true, detail: 'approval-route-changed' };

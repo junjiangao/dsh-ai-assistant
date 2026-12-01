@@ -40,16 +40,18 @@ export function instanceEnvPrefix(instance) {
  *
  * @param {NodeJS.ProcessEnv} env
  * @param {string} instance
+ * @param {boolean} [explicit]
  * @returns {NodeJS.ProcessEnv}
  */
-export function envForInstance(env, instance) {
-  if (instance === DEFAULT_INSTANCE) return env;
+export function envForInstance(env, instance, explicit = false) {
+  if (instance === DEFAULT_INSTANCE && !explicit) return env;
   const prefix = instanceEnvPrefix(instance);
   /** @type {Record<string, string | undefined>} */
   const out = { ...env };
   for (const [key, value] of Object.entries(env)) {
     if (value !== undefined && key.startsWith(prefix)) out['DSH_WECOM_' + key.slice(prefix.length)] = value;
   }
+  if (explicit) out.DSH_WECOM_MODE = env[prefix + 'MODE'];
   return out;
 }
 
@@ -105,6 +107,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @property {{ sendUrl: string, key: string }} bridge 桥接进程的出站地址与共享密钥
  * @property {ReadonlyArray<string>} allowedUsers owner 白名单（与 core 的 owners 同源）
  * @property {number} timeoutMs 出站/下载超时
+ * @property {'off'|'status'|'stream'} streaming 编排普通用户回合的展示方式
  * @property {number} maxTextBytes 单条文本字节上限
  */
 
@@ -144,6 +147,11 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   const host = stringOrUndefined(raw.host) ?? stringOrUndefined(env.DSH_WECOM_HOST) ?? '127.0.0.1';
   // 端口允许 0：测试与"让内核挑一个空闲端口"都靠它。
   const port = nonNegativeInt(raw.port ?? env.DSH_WECOM_PORT, 8787, 'DSH_WECOM_PORT');
+  if (port > 65535) throw new Error('DSH_WECOM_PORT 必须在 0 至 65535 之间');
+  const streaming = stringOrUndefined(env.DSH_WECOM_STREAMING) ?? 'off';
+  if (mode === 'bot' && streaming !== 'off' && streaming !== 'status' && streaming !== 'stream') {
+    throw new Error('DSH_WECOM_STREAMING 只能是 off / status / stream');
+  }
   const defaultPath = mode === 'bridge' ? '/bridge/inbound' : '/wecom/callback';
   const basePath = stringOrUndefined(raw.path) ?? stringOrUndefined(env.DSH_WECOM_PATH) ?? defaultPath;
   const bridgeSendUrl = stringOrUndefined(raw.bridgeSendUrl) ?? stringOrUndefined(env.DSH_WECOM_BRIDGE_URL) ?? '';
@@ -178,6 +186,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
     bridge: { sendUrl: bridgeSendUrl, key: bridgeKey },
     allowedUsers: Object.freeze(allowedUsers),
     timeoutMs,
+    streaming: mode === 'bot' && (streaming === 'status' || streaming === 'stream') ? streaming : 'off',
     maxTextBytes
   };
 
@@ -201,7 +210,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
       throw new Error('channel-wecom: DSH_WECOM_MODE=wecom 还缺少 ' + missing.join('、'));
     }
   }
-  if (config.mode === 'bridge' && config.bridge.sendUrl === '') {
+  if (config.mode === 'bridge' && !/^https?:/u.test(URL.parse(config.bridge.sendUrl)?.protocol ?? '')) {
     throw new Error('channel-wecom: DSH_WECOM_MODE=bridge 需要 DSH_WECOM_BRIDGE_URL（桥接进程的出站地址）');
   }
   if (config.allowedUsers.length === 0) {
@@ -226,7 +235,7 @@ export function parseUsers(value) {
 function parseAgentId(value) {
   const parsed = Number(String(value));
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error('channel-wecom: DSH_WECOM_AGENT_ID 必须是正整数，收到 ' + JSON.stringify(value));
+    throw new Error('channel-wecom: DSH_WECOM_AGENT_ID 必须是正整数');
   }
   return parsed;
 }
@@ -241,7 +250,7 @@ function nonNegativeInt(value, fallback, label) {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = typeof value === 'number' ? value : Number(String(value));
   if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new Error('channel-wecom: ' + label + ' 必须是非负整数，收到 ' + JSON.stringify(value));
+    throw new Error('channel-wecom: ' + label + ' 必须是非负整数');
   }
   return parsed;
 }
@@ -256,7 +265,7 @@ function positiveInt(value, fallback, label) {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = typeof value === 'number' ? value : Number(String(value));
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error('channel-wecom: ' + label + ' 必须是正整数，收到 ' + JSON.stringify(value));
+    throw new Error('channel-wecom: ' + label + ' 必须是正整数');
   }
   return parsed;
 }

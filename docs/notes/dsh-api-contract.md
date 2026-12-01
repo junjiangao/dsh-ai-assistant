@@ -383,8 +383,8 @@ core 的 `registerAdapter` 以 `adapter.id` 为键去重，重复即抛错；账
 ```sh
 # 列出的就是全部实例；默认实例要一起写进去，不做隐式包含
 DSH_WECOM_INSTANCES=wecom,work
-# 默认实例：无前缀
-DSH_WECOM_MODE=wecom
+# 默认实例也使用自己的模式
+DSH_WECOM_WECOM_MODE=wecom
 DSH_WECOM_CORP_ID=...
 DSH_WECOM_PORT=28790
 # 非默认实例：前缀 = DSH_WECOM_<实例名大写，- 变 _>_
@@ -395,12 +395,18 @@ DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
 ```
 
 - 实例名只认 env；patch 里手写不一致的 `instance` 会在启动时直接报错，而不是被静默改写。
-- bundle 使用无实例前缀的 `DSH_WECOM_MODE` 启用整条插件行。默认 `wecom` 实例读取普通环境变量和 patch 中的 `config`。
-- 非默认实例的前缀键覆盖同名共享环境变量。显式设置每个实例的模式、凭据与白名单，避免意外继承共享值。某实例合并配置后的模式为空时跳过该实例。
+- 常驻模式由插件解析实例。非空 `DSH_WECOM_INSTANCES` 时，列表中每个实例只读实例级模式。全局模式保留用于无列表的单实例。
+- 显式配置模式、凭据与白名单。模式为空时显示停用，缺失时显示迁移提示。接入身份变化须使用新的实例名，避免消费旧收件箱。
 - `wecom`/`bridge` 模式各占一个监听端口，多实例要各自分配（例如 28790 / 28791）。
 
 还有一处不在插件里、但漏了就"静默失败"：**`channel-core` 的 `owners` 按适配器 id 索引**。
 非默认实例需要在 `owners` 中配置同名键，缺失时核心按空白名单拒绝入站。传输配置本身要求非空白名单。配置示例见[安装指南](../install.md#42-企业微信多实例)。
+
+### 18.3b 智能机器人原生回复流
+
+`sessionController.prompt` 将 `requestId` 持久化为 `message.source.rpcId`。DSH 0.2.3-alpha.3 的 `agent/inbox/claimed` 全局事件携带 `{agent,message,turn}`，队列输入每回合领取一条。用实例原始 `req_id`、Session 和 `rpcId` 关联回复流。被取消的队列输入由 `agent/inbox/discarded` 结算。终帧发送前更新投递账本，回执不确定时保留待核对结果。
+
+智能机器人回复帧使用同一 `stream.id`，`finish=true` 结算。流式内容按 UTF-8 字节切分，在现有实例消息字节限制内工作。已有推送、短号及交付物通过各自的路径处理。企业微信真实私聊、群聊频控、超时降级与折叠思考以实机验收为准。 [企业微信 Node.js SDK](https://github.com/WecomTeam/aibot-node-sdk)
 
 ### 18.4 桥接协议（`bridge` 模式）
 
@@ -544,6 +550,7 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 ## 20. 后台委派（0.2.3-alpha.3）
 
 - `ctx.get('subagents').startActivation(spec)` 的 `spawn` 后端支持预留 `childId`。参数包括 live `parent`、`prompt`、`signal` 和可选的 `cwd`、`agentPreset`、`agentOptions`。未指定 `cwd` 时，宿主解析父会话的实际工作目录。
+- `spawn` 的 `cwd` 会更新子代理的活动工作目录，但 `childSessionMeta` 从父会话继承持久化页头的 `cwd`。原生 `workspaceRegistry.attachSession` 校验持久化页头。跨工作区的角色任务使用 `ctx.agents.create` 写入目标 `meta.cwd`、父会话和委派来源，再由 Agent 的 `followup`、`steer`、`whenIdle` 和 handle 的 `dispose` 管理本次运行。同目录继续使用 `spawn`。
 - 返回的 `result` 在 activation 结算时给出 `stopReason` 与 `output`。设 `delivery: 'caller'` 时，宿主由调用方接收结果，跳过给父会话发送结算消息。台账与 IM 投递由项目处理。
 - `signal` 管理启动阶段；已获 activation 后用 `dispose()` 请求停止。宿主会等本地子代理 idle，保存最终状态并释放 activation。应用等待结算后才释放任务占用的调度名额。
 - 补充消息调用 `sendMessage(parent, childId, blocks, { signal })`，第四个参数必填。请求接受前可由信号取消。

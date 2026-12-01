@@ -1,8 +1,10 @@
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { JsonStore } from './json-store.js';
 import { routeKey } from './util.js';
+import { matchRoleBinding } from './role-bindings.js';
+import { canonicalWorkspacePath } from './workspace.js';
 
-/** @typedef {{id: string, name?: string, description?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
+/** @typedef {{id: string, name?: string, description?: string, persona?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
 
 /** @param {AgentRole} role */
 export function describeRole(role) {
@@ -26,34 +28,49 @@ export function configuredRoles(raw, workspaceDir) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('agents 包含无效角色');
     }
-    const { name, description, preset, cwd, model } = value;
+    const { name, description, persona, preset, cwd, model } = value;
     if (!optionalLabel(name, 60) || !optionalLabel(description, 240)) {
       throw new Error('角色 ' + id + ' 的显示名或职责无效');
     }
+    if (persona !== undefined && (typeof persona !== 'string' || persona.length > 12000 || persona.includes('\0'))) {
+      throw new Error('角色 ' + id + ' 的人格无效，最多 12000 字符');
+    }
     if ((preset !== undefined && (typeof preset !== 'string' || !preset.trim())) ||
-      (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim())) ||
+      (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim() || /[\x00\r\n]/u.test(cwd))) ||
       (model !== undefined && (!model || typeof model.provider !== 'string' || !model.provider ||
         typeof model.model !== 'string' || !model.model ||
         (model.reasoningEffort !== undefined && typeof model.reasoningEffort !== 'string')))) {
       throw new Error('角色 ' + id + ' 的预设、目录或模型无效');
     }
+    const directory = workspaceDir === undefined ? cwd
+      : cwd === undefined ? (id === 'default' ? undefined : join(dirname(workspaceDir), 'role-workspaces', id))
+        : resolve(workspaceDir, cwd);
     roles.set(id, {
       id,
       ...(name === undefined ? {} : { name: name.trim() }),
       ...(description === undefined ? {} : { description: description.trim() }),
+      ...(persona?.trim() ? { persona: persona.trim() } : {}),
       ...(preset === undefined ? {} : { preset }),
-      ...(cwd === undefined ? {} : { cwd: workspaceDir === undefined ? cwd : resolve(workspaceDir, cwd) }),
+      ...(directory === undefined ? {} : { cwd: directory }),
       ...(model === undefined ? {} : { model: {
         provider: model.provider, model: model.model,
         ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort })
       } })
     });
   }
+  if (workspaceDir !== undefined) {
+    const paths = new Map();
+    for (const role of roles.values()) {
+      const path = canonicalWorkspacePath(role.cwd ?? workspaceDir);
+      if (paths.has(path)) throw new TypeError('角色 ' + role.id + ' 与 ' + paths.get(path) + ' 使用了同一工作区');
+      paths.set(path, role.id);
+    }
+  }
   return roles;
 }
 
-/** @param {{policy: () => { enabled: boolean, roles: Map<string, AgentRole> }, dir: string, owners: Readonly<Record<string, readonly string[]>>, logger: {warn:(message:string)=>void}}} options */
-export function createAgentRouting({ policy, dir, owners, logger }) {
+/** @param {{policy: () => { enabled: boolean, roles: Map<string, AgentRole>, bindings?: import('./role-bindings.js').RoleBinding[] }, dir: string, workspaceDir?: string, owners: Readonly<Record<string, readonly string[]>>, logger: {warn:(message:string)=>void}}} options */
+export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }) {
   const store = new JsonStore({ path: join(dir, 'agents.json'), initial: () => ({ selections: {} }), logger });
   let loaded = false;
   function loadSelections() {
@@ -72,29 +89,45 @@ export function createAgentRouting({ policy, dir, owners, logger }) {
    * @param {import('./stores.js').ChannelStores} stores
    */
   function current(event, stores) {
-    const { enabled, roles } = policy();
+    const { enabled, roles, bindings = [] } = policy();
     const base = routeKey(event);
     const defaultRole = /** @type {AgentRole} */ (roles.get('default'));
-    if (!enabled) return { key: base, role: defaultRole };
+    const binding = matchRoleBinding(event, bindings);
+    if (!enabled && binding === undefined) return { key: base, role: defaultRole };
     loadSelections();
     const id = /** @type {any} */ (store.data).selections?.[actor(event)];
-    const role = roles.get(id) ?? (event.topic?.role === undefined ? undefined : roles.get(event.topic.role)) ?? defaultRole;
+    const bound = binding === undefined ? undefined : roles.get(binding.roleId);
+    const invalid = binding !== undefined && bound === undefined;
+    let role = (binding?.mode === 'fixed' ? bound : roles.get(id) ?? bound) ??
+      (event.topic?.role === undefined ? undefined : roles.get(event.topic.role)) ?? defaultRole;
+    if (binding !== undefined && role.id === 'default' && role.cwd === undefined && workspaceDir !== undefined) {
+      role = { ...role, cwd: workspaceDir };
+    }
     const existing = stores.routes.get(base);
     const ownerMatches = existing?.userId === event.userId ||
       (existing?.userId === undefined && (owners[event.channel]?.length ?? 0) === 1);
-    return { key: role.id === 'default' && ownerMatches ? base : actor(event) + ':' + role.id, role };
+    return { key: role.id === 'default' && ownerMatches ? base : actor(event) + ':' + role.id, role, binding, invalid };
   }
 
   return {
     get enabled() { return policy().enabled; },
     get roles() { return policy().roles; },
+    /** @param {import('./protocol.js').InboundEvent} event */
+    fixed(event) { return matchRoleBinding(event, policy().bindings ?? [])?.mode === 'fixed'; },
     current,
     /** @param {import('./protocol.js').InboundEvent} event @param {string} id */
     async select(event, id) {
       const { enabled, roles } = policy();
-      if (!enabled || !roles.has(id)) return false;
+      if (!enabled || !roles.has(id) || this.fixed(event)) return false;
       loadSelections();
       await store.update((data) => { (data.selections ??= {})[actor(event)] = id; });
+      return true;
+    },
+    /** @param {import('./protocol.js').InboundEvent} event */
+    async reset(event) {
+      if (!policy().enabled || this.fixed(event)) return false;
+      loadSelections();
+      await store.update((data) => { delete (data.selections ??= {})[actor(event)]; });
       return true;
     }
   };
@@ -109,8 +142,9 @@ export async function createRoleSession(ctx, request, role) {
   const selection = role?.model;
   if (selection !== undefined) await ctx.get('llm').resolveCallConfig(selection);
   // cwd 的优先级：角色配置 > 请求（入站/命令已把"话题显式 cwd 或默认工作区"写进 request）。
+  const cwd = role?.cwd ?? request.cwd;
   const created = await controller.create({
-    ...request, ...(role?.cwd === undefined ? {} : { cwd: role.cwd }),
+    ...request, ...(cwd === undefined ? {} : { cwd }),
     ...(role?.preset === undefined ? {} : { agentPreset: role.preset })
   });
   if (selection !== undefined) {
@@ -118,5 +152,5 @@ export async function createRoleSession(ctx, request, role) {
     if (resolved.agent === undefined) throw new Error('无法为新会话设置角色模型');
     resolved.agent.model.select(selection);
   }
-  return created;
+  return { ...created, ...(cwd === undefined ? {} : { cwd }) };
 }

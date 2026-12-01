@@ -4,6 +4,7 @@ import { AuditLog } from './audit.js';
 import { createApprovals } from './approvals.js';
 import { createCommands } from './commands.js';
 import { resolveCoreConfig } from './config.js';
+import { configuredGroupRouting, createGroupClaims } from './group-routing.js';
 import { Heartbeat } from './heartbeat.js';
 import { createAgentRouting, createRoleSession, describeRole } from './agent-routing.js';
 import { createAgentSettings } from './agent-settings.js';
@@ -21,7 +22,7 @@ import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
-import { attachSessionWorkspace, ensureWorkspace } from './workspace.js';
+import { canonicalWorkspacePath, createRoleWorkspaces, ensureWorkspace } from './workspace.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
@@ -32,6 +33,7 @@ import { attachSessionWorkspace, ensureWorkspace } from './workspace.js';
  * @typedef {import('./protocol.js').Button} Button
  * @typedef {import('./protocol.js').ChatRef} ChatRef
  * @typedef {import('./protocol.js').InboundEvent} InboundEvent
+ * @typedef {import('./protocol.js').NativeReply} NativeReply
  * @typedef {import('./protocol.js').IngestResult} IngestResult
  * @typedef {import('./stores.js').RouteEntry} RouteEntry
  * @typedef {import('./questions.js').RenderableQuestion} RenderableQuestion
@@ -47,7 +49,7 @@ export const inject = ['sessionController'];
 export const VERSION = '0.1.0';
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
-export { isAlive, LockHeldError, PidLock };
+export { isAlive, LockHeldError, PidLock, writeJsonAtomicSync };
 export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, maskProxyUrl, parseProxyUrl } from './proxy.js';
 
 /**
@@ -68,6 +70,7 @@ export function apply(ctx, rawConfig = {}) {
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
   const config = resolveCoreConfig(rawConfig);
+  const groupPolicies = configuredGroupRouting(rawConfig.groupRouting);
   const clock = systemClock;
   const logger = {
     debug: (/** @type {string} */ message) => ctx.logger.debug(`[channel-core] ${message}`),
@@ -233,26 +236,43 @@ export function apply(ctx, rawConfig = {}) {
     return { routeKey: routeKeyOf(route), route, stores: storeFor(route.channel) };
   }
 
+  /** @param {string} sessionId */
+  function resolveOrigin(sessionId) {
+    return resolveRoute(sessionId) ?? allRoutes().find(({ stores, routeKey }) => stores.routes.knownSessions(routeKey).includes(sessionId));
+  }
+
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify });
   const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
   const agentSettings = createAgentSettings({
     path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
-    taskTimeoutMs: config.taskTimeoutMs, workspaceDir: config.workspaceDir
+    rawBindings: rawConfig.roleBindings, taskTimeoutMs: config.taskTimeoutMs, workspaceDir: config.workspaceDir
   });
-  const agentRouting = createAgentRouting({ policy: agentSettings.routing, dir: config.channelsDir, owners: config.owners, logger });
+  const agentRouting = createAgentRouting({ policy: agentSettings.routing, dir: config.channelsDir,
+    workspaceDir: config.workspaceDir, owners: config.owners, logger });
+  const roleWorkspaces = createRoleWorkspaces({ dshHome: config.dshHome, dir: config.channelsDir,
+    registry: () => ctx.get('workspaceRegistry'), roles: () => agentRouting.roles, warn: logger.warn });
   const tasks = createTasks({
     dir: config.channelsDir, timeoutMs: () => agentSettings.read().taskTimeoutMs, ctx, logger,
     authorized: (task) => agentRouting.enabled && (config.owners[task.route.channel] ?? []).includes(task.owner),
     isReachable: async (task) => (await adapterFor(task.route.channel)?.probe())?.ok === true,
-    send: (task, text) => outbound.sendDirect(task.route, text, { throws: true })
+    send: (task, text) => outbound.sendDirect(task.route, text, { throws: true }),
+    prepareWorkspace: (role) => roleWorkspaces.prepare(role, config.workspaceDir),
+    attachWorkspace: (id, role, cwd) => roleWorkspaces.record(id, role, cwd)
   });
   /** @param {string} sessionId */
   const resolveInteractionRoute = (sessionId) => {
     const task = tasks.runningChild(sessionId);
-    if (task === undefined) return resolveRoute(sessionId);
-    if (!(config.owners[task.route.channel] ?? []).includes(task.owner)) return undefined;
+    if (task === undefined) {
+      if (tasks.findChild(sessionId) !== undefined) return undefined;
+      const origin = resolveOrigin(sessionId);
+      if (origin === undefined) return undefined;
+      const owner = origin.entry.userId;
+      const denied = owner !== undefined && !(config.owners[origin.route.channel] ?? []).includes(owner);
+      return { ...origin, owner, denied };
+    }
+    const denied = !(config.owners[task.route.channel] ?? []).includes(task.owner);
     return { routeKey: routeKeyOf(task.route) + ':task:' + task.id, route: task.route,
-      stores: storeFor(task.route.channel), owner: task.owner, taskId: task.id };
+      stores: storeFor(task.route.channel), owner: task.owner, taskId: task.id, denied };
   };
   const questions = createQuestions({
     config,
@@ -266,9 +286,47 @@ export function apply(ctx, rawConfig = {}) {
     sendDirect: outbound.sendDirect
   });
   const approvals = createApprovals({ resolveRoute: resolveInteractionRoute, adapterFor, sendDirect: outbound.sendDirect });
-  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => approvals.request(request, next), { global: true, prepend: true });
+  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => {
+    outbound.waitForReplyInput(request?.agent?.id);
+    return approvals.request(request, next);
+  }, { global: true, prepend: true });
   /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */
-  const createForRole = (request, role) => createRoleSession(ctx, request, role);
+  const createForRole = async (request, role) => {
+    const snapshot = role ?? { id: 'default' };
+    const fallback = request.cwd ?? config.workspaceDir;
+    const cwd = role?.cwd === undefined ? canonicalWorkspacePath(fallback) : roleWorkspaces.prepare(role, fallback);
+    const created = await createRoleSession(ctx, { ...request, cwd }, role === undefined ? undefined : { ...role, cwd });
+    await roleWorkspaces.record(created.sessionId, snapshot, cwd);
+    return created;
+  };
+  /** @param {string} sessionId @param {import('./agent-routing.js').AgentRole} role @param {string} [actualCwd] */
+  async function roleSessionMatches(sessionId, role, actualCwd) {
+    const cwd = roleWorkspaces.prepare(role, config.workspaceDir);
+    const snapshot = roleWorkspaces.get(sessionId);
+    if (snapshot !== undefined) return snapshot.cwd === cwd && snapshot.roleId === role.id;
+    if (actualCwd === undefined) {
+      const result = await ctx.get('sessionController').list({}, new AbortController().signal);
+      actualCwd = result.items?.find((/** @type {any} */ item) => item.sessionId === sessionId)?.cwd;
+    }
+    if (typeof actualCwd !== 'string' || canonicalWorkspacePath(actualCwd) !== cwd) return false;
+    const { persona: _persona, ...historical } = role;
+    await roleWorkspaces.record(sessionId, historical, cwd);
+    return true;
+  }
+  /** @param {any} target */
+  const registerPersona = (target) => target.effect(() => {
+    const service = target.get('systemPrompt');
+    return service.section({ name: 'assistant-role-persona', order: 100, interpolate: false,
+      text: (/** @type {any} */ context) => {
+        const sessionId = context?.session?.id;
+        if (typeof sessionId !== 'string') return '';
+        const role = tasks.findChild(sessionId)?.role ?? roleWorkspaces.get(sessionId);
+        return role?.persona === undefined ? '' : '## 当前角色人格\n\n' + role.persona;
+      }
+    });
+  });
+  if (ctx.get('systemPrompt')?.section) registerPersona(ctx);
+  else ctx.inject?.(['systemPrompt'], registerPersona);
   const commands = createCommands({
     logger,
     audit,
@@ -278,6 +336,7 @@ export function apply(ctx, rawConfig = {}) {
     agentPresets: () => /** @type {any} */ (ctx.get('agentPresets')),
     agentRouting,
     createRoleSession: createForRole,
+    roleSessionMatches,
     tasks,
     fallbackProviders: () => ctx.get('assistantModelFallback')?.providers() ?? [],
     commandsService: () => /** @type {any} */ (ctx.get('commands')),
@@ -289,6 +348,12 @@ export function apply(ctx, rawConfig = {}) {
   });
   const inbound = createInbound({
     config,
+    nativeReplies: {
+      open: (event, queued) => adapterFor(event.channel)?.openReply?.(event, queued),
+      track: outbound.trackReply,
+      take: outbound.takeReply
+    },
+    claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
     clock,
     logger,
     audit,
@@ -298,18 +363,14 @@ export function apply(ctx, rawConfig = {}) {
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
     agentRouting,
     createRoleSession: createForRole,
-    // 会话建好后挂到 cwd 对应的工作区：宿主不会因为"用过这个目录"就自动挂接，
-    // 少了这一步，Web 侧的工作区归组里永远只有 schedule 建的那些会话。
-    attachWorkspace: async (/** @type {{ sessionId: string, cwd: string }} */ input) =>
-      await attachSessionWorkspace({
-        registry: ctx.get('workspaceRegistry'),
-        sessionId: input.sessionId,
-        cwd: input.cwd,
-        warn: (message) => logger.warn('channel-core: ' + message)
-      }),
-    questionScopes: (event) => tasks.list(event, event.userId)
-      .filter((task) => tasks.runningChild(task.childId) !== undefined)
-      .map((task) => routeKeyOf(task.route) + ':task:' + task.id),
+    roleSessionMatches,
+    notice: outbound.sendDirect,
+    questionScopes: (event) => [
+      ...allRoutes().filter((item) => item.entry.userId === event.userId && routeKeyOf(item.route) === routeKeyOf(event))
+        .map((item) => item.routeKey),
+      ...tasks.list(event, event.userId).filter((task) => tasks.runningChild(task.childId) !== undefined)
+        .map((task) => routeKeyOf(task.route) + ':task:' + task.id)
+    ],
     questions,
     approvals,
     commands,
@@ -333,35 +394,58 @@ export function apply(ctx, rawConfig = {}) {
     }
   }, { global: true });
 
-  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => questions.handleRequest(request, next), { global: true, prepend: true });
+  ctx.on('agent/inbox/claimed', outbound.onInputClaim, { global: true });
+  ctx.on('agent/inbox/discarded', outbound.onInputDiscard, { global: true });
+  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => {
+    outbound.waitForReplyInput(request?.agent?.id);
+    return questions.handleRequest(request, next);
+  }, { global: true, prepend: true });
 
   const tools = ctx.get('tools');
   if (tools?.register !== undefined) ctx.effect(() => {
     /** @param {unknown} sessionId */
     const taskOrigin = (sessionId) => {
       if (typeof sessionId !== 'string' || tasks.findChild(sessionId) !== undefined) return undefined;
-      const origin = resolveRoute(sessionId);
+      const origin = resolveOrigin(sessionId);
       const owner = origin?.entry.userId;
       if (origin === undefined || owner === undefined || !(config.owners[origin.route.channel] ?? []).includes(owner)) return undefined;
       return { sessionId, owner, route: origin.route };
     };
+    /** @param {unknown} value @param {string} field @param {(item:string)=>boolean} valid */
+    function taskList(value, field, valid) {
+      if (value === undefined) return undefined;
+      if (!Array.isArray(value) || value.length > 5 ||
+          !value.every((item) => typeof item === 'string' && valid(item.trim()))) {
+        throw new TypeError(field + '须包含不超过 5 项有效内容');
+      }
+      return [...new Set(value.map((item) => item.trim()))];
+    }
     const registerDelegate = () => tools.register({
       name: 'assistant_delegate',
       description: '向已配置的角色分派后台任务，返回任务 ID。用 assistant_task_results 回读结果。\n可选角色：\n' +
         [...agentRouting.roles.values()].map(describeRole).join('\n'),
       parameters: { type: 'object', additionalProperties: false, required: ['role', 'prompt'],
-        properties: { role: { type: 'string' }, prompt: { type: 'string' } } },
+        properties: {
+          role: { type: 'string' }, prompt: { type: 'string', description: '可独立执行的任务目标' },
+          constraints: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '工作范围、输入或交付约束' },
+          acceptance: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '逐项可核对的验收要求' },
+          dependsOn: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '本会话前置任务 ID，全部完成后开始' }
+        } },
       output: { schema: { type: 'object', additionalProperties: false, required: ['task'],
         properties: { task: { type: 'string' } } },
         render: (/** @type {unknown} */ _args, /** @type {{task:string}} */ result) => [{ type: 'text', text: '已接受后台任务 ' + result.task }] },
-      execute(/** @type {{role:string,prompt:string}} */ args, /** @type {any} */ exec) {
+      execute(/** @type {{role:string,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[]}} */ args, /** @type {any} */ exec) {
         const origin = taskOrigin(exec.agent?.id);
         const role = agentRouting.roles.get(args.role);
         if (origin === undefined || typeof exec.callId !== 'string' || !exec.callId ||
             role === undefined || typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.length > 12000) {
           throw new Error('后台委派需要已绑定且受授权的聊天、已配置角色和有效任务描述');
         }
-        return { task: tasks.enqueue({ parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
+        const textItem = (/** @type {string} */ item) => item.length > 0 && item.length <= 500;
+        const constraints = taskList(args.constraints, '约束', textItem);
+        const acceptance = taskList(args.acceptance, '验收项', textItem);
+        const dependsOn = taskList(args.dependsOn, '前置任务', (id) => /^[a-f0-9]{12}$/u.test(id));
+        return { task: tasks.enqueue({ constraints, acceptance, dependsOn, parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
           prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
       }
     });
@@ -373,10 +457,10 @@ export function apply(ctx, rawConfig = {}) {
       output: {
         schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
           results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
-            properties: { id: { type: 'string' }, state: { type: 'string' }, role: { type: 'string' }, result: { type: 'string' } } } }
+            properties: { id: { type: 'string' }, state: { type: 'string' }, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
         } },
-        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,role?:string,result?:string}>}} */ { results }) =>
-          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state].filter(Boolean).join(' · ') +
+        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
+          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.delivery].filter(Boolean).join(' · ') +
             (item.result === undefined ? '' : '\n' + item.result) }))
       },
       execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
@@ -392,7 +476,10 @@ export function apply(ctx, rawConfig = {}) {
           if (task === undefined || task.parentId !== origin.sessionId || task.owner !== origin.owner ||
               routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
           const result = task.result;
-          return { id, role: task.role.id, state: task.state, ...(result === undefined ? {} : {
+          return { id, role: task.role.id, state: task.state,
+            ...(task.role.cwd === undefined ? {} : { cwd: task.role.cwd }),
+            ...(task.delivery === undefined ? {} : { delivery: task.delivery }),
+            ...(result === undefined ? {} : {
             result: ids.length > 1 && result.length > 4000 ? result.slice(0, 4000) + '\n（可单独读取此任务。）' : result
           }) };
         }) };
@@ -641,7 +728,11 @@ export function apply(ctx, rawConfig = {}) {
 
   // 收尾逻辑**挂到取锁后那个唯一的 effect 上**，不再新增 effect（并发 dispose 的理由见那里）。
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
+  const workspaceRetry = setInterval(() => {
+    void roleWorkspaces.retry().catch(() => logger.warn('会话工作区补挂失败'));
+  }, 15_000).unref();
   teardownResources = async () => {
+    clearInterval(workspaceRetry);
     approvals.dispose();
     questions.dispose();
     const pendingTasks = tasks.stop();
@@ -659,7 +750,12 @@ export function apply(ctx, rawConfig = {}) {
     await notify.settled();
   };
 
-  registerAgentSettings(ctx, agentSettings);
+  registerAgentSettings(ctx, agentSettings, () => ({
+    workspaceStatus: roleWorkspaces.status(agentSettings.read().workspaces),
+    taskRuns: tasks.recent().map(({ id, role, route, state, delivery, dependsOn }) => ({
+      id, role: role.id, cwd: role.cwd, route: routeKeyOf(route), state, delivery, dependsOn
+    }))
+  }));
 
   // ── 心跳（看门狗已在取锁后启动，这里才第一次同步写盘）────────────────────────
   stopHeartbeat = heartbeat.start();
