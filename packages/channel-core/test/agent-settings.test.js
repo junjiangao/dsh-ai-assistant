@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createAgentRouting } from '../src/agent-routing.js';
+import { createAgentSettings } from '../src/agent-settings.js';
+import { createAgentSettingsHandler } from '../src/agent-settings-web.js';
+
+test('个人助手设置独立保存角色和任务期限，重启沿用 Profile 覆盖值', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'assistant-agent-settings.json');
+  const options = { path, rawAgents: undefined, taskTimeoutMs: 1800000, workspaceDir: dir };
+  const settings = createAgentSettings(options);
+  const routing = createAgentRouting({ policy: settings.routing, dir, owners: { telegram: ['7'] }, logger: { warn() {} } });
+  const event = { userId: '7', channel: 'telegram', account: 'default', chatId: '42' };
+  const stores = { routes: { get: () => ({ userId: '7' }) } };
+  const before = settings.read();
+  assert.equal(routing.enabled, false);
+  let updates = 0;
+  settings.onRolesChanged(() => updates++);
+
+  const timeoutSaved = settings.save({ section: 'tasks', revision: before.taskRevision, taskTimeoutMs: 0 });
+  assert.equal(timeoutSaved.roleRevision, before.roleRevision);
+  assert.equal(routing.enabled, false);
+  assert.deepEqual(routing.current(event, stores), { key: 'telegram:default:42:', role: { id: 'default' } });
+  assert.equal(updates, 0);
+
+  const role = { id: 'researcher', name: '资料调研', description: '核验出处', cwd: 'research' };
+  const rolesSaved = settings.save({ section: 'roles', revision: before.roleRevision, roles: [role] });
+  assert.equal(updates, 1);
+  assert.equal(rolesSaved.taskTimeoutMs, 0);
+  assert.equal(routing.enabled, true);
+  assert.equal(await routing.select(event, role.id), true);
+  assert.deepEqual(routing.current(event, stores).role, { ...role, cwd: join(dir, 'research') });
+  assert.equal(settings.save({ section: 'roles', revision: before.roleRevision, roles: [] }), undefined);
+  assert.deepEqual(createAgentSettings({ ...options, rawAgents: { yaml: {} }, taskTimeoutMs: 60000 }).read(), rolesSaved);
+  const stored = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(stored.agents.researcher.cwd, 'research');
+  assert.equal(stored.taskTimeoutMs, 0);
+});
+
+test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期草稿', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const existing = { id: 'old-role', preset: 'formerly-installed', model: { provider: 'old', model: 'model' } };
+  const settings = createAgentSettings({
+    path: join(dir, 'settings.json'), rawAgents: { 'old-role': { preset: existing.preset, model: existing.model } },
+    taskTimeoutMs: 1800000, workspaceDir: dir
+  });
+  const handler = createAgentSettingsHandler({
+    webServer: { protocol: 'http:' }, settings,
+    agentPresets: () => ({ async list() { return [{ id: 'standard', name: '标准' }]; } }),
+    sessionController: { async modelCatalog() {
+      return { groups: [{ id: 'provider', models: [{ id: 'model', reasoning: { efforts: [{ id: 'low' }] } }] }] };
+    } },
+    logger: { warn() {} }
+  });
+  const server = createServer((request, response) => void handler(request, response, { principal: { kind: 'owner' } }));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const endpoint = origin + '/assistant-settings/agent';
+  const first = await (await fetch(endpoint)).json();
+  assert.deepEqual(first.presets, [{ id: 'standard', name: '标准' }]);
+  assert.deepEqual(first.roles, [{ id: 'default' }, existing]);
+  const headers = { Origin: origin, 'Content-Type': 'application/json' };
+  async function put(value) {
+    const response = await fetch(endpoint, { method: 'PUT', headers, body: JSON.stringify(value) });
+    return { status: response.status, body: await response.json() };
+  }
+  const putRoles = (roles) => put({ section: 'roles', revision: first.roleRevision, roles });
+  const newRole = { id: 'ops', preset: 'standard', model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
+  assert.equal((await putRoles([newRole, newRole])).status, 400);
+  assert.equal((await putRoles([{ ...newRole, preset: 'missing' }])).status, 400);
+  assert.equal((await putRoles([{ ...newRole, model: { ...newRole.model, reasoningEffort: 'missing' } }])).status, 400);
+  assert.equal((await put({ section: 'tasks', revision: first.taskRevision, taskTimeoutMs: 86400001 })).status, 400);
+
+  const results = await Promise.all([
+    putRoles([existing, newRole]),
+    putRoles([existing, { ...newRole, name: '运维' }]),
+    put({ section: 'tasks', revision: first.taskRevision, taskTimeoutMs: 90000 })
+  ]);
+  assert.deepEqual(results.slice(0, 2).map(({ status }) => status).sort(), [200, 409]);
+  assert.equal(results[2].status, 200);
+  assert.equal(settings.read().taskTimeoutMs, 90000);
+  assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), existing);
+  assert.deepEqual(settings.read().roles.find(({ id }) => id === newRole.id)?.model, newRole.model);
+});

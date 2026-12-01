@@ -3,7 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { apply } from '../src/index.js';
 import { createTasks } from '../src/tasks.js';
+import { inboundEvent } from './support/core.js';
+import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
+import { eventually } from './support/wait.js';
 
 const input = {
   parentId: 'parent', owner: 'owner', route: { channel: 'wecom', account: 'default', chatId: 'owner' },
@@ -14,7 +18,7 @@ test('任务按请求去重，重启后把在途执行和投递留给人工核�
   const dir = mkdtempSync(join(tmpdir(), 'assistant-tasks-'));
   const path = join(dir, 'tasks.json');
   const dependencies = {
-    dir, workspaceDir: dir, ctx: {},
+    dir, timeoutMs: 0, ctx: {},
     authorized: () => false,
     isReachable: async () => false,
     send: async () => { throw new Error('恢复时不应发出待核对的结果'); },
@@ -30,18 +34,155 @@ test('任务按请求去重，重启后把在途执行和投递留给人工核�
     const record = JSON.parse(readFileSync(path, 'utf8'))[0];
     writeFileSync(path, JSON.stringify([
       { ...record, state: 'running' },
-      { ...record, id: 'sent-before-crash', state: 'completed', delivery: 'sending' }
+      { ...record, id: 'sent-before-crash', state: 'completed', delivery: 'sending' },
+      { ...record, id: 'queued-before-crash', childId: 'queued-child', state: 'queued' }
     ]));
     const restarted = createTasks(dependencies);
     try {
       assert.equal(restarted.get(id).state, 'unknown');
       assert.equal(restarted.get('sent-before-crash').delivery, 'unknown');
+      assert.equal(restarted.get('queued-before-crash').state, 'queued');
       assert.equal(restarted.runningChild(record.childId), undefined);
     } finally {
       await restarted.stop();
     }
   } finally {
     await current.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('主会话按 ID 汇总完成和失败结果，其他会话及子任务无法读取', async () => {
+  const fake = createFakeDsh();
+  const definitions = new Map();
+  const activations = [];
+  const adapter = createFakeAdapter();
+  fake.ctx.provide('tools', { register(tool) { definitions.set(tool.name, tool); return () => definitions.delete(tool.name); } });
+  fake.ctx.provide('subagents', {
+    async startActivation(spec) {
+      const result = Promise.withResolvers();
+      activations.push({ spec, result });
+      return { result: result.promise, async dispose() { result.resolve({ stopReason: 'aborted' }); } };
+    }
+  });
+  try {
+    apply(fake.ctx, { home: fake.home, owners: { telegram: ['7', '8'] }, agents: {
+      research: { name: '资料员', description: '核验资料来源', cwd: 'research' },
+      ops: { cwd: 'ops' }
+    } });
+    const core = fake.ctx.get('channelCore');
+    const host = core.registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+    await host.ingest(inboundEvent({ command: { name: 'agent', args: 'list' } }));
+    assert.match(adapter.lastText(), /research（资料员） · 核验资料来源/u);
+    await host.ingest(inboundEvent());
+    const parent = fake.agents.get(fake.prompts.at(-1).sessionId);
+    const exec = { agent: parent, callId: 'delegate-1' };
+    const delegate = definitions.get('assistant_delegate');
+    const read = definitions.get('assistant_task_results');
+    assert.match(delegate.description, /research（资料员） · 核验资料来源/u);
+    const args = { role: 'research', prompt: '对比文档' };
+    const { task } = delegate.execute(args, exec);
+    assert.deepEqual(delegate.execute(args, exec), { task });
+    const { task: second } = delegate.execute({ role: 'ops', prompt: '核对运行状态' }, { ...exec, callId: 'delegate-2' });
+    const request = { tasks: [task, second, task] };
+    assert.deepEqual(read.execute(request, exec).results.map(({ state }) => state), ['queued', 'queued']);
+    assert.throws(() => read.execute({ tasks: Array(6).fill(task) }, exec), /1 至 5/u);
+    await eventually(() => activations.length === 2, { timeoutMs: 4000, label: '两个不同目录的任务并行运行' });
+    const [firstRun, secondRun] = activations;
+    assert.deepEqual(firstRun.spec.prompt, [{ type: 'text', text: '角色职责：核验资料来源\n\n任务：对比文档' }]);
+    assert.match(firstRun.spec.label, /^资料员 /u);
+    const child = { id: firstRun.spec.childId };
+    assert.throws(() => read.execute(request, { agent: child }), /原会话/u);
+    assert.throws(() => delegate.execute(args, { agent: child, callId: 'child-delegate' }), /授权/u);
+    firstRun.result.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '已核验资料' }] });
+    secondRun.result.resolve({ stopReason: 'error', diagnostic: '服务暂不可用' });
+    const settled = await eventually(() => {
+      const report = read.execute(request, exec).results;
+      return report[1]?.state === 'failed' && report;
+    });
+    assert.deepEqual(settled, [
+      { id: task, role: 'research', state: 'completed', result: '已核验资料' },
+      { id: second, role: 'ops', state: 'failed', result: '服务暂不可用' }
+    ]);
+    assert.equal(core.memoryScope(child.id), JSON.stringify(['task', task]));
+    await eventually(() => adapter.outbox.filter(({ text }) => text.startsWith('任务 ')).length === 2, { timeoutMs: 4000 });
+    await host.ingest(inboundEvent({ command: { name: 'task', args: `status ${task}` } }));
+    assert.match(adapter.lastText(), /completed · 已投递/u);
+    await host.ingest(inboundEvent({ userId: '8' }));
+    const other = fake.agents.get(fake.prompts.at(-1).sessionId);
+    assert.notEqual(other.id, parent.id);
+    assert.deepEqual(read.execute({ tasks: [task] }, { agent: other }), { results: [{ id: task, state: 'unavailable' }] });
+    assert.equal(activations.length, 2);
+  } finally {
+    await fake.dispose();
+    rmSync(fake.home, { recursive: true, force: true });
+  }
+});
+
+test('补充消息携带任务信号，超时后等待 DSH 停止确认并保留不确定的投递状态', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-tasks-'));
+  const outcome = Promise.withResolvers();
+  const stopping = Promise.withResolvers();
+  let start;
+  let replies = 0;
+  let disposals = 0;
+  let sends = 0;
+  const tasks = createTasks({
+    dir, timeoutMs: 300,
+    ctx: { get: (name) => name === 'sessionController' ? { async resolveAgent() { return { agent: { id: 'parent' } }; } } : {
+      async startActivation(spec) {
+        start = spec;
+        return { result: outcome.promise, async dispose() { disposals += 1; await stopping.promise; } };
+      },
+      async sendMessage(parent, childId, blocks, { signal }) {
+        assert.equal(signal, start.signal);
+        assert.equal(signal.aborted, false);
+        assert.equal(parent.id, 'parent');
+        assert.equal(childId, start.childId);
+        assert.deepEqual(blocks, [{ type: 'text', text: '请补上来源' }]);
+        replies += 1;
+      }
+    } },
+    authorized: () => true,
+    isReachable: async () => true,
+    send: async () => { sends += 1; throw new Error('发送结果未知'); },
+    logger: { warn() {} }
+  });
+  try {
+    const id = tasks.enqueue(input);
+    await eventually(() => tasks.get(id)?.state === 'running', { timeoutMs: 4000 });
+    const task = tasks.get(id);
+    await tasks.reply(task, '请补上来源');
+    assert.equal(replies, 1);
+    await eventually(() => disposals === 1);
+    assert.equal(tasks.get(id).state, 'cancelling');
+    assert.equal(start.signal.aborted, true);
+    assert.equal(await tasks.cancel(task), true);
+    await assert.rejects(tasks.reply(task, '晚到的补充'), /不接收/u);
+    outcome.resolve({ stopReason: 'aborted' });
+    await new Promise(setImmediate);
+    assert.equal(tasks.get(id).state, 'cancelling');
+    stopping.resolve();
+    await eventually(() => tasks.get(id)?.delivery === 'unknown', { timeoutMs: 4000 });
+    assert.equal(tasks.get(id).state, 'timed-out');
+    assert.equal(disposals, 1);
+    await tasks.stop();
+    const restarted = createTasks({
+      dir, timeoutMs: 0, ctx: {}, authorized: () => true, isReachable: async () => true,
+      send: async () => { sends += 1; return {}; }, logger: { warn() {} }
+    });
+    try {
+      assert.equal(restarted.get(id).delivery, 'unknown');
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      assert.equal(sends, 1);
+    } finally {
+      await restarted.stop();
+    }
+  } finally {
+    outcome.resolve({ stopReason: 'aborted' });
+    stopping.resolve();
+    await tasks.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

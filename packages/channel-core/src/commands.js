@@ -1,3 +1,4 @@
+import { describeRole } from './agent-routing.js';
 import { routeKey } from './util.js';
 
 /**
@@ -126,7 +127,8 @@ export function createCommands({ logger, audit, state, sessionController, agentP
           const args = event.command.args.trim();
           if (!agentRouting?.enabled) await reply('当前未配置多 Agent 模式。');
           else if (args === '' || args === 'list') {
-            await reply([...agentRouting.roles.keys()].map((id) => (id === context.role?.id ? '当前 · ' : '') + id).join('\n'));
+            await reply([...agentRouting.roles.values()].map((role) =>
+              (role.id === context.role?.id ? '当前 · ' : '') + describeRole(role)).join('\n'));
           } else {
             const id = /^use\s+(\S+)$/u.exec(args)?.[1];
             const switched = id !== undefined && await agentRouting.select(event, id);
@@ -190,7 +192,7 @@ export function createCommands({ logger, audit, state, sessionController, agentP
    * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('./agent-routing.js').AgentRole}} context
    */
   async function taskCommand(event, context) {
-    if (tasks === undefined || agentRouting === undefined) return '当前未配置后台委派。';
+    if (tasks === undefined || !agentRouting?.enabled) return '当前未配置后台委派。';
     const [, action, reference, text] = /^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]*))?$/u.exec(event.command?.args.trim() ?? '') ?? [];
     const owned = tasks.list(context.route, event.userId);
     if (action === 'list' || action === undefined) {
@@ -212,7 +214,11 @@ export function createCommands({ logger, audit, state, sessionController, agentP
     }
     const task = owned.find((item) => item.id === reference);
     if (task === undefined) return '当前话题未找到该任务。';
-    if (action === 'status') return task.id + ' · ' + task.state + (task.result ? '\n' + task.result : '');
+    if (action === 'status') {
+      const delivery = { pending: '待投递', sending: '投递中', sent: '已投递', unknown: '投递待核对' };
+      const deliveryText = task.delivery === undefined ? '' : ' · ' + delivery[task.delivery];
+      return task.id + ' · ' + task.state + deliveryText + (task.result ? '\n' + task.result : '');
+    }
     if (action === 'cancel') return await tasks.cancel(task) ? '已请求取消 ' + task.id : '任务已经结束。';
     if (action === 'reply' && text?.trim() && text.length <= 12000) {
       const answer = await questions.tryAnswer?.({ ...event, text: text.trim() }, {

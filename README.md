@@ -87,7 +87,7 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 主模型由 DSH 的 `agent-default-model` 保存，`/model` 始终选择真实 provider 和 model。参照 Hermes，在同一 profile 的 `cordis.patch.yml` 中另配按顺序使用的 `fallback_providers`。以下两条路由需要已在 DSH 的 provider 配置中登记。
 
-在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 模型」，在「备用模型」添加、移除和排序，然后保存。保存立即应用到运行中的服务。备用路由从已配置的模型目录中选择。
+在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 个人助手」。在「Agent 角色」编辑职责、工作目录、预设和模型，在「后台任务」调整执行期限，在「备用模型」添加、移除或排序。各页签独立保存，设置会应用到运行中的服务。
 
 ```yaml
 - id: agent-default-model
@@ -103,7 +103,9 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 出现限流、超时等错误时，已配置的备用路由可在主模型产生内容前接管该请求。回退完成后，会话的模型选择和部署默认值仍为主模型。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
 
-给 `channel-core` 配置 `config.agents` 启用角色。以角色名为键，可设置 `preset`、`cwd` 和初始 `model: {provider, model}`。配置本地补丁时一并保留 `config.owners`。角色切换会回到该用户在当前聊天和话题的角色会话，后台任务调用 DSH 子代理，结果回到发起任务的聊天。
+角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。用 `/agent list` 查看职责，用 `/agent use <角色>` 切换当前聊天和话题的角色会话。
+
+后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
 启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。同一机器人迁移时先停止旧客户端，再启动新服务。当前长连接支持文本、混合消息中的文本及语音转写文本，媒体文件收发使用企业应用或桥接模式。
 

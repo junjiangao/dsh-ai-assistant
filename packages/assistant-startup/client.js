@@ -2,12 +2,15 @@
 window.__ModuleLoader__.load({
   id: '@junjiangao/assistant-startup',
   factory(require) {
-    const { createElement: h, useEffect, useState } = require('react');
+    const { cloneElement, createElement: h, useEffect, useId, useRef, useState } = require('react');
     const {
       Button, Input, IconPlusOutlineRegular, IconSearchOutlineRegular,
       IconChevronUpOutlineRegular, IconChevronDownOutlineRegular, IconTrashOutlineRegular
     } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const endpoint = '/assistant-settings/model-fallback';
+    const agentEndpoint = '/assistant-settings/agent';
+    const tabs = ['Agent 角色', '后台任务', '备用模型'];
+    const durationUnits = [['分钟', 60000], ['秒', 1000], ['毫秒', 1]];
 
     function routeId({ provider, model }) {
       return JSON.stringify([provider, model]);
@@ -181,16 +184,378 @@ window.__ModuleLoader__.load({
       );
     }
 
+    async function requestAgentSettings(options) {
+      const response = await fetch(agentEndpoint, options);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data === null) {
+        throw Object.assign(new Error(data?.error ?? '暂时无法读取或保存个人助手配置'), { stale: response.status === 409 });
+      }
+      return data;
+    }
+
+    function useAgentDraft(initial, makeDraft) {
+      const [saved, setSaved] = useState(initial);
+      const [draft, setDraft] = useState(() => makeDraft(initial));
+      const [working, setWorking] = useState(false);
+      const [status, setStatus] = useState(null);
+
+      async function applyUpdate(update) {
+        setWorking(true);
+        setStatus(null);
+        try {
+          const data = update === undefined ? await requestAgentSettings() : await requestAgentSettings({
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update)
+          });
+          const next = { ...saved, ...data };
+          setSaved(next);
+          setDraft(makeDraft(next));
+          if (update !== undefined) setStatus({ text: '已保存并生效' });
+        } catch (error) {
+          setStatus({ error: true, stale: error.stale === true, text: error.message });
+        } finally {
+          setWorking(false);
+        }
+      }
+
+      function change(value) {
+        setDraft(value);
+        setStatus((previous) => previous?.stale ? previous : null);
+      }
+
+      return {
+        saved, draft, working, status, change,
+        reject: (text) => setStatus({ text, error: true }),
+        reload: () => void applyUpdate(),
+        save: (update) => void applyUpdate(update),
+        reset() { setDraft(makeDraft(saved)); setStatus((previous) => previous?.stale ? previous : null); }
+      };
+    }
+
+    function PolicyActions({ editor, dirty }) {
+      const { status, working } = editor;
+      return h('footer', { className: 'assistant-policy-actions' },
+        status ? h('p', { role: status.error ? 'alert' : 'status',
+          className: status.error ? 'assistant-policy-error' : 'assistant-policy-success' }, status.text)
+          : h('p', { className: 'assistant-policy-note' }, dirty ? '有尚未保存的更改' : null),
+        h('div', { className: 'assistant-policy-buttons' },
+          status?.stale ? h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: editor.reload, disabled: working }, '重新载入') : null,
+          dirty ? h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: editor.reset, disabled: working }, '取消更改') : null,
+          h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: !dirty || working || status?.stale },
+            working ? '请稍候…' : '保存设置')
+        )
+      );
+    }
+
+    function SettingsField({ label, control, wide }) {
+      const id = useId();
+      return h('div', { className: wide ? 'assistant-field assistant-field-wide' : 'assistant-field' },
+        h('label', { htmlFor: id }, label), cloneElement(control, { id }));
+    }
+
+    function field(label, control, wide = false) {
+      return h(SettingsField, { label, control, wide });
+    }
+
+    function choice(value, label) {
+      return h('option', { key: value, value }, label);
+    }
+
+    function RoleEditor({ role, presets, groups, onChange, idInvalid }) {
+      const selected = role.model;
+      const model = groups?.find((group) => group.id === selected?.provider)?.models.find((item) => item.id === selected?.model);
+      const modelValue = selected ? routeId(selected) : '';
+      const efforts = model?.efforts ?? [];
+      const text = (key, options = {}) => h('input', { ...options, value: role[key] ?? '',
+        onChange: (event) => onChange({ [key]: event.target.value }) });
+      const preset = role.preset ?? '';
+      return h('div', { className: 'assistant-role-fields' },
+        field('角色 ID', text('id', { readOnly: role.locked, autoFocus: !role.locked, maxLength: 32,
+          placeholder: 'researcher', 'aria-invalid': idInvalid || undefined })),
+        field('显示名称', text('name', { maxLength: 60, placeholder: '例如：资料调研' })),
+        field('职责说明', text('description', { maxLength: 240, placeholder: '概括这个角色负责的工作' }), true),
+        field('工作目录', text('cwd', { placeholder: '继承父会话目录' })),
+        field('DSH 预设', h('select', { value: preset, onChange: (event) => onChange({ preset: event.target.value }) },
+          choice('', '沿用 DSH 预设'),
+          preset && !presets?.some((item) => item.id === preset) ? choice(preset, preset + '（目录未列出）') : null,
+          presets?.map(({ id, name }) => choice(id, name || id))
+        )),
+        field('初始模型', h('select', { value: modelValue, onChange(event) {
+          const value = event.target.value;
+          if (!value) return onChange({ model: undefined });
+          const [provider, model] = JSON.parse(value);
+          onChange({ model: { provider, model } });
+        } },
+        choice('', '沿用 DSH 模型'),
+        selected && !model ? choice(modelValue, selected.provider + '/' + selected.model + '（目录未列出）') : null,
+        groups?.map((group) => h('optgroup', { key: group.id, label: group.name || group.id },
+          group.models.map((item) => choice(routeId({ provider: group.id, model: item.id }), item.name || item.id))))
+        )),
+        field('推理强度', h('select', { value: selected?.reasoningEffort ?? '', disabled: !selected,
+          onChange(event) { onChange({ model: { ...selected, reasoningEffort: event.target.value || undefined } }); } },
+          choice('', '使用模型默认值'),
+          selected?.reasoningEffort && !efforts.some(({ id }) => id === selected.reasoningEffort)
+            ? choice(selected.reasoningEffort, selected.reasoningEffort + '（目录未列出）') : null,
+          efforts.map(({ id, name }) => choice(id, name || id))
+        ))
+      );
+    }
+
+    const roleDraft = (data) => data.roles.map((role) => ({ ...role, key: role.id, locked: true }));
+
+    function normalizeRoles(roles) {
+      return roles.map(({ id, name, description, cwd, preset, model }) => ({
+        id: id.trim(),
+        ...Object.fromEntries(Object.entries({ name, description, cwd, preset }).filter(([, value]) => value?.trim())),
+        ...(model === undefined ? {} : { model })
+      }));
+    }
+
+    function AgentRoleSettings({ initial }) {
+      const editor = useAgentDraft(initial, roleDraft);
+      const { saved, draft, working } = editor;
+      const [expanded, setExpanded] = useState(null);
+      const [invalid, setInvalid] = useState(null);
+      const editSequence = useRef(0);
+      const prefix = useId();
+      const dirty = JSON.stringify(normalizeRoles(draft)) !== JSON.stringify(normalizeRoles(saved.roles));
+
+      function addRole() {
+        const key = 'new:' + ++editSequence.current;
+        editor.change([...draft, { key, id: '', locked: false }]);
+        setExpanded(key);
+        setInvalid(null);
+      }
+
+      function submit(event) {
+        event.preventDefault();
+        if (!dirty || working || editor.status?.stale) return;
+        const roles = normalizeRoles(draft);
+        const seen = new Set();
+        const invalidIndex = roles.findIndex(({ id }) => {
+          if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || seen.has(id)) return true;
+          seen.add(id);
+          return false;
+        });
+        if (invalidIndex >= 0) {
+          const key = draft[invalidIndex].key;
+          setExpanded(key);
+          setInvalid(key);
+          editor.reject('角色 ID 须唯一，以小写字母开头，最多 32 个小写字母、数字或连字符。');
+          return;
+        }
+        editor.save({ section: 'roles', revision: saved.roleRevision, roles });
+      }
+
+      return h('form', { className: 'assistant-policy', onSubmit: submit, noValidate: true },
+        h('div', { className: 'assistant-policy-heading' },
+          h('div', null, h('h3', null, '对话角色'),
+            h('p', { className: 'assistant-policy-note' }, saved.enabled
+              ? '角色设置用于新会话和新委派。'
+              : '保存角色设置后可从聊天使用后台委派。')),
+          h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: addRole, disabled: working,
+            icon: h(IconPlusOutlineRegular, { size: 14 }) }, '新增角色')
+        ),
+        saved.presets === null || saved.groups === null
+          ? h('p', { className: 'assistant-policy-note' }, '部分 DSH 目录暂不可用，仍可查看已配置的选项。') : null,
+        h('fieldset', { className: 'assistant-role-list', disabled: working, 'aria-label': '角色列表' },
+          draft.map((role, index) => {
+            const open = expanded === role.key;
+            const name = role.name || (role.id === 'default' ? '默认角色' : role.id) || '新角色';
+            const detailId = prefix + '-role-' + index;
+            return h('article', { key: role.key, className: 'assistant-role-card' },
+              h('div', { className: 'assistant-role-summary' },
+                h('div', { className: 'assistant-role-title' },
+                  h('h4', null, name),
+                  role.id && role.locked ? h('code', null, role.id) : null,
+                  role.description ? h('p', { className: 'assistant-policy-note' }, role.description) : null
+                ),
+                h(Button, { type: 'button', variant: 'ghost', size: 'sm', 'aria-label': (open ? '收起 ' : '编辑 ') + name,
+                  'aria-expanded': open, 'aria-controls': detailId,
+                  onClick: () => setExpanded(open ? null : role.key) }, open ? '收起' : '编辑')
+              ),
+              h('div', { id: detailId, hidden: !open, className: 'assistant-role-detail' }, open ? [
+                h(RoleEditor, { role, presets: saved.presets, groups: saved.groups, idInvalid: invalid === role.key,
+                  key: 'editor',
+                  onChange(update) {
+                    setInvalid(null);
+                    editor.change(draft.map((item) => item.key === role.key ? { ...item, ...update } : item));
+                  } }),
+                role.key !== 'default' ? h(Button, { key: 'remove', type: 'button', variant: 'ghost', size: 'sm',
+                  className: 'assistant-role-remove', onClick: () => editor.change(draft.filter((item) => item.key !== role.key)),
+                  icon: h(IconTrashOutlineRegular, { size: 14 }) }, '移除角色') : null
+              ] : null)
+            );
+          })
+        ),
+        h(PolicyActions, { editor, dirty })
+      );
+    }
+
+    function taskDraft({ taskTimeoutMs }) {
+      const duration = taskTimeoutMs || 1800000;
+      const unit = durationUnits.find(([, value]) => duration % value === 0)[1];
+      return { amount: String(duration / unit), unit, unlimited: taskTimeoutMs === 0 };
+    }
+
+    function AgentTaskSettings({ initial }) {
+      const editor = useAgentDraft(initial, taskDraft);
+      const { draft, saved, working } = editor;
+      const value = draft.unlimited ? 0 : Number(draft.amount) * draft.unit;
+      const dirty = value !== saved.taskTimeoutMs || (!draft.unlimited && !draft.amount);
+      const valid = draft.unlimited || /^[0-9]+$/u.test(draft.amount) && value >= 1 && value <= 86400000;
+      return h('form', { className: 'assistant-policy', onSubmit(event) {
+        event.preventDefault();
+        if (!dirty || working || editor.status?.stale) return;
+        if (!valid) return editor.reject('请输入大于 0 且不超过 24 小时的执行期限。');
+        editor.save({ section: 'tasks', revision: saved.taskRevision, taskTimeoutMs: value });
+      }, noValidate: true },
+      h('div', { className: 'assistant-policy-heading' },
+        h('div', null, h('h3', null, '任务执行期限'),
+          h('p', { className: 'assistant-policy-note' }, '从任务开始执行时计时。到期后向 DSH 请求停止。'))),
+      h('fieldset', { className: 'assistant-task-card', disabled: working, 'aria-label': '任务执行期限' },
+        h('label', { className: 'assistant-task-toggle' },
+          h('input', { type: 'checkbox', checked: draft.unlimited,
+            onChange: (event) => editor.change({ ...draft, unlimited: event.target.checked }) }),
+          h('span', null, '不限制执行时间')),
+        !draft.unlimited ? h('div', { className: 'assistant-task-duration' },
+          field('时长', h('input', { type: 'number', inputMode: 'numeric', min: 1, step: 1, max: 86400000 / draft.unit,
+            value: draft.amount, onChange: (event) => editor.change({ ...draft, amount: event.target.value }) })),
+          field('单位', h('select', { value: draft.unit, onChange: (event) => editor.change({ ...draft, unit: Number(event.target.value) }) },
+            durationUnits.map(([label, unit]) => choice(unit, label))))
+        ) : null,
+        h('p', { className: 'assistant-policy-note' }, '保存后，之后启动的任务使用新期限。')
+      ),
+      h(PolicyActions, { editor, dirty })
+      );
+    }
+
+    function PersonalAssistantSettings() {
+      const [active, setActive] = useState(0);
+      const [data, setData] = useState(null);
+      const [error, setError] = useState(null);
+      const [attempt, setAttempt] = useState(0);
+      const prefix = useId();
+      const buttons = useRef([]);
+
+      useEffect(() => {
+        const controller = new AbortController();
+        requestAgentSettings({ signal: controller.signal }).then(setData, (failure) => {
+          if (!controller.signal.aborted) setError(failure.message);
+        });
+        return () => controller.abort();
+      }, [attempt]);
+
+      function navigate(event, index) {
+        let next;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        if (next === undefined) return;
+        event.preventDefault();
+        setActive(next);
+        buttons.current[next]?.focus();
+      }
+
+      const placeholder = data ? null : error
+        ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
+          h('p', null, error),
+          h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
+        : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取配置…');
+      const panels = [
+        data ? h(AgentRoleSettings, { initial: data }) : placeholder,
+        data ? h(AgentTaskSettings, { initial: data }) : placeholder,
+        h(ModelFallbackSettings)
+      ];
+
+      return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },
+        h('header', { className: 'assistant-settings-heading' },
+          h('h2', { id: prefix + '-title' }, '个人助手'),
+          h('p', { className: 'assistant-policy-note' }, '配置保存在当前 DSH Profile。')
+        ),
+        h('div', { className: 'assistant-settings-tabs', role: 'tablist', 'aria-label': '个人助手设置' },
+          tabs.map((label, index) => h('button', { key: label, type: 'button', role: 'tab',
+            id: prefix + '-tab-' + index, 'aria-controls': prefix + '-panel-' + index,
+            'aria-selected': active === index, tabIndex: active === index ? 0 : -1,
+            ref: (element) => { buttons.current[index] = element; },
+            onClick: () => setActive(index), onKeyDown: (event) => navigate(event, index) }, label))),
+        panels.map((content, index) => h('section', { key: tabs[index], role: 'tabpanel',
+          id: prefix + '-panel-' + index, 'aria-labelledby': prefix + '-tab-' + index,
+          hidden: active !== index, tabIndex: 0 }, content))
+      );
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
-          name: 'settings.models.footer', id: 'assistant-model-fallback', order: 100
-        }, ModelFallbackSettings));
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'personal-assistant', order: 35, label: () => '个人助手'
+        }, PersonalAssistantSettings));
       }
     };
   },
-  meta: () => ({ stylesheets: { 'fallback-settings.css': { text: () => `
+  meta: () => ({ stylesheets: { 'assistant-settings.css': { text: () => `
+    .assistant-settings { display: grid; gap: 20px; min-width: 0; color: var(--dsw-alias-label-primary);
+      container: assistant-settings / inline-size; }
+    .assistant-settings [hidden] { display: none !important; }
+    .assistant-settings-heading { display: grid; gap: 5px; }
+    .assistant-settings-heading h2 { margin: 0; font-size: 24px; line-height: 32px; font-weight: 650; letter-spacing: -.025em; }
+    .assistant-policy-note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+    .assistant-settings-tabs { display: flex; align-items: stretch; gap: 4px; padding: 4px; width: fit-content; max-width: 100%;
+      border: 1px solid var(--dsw-alias-settings-card-stroke); border-radius: 12px; background: var(--dsw-alias-bg-module-platform); }
+    .assistant-settings-tabs button { padding: 0 15px; min-height: 36px; flex: 1 0 auto; border: 1px solid transparent;
+      border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;
+      font: inherit; font-size: 13px; line-height: 18px; white-space: nowrap; }
+    .assistant-settings-tabs button:hover { background: var(--dsw-alias-interactive-bg-hover); }
+    .assistant-settings-tabs button[aria-selected=true] { border-color: var(--dsw-alias-settings-card-stroke);
+      background: var(--dsw-alias-settings-card-fill); color: var(--dsw-alias-label-primary); font-weight: 650;
+      box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
+    .assistant-settings :is([role=tab], [role=tabpanel], input, select):focus-visible {
+      outline: 2px solid var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary)); outline-offset: 2px; }
+    .assistant-settings [role=tabpanel] { min-width: 0; border-radius: 8px; }
+    .assistant-policy { display: grid; gap: 14px; margin: 0; min-width: 0; }
+    .assistant-policy-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .assistant-policy-heading h3 { margin: 0 0 4px; font-size: 16px; line-height: 24px; font-weight: 600; }
+    .assistant-role-list, .assistant-task-card { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 10px; }
+    .assistant-role-card, .assistant-task-card { border: 1px solid var(--dsw-alias-settings-card-stroke);
+      border-radius: var(--dsw-radius-xl, 14px); background: var(--dsw-alias-settings-card-fill); }
+    .assistant-role-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; }
+    .assistant-role-title { min-width: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
+    .assistant-role-title h4 { font-size: 14px; line-height: 22px; font-weight: 600; margin: 0; }
+    .assistant-role-title p { flex-basis: 100%; }
+    .assistant-role-title code { font-size: 11px; color: var(--dsw-alias-label-secondary);
+      background: var(--dsw-alias-bg-module-platform); border-radius: 4px; padding: 0 5px; }
+    .assistant-role-detail { border-top: 1px solid var(--dsw-alias-settings-card-stroke); padding: 14px; display: grid; gap: 12px; }
+    .assistant-role-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .assistant-field { display: grid; gap: 5px; min-width: 0; color: var(--dsw-alias-label-secondary);
+      font-size: 12px; line-height: 18px; font-weight: 500; }
+    .assistant-field-wide { grid-column: 1 / -1; }
+    .assistant-field :is(input, select) { box-sizing: border-box; min-width: 0; width: 100%; min-height: 36px; padding: 6px 9px;
+      border: 1px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md, 8px);
+      background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; }
+    .assistant-field select { text-overflow: ellipsis; }
+    .assistant-field input::placeholder { color: var(--dsw-alias-label-tertiary); }
+    .assistant-field :is(input[readonly], select:disabled) { color: var(--dsw-alias-label-secondary); }
+    .assistant-field input[aria-invalid=true] { border-color: var(--dsw-alias-state-error-primary); }
+    .assistant-settings .assistant-role-remove { justify-self: start; color: var(--dsw-alias-state-error-primary); }
+    .assistant-task-card { padding: 14px; gap: 14px; }
+    .assistant-task-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; width: fit-content; }
+    .assistant-task-toggle input { margin: 0; inline-size: 16px; block-size: 16px; accent-color: var(--dsw-alias-brand-primary); }
+    .assistant-task-duration { display: grid; grid-template-columns: minmax(70px, 120px) minmax(90px, 120px); gap: 10px; }
+    .assistant-policy-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+    .assistant-policy-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+    .assistant-policy-error, .assistant-policy-success { margin: 0; line-height: 20px; font-size: 13px; max-width: 100%; overflow-wrap: anywhere; }
+    .assistant-policy-error { color: var(--dsw-alias-state-error-primary); }
+    .assistant-policy-success { color: var(--dsw-alias-state-success-primary); }
+    .assistant-policy-placeholder { display: grid; gap: 8px; justify-items: start; margin: 0;
+      padding: 14px 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+    .assistant-policy-placeholder p { margin: 0; }
+    @container assistant-settings (max-width: 420px) {
+      .assistant-settings-tabs { width: 100%; box-sizing: border-box; }
+      .assistant-settings-tabs button { min-width: 0; padding-inline: 6px; flex: 1 1 0; }
+      .assistant-role-fields { grid-template-columns: minmax(0, 1fr); }
+      .assistant-policy-buttons { max-width: 100%; }
+    }
     .dsh-fallback { display: grid; gap: 12px; padding-top: 10px; color: var(--dsw-alias-label-primary); }
     .dsh-fallback h3 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
     .dsh-fallback-muted { margin: 0; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-tertiary); }
