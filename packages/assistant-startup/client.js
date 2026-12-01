@@ -429,21 +429,30 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function TelegramSettingsOverview() {
+    // 通道卡片只在真的配置了对应变量时出现：404 表示后端根本没有注册这个接口
+    // （Telegram 缺 TELEGRAM_BOT_TOKEN、企业微信一个实例都没启用），此时整张卡片隐藏。
+    function TelegramSettingsOverview({ onAbsent }) {
       const [data, setData] = useState(null);
       const [error, setError] = useState(null);
+      const [absent, setAbsent] = useState(false);
       const [attempt, setAttempt] = useState(0);
+      const report = useRef(onAbsent);
+      report.current = onAbsent;
       useEffect(() => {
         const controller = new AbortController();
         (async () => {
           const response = await fetch('/assistant-settings/telegram', { signal: controller.signal });
-          if (response.status === 404) throw new Error('当前实例未启用 Telegram。');
+          if (response.status === 404) {
+            if (!controller.signal.aborted) { setAbsent(true); report.current?.(true); }
+            return;
+          }
           if (!response.ok) throw new Error('暂时无法读取 Telegram 配置。');
           const overview = await response.json();
-          if (!controller.signal.aborted) setData(overview);
+          if (!controller.signal.aborted) { setAbsent(false); report.current?.(false); setData(overview); }
         })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
         return () => controller.abort();
       }, [attempt]);
+      if (absent) return null;
 
       const streaming = { auto: '私聊原生草稿，群聊编辑消息', edit: '编辑消息', off: '关闭，仅发送终稿' };
       return h('div', { className: 'assistant-policy' },
@@ -474,21 +483,29 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function WecomSettingsOverview() {
+    function WecomSettingsOverview({ onAbsent }) {
       const [data, setData] = useState(null);
       const [error, setError] = useState(null);
+      const [absent, setAbsent] = useState(false);
       const [attempt, setAttempt] = useState(0);
+      const report = useRef(onAbsent);
+      report.current = onAbsent;
       useEffect(() => {
         const controller = new AbortController();
         (async () => {
           const response = await fetch('/assistant-settings/wecom', { signal: controller.signal });
-          if (response.status === 404) throw new Error('当前实例未启用企业微信。');
+          if (response.status === 404) {
+            // 一个企业微信实例都没启用：后端不注册路由，卡片整体隐藏。
+            if (!controller.signal.aborted) { setAbsent(true); report.current?.(true); }
+            return;
+          }
           if (!response.ok) throw new Error('暂时无法读取企业微信状态。');
           const overview = await response.json();
-          if (!controller.signal.aborted) setData(overview);
+          if (!controller.signal.aborted) { setAbsent(false); report.current?.(false); setData(overview); }
         })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
         return () => controller.abort();
       }, [attempt]);
+      if (absent) return null;
 
       const modes = { simulated: '本地模拟', wecom: '企业微信应用回调', bot: '智能机器人长连接', bridge: '桥接进程' };
       const states = {
@@ -531,6 +548,22 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // 消息通道页签：按"有没有配置"决定显示哪几张卡片，都不存在时给一句说明而不是留白。
+    function ChannelSettingsPanel() {
+      const [present, setPresent] = useState({ telegram: true, wecom: true });
+      const mark = (/** @type {'telegram'|'wecom'} */ key) => (/** @type {boolean} */ absent) => {
+        setPresent((current) => (current[key] === !absent ? current : { ...current, [key]: !absent }));
+      };
+      const anyPresent = present.telegram || present.wecom;
+      return h('div', { className: 'assistant-policy' },
+        h(TelegramSettingsOverview, { onAbsent: mark('telegram') }),
+        h(WecomSettingsOverview, { onAbsent: mark('wecom') }),
+        anyPresent
+          ? null
+          : h('p', { className: 'assistant-policy-note' },
+            '尚未配置任何消息通道。在实例环境文件里设置 TELEGRAM_BOT_TOKEN 或 DSH_WECOM_MODE 后重启服务。'));
+    }
+
     function PersonalAssistantSettings() {
       const [active, setActive] = useState(0);
       const [data, setData] = useState(null);
@@ -568,9 +601,7 @@ window.__ModuleLoader__.load({
         data ? h(AgentRoleSettings, { initial: data }) : placeholder,
         data ? h(AgentTaskSettings, { initial: data }) : placeholder,
         h(ModelFallbackSettings),
-        h('div', { className: 'assistant-policy' },
-          h(TelegramSettingsOverview),
-          h(WecomSettingsOverview))
+        h(ChannelSettingsPanel)
       ];
 
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },

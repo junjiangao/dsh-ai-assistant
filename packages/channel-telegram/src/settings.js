@@ -155,6 +155,9 @@ function optionalString(value, where, field) {
  * @param {TelegramSettings} settings
  */
 export function registerTelegramSettingsOverview(ctx, config, settings) {
+  // 没配 TELEGRAM_BOT_TOKEN 时通道跑在占位符传输上：控制台不注册这个接口（前端按 404 隐藏卡片），
+  // 否则"未配置"会被渲染成"本地模拟"，看起来像已启用的通道。
+  if (config.transport !== 'http') return;
   const overview = {
     transport: config.transport,
     streaming: config.streaming,

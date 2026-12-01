@@ -369,6 +369,11 @@ core 的 `registerAdapter` 以 `adapter.id` 为键去重，重复即抛错；账
 
 默认实例名固定为 `wecom`，既有数据目录、设置页路径与文档引用因此不受影响。
 
+**控制台只显示"确实配了"的通道**：Telegram 未设置 `TELEGRAM_BOT_TOKEN`（传输仍是占位符）
+或企业微信一个实例都未启用时，后端**不注册**对应的 `/assistant-settings/<channel>` 接口，
+前端收到 404 即整张卡片隐藏；两个都不存在时显示一句"尚未配置任何消息通道"。
+不要为了"总是返回 200"而注册空接口——那会把"未配置"渲染成"已启用（本地模拟）"。
+
 **状态接口按"一次看全"设计**：每个实例各注册一次同路径会互相覆盖，所以注册动作由 `apply`
 在所有实例挂载完成后执行一次。默认路径的响应体把默认实例的字段摊在顶层（旧脚本读
 `mode`/`account`/`health` 不受影响），另附 `instances: [{ instance, mode, account, allowedUserCount, health }]`。

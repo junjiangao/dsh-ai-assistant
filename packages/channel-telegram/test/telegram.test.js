@@ -409,6 +409,19 @@ describe('topic 角色配置', () => {
   });
 });
 
+it('未配置 TELEGRAM_BOT_TOKEN 时不注册控制台接口（前端据此隐藏卡片）', () => {
+  /** @type {any[]} */
+  const routes = [];
+  registerTelegramSettingsOverview({
+    inject(keys, callback) {
+      assert.deepEqual(keys, ['webServer']);
+      callback({ effect: (apply) => apply(), webServer: { register: (value) => { routes.push(value); } } });
+    }
+  }, resolveTelegramConfig({}), { topics: [] });
+  // 占位符传输说明通道并没有真的接上 Telegram：留着接口只会把"未配置"渲染成"本地模拟"。
+  assert.deepEqual(routes, []);
+});
+
 it('Web 控制台只向所有者展示正在使用的 Telegram 非敏感配置', () => {
   let route;
   registerTelegramSettingsOverview({
