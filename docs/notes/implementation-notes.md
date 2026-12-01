@@ -10,6 +10,14 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 ## 2. 实现取舍
 
 - 身份 section 由启动器运行期注册且关闭插值，避免 patch 求值时读取尚未注入的服务。
+  注册分两条路径：`systemPrompt` 已就绪就同步注册（`--once`、测试），否则用 `ctx.inject`
+  等它注入后再注册。启动器只 `inject: ['cmdlineArgs']`，daemon 下 apply 时 `systemPrompt`
+  通常还没挂上——早先这里直接 `return`，`SOUL.md`/`SYSTEM.md` 整层从未进入 system prompt，
+  而日志里没有任何提示。判断"是否注入"以会话的 `system/message` 事件为准，不要只看文件存在。
+- 新会话建好后由 `channel-core` 调 `workspaceRegistry.resolveByPath(cwd).attachSession(sessionId)`
+  挂到 `Assistant` 工作区。宿主不会因为"有会话用过这个目录"就自动建条目或挂接，
+  只 `ensureWorkspace` 登记目录的话，Web 侧归组里只有 `schedule` 走 `joinWorkspace` 建的会话。
+  挂接失败只记 warn，不影响收消息。
 - `--once` 不启用调度，避免一次性进程成为第二个定时投递者。
 - 工具状态来自持久会话事件；终稿按回合结算，崩溃后不重放副作用。
 - 入站附件延后到白名单检查之后准备；收据和请求 id 保持各自的幂等职责。

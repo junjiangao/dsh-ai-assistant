@@ -76,23 +76,54 @@ export function loadIdentity({ dshHome }) {
 }
 
 /**
- * 把身份装进提示词。没有 `systemPrompt` 服务（例如裁剪过的组合）时安静跳过——
- * 身份是能力层之上的装饰，不该让进程起不来。
+ * 把身份装进提示词。
+ *
+ * **时机**是这个函数唯一的难点：本插件只 `inject: ['cmdlineArgs']`，apply 时 DSH 的
+ * `systemPrompt` 服务通常还没挂上。早先这里 `ctx.get('systemPrompt')` 拿到 undefined
+ * 就直接 return，于是 SOUL/SYSTEM 整层从未进入 system prompt，而日志里一片安静
+ * （`assistant-memory` 能注入只是因为它把 systemPrompt 写进了自己的 inject 表）。
+ * 现在：服务已在就绪时同步注册（`--once`/测试用），否则用 `ctx.inject` 等它就绪再注册。
+ *
  * @param {any} ctx
  * @param {Identity} identity
- * @returns {{ registered: string[] }}
+ * @returns {{ registered: string[] }} 同步注册到的 section 名；走延迟路径时为空数组
  */
 export function registerIdentitySections(ctx, identity) {
-  const systemPrompt = ctx.get('systemPrompt');
-  if (systemPrompt === undefined) return { registered: [] };
-  /** @type {string[]} */
-  const registered = [];
-  for (const section of identity.sections) {
-    if (section.text.trim() === '') continue;
-    systemPrompt.section({ name: section.name, order: section.order, text: section.text, interpolate: section.interpolate });
-    registered.push(section.name);
+  /**
+   * @param {any} systemPrompt
+   * @returns {{ names: string[], disposers: (() => void)[] }}
+   */
+  const register = (systemPrompt) => {
+    /** @type {string[]} */
+    const names = [];
+    /** @type {(() => void)[]} */
+    const disposers = [];
+    for (const section of identity.sections) {
+      if (section.text.trim() === '') continue;
+      const dispose = systemPrompt.section({
+        name: section.name, order: section.order, text: section.text, interpolate: section.interpolate
+      });
+      if (typeof dispose === 'function') disposers.push(/** @type {() => void} */ (dispose));
+      names.push(section.name);
+    }
+    return { names, disposers };
+  };
+
+  const ready = ctx.get?.('systemPrompt');
+  if (ready !== undefined) return { registered: register(ready).names };
+
+  // 服务尚未就绪：等 Cordis 把它注入进来再注册。effect 负责在卸载时清掉 section。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt'], (/** @type {any} */ child) => {
+      child.effect(() => {
+        const { disposers } = register(child.systemPrompt);
+        return () => {
+          for (const dispose of disposers) dispose();
+        };
+      }, 'assistant-startup: identity sections');
+    });
   }
-  return { registered };
+  return { registered: [] };
 }
 
 /**

@@ -70,6 +70,48 @@ describe('身份装配', () => {
     const identity = loadIdentity({ dshHome: makeHome(mkdtempSync(join(tmpdir(), 'identity-'))) });
     assert.deepEqual(registerIdentitySections({ get: () => undefined }, identity), { registered: [] });
   });
+
+  it('systemPrompt 晚于 apply 就绪时仍会注册（此前这里静默丢掉整层身份）', () => {
+    const home = makeHome(mkdtempSync(join(tmpdir(), 'identity-')));
+    writeFileSync(join(home, 'identity', 'SOUL.md'), '你是小助手。');
+    const identity = loadIdentity({ dshHome: home });
+
+    /** @type {{ deps: string[], cb: (child: any) => void } | undefined} */
+    let injected;
+    const ctx = {
+      get: () => undefined,
+      inject: (/** @type {string[]} */ deps, /** @type {(child: any) => void} */ cb) => { injected = { deps, cb }; }
+    };
+    // 同步拿不到服务：不能假装注册成功，但必须留下等待注入的挂载点。
+    assert.deepEqual(registerIdentitySections(ctx, identity), { registered: [] });
+    assert.deepEqual(injected?.deps, ['systemPrompt']);
+
+    /** @type {string[]} */
+    const names = [];
+    /** @type {(() => void)[]} */
+    const disposers = [];
+    /** @type {any} */
+    const child = {
+      systemPrompt: {
+        /** @param {any} section */
+        section(section) {
+          names.push(section.name);
+          const dispose = () => { names.push('disposed:' + section.name); };
+          disposers.push(dispose);
+          return dispose;
+        }
+      },
+      effect(/** @type {() => (() => void)} */ factory, /** @type {string} */ label) {
+        assert.match(String(label), /identity/u);
+        return factory();
+      }
+    };
+    injected?.cb(child);
+    assert.deepEqual(names, [SOUL_SECTION]);
+    // 卸载时把 section 一并摘掉，避免热重载后重复叠加。
+    for (const dispose of disposers) dispose();
+    assert.deepEqual(names, [SOUL_SECTION, 'disposed:' + SOUL_SECTION]);
+  });
 });
 
 describe('启动配置', () => {

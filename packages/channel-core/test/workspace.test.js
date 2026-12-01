@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { apply } from '../src/index.js';
-import { ASSISTANT_WORKSPACE_TITLE, canonicalWorkspacePath, ensureWorkspace } from '../src/workspace.js';
+import { ASSISTANT_WORKSPACE_TITLE, attachSessionWorkspace, canonicalWorkspacePath, ensureWorkspace } from '../src/workspace.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { inboundEvent, startCore } from './support/core.js';
 import { eventually, settle } from './support/wait.js';
@@ -53,6 +53,32 @@ describe('默认工作区登记', () => {
     assert.equal(second.created, false);
     assert.equal(fake.workspaceCreates.length, 1, '幂等：第二次不再 create');
   });
+
+  it('attachSessionWorkspace 把新会话挂到 cwd 对应的工作区', async () => {
+    const fake = createFakeDsh();
+    const registry = fake.ctx.get('workspaceRegistry');
+    const dir = join(fake.home, 'workspace');
+    await ensureWorkspace({ registry, workspaceDir: dir });
+    assert.equal(await attachSessionWorkspace({ registry, sessionId: 'session-1', cwd: dir }), true);
+    assert.deepEqual(fake.workspaceAttaches, [{ path: dir, sessionId: 'session-1' }]);
+    assert.deepEqual(fake.workspaces[0].sessionIds, ['session-1']);
+  });
+
+  it('attachSessionWorkspace 在没有条目或没有注册表时安静返回 false', async () => {
+    const fake = createFakeDsh();
+    const registry = fake.ctx.get('workspaceRegistry');
+    // 目录还没登记：不建条目，只返回 false（登记是 ensureWorkspace 的职责）
+    assert.equal(await attachSessionWorkspace({ registry, sessionId: 's', cwd: join(fake.home, 'nope') }), false);
+    assert.equal(fake.workspaces.length, 0);
+    assert.equal(await attachSessionWorkspace({ registry: undefined, sessionId: 's', cwd: fake.home }), false);
+    // 挂接抛错不能把收消息带崩：只记一条 warn
+    /** @type {string[]} */
+    const warnings = [];
+    const broken = { async resolveByPath() { return { async attachSession() { throw new Error('boom'); } }; } };
+    assert.equal(await attachSessionWorkspace({ registry: broken, sessionId: 's', cwd: '/x', warn: (m) => warnings.push(m) }), false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /boom/u);
+  });
 });
 
 describe('新会话的默认 cwd', () => {
@@ -62,6 +88,12 @@ describe('新会话的默认 cwd', () => {
       await host.ingest(inboundEvent({ rawId: '3001', text: '你好', nextCursor: 3002 }));
       const created = await eventually(() => fake.creates[0], { label: 'session created' });
       assert.equal(created.cwd, join(fake.home, 'workspace'));
+      // 建完就把会话挂到工作区，否则 Web 侧归组里只剩 schedule 建的会话。
+      // fake 的 create 返回 session-1（creates 只存请求，所以这里按同一台假的计数器对账）。
+      const attach = await eventually(() => fake.workspaceAttaches[0], { label: 'workspace attach' });
+      assert.equal(attach.sessionId, 'session-1');
+      assert.equal(attach.sessionId, fake.sessions[0]?.id ?? 'session-1');
+      assert.equal(attach.path, canonicalWorkspacePath(join(fake.home, 'workspace')));
     } finally {
       await fake.dispose();
     }

@@ -51,6 +51,8 @@ export function createFakeDsh({ dshHome } = {}) {
   const workspaces = [];
   /** @type {Array<{ path: string, title?: string }>} */
   const workspaceCreates = [];
+  /** @type {{ path: string, sessionId: string }[]} */
+  const workspaceAttaches = [];
   /** @type {Array<Record<string, unknown>>} */
   const cancels = [];
   /** @type {Array<{ sessionId: string, callId: string, batch: any }>} */
@@ -304,6 +306,23 @@ export function createFakeDsh({ dshHome } = {}) {
       return workspaces.map((workspace) => ({ ...workspace }));
     },
     /**
+     * 与真实宿主一致：按路径找条目并带上 attachSession。
+     * 找不到（或目录根本没登记）时返回 undefined，调用方据此决定是否挂接。
+     * @param {string} path
+     */
+    async resolveByPath(path) {
+      const existing = workspaces.find((workspace) => workspace.path === path);
+      if (existing === undefined) return undefined;
+      return {
+        ...existing,
+        /** @param {string} sessionId */
+        async attachSession(sessionId) {
+          workspaceAttaches.push({ path, sessionId });
+          existing.sessionIds = [...(existing.sessionIds ?? []), sessionId];
+        }
+      };
+    },
+    /**
      * @param {string} path
      * @param {string} [title]
      */
@@ -366,6 +385,7 @@ export function createFakeDsh({ dshHome } = {}) {
     creates,
     workspaces,
     workspaceCreates,
+    workspaceAttaches,
     cancels,
     questionAnswers,
     presetSelections,

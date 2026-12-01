@@ -25,9 +25,11 @@ import { routeKey, truncate } from './util.js';
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
+ * @param {(input: { sessionId: string, cwd: string }) => Promise<boolean>} [deps.attachWorkspace]
+ *   新会话建好后挂到 cwd 对应的工作区（Web 侧才有归组）；失败不影响收消息
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, questionScopes, questions, commands, approvals, transcribe }) {
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -120,6 +122,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
       createdNow = true;
       await bindRoute(stores, rk, event, created);
       logger.info(`channel-core: 为 ${rk} 新建会话 ${sessionId}${event.topic?.name === undefined ? '' : `（话题 ${event.topic.name}）`}`);
+      await attachWorkspace?.({ sessionId, cwd: event.topic?.cwd ?? config.workspaceDir });
     }
 
     // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
@@ -157,6 +160,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
           sessionId = created.sessionId;
           await bindRoute(stores, rk, event, created);
           logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
+          await attachWorkspace?.({ sessionId, cwd: event.topic?.cwd ?? config.workspaceDir });
           continue;
         }
         break;

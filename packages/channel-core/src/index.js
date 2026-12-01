@@ -21,7 +21,7 @@ import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
-import { ensureWorkspace } from './workspace.js';
+import { attachSessionWorkspace, ensureWorkspace } from './workspace.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
@@ -298,6 +298,15 @@ export function apply(ctx, rawConfig = {}) {
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
     agentRouting,
     createRoleSession: createForRole,
+    // 会话建好后挂到 cwd 对应的工作区：宿主不会因为"用过这个目录"就自动挂接，
+    // 少了这一步，Web 侧的工作区归组里永远只有 schedule 建的那些会话。
+    attachWorkspace: async (/** @type {{ sessionId: string, cwd: string }} */ input) =>
+      await attachSessionWorkspace({
+        registry: ctx.get('workspaceRegistry'),
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        warn: (message) => logger.warn('channel-core: ' + message)
+      }),
     questionScopes: (event) => tasks.list(event, event.userId)
       .filter((task) => tasks.runningChild(task.childId) !== undefined)
       .map((task) => routeKeyOf(task.route) + ':task:' + task.id),
