@@ -1,5 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { threadForAction, threadForSend } from './normalize.js';
 import { clampText, commandMenu, inlineKeyboard } from './render.js';
+import { renderMarkdown, splitMarkdown } from './markdown.js';
 
 /**
  * Telegram 适配器：长轮询 + 出站调用 + 探活。
@@ -14,6 +16,7 @@ import { clampText, commandMenu, inlineKeyboard } from './render.js';
  * @param {string} [options.account]
  * @param {any} options.transport
  * @param {number} [options.pollIntervalMs]
+ * @param {'auto'|'edit'|'off'} [options.streaming]
  * @param {number} [options.initialBackoffMs]
  * @param {number} [options.backoffMaxMs]
  * @param {{ now: () => number }} [options.clock]
@@ -25,15 +28,15 @@ export function createTelegramAdapter({
   account = 'default',
   transport,
   pollIntervalMs = 1000,
+  streaming = 'auto',
   initialBackoffMs = 1000,
   backoffMaxMs = 30000,
   clock = { now: () => Date.now() },
   logger,
   normalize
 }) {
-  /** @type {import('@junjiangao/channel-core').ChannelHost | undefined} */
-  let host;
-  let running = false;
+  /** @type {AbortController | undefined} */
+  let polling;
   /** @type {Promise<void> | undefined} */
   let loop;
   /**
@@ -44,22 +47,34 @@ export function createTelegramAdapter({
    */
   const forumChats = new Set();
 
-  /** @param {number} ms */
-  const sleep = async (ms) => await new Promise((resolve) => setTimeout(resolve, ms));
+  /** @param {string} text @param {boolean} markdown @param {(content:{text:string,entities?:import('./markdown.js').Entity[]})=>Promise<any>} sendText */
+  async function transmit(text, markdown, sendText) {
+    const plain = { text: clampText(text) };
+    if (!markdown) return await sendText(plain);
+    const formatted = renderMarkdown(plain.text);
+    if (formatted.entities.length === 0) return await sendText(plain);
+    try { return await sendText(formatted); }
+    catch (error) {
+      const rejected = /** @type {any} */ (error)?.telegramCode === 400 &&
+        /entit|pars/iu.test(error instanceof Error ? error.message : '');
+      if (!rejected) throw error;
+      return await sendText(plain);
+    }
+  }
 
   /**
    * @param {{ chatId: string, threadId?: string }} chat
    * @param {string} text
-   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][] }} [options]
+   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], markdown?: boolean }} [options]
    * @returns {Promise<{ messageId: string }>}
    */
   async function send(chat, text, options = {}) {
-    const result = await transport.sendMessage({
+    const result = await transmit(text, options.markdown === true, (content) => transport.sendMessage({
       chatId: numericChatId(chat.chatId),
       threadId: threadForSend(chat.threadId),
-      text: clampText(text),
+      ...content,
       keyboard: inlineKeyboard(options.buttons)
-    });
+    }));
     return { messageId: String(result.message_id) };
   }
 
@@ -67,16 +82,16 @@ export function createTelegramAdapter({
    * @param {{ chatId: string, threadId?: string }} chat
    * @param {string} messageId
    * @param {string} text
-   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][] }} [options]
+   * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], markdown?: boolean }} [options]
    * @returns {Promise<'ok' | 'unchanged'>}
    */
   async function edit(chat, messageId, text, options = {}) {
-    const result = await transport.editMessageText({
+    const result = await transmit(text, options.markdown === true, (content) => transport.editMessageText({
       chatId: numericChatId(chat.chatId),
       messageId: Number(messageId),
-      text: clampText(text),
+      ...content,
       keyboard: inlineKeyboard(options.buttons)
-    });
+    }));
     return result?.unchanged === true ? 'unchanged' : 'ok';
   }
 
@@ -88,6 +103,7 @@ export function createTelegramAdapter({
    */
   async function sendDocument(chat, { path, caption }) {
     if (typeof transport.sendDocument !== 'function') throw new Error('channel-telegram: 传输不支持发送文件');
+    void chatAction(chat, 'upload_document').catch(() => {});
     const result = await transport.sendDocument({
       chatId: numericChatId(chat.chatId),
       threadId: threadForSend(chat.threadId),
@@ -112,14 +128,32 @@ export function createTelegramAdapter({
    * @returns {Promise<void>}
    */
   async function typing(chat) {
+    await chatAction(chat, 'typing');
+  }
+
+  /** @param {{ chatId: string, threadId?: string }} chat @param {string} action */
+  async function chatAction(chat, action) {
     if (typeof transport.sendChatAction !== 'function') return;
     // General 主题：路由里没有 threadId，但 typing 必须显式带 1。
     const threadId = chat.threadId ?? (forumChats.has(chat.chatId) ? '1' : undefined);
     await transport.sendChatAction({
       chatId: numericChatId(chat.chatId),
       threadId: threadForAction(threadId),
-      action: 'typing'
+      action
     });
+  }
+
+  /** @param {{ chatId:string, threadId?:string }} chat @param {number} draftId @param {string} text */
+  async function preview(chat, draftId, text) {
+    const chatId = numericChatId(chat.chatId);
+    if (streaming !== 'auto' || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
+    try {
+      return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId), draftId, text: clampText(text) }) === true;
+    } catch (error) {
+      if (Number.isFinite(/** @type {any} */ (error)?.retryAfterMs)) throw error;
+      logger?.warn?.('Telegram 原生草稿暂不可用，本回合改用消息编辑');
+      return false;
+    }
   }
 
   /**
@@ -150,9 +184,8 @@ export function createTelegramAdapter({
    * @returns {Promise<void>}
    */
   async function start(registered) {
-    host = registered;
-    running = true;
-    loop = runLoop();
+    polling = new AbortController();
+    loop = runLoop(registered, polling.signal);
     // 启动时做一次探活：心跳里的 lastGetMeOk 不该等到第一次出站才有值。
     void probe().then((result) => registered.reportHealth({ ok: result.ok, ...(result.detail === undefined ? {} : { detail: result.detail }) }));
     await Promise.resolve();
@@ -160,29 +193,33 @@ export function createTelegramAdapter({
 
   /** @returns {Promise<void>} */
   async function stop() {
-    running = false;
+    polling?.abort();
     await loop;
+    polling = undefined;
     loop = undefined;
   }
 
-  /** @returns {Promise<void>} */
-  async function runLoop() {
-    if (host === undefined) return;
+  /** @param {import('@junjiangao/channel-core').ChannelHost} current @param {AbortSignal} signal */
+  async function runLoop(current, signal) {
+    /** @param {number} ms */
+    const sleep = (ms) => delay(ms, undefined, { signal }).catch((error) => {
+      if (!signal.aborted) throw error;
+    });
     let backoff = initialBackoffMs;
-    while (running) {
-      const current = host;
+    while (!signal.aborted) {
       try {
         const cursor = current.cursor.get();
         const offset = typeof cursor === 'number' ? cursor : 0;
-        const updates = await transport.getUpdates({ offset, timeoutSeconds: transport.longPoll === true ? 25 : 0 });
+        const updates = await transport.getUpdates({ offset, timeoutSeconds: transport.longPoll === true ? 25 : 0, signal });
+        if (signal.aborted) break;
         // 空轮询也要记一笔：否则 `lastPoll` 永远是 null，doctor/健康检查会把"安静"误判成"停摆"。
         current.reportPoll(clock.now());
-        if (!running) break;
         if (!Array.isArray(updates) || updates.length === 0) {
           await sleep(pollIntervalMs);
           continue;
         }
         for (const update of updates) {
+          if (signal.aborted) break;
           const event = (normalize ?? fallbackNormalize)(update, { channel: id, account, receivedAt: clock.now() });
           // 记住 forum 聊天：General 的 typing 需要 message_thread_id=1，而路由里没有 threadId。
           if (event.isForum === true && typeof event.chatId === 'string') forumChats.add(event.chatId);
@@ -201,6 +238,7 @@ export function createTelegramAdapter({
           backoff = initialBackoffMs;
         }
       } catch (error) {
+        if (signal.aborted) break;
         current.reportError(error);
         logger?.error?.(`轮询失败：${error instanceof Error ? error.message : String(error)}`);
         await sleep(backoff);
@@ -229,7 +267,8 @@ export function createTelegramAdapter({
     }
   }
 
-  return { id, account, transport, start, stop, send, edit, sendDocument, typing, ackCallback, probe, setCommandMenu };
+  return { id, account, transport, start, stop, send, edit, sendDocument, typing, preview, splitFinal: splitMarkdown,
+    capabilities: { streaming: streaming !== 'off' }, ackCallback, probe, setCommandMenu };
 }
 
 /**

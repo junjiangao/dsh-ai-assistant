@@ -33,6 +33,9 @@ test('个人助手设置独立保存角色和任务期限，重启沿用 Profile
   assert.equal(updates, 1);
   assert.equal(rolesSaved.taskTimeoutMs, 0);
   assert.equal(routing.enabled, true);
+  assert.equal(routing.current({ ...event, topic: { role: role.id } }, stores).role.id, role.id);
+  assert.equal(await routing.select(event, 'default'), true);
+  assert.equal(routing.current({ ...event, topic: { role: role.id } }, stores).role.id, 'default');
   assert.equal(await routing.select(event, role.id), true);
   assert.deepEqual(routing.current(event, stores).role, { ...role, cwd: join(dir, 'research') });
   assert.equal(settings.save({ section: 'roles', revision: before.roleRevision, roles: [] }), undefined);

@@ -3,10 +3,11 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { createTelegramAdapter } from '../src/adapter.js';
 import { isPlaceholderToken, resolveTelegramConfig } from '../src/config.js';
 import { attachmentsOf, normalizeUpdate, threadForAction, threadForSend, threadIdOf } from '../src/normalize.js';
 import { clampText, commandMenu, inlineKeyboard } from '../src/render.js';
-import { attachTopic, loadTelegramSettings } from '../src/settings.js';
+import { attachTopic, loadTelegramSettings, registerTelegramSettingsOverview } from '../src/settings.js';
 import { createHttpTransport, createSimulatedTransport } from '../src/transport.js';
 
 describe('归一化', () => {
@@ -129,7 +130,8 @@ describe('渲染', () => {
 
   it('超长文本显式截断', () => {
     const result = clampText('a'.repeat(30), 10);
-    assert.ok(result.startsWith('a'.repeat(10)));
+    assert.equal(result.length, 10);
+    assert.ok(result.startsWith('aaa'));
     assert.match(result, /已截断/u);
   });
 });
@@ -332,6 +334,28 @@ describe('HTTP 传输（stub fetch）', () => {
   });
 });
 
+it('停止 Telegram 适配器时立即取消 HTTP 长轮询，且不误报连接故障', { timeout: 1000 }, async () => {
+  let requestSignal;
+  const transport = createHttpTransport({
+    token: '123:test',
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/getMe')) return new Response(JSON.stringify({ ok: true, result: { username: 'test' } }));
+      assert.ok(url.endsWith('/getUpdates'));
+      requestSignal = init.signal;
+      return await new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    }
+  });
+  const adapter = createTelegramAdapter({ transport });
+  const errors = [];
+  await adapter.start({ cursor: { get: () => 0 }, reportHealth() {}, reportError: (error) => errors.push(error) });
+  assert.equal(requestSignal.aborted, false);
+  await adapter.stop();
+  assert.equal(requestSignal.aborted, true);
+  assert.deepEqual(errors, []);
+});
+
 describe('配置', () => {
   it('没有真实 token 时默认占位符传输；显式 http 但没 token 直接报错', () => {
     assert.equal(isPlaceholderToken(''), true);
@@ -382,5 +406,31 @@ describe('topic 角色配置', () => {
     assert.throws(() => loadTelegramSettings(writeSettingsRaw({ topics: [{ chatId: '-1', threadId: 'a' }] })), /threadId 必须是非负整数/u);
     assert.throws(() => loadTelegramSettings(writeSettingsRaw({ topics: [{ chatId: '-1' }, { chatId: '-1' }] })), /重复/u);
     assert.throws(() => loadTelegramSettings(writeSettingsRaw({ topics: [{ chatId: '-1', preset: 3 }] })), /preset 必须是非空字符串/u);
+  });
+});
+
+it('Web 控制台只向所有者展示正在使用的 Telegram 非敏感配置', () => {
+  let route;
+  registerTelegramSettingsOverview({
+    inject(keys, callback) {
+      assert.deepEqual(keys, ['webServer']);
+      callback({ effect: (apply) => apply(), webServer: { register: (value) => { route = value; } } });
+    }
+  }, resolveTelegramConfig({ token: '123:secret', streaming: 'edit' }), {
+    topics: [{ chatId: '-10000', threadId: '7', role: 'researcher', cwd: '/private' }]
+  });
+  assert.equal(route.auth, 'required');
+  function invoke(principal, method = 'GET') {
+    const result = {};
+    route.handler({ method }, {
+      writeHead(status, headers) { result.status = status; assert.equal(headers['Cache-Control'], 'no-store'); return this; },
+      end(body) { result.body = JSON.parse(body); }
+    }, { principal: { kind: principal } });
+    return result;
+  }
+  assert.equal(invoke('guest').status, 403);
+  assert.equal(invoke('owner', 'PUT').status, 405);
+  assert.deepEqual(invoke('owner'), {
+    status: 200, body: { transport: 'http', streaming: 'edit', topics: [{ chatId: '-10000', threadId: '7', role: 'researcher' }] }
   });
 });

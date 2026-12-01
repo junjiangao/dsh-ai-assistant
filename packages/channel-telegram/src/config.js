@@ -23,6 +23,7 @@ export function isPlaceholderToken(token) {
  * @property {number} timeoutMs
  * @property {string} simulateDir
  * @property {string} settingsPath 群/topic 角色配置（可缺失）
+ * @property {'auto'|'edit'|'off'} streaming
  */
 
 /**
@@ -35,6 +36,10 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
   const rawHome = typeof raw.home === 'string' && raw.home.trim() !== '' ? raw.home.trim() : undefined;
   const dshHome = resolve(rawHome ?? env.DSH_HOME ?? join(home, '.dsh-assistant'));
   const token = (typeof raw.token === 'string' && raw.token.trim() !== '' ? raw.token.trim() : (env.TELEGRAM_BOT_TOKEN ?? '').trim());
+  const streaming = raw.streaming ?? env.DSH_TELEGRAM_STREAMING ?? 'auto';
+  if (streaming !== 'auto' && streaming !== 'edit' && streaming !== 'off') {
+    throw new Error('channel-telegram: streaming 只能是 auto / edit / off');
+  }
   const requested = raw.transport === undefined || raw.transport === 'auto'
     ? (isPlaceholderToken(token) ? 'simulated' : 'http')
     : raw.transport;
@@ -58,6 +63,7 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
     account: typeof raw.account === 'string' && raw.account !== '' ? raw.account : 'default',
     transport: requested,
     token,
+    streaming,
     apiBase: typeof raw.apiBase === 'string' && raw.apiBase !== '' ? raw.apiBase : 'https://api.telegram.org',
     pollIntervalMs: positive('pollIntervalMs', 1000),
     timeoutMs: positive('timeoutMs', 40000),

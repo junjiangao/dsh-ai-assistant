@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
  * 传输层：把"Telegram Bot API 的形状"和"本地占位符"放在同一组方法后面。
  *
  * 方法契约（适配器只用这些）：
- * - `getUpdates({ offset, timeoutSeconds })` → `Update[]`（`update_id` 由 transport 负责给）
+ * - `getUpdates({ offset, timeoutSeconds, signal })` → `Update[]`（`update_id` 由 transport 负责给）
  * - `sendMessage({ chatId, threadId, text, keyboard })` → `{ message_id }`
  * - `editMessageText({ chatId, messageId, text, keyboard })` → `{ unchanged? }`
  * - `answerCallbackQuery({ callbackId, text })`
@@ -76,10 +76,10 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
-     * @param {{ chatId: number, threadId?: number, text: string, keyboard?: any }} request
+     * @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[] }} request
      * @returns {Promise<{ message_id: number }>}
      */
-    async sendMessage({ chatId, threadId, text, keyboard }) {
+    async sendMessage({ chatId, threadId, text, keyboard, entities }) {
       messageCounter += 1;
       const messageId = messageCounter;
       append({
@@ -87,6 +87,7 @@ export function createSimulatedTransport({ dir }) {
         chatId,
         ...(threadId === undefined ? {} : { threadId }),
         text,
+        ...(entities === undefined ? {} : { entities }),
         ...(keyboard === undefined ? {} : { keyboard }),
         messageId
       });
@@ -94,15 +95,17 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
-     * @param {{ chatId: number, messageId: number, text: string, keyboard?: any }} request
+     * @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request
      * @returns {Promise<{ unchanged?: boolean }>}
      */
-    async editMessageText({ chatId, messageId, text, keyboard }) {
+    async editMessageText({ chatId, messageId, text, keyboard, entities }) {
       const previous = lastFor(linesOf(outboxPath), messageId);
-      if (previous !== undefined && previous.text === text && JSON.stringify(previous.keyboard ?? null) === JSON.stringify(keyboard ?? null)) {
+      if (previous !== undefined && previous.text === text && JSON.stringify(previous.keyboard ?? null) === JSON.stringify(keyboard ?? null) &&
+          JSON.stringify(previous.entities ?? null) === JSON.stringify(entities ?? null)) {
         return { unchanged: true };
       }
-      append({ kind: 'edit', chatId, messageId, text, ...(keyboard === undefined ? {} : { keyboard }) });
+      append({ kind: 'edit', chatId, messageId, text, ...(keyboard === undefined ? {} : { keyboard }),
+        ...(entities === undefined ? {} : { entities }) });
       return {};
     },
 
@@ -208,14 +211,16 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
   /**
    * @param {string} method
    * @param {Record<string, unknown>} params
+   * @param {AbortSignal} [signal]
    * @returns {Promise<any>}
    */
-  async function call(method, params) {
+  async function call(method, params, signal) {
+    const timeout = AbortSignal.timeout(timeoutMs);
     const response = await fetchTelegram(`${apiBase}/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(params),
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout])
     });
     /** @type {any} */
     const payload = await response.json().catch(() => ({}));
@@ -237,27 +242,37 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
   return {
     id: 'http',
     longPoll: true,
-    /** @param {{ offset: number, timeoutSeconds?: number }} request */
-    async getUpdates({ offset, timeoutSeconds = 0 }) {
-      return await call('getUpdates', { offset, timeout: timeoutSeconds, allowed_updates: ['message', 'callback_query'] });
+    /** @param {{ offset: number, timeoutSeconds?: number, signal?: AbortSignal }} request */
+    async getUpdates({ offset, timeoutSeconds = 0, signal }) {
+      return await call('getUpdates', { offset, timeout: timeoutSeconds, allowed_updates: ['message', 'callback_query'] }, signal);
     },
-    /** @param {{ chatId: number, threadId?: number, text: string, keyboard?: any }} request */
-    async sendMessage({ chatId, threadId, text, keyboard }) {
+    /** @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[] }} request */
+    async sendMessage({ chatId, threadId, text, keyboard, entities }) {
       return await call('sendMessage', {
         chat_id: chatId,
         text,
+        ...(entities === undefined ? {} : { entities }),
         ...(threadId === undefined ? {} : { message_thread_id: threadId }),
         ...(keyboard === undefined ? {} : { reply_markup: keyboard }),
         link_preview_options: { is_disabled: true }
       });
     },
-    /** @param {{ chatId: number, messageId: number, text: string, keyboard?: any }} request */
-    async editMessageText({ chatId, messageId, text, keyboard }) {
+    /** @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request */
+    async editMessageText({ chatId, messageId, text, keyboard, entities }) {
       return await call('editMessageText', {
         chat_id: chatId,
         message_id: messageId,
         text,
+        ...(entities === undefined ? {} : { entities }),
+        link_preview_options: { is_disabled: true },
         ...(keyboard === undefined ? {} : { reply_markup: keyboard })
+      });
+    },
+    /** @param {{chatId:number,threadId?:number,draftId:number,text:string}} request */
+    async sendMessageDraft({ chatId, threadId, draftId, text }) {
+      return await call('sendMessageDraft', {
+        chat_id: chatId, draft_id: draftId, text,
+        ...(threadId === undefined ? {} : { message_thread_id: threadId })
       });
     },
     /** @param {{ callbackId: string, text?: string }} request */

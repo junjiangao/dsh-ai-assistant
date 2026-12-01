@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from 'node:fs';
  * @property {string} [name] 展示名，只在该话题的第一个回合写进对话
  * @property {string} [preset] 该话题新会话使用的 agent preset
  * @property {string} [cwd] 该话题新会话的工作目录
+ * @property {string} [role] 助手 Profile 中的角色 ID
  */
 
 /**
@@ -72,13 +73,18 @@ export function loadTelegramSettings(filePath) {
     const name = optionalString(record.name, where, 'name');
     const preset = optionalString(record.preset, where, 'preset');
     const cwd = optionalString(record.cwd, where, 'cwd');
+    const role = optionalString(record.role, where, 'role');
+    if (role !== undefined && !/^[a-z][a-z0-9-]{0,31}$/u.test(role)) {
+      throw new TypeError(`channel-telegram: ${filePath} 的 ${where}.role 不是有效角色 ID`);
+    }
     /** @type {TopicRule} */
     const topic = Object.freeze({
       chatId,
       ...(threadId === undefined ? {} : { threadId }),
       ...(name === undefined ? {} : { name }),
       ...(preset === undefined ? {} : { preset }),
-      ...(cwd === undefined ? {} : { cwd })
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(role === undefined ? {} : { role })
     });
     const key = keyOf(topic.chatId, topic.threadId);
     if (index.has(key)) throw new Error(`channel-telegram: ${filePath} 里 ${where} 与前面的条目重复（${key}）`);
@@ -104,13 +110,14 @@ export function loadTelegramSettings(filePath) {
 export function attachTopic(event, settings) {
   if (event === null || typeof event !== 'object' || event.unsupported === true) return event;
   const topic = settings.topicFor(String(event.chatId ?? ''), event.threadId === undefined ? undefined : String(event.threadId));
-  if (topic === undefined || (topic.name === undefined && topic.preset === undefined && topic.cwd === undefined)) return event;
+  if (topic === undefined || (topic.name === undefined && topic.preset === undefined && topic.cwd === undefined && topic.role === undefined)) return event;
   return {
     ...event,
     topic: {
       ...(topic.name === undefined ? {} : { name: topic.name }),
       ...(topic.preset === undefined ? {} : { preset: topic.preset }),
-      ...(topic.cwd === undefined ? {} : { cwd: topic.cwd })
+      ...(topic.cwd === undefined ? {} : { cwd: topic.cwd }),
+      ...(topic.role === undefined ? {} : { role: topic.role })
     }
   };
 }
@@ -139,4 +146,34 @@ function optionalString(value, where, field) {
     throw new TypeError(`channel-telegram: settings.json 的 ${where}.${field} 必须是非空字符串`);
   }
   return value.trim();
+}
+
+/**
+ * 在控制台展示启动时采纳的配置。只序列化界面所需字段。
+ * @param {any} ctx
+ * @param {Readonly<import('./config.js').TelegramConfig>} config
+ * @param {TelegramSettings} settings
+ */
+export function registerTelegramSettingsOverview(ctx, config, settings) {
+  const overview = {
+    transport: config.transport,
+    streaming: config.streaming,
+    topics: settings.topics.map(({ chatId, threadId, name, role, preset }) => ({ chatId, threadId, name, role, preset }))
+  };
+  ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
+    child.effect(() => child.webServer.register({
+      kind: 'exact', path: '/assistant-settings/telegram', auth: 'required',
+      /** @param {import('node:http').IncomingMessage} request @param {import('node:http').ServerResponse} response @param {{principal?:{kind?:string}}} [peer] */
+      handler(request, response, peer) {
+        const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+        if (peer?.principal?.kind !== 'owner') {
+          response.writeHead(403, headers).end(JSON.stringify({ error: '需要宿主所有者权限' }));
+        } else if (request.method !== 'GET') {
+          response.writeHead(405, { ...headers, Allow: 'GET' }).end(JSON.stringify({ error: '此方法不可用' }));
+        } else {
+          response.writeHead(200, headers).end(JSON.stringify(overview));
+        }
+      }
+    }), 'channel-telegram: settings overview');
+  });
 }

@@ -107,7 +107,9 @@ ssh -N -L <local-port>:127.0.0.1:<web-port> <remote-host>
 
 后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
-启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。同一机器人迁移时先停止旧客户端，再启动新服务。当前长连接支持文本、混合消息中的文本及语音转写文本，媒体文件收发使用企业应用或桥接模式。
+启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。长连接支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。
+
+Telegram 对话终稿支持常用 Markdown。私聊默认使用原生流式草稿，群组和群话题使用消息编辑。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由。
 
 ### 权限与安全模型
 
@@ -125,7 +127,7 @@ dsh-assistant upgrade --maintenance
 ```
 
 在 checkout 外执行安装、升级或诊断时，使用 `dsh-assistant --repo <checkout> <命令>` 或设置 `DSH_ASSISTANT_REPO`。
-安装、诊断和升级执行阶段沿用部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。
+安装和诊断沿用部署脚本。Rust 管理升级切换与回滚，底层 Profile 安装沿用部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。运行中的实例在升级前完成可预备的运行时准备，切换后用新 PID 心跳和 doctor 验收。升级失败会恢复旧 Profile 和用户单元，并重新拉起原本运行的实例。进程异常中断后可执行 `dsh-assistant upgrade --recover`。单实例切换期间，通道连接会重新建立。
 `dsh-assistant upgrade --dry-run` 从磁盘读取当前 DSH 的安装来源和版本，运行本地 Git、systemd 与 preset 校验。
 日志可用 `journalctl --user -u dsh-assistant.service` 查看。
 

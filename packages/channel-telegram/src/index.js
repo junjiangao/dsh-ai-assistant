@@ -1,7 +1,7 @@
 import { createTelegramAdapter } from './adapter.js';
 import { resolveTelegramConfig } from './config.js';
 import { normalizeUpdate } from './normalize.js';
-import { attachTopic, loadTelegramSettings } from './settings.js';
+import { attachTopic, loadTelegramSettings, registerTelegramSettingsOverview } from './settings.js';
 import { createHttpTransport, createSimulatedTransport } from './transport.js';
 
 /** 稳定插件名。 */
@@ -41,7 +41,7 @@ export function apply(ctx, rawConfig = {}) {
     account: config.account,
     transport,
     pollIntervalMs: config.pollIntervalMs,
-    // topic 规则只影响建会话时的 preset/cwd，不改变归一化与门控。
+    streaming: config.streaming,
     normalize: (/** @type {any} */ update, /** @type {any} */ context) => attachTopic(normalizeUpdate(update, context), settings),
     logger: {
       info: (message) => ctx.logger.info(`[channel-telegram] ${message}`),
@@ -52,6 +52,7 @@ export function apply(ctx, rawConfig = {}) {
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
+  registerTelegramSettingsOverview(ctx, config, settings);
   ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
   if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
 

@@ -20,6 +20,7 @@
 #   --dsh-source     官方 deepseek-harness 源码仓库目录（也可用 DSH_SOURCE_DIR）
 #   --dsh-bin        要升级的那一份 dsh（等价于 DSH_BIN；与检测结果矛盾时报错）
 #   --no-restart     升级后保持停机（只能在服务已停止时使用）
+#   dsh-assistant upgrade --recover [--home <dir>] 恢复中断的 Rust 升级事务
 #   --no-systemd     没有可用的 systemd --user（第一版不碰系统级 systemctl，也不提权）
 #
 # 环境变量：DSH_BIN 指定要升级的那一份 dsh（与检测结果矛盾时报错）。
@@ -92,6 +93,10 @@ fi
 
 lib() { "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" "$@"; }
 gen_preset() { "$NODE_BIN" "$REPO_ROOT/deploy/gen-preset.mjs" "$@"; }
+NATIVE_TRANSACTION=0
+if [ -n "${DSH_ASSISTANT_UPGRADE_TRANSACTION:-}" ] && [ -x "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ]; then
+  NATIVE_TRANSACTION=1
+fi
 # 从 lib 的 key<TAB>value 输出里取一个字段（缺失时给空串）。
 kv() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; found=1} END{if(!found) print ""}'; }
 
@@ -237,7 +242,7 @@ fi
 export ASSISTANT_CONFIG_DIR="$CONFIG_DIR"
 
 # 目标全局安装目录的写权限：别等停完服务才发现写不进去。
-if [ -n "$WRITEPATH" ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
+if [ "$NATIVE_TRANSACTION" -eq 0 ] && [ -n "$WRITEPATH" ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
   if ! lib writable --path "$WRITEPATH" >/dev/null; then
     exit 1
   fi
@@ -346,6 +351,14 @@ if [ "$KIND" = "source" ]; then
 fi
 
 # ── 3. 打印计划（dry-run 到此为止）────────────────────────────────────────────
+if [ "$NATIVE_TRANSACTION" -eq 1 ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
+  say "upgrade: 在独立发布目录准备 DSH $BASELINE"
+  DSH_TARGET="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" "$BASELINE")" \
+    || die "目标 DSH 准备失败"
+  [ "$("$DSH_TARGET" --version 2>/dev/null | tail -n 1)" = "$BASELINE" ] || die "隔离运行时版本与基线不一致"
+  WEBAPP_TARGET="$(gen_preset --print-web-app --dsh-bin "$DSH_TARGET")" || die "隔离运行时缺少同树 dsh-web-app"
+  gen_preset --check --web-app "$WEBAPP_TARGET" || die "隔离运行时的 preset 校验失败"
+fi
 say "upgrade: 数据根      $ASSISTANT_HOME"
 say "upgrade: 项目基线    $BASELINE"
 say "upgrade: DSH 来源    $KIND（$DSHBIN）"
@@ -375,7 +388,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # ── 4. 维护窗口 ──────────────────────────────────────────────────────────────
-if [ "$UNIT_RUNNING" -eq 1 ]; then
+if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
+  if [ -f "$REPO_ROOT/pnpm-lock.yaml" ] && [ "$PROTOCOL" = "file" ]; then
+    ( cd "$REPO_ROOT" && pnpm install --frozen-lockfile ) || die "切换前仓库依赖准备失败"
+  fi
+  managed=no
+  if [ "$SYSTEMD_AVAILABLE" -eq 1 ] && [ "$NO_SYSTEMD" -eq 0 ]; then managed=yes; fi
+  "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$REPO_ROOT" "$ASSISTANT_HOME" "$UNIT_FILE" "$managed" \
+    "$([ "$UNIT_RUNNING" -eq 1 ] && echo yes || echo no)" "$WAIT_SECONDS" || exit 1
+  require_stopped "Rust 升级回滚点"
+elif [ "$UNIT_RUNNING" -eq 1 ]; then
   say "upgrade: 停服务 $UNIT_NAME"
   systemctl --user stop "$UNIT_NAME" || die "无法停止 $UNIT_NAME"
   # 等到"确实停稳"：inactive/dead 且 MainPID、ControlPID 都为 0；过渡态一律继续等。
@@ -397,7 +419,7 @@ fi
 
 # 4.1 仓库依赖：profile 安装要用到本仓库的包，必须在维护窗口内做完（它可能正被运行实例引用）。
 # 源码构建可能耗时几分钟，期间服务可能被重启（Restart=on-failure / 手工操作）：每次写入前重新核对。
-if [ -f "$REPO_ROOT/pnpm-lock.yaml" ]; then
+if [ -f "$REPO_ROOT/pnpm-lock.yaml" ] && { [ "$NATIVE_TRANSACTION" -eq 0 ] || [ "$PROTOCOL" = "link" ]; }; then
   # 源码构建已经跑过一轮（可能几分钟）：动仓库依赖之前再确认一次服务确实停着。
   require_stopped "安装仓库依赖前"
   say "upgrade: 安装仓库依赖（pnpm install --frozen-lockfile）"
@@ -406,7 +428,7 @@ if [ -f "$REPO_ROOT/pnpm-lock.yaml" ]; then
 fi
 
 # 4.2 全局 DSH：只有版本不匹配才装；同版本只校验同树的 dsh-web-app。
-if [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
+if [ "$NATIVE_TRANSACTION" -eq 0 ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" != "yes" ]; then
   require_stopped "全局 DSH 升级前"
   case "$KIND" in
     pnpm)
@@ -436,7 +458,7 @@ install_args=(--home "$ASSISTANT_HOME")
 if [ "$NO_SYSTEMD" -eq 1 ]; then install_args+=(--no-systemd); fi
 if [ "$PROTOCOL" = "link" ]; then install_args+=(--link); fi
 say "upgrade: deploy/install.sh ${install_args[*]}（DSH_BIN=$DSH_TARGET）"
-DSH_BIN="$DSH_TARGET" ASSISTANT_CONFIG_DIR="$CONFIG_DIR" \
+DSH_BIN="$DSH_TARGET" ASSISTANT_CONFIG_DIR="$CONFIG_DIR" DSH_ASSISTANT_PRESERVE_ENABLE="$NATIVE_TRANSACTION" \
   "$REPO_ROOT/deploy/install.sh" "${install_args[@]}" \
   || die "install.sh 失败；服务保持停机，不要手工拉起半升级的实例"
 
@@ -481,6 +503,7 @@ say "upgrade: 安装后校验通过（dsh-web-app=$INSTALLED_WEBAPP，dsh-base=$
 
 # ── 5. 拉起与验收 ────────────────────────────────────────────────────────────
 if [ "$NO_RESTART" -eq 1 ] || [ "$NO_SYSTEMD" -eq 1 ] || [ "$UNIT_RUNNING" -eq 0 ]; then
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit || exit 1; fi
   say "upgrade: 升级完成，服务保持停机"
   say "upgrade: 需要时手动拉起：systemctl --user start $UNIT_NAME"
   exit 0
@@ -488,8 +511,12 @@ fi
 
 STARTED_AT_MS="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"
 say "upgrade: 拉起 $UNIT_NAME"
-systemctl --user start "$UNIT_NAME" \
-  || die "systemctl --user start 失败；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
+  "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start || exit 1
+else
+  systemctl --user start "$UNIT_NAME" \
+    || die "systemctl --user start 失败；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+fi
 deadline=$(( $(date +%s) + WAIT_SECONDS ))
 MAINPID=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -539,4 +566,5 @@ if [ "$POST_HEARTBEAT" != "ok" ]; then
   die "验收失败：doctor 跑完后心跳不再新鲜（state=${POST_HEARTBEAT:-unknown}，要求年龄<=$HEARTBEAT_MAX_AGE_MS ms）；进程可能写完首个心跳后就卡住了：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
 fi
 
+if [ "$NATIVE_TRANSACTION" -eq 1 ]; then "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit || exit 1; fi
 say "upgrade: 完成（$BASELINE，来源 $KIND，MainPID=$MAINPID，post-check ok）"
