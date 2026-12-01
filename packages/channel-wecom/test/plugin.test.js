@@ -312,13 +312,15 @@ describe('channel-wecom 插件', () => {
 
     await sleep(60);
     const overview = settingsOverview(host);
-    assert.deepEqual(overview, {
+    const view = {
       mode: 'simulated',
       instance: 'wecom',
       account: 'default',
       allowedUserCount: 2,
       health: { ok: true, state: 'ready', detail: '本地模拟传输已就绪' }
-    });
+    };
+    // 单实例时 instances 里就它自己：控制台按数组渲染，旧脚本仍读顶层字段。
+    assert.deepEqual(overview, { ...view, instances: [view] });
     assert.equal(JSON.stringify(overview).includes('zhangsan'), false);
     assert.equal(readWecomSettings(host, { principal: 'guest' }).status, 403);
     assert.equal(readWecomSettings(host, { method: 'POST' }).status, 405);
@@ -388,8 +390,9 @@ describe('channel-wecom 插件', () => {
       assert.equal(host.adapters.length, 2);
       assert.equal(host.ingested.length, 0);
       assert.deepEqual(host.adapters.map((/** @type {any} */ adapter) => adapter.id), ['work', 'home']);
-      // 非默认实例挂子路径：两个 exact 路由不会互相覆盖。
+      // 默认路径一次返回全部实例，非默认实例另挂子路径（互不覆盖）。
       assert.deepEqual(host.webRoutes.map((/** @type {any} */ route) => route.path).sort(), [
+        '/assistant-settings/wecom',
         '/assistant-settings/wecom/home',
         '/assistant-settings/wecom/work'
       ]);

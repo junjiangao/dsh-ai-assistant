@@ -365,9 +365,15 @@ core 的 `registerAdapter` 以 `adapter.id` 为键去重，重复即抛错；账
 | 实例名 = `adapter.id` | `config.instance` → `DSH_WECOM_INSTANCE` → `'wecom'` | `wecom` |
 | 字符集 | `^[a-z0-9][a-z0-9_-]{0,31}$`（同时用作目录名与 URL 路径段） | — |
 | 收件箱与 sim 目录 | `$DSH_HOME/channels/<instance>/<account>/`、`…/channels/<instance>/sim/` | — |
-| 设置页 | `wecom` → `/assistant-settings/wecom`；其它 → `/assistant-settings/wecom/<instance>` | — |
+| 状态接口 | `/assistant-settings/wecom` 返回全部实例（`instances` 数组）；非默认实例另挂 `/assistant-settings/wecom/<instance>` 单实例视图 | — |
 
 默认实例名固定为 `wecom`，既有数据目录、设置页路径与文档引用因此不受影响。
+
+**状态接口按"一次看全"设计**：每个实例各注册一次同路径会互相覆盖，所以注册动作由 `apply`
+在所有实例挂载完成后执行一次。默认路径的响应体把默认实例的字段摊在顶层（旧脚本读
+`mode`/`account`/`health` 不受影响），另附 `instances: [{ instance, mode, account, allowedUserCount, health }]`。
+控制台按数组逐实例渲染，否则"只显示默认实例"会让另一个实例的断线、启动失败完全隐形。
+一个实例都没启用时不注册路由，前端据此显示"当前实例未启用企业微信"。
 
 **多实例由 env 驱动，不靠 patch 行数。** 原因：`applyPatches` 只按**已存在的顶层行 id** 覆盖 config，
 实例 profile 补丁里新增的 id 会被跳过（只告警），所以"每个实例一行 patch"根本不生效。

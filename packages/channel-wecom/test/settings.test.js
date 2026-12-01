@@ -50,6 +50,13 @@ const config = {
   proxy: 'http://user:pass@proxy.invalid:8080'
 };
 
+const okHealth = () => ({ ok: true, state: 'listening', detail: '入站回调服务已就绪' });
+
+/** @param {ReturnType<typeof createCtx>} host @param {any[]} mounted */
+function register(host, mounted) {
+  registerWecomSettingsOverview(host.ctx, mounted);
+}
+
 /**
  * 同步驱动注册好的 handler：这些接口不读写请求流，不需要真开端口。
  * @param {{ routes: any[] }} host
@@ -79,29 +86,59 @@ function call(host, { method = 'GET', principal = 'owner', path = '/assistant-se
   return response;
 }
 
+const single = [{ config: /** @type {any} */ (config), getHealth: okHealth }];
+
 describe('channel-wecom 控制台状态接口', () => {
   it('注册 exact 路由并要求鉴权', () => {
     const host = createCtx();
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ (config), () => ({ ok: true, state: 'listening', detail: '入站回调服务已就绪' }));
+    register(host, single);
     const route = host.routes[0];
     assert.equal(route.kind, 'exact');
     assert.equal(route.path, '/assistant-settings/wecom');
     assert.equal(route.auth, 'required');
   });
 
-  it('非默认实例挂到子路径，并在响应里自报实例名', () => {
+  it('一个实例都没启用时不注册任何路由', () => {
     const host = createCtx();
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ ({ ...config, instance: 'prod' }), () => ({ ok: true, state: 'listening', detail: 'ok' }));
-    const route = host.routes[0];
-    assert.equal(route.path, '/assistant-settings/wecom/prod');
-    const response = call(host, { path: '/assistant-settings/wecom/prod' });
-    const body = JSON.parse(String(response.body));
+    register(host, []);
+    assert.equal(host.routes.length, 0);
+  });
+
+  it('非默认实例保留子路径，并在响应里自报实例名', () => {
+    const host = createCtx();
+    register(host, [{ config: /** @type {any} */ ({ ...config, instance: 'prod' }), getHealth: okHealth }]);
+    const paths = host.routes.map((route) => route.path);
+    assert.deepEqual(paths, ['/assistant-settings/wecom', '/assistant-settings/wecom/prod']);
+    const body = JSON.parse(String(call(host, { path: '/assistant-settings/wecom/prod' }).body));
     assert.equal(body.instance, 'prod');
+    assert.equal(body.instances, undefined, '单实例子路径只给这一个实例');
+  });
+
+  it('多个实例时默认路径一次返回全部 instances，顶层仍是默认实例', () => {
+    const host = createCtx();
+    register(host, [
+      { config: /** @type {any} */ (config), getHealth: okHealth },
+      { config: /** @type {any} */ ({ ...config, instance: 'bot-chat', mode: 'bot', account: 'default' }),
+        getHealth: () => ({ ok: true, state: 'connected', detail: '长连接已连接' }) }
+    ]);
+    const body = JSON.parse(String(call(host).body));
+    // 顶层保持默认实例，旧脚本读 mode/account/health 不受影响。
+    assert.equal(body.instance, 'wecom');
+    assert.equal(body.mode, 'wecom');
+    assert.deepEqual(body.instances.map((/** @type {any} */ entry) => entry.instance), ['wecom', 'bot-chat']);
+    assert.deepEqual(body.instances[1], {
+      instance: 'bot-chat', mode: 'bot', account: 'default', allowedUserCount: 2,
+      health: { ok: true, state: 'connected', detail: '长连接已连接' }
+    });
+    // 非默认实例同时保留子路径
+    assert.deepEqual(host.routes.map((route) => route.path), [
+      '/assistant-settings/wecom', '/assistant-settings/wecom/bot-chat'
+    ]);
   });
 
   it('非 owner 返回 403，不泄露任何配置', () => {
     const host = createCtx();
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ (config), () => ({ ok: true, state: 'listening', detail: '入站回调服务已就绪' }));
+    register(host, single);
     const response = call(host, { principal: 'guest' });
     assert.equal(response.status, 403);
     assert.equal(response.headers['Cache-Control'], 'no-store');
@@ -111,7 +148,7 @@ describe('channel-wecom 控制台状态接口', () => {
 
   it('非 GET 返回 405 并声明 Allow', () => {
     const host = createCtx();
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ (config), () => ({ ok: true, state: 'listening', detail: '入站回调服务已就绪' }));
+    register(host, single);
     for (const method of ['POST', 'PUT', 'DELETE']) {
       const response = call(host, { method });
       assert.equal(response.status, 405, method);
@@ -122,18 +159,19 @@ describe('channel-wecom 控制台状态接口', () => {
 
   it('owner 的 GET 只返回非敏感字段', () => {
     const host = createCtx();
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ (config), () => ({ ok: true, state: 'listening', detail: '入站回调服务已就绪' }));
+    register(host, single);
     const response = call(host);
     assert.equal(response.status, 200);
     assert.equal(response.headers['Cache-Control'], 'no-store');
     assert.equal(response.headers['Content-Type'], 'application/json; charset=utf-8');
-    assert.deepEqual(JSON.parse(response.body), {
+    const view = {
       mode: 'wecom',
       instance: 'wecom',
       account: 'default',
       allowedUserCount: 2,
       health: { ok: true, state: 'listening', detail: '入站回调服务已就绪' }
-    });
+    };
+    assert.deepEqual(JSON.parse(response.body), { ...view, instances: [view] });
     // 白名单成员与全部凭据都不能出现在响应原文里。
     for (const forbidden of ['zhangsan', 'lisi', 'corp-secret-value', 'callback-token', 'encoding-aes-key',
       'bot-id-value', 'bot-secret-value', 'bridge-key-value', 'ww-corp-id', 'proxy.invalid']) {
@@ -151,12 +189,12 @@ describe('channel-wecom 控制台状态接口', () => {
       token: 'callback-token',
       inboxDir: '/home/user/.dsh-assistant/channels'
     });
-    registerWecomSettingsOverview(host.ctx, /** @type {any} */ (config), () => noisyHealth);
+    register(host, [{ config: /** @type {any} */ (config), getHealth: () => noisyHealth }]);
     const response = call(host);
     assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(response.body).health, {
-      ok: false, state: 'error', detail: '入站回调启动失败（EADDRINUSE）'
-    });
+    const body = JSON.parse(response.body);
+    assert.deepEqual(body.health, { ok: false, state: 'error', detail: '入站回调启动失败（EADDRINUSE）' });
+    assert.deepEqual(body.instances[0].health, body.health);
     assert.equal(response.body.includes('/home/user'), false);
   });
 });

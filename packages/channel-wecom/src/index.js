@@ -54,28 +54,36 @@ export function apply(ctx, rawConfig = {}) {
     throw new Error('channel-wecom: patch 里的 instance=' + JSON.stringify(declared) + ' 与 env 不符；'
       + '实例名请用 DSH_WECOM_INSTANCE 或 DSH_WECOM_INSTANCES 设置（当前：' + instances.join(',') + '）');
   }
+  /** @type {{ config: Readonly<import('./config.js').WecomConfig>, getHealth: () => import('./settings.js').WecomHealth }[]} */
+  const mounted = [];
   for (const instance of instances) {
     // 只有默认实例接受 patch 里的配置：raw 里的 port/凭据是单份值，套到每个实例上会撞端口。
     // 其它实例一律来自 env 前缀，这样多实例不需要在 patch 里新增行（新增行本来也不生效）。
     const raw = instance === DEFAULT_INSTANCE
       ? { ...rawConfig, instance }
       : { ...(typeof rawConfig.home === 'string' ? { home: rawConfig.home } : {}), instance };
-    mountInstance(ctx, raw, envForInstance(env, instance));
+    const entry = mountInstance(ctx, raw, envForInstance(env, instance));
+    if (entry !== undefined) mounted.push(entry);
   }
+  // 状态接口只在实例全部挂好之后注册一次：控制台要一次看全所有实例，
+  // 每个实例各注册一次同路径会互相覆盖，只剩最后一个。
+  registerWecomSettingsOverview(ctx, mounted);
 }
 
 /**
- * 挂载单个实例：适配器、收件箱、入站服务与设置页各自独立。
+ * 挂载单个实例：适配器、收件箱与入站服务各自独立。
+ * 设置页不在这里注册——它要一次看到全部实例，由 `apply` 收齐后统一挂一次。
  * @param {any} ctx
  * @param {Record<string, unknown>} rawConfig
  * @param {NodeJS.ProcessEnv} env
- * @returns {void}
+ * @returns {{ config: Readonly<import('./config.js').WecomConfig>, getHealth: () => import('./settings.js').WecomHealth } | undefined}
+ *   未启用时返回 undefined（该实例不参与控制台展示）
  */
 function mountInstance(ctx, rawConfig, env) {
   const config = resolveWecomConfig(rawConfig, env);
   if (!config.enabled) {
     ctx.logger.info('channel-wecom: 实例 ' + config.instance + ' 未启用（未配置 DSH_WECOM_MODE），跳过');
-    return;
+    return undefined;
   }
 
   const logger = {
@@ -125,7 +133,6 @@ function mountInstance(ctx, rawConfig, env) {
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
-  registerWecomSettingsOverview(ctx, config, () => health);
 
   // 入站服务：只有真实模式才需要（占位符靠轮询 inbox.jsonl）。
   // 注意顺序（reviewer #2 最终收口）：这里只**创建**（不监听），监听放到启动恢复成功之后。
@@ -193,6 +200,9 @@ function mountInstance(ctx, rawConfig, env) {
   ctx.effect(() => async () => {
     await adapter.stop();
   }, 'channel-wecom: adapter');
+
+  // 交给 apply 聚合到控制台状态接口：每个实例把自己的配置与实时健康状态报上去。
+  return { config, getHealth: () => health };
 }
 
 /**

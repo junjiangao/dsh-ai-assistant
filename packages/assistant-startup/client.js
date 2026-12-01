@@ -495,24 +495,38 @@ window.__ModuleLoader__.load({
         starting: '正在启动', connected: '长连接已连接', disconnected: '长连接已断开',
         listening: '入站回调监听中', ready: '已就绪', error: '启动失败'
       };
-      const health = data?.health ?? {};
-      const state = states[health.state] ?? health.state ?? '未知';
+      // 同进程可能有多个实例（wecom 回调 + bot-chat 长连接）：一次全列出来，
+      // 只显示默认实例会让另一个实例的断线/失败在控制台里完全隐形。
+      const list = Array.isArray(data?.instances) && data.instances.length > 0 ? data.instances : data ? [data] : [];
+      const stateOf = (/** @type {any} */ entry) => {
+        const health = entry?.health ?? {};
+        return {
+          ok: health.ok === true,
+          label: (health.ok ? '正常 · ' : '异常 · ') + (states[health.state] ?? health.state ?? '未知'),
+          detail: typeof health.detail === 'string' ? health.detail : ''
+        };
+      };
       return h('div', { className: 'assistant-policy' },
         h('div', { className: 'assistant-policy-heading' },
           h('div', null, h('h3', null, '企业微信'),
-            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的模式与连接状态。'))),
+            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的实例、模式与连接状态。'))),
         !data ? error
           ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
             h('p', null, error),
             h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
           : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取通道状态…')
           : h('div', { className: 'assistant-policy' },
-            h('dl', { className: 'assistant-task-card assistant-channel-details' },
-              h('dt', null, '模式'), h('dd', null, modes[data.mode] ?? data.mode),
-              h('dt', null, '账号'), h('dd', null, data.account),
-              h('dt', null, '白名单成员'), h('dd', null, String(data.allowedUserCount) + ' 人'),
-              h('dt', null, '连接状态'), h('dd', null, (health.ok ? '正常 · ' : '异常 · ') + state)),
-            health.detail ? h('p', { className: 'assistant-policy-note' }, health.detail) : null,
+            ...list.map((/** @type {any} */ entry) => {
+              const status = stateOf(entry);
+              return h('div', { key: entry.instance, className: 'assistant-policy' },
+                h('h4', { className: 'assistant-channel-heading' }, '实例 ' + entry.instance),
+                h('dl', { className: 'assistant-task-card assistant-channel-details' },
+                  h('dt', null, '模式'), h('dd', null, modes[entry.mode] ?? entry.mode),
+                  h('dt', null, '账号'), h('dd', null, entry.account),
+                  h('dt', null, '白名单成员'), h('dd', null, String(entry.allowedUserCount) + ' 人'),
+                  h('dt', null, '连接状态'), h('dd', null, status.label)),
+                status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null);
+            }),
             h('p', { className: 'assistant-policy-note' }, '修改企业微信通道配置后重启服务。'))
       );
     }
