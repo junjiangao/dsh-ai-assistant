@@ -318,7 +318,8 @@ describe('channel-wecom 插件', () => {
       account: 'default',
       allowedUserCount: 2,
       modeSource: 'Profile', notes: [],
-      streaming: { mode: 'off', source: '传输模式', revision: 0, override: false, supported: false },
+      streaming: { mode: 'off', source: '传输模式', revision: 0, override: false,
+        showThinking: false, thinkingOverride: false, supported: false },
       health: { ok: true, state: 'ready', detail: '本地模拟传输已就绪' }
     };
     // 单实例时 instances 里就它自己：控制台按数组渲染，旧脚本仍读顶层字段。

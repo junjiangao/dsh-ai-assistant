@@ -22,10 +22,10 @@ import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 import { DEFAULT_INSTANCE } from './config.js';
 
 /** @typedef {'off'|'status'|'stream'} ReplyMode */
-/** @typedef {{mode:ReplyMode,source:string,revision:number,override:boolean}} ReplySetting */
+/** @typedef {{mode:ReplyMode,source:string,revision:number,override:boolean,showThinking:boolean,thinkingOverride:boolean}} ReplySetting */
 /** @typedef {{config:Pick<import('./config.js').WecomConfig,'instance'|'account'|'mode'|'allowedUsers'>,
  * getHealth:()=>WecomHealth, modeSource?:string, notes?:string[], streaming?:()=>ReplySetting,
- * editStreaming?:(revision:number,mode:ReplyMode|null)=>boolean}} MountedInstance */
+ * editStreaming?:(revision:number,mode?:ReplyMode|null,showThinking?:boolean|null)=>boolean}} MountedInstance */
 
 /** @param {unknown} mode @returns {mode is ReplyMode} */
 function validReplyMode(mode) {
@@ -34,28 +34,46 @@ function validReplyMode(mode) {
 
 /** @param {string} path */
 export function createReplySettings(path) {
-  /** @type {Record<string,{revision:number,mode:ReplyMode|null}>} */
+  /** @type {Record<string,{revision:number,mode:ReplyMode|null,showThinking?:boolean|null}>} */
   let states = Object.create(null);
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value) ||
         Object.values(value).some((row) => !row || !Number.isSafeInteger(row.revision) || row.revision < 0 ||
-          (row.mode !== null && !validReplyMode(row.mode)))) throw new Error();
+          (row.mode !== null && !validReplyMode(row.mode)) ||
+          (row.showThinking != null && typeof row.showThinking !== 'boolean'))) throw new Error();
     states = Object.assign(Object.create(null), value);
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') throw new Error('无法读取企微回复展示配置');
   }
   return {
-    /** @param {string} instance @param {ReplyMode} fallback @param {string} source @returns {ReplySetting} */
-    read(instance, fallback, source) {
+    /**
+     * @param {string} instance @param {ReplyMode} fallback @param {string} source
+     * @param {boolean} [fallbackThinking] @returns {ReplySetting}
+     */
+    read(instance, fallback, source, fallbackThinking = true) {
       const state = states[instance];
-      if (state?.mode != null) return { mode: state.mode, source: 'Web', revision: state.revision, override: true };
-      return { mode: fallback, source, revision: state?.revision ?? 0, override: false };
+      return {
+        mode: state?.mode ?? fallback,
+        source: state?.mode != null ? 'Web' : source,
+        revision: state?.revision ?? 0,
+        override: state?.mode != null,
+        showThinking: state?.showThinking ?? fallbackThinking,
+        thinkingOverride: state?.showThinking != null
+      };
     },
-    /** @param {string} instance @param {number} revision @param {ReplyMode|null} mode */
-    save(instance, revision, mode) {
-      if (revision !== (states[instance]?.revision ?? 0)) return false;
-      const next = Object.assign(Object.create(null), states, { [instance]: { revision: revision + 1, mode } });
+    /**
+     * @param {string} instance @param {number} revision
+     * @param {ReplyMode|null} [mode] @param {boolean|null} [showThinking]
+     */
+    save(instance, revision, mode, showThinking) {
+      const state = states[instance];
+      if (revision !== (state?.revision ?? 0)) return false;
+      const next = Object.assign(Object.create(null), states, { [instance]: {
+        revision: revision + 1,
+        mode: mode === undefined ? state?.mode ?? null : mode,
+        showThinking: showThinking === undefined ? state?.showThinking ?? null : showThinking
+      } });
       writeJsonAtomicSync(path, next);
       states = next;
       return true;
@@ -155,12 +173,14 @@ export function registerWecomSettingsOverview(ctx, mounted) {
           catch { error(400, '请求格式无效'); return; }
           const entry = editable.find((row) => row.config.instance === input?.instance);
           if (entry?.editStreaming === undefined || !Number.isSafeInteger(input?.revision) || input.revision < 0 ||
-              (input.mode !== null && !validReplyMode(input.mode))) {
-            error(400, '实例、模式或版本无效');
+              (input.mode === undefined && input.showThinking === undefined) ||
+              (input.mode != null && !validReplyMode(input.mode)) ||
+              (input.showThinking != null && typeof input.showThinking !== 'boolean')) {
+            error(400, '实例、展示设置或版本无效');
             return;
           }
           try {
-            if (!entry.editStreaming(input.revision, input.mode)) {
+            if (!entry.editStreaming(input.revision, input.mode, input.showThinking)) {
               error(409, '设置已在其他页面更新，请刷新后重试');
               return;
             }

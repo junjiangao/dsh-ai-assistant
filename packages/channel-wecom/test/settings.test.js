@@ -202,36 +202,48 @@ describe('channel-wecom 控制台状态接口', () => {
 
 it('owner 可并发编辑不同 Bot 的展示设置，同实例旧版本冲突且可恢复默认', async (t) => {
   const { Readable } = await import('node:stream');
-  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { createReplySettings } = await import('../src/settings.js');
   const root = await mkdtemp(join(tmpdir(), 'wecom-reply-setting-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, 'reply.json');
+  await writeFile(path, JSON.stringify({ ops: { revision: 1, mode: 'stream' } }));
   const model = createReplySettings(path);
   const host = createCtx();
   register(host, ['ops', 'work'].map((instance) => ({
     config: { ...config, instance, mode: 'bot' },
     getHealth: okHealth,
     streaming: () => model.read(instance, 'off', '部署'),
-    editStreaming: (revision, mode) => model.save(instance, revision, mode)
+    editStreaming: (revision, mode, showThinking) => model.save(instance, revision, mode, showThinking)
   })));
-  async function save(instance, mode, revision = 0, origin = 'http://local') {
+  async function save(instance, changes, revision = 0, origin = 'http://local') {
     const route = host.routes.find(({ path }) => path === '/assistant-settings/wecom');
-    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ instance, revision, mode }))]), {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ instance, revision, ...changes }))]), {
       method: 'PUT', headers: { origin, host: 'local', 'content-type': 'application/json' }
     });
     let status;
     await route.handler(req, { writeHead(value) { status = value; return this; }, end() {} }, { principal: { kind: 'owner' } });
     return status;
   }
-  assert.equal(await save('ops', 'stream', 0, 'https://another.example'), 403);
-  assert.equal(await save('ops', 'stream'), 200);
-  assert.equal(await save('work', 'status'), 200);
-  assert.equal(await save('ops', 'off'), 409);
-  assert.equal(createReplySettings(path).read('ops', 'off', '部署').mode, 'stream');
-  assert.equal(await save('ops', null, 1), 200);
-  assert.equal(model.read('ops', 'off', '部署').mode, 'off');
+  assert.equal(model.read('ops', 'off', '部署').showThinking, true);
+  assert.equal(await save('ops', { showThinking: false }, 1, 'https://another.example'), 403);
+  assert.equal(await save('ops', { showThinking: 'false' }, 1), 400);
+  assert.equal(await save('ops', {}, 1), 400);
+  assert.equal(await save('ops', { showThinking: false }, 1), 200);
+  assert.equal(await save('work', { mode: 'status' }), 200);
+  assert.equal(await save('ops', { mode: 'off' }, 1), 409);
+  const saved = createReplySettings(path).read('ops', 'off', '部署');
+  assert.equal(saved.mode, 'stream');
+  assert.equal(saved.showThinking, false);
+  assert.equal(saved.thinkingOverride, true);
+  assert.equal(await save('ops', { mode: 'status' }, 2), 200);
+  assert.equal(model.read('ops', 'off', '部署').showThinking, false);
+  assert.equal(await save('ops', { showThinking: null }, 3), 200);
+  assert.equal(model.read('ops', 'off', '部署').mode, 'status');
+  assert.equal(model.read('ops', 'off', '部署').showThinking, true);
+  assert.equal(model.read('ops', 'off', '部署', false).showThinking, false);
   assert.equal(model.read('work', 'off', '部署').mode, 'status');
+  assert.equal(model.read('work', 'off', '部署').showThinking, true);
 });

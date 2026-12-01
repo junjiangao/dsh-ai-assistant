@@ -73,9 +73,13 @@ export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
  * @param {number} [options.heartbeatMs]
  * @param {typeof fetch} [options.fetchImpl]
  * @param {()=>import('@junjiangao/channel-core').NativeReply['mode']} [options.replyMode]
+ * @param {()=>boolean} [options.showThinking]
  * @param {import('./bot-reply.js').Timing} [options.replyTiming]
  */
-export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl, replyMode = () => config.streaming ?? 'off', replyTiming }) {
+export function createWecomBotTransport({
+  config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl,
+  replyMode = () => config.streaming ?? 'off', showThinking = () => config.showThinking ?? true, replyTiming
+}) {
   // 长连接走 CONNECT 隧道（dispatcher），媒体下载走 HTTP 代理（fetch）；
   // 未配置代理时两者都退回原实现，行为与改造前一致。
   const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
@@ -276,7 +280,8 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
           original.event.account !== event.account || original.event.channel !== event.channel) return undefined;
       requests.delete(event.rawId);
       return createBotReply({
-        mode: replyMode(), receivedAt: original.event.receivedAt, maxBytes: config.maxTextBytes, queued, timing: replyTiming,
+        mode: replyMode(), showThinking: showThinking(),
+        receivedAt: original.event.receivedAt, maxBytes: config.maxTextBytes, queued, timing: replyTiming,
         active: () => socket === original.ws && subscribed,
         respond: (body, limit) => respond(original.ws, original.reqId, body, limit),
         proactive: async (text) => (await send(event.chatId, async () =>

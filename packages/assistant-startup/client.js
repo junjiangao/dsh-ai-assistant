@@ -544,13 +544,13 @@ window.__ModuleLoader__.load({
       }, [attempt]);
       if (absent) return null;
 
-      async function changeReply(entry, mode) {
+      async function changeReply(entry, change) {
         setSaving(entry.instance);
         setFeedback(null);
         try {
           const response = await fetch('/assistant-settings/wecom', {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, mode })
+            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, ...change })
           });
           const updated = await response.json();
           if (!response.ok) {
@@ -613,13 +613,20 @@ window.__ModuleLoader__.load({
                   entry.streaming?.source ? h('dd', null, entry.streaming.source) : null),
                 status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null,
                 ...((entry.notes ?? []).map((note) => h('p', { key: note, className: 'assistant-policy-note' }, note))),
-                entry.streaming?.supported ? h('div', { className: 'assistant-policy-buttons' },
-                  field('调整回复展示 · ' + entry.instance, h('select', {
-                    value: entry.streaming.mode, disabled: saving !== '',
-                    onChange: (event) => void changeReply(entry, event.target.value)
-                  }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
-                  entry.streaming.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm',
-                    disabled: saving !== '', onClick: () => void changeReply(entry, null) }, '恢复部署默认') : null) : null);
+                entry.streaming?.supported ? h('div', { className: 'assistant-task-card' },
+                  h('div', { className: 'assistant-policy-actions' },
+                    field('调整回复展示 · ' + entry.instance, h('select', {
+                      value: entry.streaming.mode, disabled: saving !== '',
+                      onChange: (event) => void changeReply(entry, { mode: event.target.value })
+                    }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
+                    entry.streaming.override || entry.streaming.thinkingOverride
+                      ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
+                        onClick: () => void changeReply(entry, { mode: null, showThinking: null }) }, '恢复部署默认') : null),
+                  h('label', { className: 'assistant-task-toggle' },
+                    h('input', { type: 'checkbox', checked: entry.streaming.showThinking, disabled: saving !== '',
+                      onChange: (event) => void changeReply(entry, { showThinking: event.target.checked }) }),
+                    h('span', null, '显示思考与进度提示')),
+                  h('p', { className: 'assistant-policy-note' }, '关闭后等待正文。模型推理强度在 DeepSeek Harness 中设置。')) : null);
             }),
             h('p', { className: 'assistant-policy-note' }, '连接模式、凭据和端口通过部署配置重启生效。'))
       );

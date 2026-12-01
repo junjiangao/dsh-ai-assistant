@@ -74,6 +74,15 @@ describe('通道配置', () => {
     assert.equal(other.simulateDir, '/home/me/.dsh-assistant/channels/work/sim');
   });
 
+  it('Bot 思考提示默认开启，实例可覆盖全局部署值', () => {
+    const raw = { mode: 'bot', botId: 'bot', botSecret: 'fixture', allowedUsers: ['owner'] };
+    const shared = env({ DSH_WECOM_SHOW_THINKING: 'false', DSH_WECOM_PROD_2_SHOW_THINKING: 'true' });
+    assert.equal(resolveWecomConfig(raw, env({})).showThinking, true);
+    assert.equal(resolveWecomConfig(raw, envForInstance(shared, 'wecom', true)).showThinking, false);
+    assert.equal(resolveWecomConfig(raw, envForInstance(shared, 'prod-2', true)).showThinking, true);
+    assert.throws(() => resolveWecomConfig(raw, env({ DSH_WECOM_SHOW_THINKING: 'yes' })), /true \/ false/u);
+  });
+
   it('bridge 模式要出站地址；默认路径与 wecom 不同', () => {
     assert.throws(() => resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'bridge', DSH_WECOM_ALLOWED_USERS: 'a' })), /DSH_WECOM_BRIDGE_URL/u);
     const config = resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'bridge', DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send', DSH_WECOM_ALLOWED_USERS: 'a' }), '/home/me');

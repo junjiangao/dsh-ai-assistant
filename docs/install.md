@@ -144,12 +144,15 @@ DSH_WECOM_WORK_BOT_ID=work-bot-id
 DSH_WECOM_WORK_BOT_SECRET=work-bot-secret
 DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
 DSH_WECOM_WORK_STREAMING=stream
+DSH_WECOM_WORK_SHOW_THINKING=false
 ```
 
 - 非空 `DSH_WECOM_INSTANCES` 以清单为准。每个实例的模式只读对应的 `DSH_WECOM_<实例名大写>_MODE`，包括 `wecom`。模式缺失时诊断指出缺少的变量，空值表示停用。旧多实例配置升级前补齐实例级模式，可运行 `dsh-assistant doctor` 查看迁移提示。全局 `DSH_WECOM_MODE` 用于兼容无清单的单实例。
 - 实例名中的连字符转为下划线。各实例显式填写当前模式所需的凭据和白名单。自建应用与桥接实例使用不同的回调端口。若更换机器人 ID、应用身份或传输模式，使用新实例名并核对需要迁移的角色绑定，保留既有收件箱和投递记录。
 - 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单可从 `DSH_WECOM_WECOM_ALLOWED_USERS` 读取。
 - 智能机器人展示可用 `off`（仅终稿，默认）、`status`（进度与终稿）或 `stream`（原位流式正文）。优先级为实例 Web 覆盖、实例环境变量、全局 `DSH_WECOM_STREAMING`、默认值。通过「设置 → 个人助手 → 消息通道」修改展示或恢复部署默认。传输配置仍通过环境文件重启生效。自建应用与桥接提供终稿投递。
+- 每个智能机器人可在同一页面关闭「显示思考与进度提示」，从下一条消息起生效。部署默认由实例的 `DSH_WECOM_<实例名大写>_SHOW_THINKING`、全局 `DSH_WECOM_SHOW_THINKING` 依次决定，缺省为 `true`。关闭后，`status` 等待终稿，`stream` 等首段正文再开流。若正文超过企微 5 秒的流式首帧窗口才出现，改为投递终稿。
+- DeepSeek Harness 的 `llm-deepseek.config.thinking` 管理模型推理策略，`reasoningEffort` 管理默认推理强度。企微的开关只控制通道里的状态提示，模型仍按 Harness 的配置推理。实际的提问与审批仍会发送。
 
 ---
 
