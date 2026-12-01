@@ -1,5 +1,6 @@
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { writeJsonAtomicSync } from './json-store.js';
 
 /** 默认工作区的显示名（Web 控制台按工作区归组时看到的标题）。 */
 export const ASSISTANT_WORKSPACE_TITLE = 'Assistant';
@@ -16,6 +17,97 @@ export function canonicalWorkspacePath(path) {
   } catch {
     return resolve(path);
   }
+}
+
+/** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
+/** @typedef {{roleId:string,title:string,cwd:string,persona?:string,pending:boolean}} RoleSession */
+
+/** @param {{dshHome:string,dir:string,registry:()=>any,roles:()=>ReadonlyMap<string,AgentRole>,warn:(text:string)=>void}} options */
+export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn }) {
+  const file = join(dir, 'role-sessions.json');
+  const managedRoot = join(dshHome, 'role-workspaces');
+  /** @type {Record<string, RoleSession>} */
+  let records = {};
+  try { records = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT') throw new Error('无法读取角色会话记录', { cause: error });
+  }
+  if (!records || typeof records !== 'object' || Array.isArray(records)) throw new Error('角色会话记录无效');
+  const attaching = new Set();
+
+  /** @param {AgentRole} role @param {string} fallback */
+  function prepare(role, fallback) {
+    const requested = role.cwd ?? fallback;
+    try {
+      if (requested === join(managedRoot, role.id)) {
+        mkdirSync(requested, { recursive: true, mode: 0o700 });
+      }
+      const cwd = realpathSync.native(requested);
+      if (!statSync(cwd).isDirectory()) throw new Error('路径不是目录');
+      for (const other of roles().values()) {
+        if (other.id !== role.id && canonicalWorkspacePath(other.cwd ?? join(dshHome, 'workspace')) === cwd) {
+          throw new Error('目录已被角色 ' + other.id + ' 使用');
+        }
+      }
+      return cwd;
+    } catch (error) {
+      throw Object.assign(new Error('角色 ' + role.id + ' 的工作区不可用：' +
+        (error instanceof Error ? error.message : String(error)), { cause: error }), { code: 'role/workspace' });
+    }
+  }
+
+  /** @param {string} sessionId @param {RoleSession} snapshot */
+  function save(sessionId, snapshot) {
+    const next = { ...records, [sessionId]: snapshot };
+    writeJsonAtomicSync(file, next);
+    records = next;
+  }
+
+  /** @param {string} sessionId */
+  async function attach(sessionId) {
+    const snapshot = records[sessionId];
+    const currentRegistry = registry();
+    if (snapshot?.pending !== true || !currentRegistry || attaching.has(sessionId)) return;
+    attaching.add(sessionId);
+    try {
+      await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
+      if (await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
+        save(sessionId, { ...snapshot, pending: false });
+      }
+    } catch (error) {
+      warn('会话工作区待关联：' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      attaching.delete(sessionId);
+    }
+  }
+
+  return {
+    prepare,
+    /** @param {string} sessionId */
+    get(sessionId) { return Object.hasOwn(records, sessionId) ? records[sessionId] : undefined; },
+    /** @param {string} sessionId @param {AgentRole} role @param {string} cwd */
+    async record(sessionId, role, cwd) {
+      if (!Object.hasOwn(records, sessionId)) {
+        save(sessionId, { roleId: role.id, title: role.name ?? (role.id === 'default' ? ASSISTANT_WORKSPACE_TITLE : role.id),
+          cwd, ...(role.persona === undefined ? {} : { persona: role.persona }), pending: true });
+      }
+      await attach(sessionId);
+    },
+    /** @param {Record<string,string>} workspaces */
+    status(workspaces) {
+      const paths = new Map(Object.entries(workspaces).map(([id, cwd]) => [id, canonicalWorkspacePath(cwd)]));
+      const status = Object.fromEntries([...paths.keys()].map((id) => [id, { linked: 0, pending: 0 }]));
+      for (const row of Object.values(records)) {
+        if (paths.get(row.roleId) === row.cwd) status[row.roleId][row.pending ? 'pending' : 'linked'] += 1;
+      }
+      return status;
+    },
+    async retry() {
+      for (const [id, snapshot] of Object.entries(records)) {
+        if (snapshot.pending) await attach(id);
+      }
+    }
+  };
 }
 
 /**

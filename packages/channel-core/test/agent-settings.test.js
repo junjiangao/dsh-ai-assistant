@@ -92,3 +92,36 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), existing);
   assert.deepEqual(settings.read().roles.find(({ id }) => id === newRole.id)?.model, newRole.model);
 });
+
+test('绑定按入口精确度匹配，覆盖与角色引用使用当前配置快照', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-role-bindings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const instance = { channel: 'work-bot', account: 'a', roleId: 'ops', mode: 'fixed' };
+  const group = { ...instance, chatId: 'room', roleId: 'review', mode: 'default' };
+  const general = { channel: 'telegram', account: 'default', chatId: '-1001', threadId: '1', roleId: 'ops', mode: 'fixed' };
+  const settings = createAgentSettings({
+    path: join(dir, 'settings.json'), rawAgents: { ops: {}, review: {} }, rawBindings: [instance, group, general],
+    taskTimeoutMs: 1800000, workspaceDir: join(dir, 'workspace')
+  });
+  const routing = createAgentRouting({ policy: settings.routing, dir, owners: {}, logger: { warn() {} } });
+  const stores = { routes: { get: () => undefined } };
+  const event = { userId: '7', channel: 'work-bot', account: 'a', chatId: 'room' };
+  assert.equal(routing.current(event, stores).role.id, 'review');
+  assert.equal(routing.current({ ...event, account: 'b' }, stores).role.id, 'default');
+  assert.equal(routing.current({ ...event, chatId: 'other' }, stores).role.id, 'ops');
+  assert.equal(routing.current({ ...event, channel: 'telegram', account: 'default', chatId: '-1001', isForum: true }, stores).role.id, 'ops');
+  assert.equal(await routing.select(event, 'default'), true);
+  assert.equal(routing.current(event, stores).role.id, 'default');
+  assert.equal(await routing.reset(event), true);
+  assert.equal(routing.current(event, stores).role.id, 'review');
+  assert.equal(await routing.select({ ...event, chatId: 'other' }, 'default'), false);
+  const before = settings.read();
+  assert.throws(() => settings.save({ section: 'roles', revision: before.roleRevision, roles: [{ id: 'ops' }] }), /角色绑定引用不存在/u);
+  const cleared = settings.save({ section: 'bindings', revision: before.bindingRevision, bindings: [] });
+  assert.equal(cleared.bindingOverrides, true);
+  assert.deepEqual(cleared.bindings, []);
+  assert.equal(settings.save({ section: 'bindings', revision: before.bindingRevision, bindings: null }), undefined);
+  const restored = settings.save({ section: 'bindings', revision: cleared.bindingRevision, bindings: null });
+  assert.deepEqual(restored.bindings, [instance, group, general]);
+  assert.equal(restored.bindingOverrides, false);
+});

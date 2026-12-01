@@ -193,7 +193,7 @@ window.__ModuleLoader__.load({
       return data;
     }
 
-    function useAgentDraft(initial, makeDraft) {
+    function useAgentDraft(initial, makeDraft, onSaved) {
       const [saved, setSaved] = useState(initial);
       const [draft, setDraft] = useState(() => makeDraft(initial));
       const [working, setWorking] = useState(false);
@@ -209,6 +209,7 @@ window.__ModuleLoader__.load({
           const next = { ...saved, ...data };
           setSaved(next);
           setDraft(makeDraft(next));
+          onSaved?.(next);
           if (update !== undefined) setStatus({ text: '已保存并生效' });
         } catch (error) {
           setStatus({ error: true, stale: error.stale === true, text: error.message });
@@ -273,7 +274,10 @@ window.__ModuleLoader__.load({
           placeholder: 'researcher', 'aria-invalid': idInvalid || undefined })),
         field('显示名称', text('name', { maxLength: 60, placeholder: '例如：资料调研' })),
         field('职责说明', text('description', { maxLength: 240, placeholder: '概括这个角色负责的工作' }), true),
-        field('工作目录', text('cwd', { placeholder: '继承父会话目录' })),
+        field('人格指令', h('textarea', { rows: 5, maxLength: 12000, value: role.persona ?? '',
+          placeholder: '描述角色的表达方式、工作步骤和交付格式',
+          onChange: (event) => onChange({ persona: event.target.value }) }), true),
+        field('工作目录', text('cwd', { placeholder: '自动分配角色工作区' })),
         field('DSH 预设', h('select', { value: preset, onChange: (event) => onChange({ preset: event.target.value }) },
           choice('', '沿用 DSH 预设'),
           preset && !presets?.some((item) => item.id === preset) ? choice(preset, preset + '（目录未列出）') : null,
@@ -303,15 +307,15 @@ window.__ModuleLoader__.load({
     const roleDraft = (data) => data.roles.map((role) => ({ ...role, key: role.id, locked: true }));
 
     function normalizeRoles(roles) {
-      return roles.map(({ id, name, description, cwd, preset, model }) => ({
+      return roles.map(({ id, name, description, persona, cwd, preset, model }) => ({
         id: id.trim(),
-        ...Object.fromEntries(Object.entries({ name, description, cwd, preset }).filter(([, value]) => value?.trim())),
+        ...Object.fromEntries(Object.entries({ name, description, persona, cwd, preset }).filter(([, value]) => value?.trim())),
         ...(model === undefined ? {} : { model })
       }));
     }
 
-    function AgentRoleSettings({ initial }) {
-      const editor = useAgentDraft(initial, roleDraft);
+    function AgentRoleSettings({ initial, onSaved }) {
+      const editor = useAgentDraft(initial, roleDraft, onSaved);
       const { saved, draft, working } = editor;
       const [expanded, setExpanded] = useState(null);
       const [invalid, setInvalid] = useState(null);
@@ -362,6 +366,9 @@ window.__ModuleLoader__.load({
             const open = expanded === role.key;
             const name = role.name || (role.id === 'default' ? '默认角色' : role.id) || '新角色';
             const detailId = prefix + '-role-' + index;
+            const workspace = initial.workspaces?.[role.id];
+            const linkStatus = initial.workspaceStatus?.[role.id];
+            const linked = (initial.bindings ?? []).filter((row) => row.roleId === role.id);
             return h('article', { key: role.key, className: 'assistant-role-card' },
               h('div', { className: 'assistant-role-summary' },
                 h('div', { className: 'assistant-role-title' },
@@ -380,6 +387,15 @@ window.__ModuleLoader__.load({
                     setInvalid(null);
                     editor.change(draft.map((item) => item.key === role.key ? { ...item, ...update } : item));
                   } }),
+                workspace ? h('dl', { key: 'workspace', className: 'assistant-task-card assistant-channel-details' },
+                  h('dt', null, '生效工作区'), h('dd', null, workspace),
+                  h('dt', null, '目录来源'), h('dd', null, saved.roles.find((item) => item.id === role.id)?.cwd
+                    ? '角色设置' : role.id === 'default' ? '默认工作区' : '自动分配'),
+                  h('dt', null, '会话关联'), h('dd', null, linkStatus?.linked || linkStatus?.pending
+                    ? '已关联 ' + linkStatus.linked + ' · 待关联 ' + linkStatus.pending : '暂无已登记会话'),
+                  h('dt', null, '入口绑定'), h('dd', null, linked.length
+                    ? linked.map(({ channel, account, chatId, threadId }) => [channel, account, chatId, threadId].filter(Boolean).join(' / ')).join('，')
+                    : '暂无统一绑定')) : null,
                 role.key !== 'default' ? h(Button, { key: 'remove', type: 'button', variant: 'ghost', size: 'sm',
                   className: 'assistant-role-remove', onClick: () => editor.change(draft.filter((item) => item.key !== role.key)),
                   icon: h(IconTrashOutlineRegular, { size: 14 }) }, '移除角色') : null
@@ -397,8 +413,8 @@ window.__ModuleLoader__.load({
       return { amount: String(duration / unit), unit, unlimited: taskTimeoutMs === 0 };
     }
 
-    function AgentTaskSettings({ initial }) {
-      const editor = useAgentDraft(initial, taskDraft);
+    function AgentTaskSettings({ initial, onSaved }) {
+      const editor = useAgentDraft(initial, taskDraft, onSaved);
       const { draft, saved, working } = editor;
       const value = draft.unlimited ? 0 : Number(draft.amount) * draft.unit;
       const dirty = value !== saved.taskTimeoutMs || (!draft.unlimited && !draft.amount);
@@ -425,9 +441,28 @@ window.__ModuleLoader__.load({
         ) : null,
         h('p', { className: 'assistant-policy-note' }, '保存后，之后启动的任务使用新期限。')
       ),
-      h(PolicyActions, { editor, dirty })
+      h(PolicyActions, { editor, dirty }),
+      h('section', { className: 'assistant-policy' },
+        h('div', { className: 'assistant-policy-heading' },
+          h('h3', null, '最近任务'),
+          h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working || dirty, onClick: editor.reload }, '刷新状态')),
+        (initial.taskRuns ?? []).length ? h('div', { className: 'assistant-role-list' },
+          initial.taskRuns.map((task) => h('article', { className: 'assistant-task-card', key: task.id },
+            h('h4', { className: 'assistant-channel-heading' }, task.role, ' · ', h('code', null, task.id)),
+            h('dl', { className: 'assistant-channel-details' },
+              h('dt', null, '发起入口'), h('dd', null, task.route),
+              h('dt', null, '工作区'), h('dd', null, task.cwd ?? '沿用父会话目录'),
+              h('dt', null, '执行'), h('dd', null, taskStates[task.state] ?? task.state),
+              h('dt', null, '投递'), h('dd', null, taskDelivery[task.delivery] ?? '待执行结果'),
+              task.dependsOn?.length ? h('dt', null, '前置任务') : null,
+              task.dependsOn?.length ? h('dd', null, task.dependsOn.join('、')) : null))))
+          : h('p', { className: 'assistant-policy-note' }, '暂无后台任务。'))
       );
     }
+
+    const taskStates = { queued: '排队', starting: '启动中', running: '执行中', cancelling: '取消中',
+      completed: '已完成', failed: '失败', cancelled: '已取消', 'timed-out': '超时', unknown: '待核对' };
+    const taskDelivery = { pending: '待投递', sending: '投递中', sent: '已投递', unknown: '待核对' };
 
     // 通道卡片只在真的配置了对应变量时出现：404 表示后端根本没有注册这个接口
     // （Telegram 缺 TELEGRAM_BOT_TOKEN、企业微信一个实例都没启用），此时整张卡片隐藏。
@@ -549,7 +584,7 @@ window.__ModuleLoader__.load({
     }
 
     // 消息通道页签：按"有没有配置"决定显示哪几张卡片，都不存在时给一句说明而不是留白。
-    function ChannelSettingsPanel() {
+    function ChannelSettingsPanel({ data, onSaved, placeholder }) {
       const [present, setPresent] = useState({ telegram: true, wecom: true });
       const mark = (/** @type {'telegram'|'wecom'} */ key) => (/** @type {boolean} */ absent) => {
         setPresent((current) => (current[key] === !absent ? current : { ...current, [key]: !absent }));
@@ -558,10 +593,68 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'assistant-policy' },
         h(TelegramSettingsOverview, { onAbsent: mark('telegram') }),
         h(WecomSettingsOverview, { onAbsent: mark('wecom') }),
+        data ? h(RoleBindingSettings, { initial: data, onSaved }) : placeholder,
         anyPresent
           ? null
           : h('p', { className: 'assistant-policy-note' },
             '尚未配置任何消息通道。在实例环境文件里设置 TELEGRAM_BOT_TOKEN 或 DSH_WECOM_MODE 后重启服务。'));
+    }
+
+    const bindingDraft = (data) => (data.bindings ?? []).map((row, index) => ({ ...row, key: String(index) }));
+    const normalizeBindings = (rows) => rows.map(({ channel, account, chatId, threadId, roleId, mode }) => ({
+      channel: channel.trim(), account: account.trim(), ...(chatId?.trim() ? { chatId: chatId.trim() } : {}),
+      ...(channel.trim() === 'telegram' && threadId?.trim() ? { threadId: threadId.trim() } : {}), roleId, mode
+    }));
+
+    function RoleBindingSettings({ initial, onSaved }) {
+      const editor = useAgentDraft(initial, bindingDraft, onSaved);
+      const { saved, draft, working } = editor;
+      const sequence = useRef(0);
+      const bindings = normalizeBindings(draft);
+      const roles = initial.roles ?? [];
+      const dirty = JSON.stringify(bindings) !== JSON.stringify(normalizeBindings(saved.bindings ?? []));
+      const save = (value) => editor.save({ section: 'bindings', revision: saved.bindingRevision, bindings: value });
+
+      return h('form', { className: 'assistant-policy', onSubmit(event) {
+        event.preventDefault();
+        if (dirty && !working && !editor.status?.stale) save(bindings);
+      } },
+        h('div', { className: 'assistant-policy-heading' },
+          h('div', null, h('h3', null, '角色入口绑定'),
+            h('p', { className: 'assistant-policy-note' }, saved.bindingOverrides ? '当前使用 Web 设置。' : '当前使用 Profile 默认配置。')),
+          h('div', { className: 'assistant-policy-buttons' },
+            saved.bindingOverrides ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working || dirty || editor.status?.stale,
+              onClick: () => save(null) }, '恢复 Profile 配置') : null,
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working, onClick: () =>
+              editor.change([...draft, { key: 'new:' + ++sequence.current, channel: 'telegram', account: 'default', roleId: 'default', mode: 'fixed' }])
+            }, '新增绑定'))),
+        h('fieldset', { className: 'assistant-role-list', disabled: working, 'aria-label': '角色入口绑定' },
+          draft.length === 0 ? h('p', { className: 'assistant-policy-note' }, '暂无统一绑定，使用通道原有规则。') : null,
+          draft.map((row) => {
+            const update = (key, value) => editor.change(draft.map((item) => item.key === row.key ? { ...item, [key]: value } : item));
+            const input = (key, placeholder, required = false) => h('input', { value: row[key] ?? '', placeholder, required,
+              onChange: (event) => update(key, event.target.value) });
+            const select = (key, choices) => h('select', { value: row[key], onChange: (event) => update(key, event.target.value) }, choices);
+            const telegram = row.channel.trim() === 'telegram';
+            const missing = !roles.some((role) => role.id === row.roleId);
+            return h('article', { className: 'assistant-role-card', key: row.key },
+              h('div', { className: 'assistant-role-summary' },
+                h('h4', { className: 'assistant-channel-heading' }, row.channel || '新入口', row.chatId ? ' · ' + row.chatId : ' · 实例'),
+                h(Button, { type: 'button', variant: 'ghost', size: 'sm',
+                  'aria-label': '移除入口 ' + row.channel + ' ' + (row.chatId ?? '实例'),
+                  onClick: () => editor.change(draft.filter((item) => item.key !== row.key)) }, '移除')),
+              h('div', { className: 'assistant-role-detail' }, h('div', { className: 'assistant-role-fields' },
+                field('通道实例', input('channel', 'telegram 或企微实例名', true)),
+                field('账号', input('account', 'default', true)),
+                field('聊天 ID', input('chatId', telegram ? '-1001234567890' : '留空时匹配整个实例', telegram)),
+                telegram ? field('Topic ID', input('threadId', 'General 为 1', true)) : null,
+                field('角色', select('roleId', [
+                  missing ? choice(row.roleId, row.roleId + '（角色不存在）') : null,
+                  ...roles.map((role) => choice(role.id, role.name ?? role.id))
+                ])),
+                field('模式', select('mode', [choice('fixed', '固定角色'), choice('default', '默认角色，允许切换')])))));
+          })),
+        h(PolicyActions, { editor, dirty }));
     }
 
     function PersonalAssistantSettings() {
@@ -598,10 +691,10 @@ window.__ModuleLoader__.load({
           h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
         : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取配置…');
       const panels = [
-        data ? h(AgentRoleSettings, { initial: data }) : placeholder,
-        data ? h(AgentTaskSettings, { initial: data }) : placeholder,
+        data ? h(AgentRoleSettings, { initial: data, onSaved: setData }) : placeholder,
+        data ? h(AgentTaskSettings, { initial: data, onSaved: setData }) : placeholder,
         h(ModelFallbackSettings),
-        h(ChannelSettingsPanel)
+        h(ChannelSettingsPanel, { data, onSaved: setData, placeholder })
       ];
 
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },
@@ -666,9 +759,10 @@ window.__ModuleLoader__.load({
     .assistant-field { display: grid; gap: 5px; min-width: 0; color: var(--dsw-alias-label-secondary);
       font-size: 12px; line-height: 18px; font-weight: 500; }
     .assistant-field-wide { grid-column: 1 / -1; }
-    .assistant-field :is(input, select) { box-sizing: border-box; min-width: 0; width: 100%; min-height: 36px; padding: 6px 9px;
+    .assistant-field :is(input, select, textarea) { box-sizing: border-box; min-width: 0; width: 100%; min-height: 36px; padding: 6px 9px;
       border: 1px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md, 8px);
       background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; }
+    .assistant-field textarea { font: inherit; line-height: 1.55; resize: vertical; }
     .assistant-field select { text-overflow: ellipsis; }
     .assistant-field input::placeholder { color: var(--dsw-alias-label-tertiary); }
     .assistant-field :is(input[readonly], select:disabled) { color: var(--dsw-alias-label-secondary); }

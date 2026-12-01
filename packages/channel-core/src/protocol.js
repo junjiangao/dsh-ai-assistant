@@ -31,6 +31,8 @@
  * @property {string} userId 发送者 id（用于白名单）
  * @property {string} chatId 会话位置
  * @property {string} [threadId] 话题/线程；General 归一化后**不设置**
+ * @property {string[]} [groupMentions] 群消息前缀中的点名别名
+ * @property {string} [groupMessageId] 平台消息 ID，排除连接特有的回执 ID
  * @property {string} [chatType] 平台聊天类型（private/group/supergroup/channel），仅用于诊断与门控
  * @property {boolean} [isForum] 是否 forum（Telegram 话题群），仅用于诊断与门控
  * @property {{ name?: string, preset?: string, cwd?: string, role?: string }} [topic] 话题级角色提示（适配器按平台配置填充）
@@ -151,6 +153,8 @@ export function assertInboundEvent(event) {
     chatId: /** @type {string} */ (event.chatId),
     ...(event.threadId === undefined ? {} : { threadId: event.threadId }),
     ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
+    ...(Array.isArray(event.groupMentions) ? { groupMentions: event.groupMentions.filter((value) => typeof value === 'string').slice(0, 16) } : {}),
+    ...(typeof event.groupMessageId === 'string' && event.groupMessageId.length > 0 ? { groupMessageId: event.groupMessageId } : {}),
     ...(event.isForum === true ? { isForum: true } : {}),
     ...(event.topic === undefined ? {} : { topic: { ...event.topic } }),
     kind,

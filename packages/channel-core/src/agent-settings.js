@@ -3,11 +3,14 @@ import { readFileSync } from 'node:fs';
 import { configuredRoles } from './agent-routing.js';
 import { validateTaskTimeout } from './config.js';
 import { writeJsonAtomicSync } from './json-store.js';
+import { configuredRoleBindings } from './role-bindings.js';
+import { canonicalWorkspacePath } from './workspace.js';
 
 /** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
 /** @typedef {Record<string, Omit<AgentRole, 'id'>>} RoleConfig */
-/** @typedef {{ agents?: RoleConfig, taskTimeoutMs?: number }} Overrides */
-/** @typedef {{ section: 'roles', revision: string, roles: AgentRole[] } | { section: 'tasks', revision: string, taskTimeoutMs: number }} Update */
+/** @typedef {import('./role-bindings.js').RoleBinding} RoleBinding */
+/** @typedef {{ agents?: RoleConfig, taskTimeoutMs?: number, roleBindings?: RoleBinding[] }} Overrides */
+/** @typedef {{ section: 'roles', revision: string, roles: AgentRole[] } | { section: 'tasks', revision: string, taskTimeoutMs: number } | { section: 'bindings', revision: string, bindings: RoleBinding[] | null }} Update */
 
 /** @param {unknown} value */
 function revisionOf(value) {
@@ -26,8 +29,8 @@ function readOverrides(path) {
   }
 }
 
-/** @param {{path:string, rawAgents:unknown, taskTimeoutMs:number, workspaceDir:string}} options */
-export function createAgentSettings({ path, rawAgents, taskTimeoutMs, workspaceDir }) {
+/** @param {{path:string, rawAgents:unknown, rawBindings?:unknown, taskTimeoutMs:number, workspaceDir:string}} options */
+export function createAgentSettings({ path, rawAgents, rawBindings, taskTimeoutMs, workspaceDir }) {
   let overrides = readOverrides(path);
   const listeners = new Set(/** @type {Array<()=>void>} */ ([]));
   let current = compose(overrides);
@@ -37,10 +40,16 @@ export function createAgentSettings({ path, rawAgents, taskTimeoutMs, workspaceD
     const source = settings.agents === undefined ? rawAgents : settings.agents;
     const enabled = source !== undefined;
     const roles = [...configuredRoles(source).values()];
+    const effectiveRoles = configuredRoles(source, workspaceDir);
+    const bindings = configuredRoleBindings(settings.roleBindings ?? rawBindings);
+    const bindingOverrides = settings.roleBindings !== undefined;
     const timeout = settings.taskTimeoutMs === undefined ? taskTimeoutMs : validateTaskTimeout(settings.taskTimeoutMs);
     return {
-      routing: { enabled, roles: configuredRoles(source, workspaceDir) },
-      view: { enabled, roles, taskTimeoutMs: timeout, roleRevision: revisionOf([enabled, roles]), taskRevision: revisionOf(timeout) }
+      routing: { enabled, roles: effectiveRoles, bindings },
+      view: { enabled, roles, bindings, bindingOverrides,
+        workspaces: Object.fromEntries([...effectiveRoles].map(([id, role]) => [id, canonicalWorkspacePath(role.cwd ?? workspaceDir)])),
+        taskTimeoutMs: timeout, roleRevision: revisionOf([enabled, roles]), taskRevision: revisionOf(timeout),
+        bindingRevision: revisionOf([bindingOverrides, bindings]) }
     };
   }
 
@@ -54,12 +63,19 @@ export function createAgentSettings({ path, rawAgents, taskTimeoutMs, workspaceD
     },
     /** @param {Update} update */
     save(update) {
-      const expected = update.section === 'roles' ? current.view.roleRevision : current.view.taskRevision;
+      const expected = update.section === 'roles' ? current.view.roleRevision
+        : update.section === 'bindings' ? current.view.bindingRevision : current.view.taskRevision;
       if (update.revision !== expected) return undefined;
-      const next = update.section === 'roles'
-        ? { ...overrides, agents: Object.fromEntries(update.roles.map(({ id, ...role }) => [id, role])) }
-        : { ...overrides, taskTimeoutMs: update.taskTimeoutMs };
+      const next = { ...overrides };
+      if (update.section === 'roles') next.agents = Object.fromEntries(update.roles.map(({ id, ...role }) => [id, role]));
+      else if (update.section === 'tasks') next.taskTimeoutMs = update.taskTimeoutMs;
+      else if (update.bindings === null) delete next.roleBindings;
+      else next.roleBindings = update.bindings;
       const composed = compose(next);
+      if (update.section !== 'tasks') {
+        const missing = composed.routing.bindings.find(({ roleId }) => !composed.routing.roles.has(roleId));
+        if (missing !== undefined) throw new TypeError('角色绑定引用不存在的角色 ' + missing.roleId);
+      }
       writeJsonAtomicSync(path, next);
       overrides = next;
       const rolesChanged = current.view.roleRevision !== composed.view.roleRevision;

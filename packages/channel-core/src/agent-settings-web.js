@@ -1,9 +1,10 @@
 import { configuredRoles } from './agent-routing.js';
 import { validateTaskTimeout } from './config.js';
+import { configuredRoleBindings } from './role-bindings.js';
 
 const PATH = '/assistant-settings/agent';
 const MAX_BODY_BYTES = 131072;
-const ROLE_FIELDS = ['name', 'description', 'preset', 'cwd', 'model'];
+const ROLE_FIELDS = ['name', 'description', 'persona', 'preset', 'cwd', 'model'];
 
 /** @typedef {ReturnType<import('./agent-settings.js').createAgentSettings>} AgentSettings */
 /** @typedef {Parameters<AgentSettings['save']>[0]} Update */
@@ -38,6 +39,11 @@ async function readUpdate(request) {
   if (typeof body?.revision !== 'string') throw new Error('配置版本无效，请重新载入');
   if (body.section === 'tasks' && hasOnlyFields(body, ['section', 'revision', 'taskTimeoutMs'])) {
     return { section: 'tasks', revision: body.revision, taskTimeoutMs: validateTaskTimeout(body.taskTimeoutMs) };
+  }
+  if (body.section === 'bindings' && hasOnlyFields(body, ['section', 'revision', 'bindings']) &&
+      (body.bindings === null || Array.isArray(body.bindings))) {
+    return { section: 'bindings', revision: body.revision,
+      bindings: body.bindings === null ? null : configuredRoleBindings(body.bindings) };
   }
   if (body.section !== 'roles' || !hasOnlyFields(body, ['section', 'revision', 'roles']) || !Array.isArray(body.roles)) {
     throw new Error('配置格式无效');
@@ -87,8 +93,8 @@ function changedReferences(before, after) {
   };
 }
 
-/** @param {{webServer:{protocol:string}, settings:AgentSettings, agentPresets:()=>any, sessionController:any, logger:{warn:(text:string)=>void}}} deps */
-export function createAgentSettingsHandler({ webServer, settings, agentPresets, sessionController, logger }) {
+/** @param {{webServer:{protocol:string}, settings:AgentSettings, agentPresets:()=>any, sessionController:any, details?:()=>Record<string,unknown>, logger:{warn:(text:string)=>void}}} deps */
+export function createAgentSettingsHandler({ webServer, settings, agentPresets, sessionController, details, logger }) {
   /**
    * @param {import('node:http').IncomingMessage} request
    * @param {import('node:http').ServerResponse} response
@@ -100,6 +106,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
       const [presets, models] = await Promise.allSettled([loadPresets(agentPresets), loadModels(sessionController)]);
       return send(response, 200, {
         ...settings.read(),
+        ...details?.(),
         presets: presets.status === 'fulfilled' ? presets.value : null,
         groups: models.status === 'fulfilled' ? models.value : null
       });
@@ -122,7 +129,8 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
     }
     const before = settings.read();
     const conflict = { error: '此页签的配置已在别处更新，请重新载入' };
-    if (update.revision !== (update.section === 'roles' ? before.roleRevision : before.taskRevision)) {
+    if (update.revision !== (update.section === 'roles' ? before.roleRevision
+      : update.section === 'bindings' ? before.bindingRevision : before.taskRevision)) {
       return send(response, 409, conflict);
     }
     if (update.section === 'roles') {
@@ -150,21 +158,22 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
     }
     try {
       const saved = settings.save(update);
-      return saved === undefined ? send(response, 409, conflict) : send(response, 200, saved);
-    } catch {
+      return saved === undefined ? send(response, 409, conflict) : send(response, 200, { ...saved, ...details?.() });
+    } catch (error) {
+      if (error instanceof TypeError) return send(response, 400, { error: error.message });
       logger.warn('Web 个人助手配置未能应用');
       return send(response, 503, { error: '保存个人助手配置失败，请重新载入核对' });
     }
   };
 }
 
-/** @param {any} ctx @param {AgentSettings} settings */
-export function registerAgentSettings(ctx, settings) {
+/** @param {any} ctx @param {AgentSettings} settings @param {()=>Record<string,unknown>} [details] */
+export function registerAgentSettings(ctx, settings, details) {
   ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
     child.effect(() => child.webServer.register({
       kind: 'exact', path: PATH, auth: 'required',
       handler: createAgentSettingsHandler({
-        webServer: child.webServer, settings, agentPresets: () => child.get('agentPresets'),
+        webServer: child.webServer, settings, details, agentPresets: () => child.get('agentPresets'),
         sessionController: child.get('sessionController'), logger: child.logger
       })
     }), 'channel-core: agent settings');

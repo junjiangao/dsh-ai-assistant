@@ -1,5 +1,6 @@
 import { assertInboundEvent } from './protocol.js';
 import { routeKey, truncate } from './util.js';
+import { canonicalWorkspacePath } from './workspace.js';
 
 /**
  * 入站管线（设计文档 §7.2）。
@@ -11,16 +12,19 @@ import { routeKey, truncate } from './util.js';
  *
  * @param {object} deps
  * @param {import('./config.js').CoreConfig} deps.config
+ * @param {ReturnType<import('./group-routing.js').createGroupClaims>} [deps.claimGroup]
  * @param {import('./util.js').Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
  * @param {import('./audit.js').AuditLog} deps.audit
  * @param {import('./runtime.js').RuntimeState} deps.state
  * @param {import('./heartbeat.js').Heartbeat} deps.heartbeat
  * @param {(channel: string) => import('./stores.js').ChannelStores} deps.storeFor
- * @param {{ prompt: (request: any, signal: AbortSignal) => Promise<unknown>, create: (request: any) => Promise<{ sessionId: string, agentPreset?: string }> }} deps.sessionController
+ * @param {{ prompt: (request: any, signal: AbortSignal) => Promise<unknown>, create: (request: any) => Promise<{ sessionId: string, agentPreset?: string, cwd?: string }> }} deps.sessionController
  * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
- * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{ sessionId: string, agentPreset?: string }>} [deps.createRoleSession]
+ * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{ sessionId: string, agentPreset?: string, cwd?: string }>} [deps.createRoleSession]
  * @param {(event: import('./protocol.js').InboundEvent) => string[]} [deps.questionScopes]
+ * @param {(id:string, role:import('./agent-routing.js').AgentRole) => Promise<boolean>} [deps.roleSessionMatches]
+ * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
@@ -29,7 +33,7 @@ import { routeKey, truncate } from './util.js';
  *   新会话建好后挂到 cwd 对应的工作区（Web 侧才有归组）；失败不影响收消息
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, claimGroup, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -80,10 +84,13 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
       return await settle(event, 'denied');
     }
 
-    // 附件下载/落盘属于副作用，必须等重复事件和未授权事件都被筛掉。
-    await prepareAttachments?.(event);
-    // 转写排在落盘之后、命令与提交之前：它只影响这一条消息的正文，失败也只是降级。
-    await transcribeVoice(event);
+    if (event.callback === undefined) {
+      const claim = claimGroup?.(event);
+      if (claim !== undefined) {
+        audit.record('group-claim', { channel: event.channel, account: event.account, chatId: event.chatId, rawId: event.rawId, ...claim });
+        if (!claim.accepted) return await settle(event, 'accepted', { detail: 'group-not-selected' });
+      }
+    }
 
     const selected = agentRouting?.current(event, stores);
     const rk = selected?.key ?? routeKey(event);
@@ -92,28 +99,49 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
     // 3. 命令拦截：不进模型上下文。
     const command = event.command ?? commands.parse(event.text);
     if (command !== undefined) {
+      if (selected?.invalid && command.name !== 'agent') return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
       const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
       if (handled.handled) return await settle(event, 'command', { detail: command.name });
     }
 
     if (event.callback !== undefined && approvals !== undefined) {
       const handled = await approvals.handleEvent(event, { ...route, routeKey: rk, stores });
-      if (handled.handled) return await settle(event, 'answered', { detail: handled.detail });
+      if (handled.handled) return await settle(event, handled.detail === 'approval-owner-mismatch' ? 'denied' : 'answered', { detail: handled.detail });
     }
 
     // 4. 待答提问：该聊天有未答问题时，文字/按钮就是答案。
-    const pending = await questions.tryAnswer(event, { route, routeKey: rk, stores,
-      ...(event.callback === undefined ? {} : { extraRouteKeys: questionScopes?.(event) }) });
-    if (pending.handled) return await settle(event, 'answered', { detail: pending.detail });
+    const pending = await questions.tryAnswer(event, { route, routeKey: rk, stores, extraRouteKeys: questionScopes?.(event) });
+    if (pending.handled) return await settle(event, pending.detail === 'question-owner-mismatch' ? 'denied' : 'answered', { detail: pending.detail });
+    if (event.callback !== undefined) return await settle(event, 'accepted', { detail: 'callback-unhandled' });
+    if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
 
     // 5. 路由：无绑定则建会话并持久化绑定（幂等：先建后绑，崩溃最多留一个空会话）。
     const binding = stores.routes.get(rk);
+    /** @type {string | undefined} */
     let sessionId = binding?.sessionId;
+    if (sessionId !== undefined && selected?.role.cwd !== undefined && roleSessionMatches !== undefined) {
+      try {
+        if (!(await roleSessionMatches(sessionId, selected.role))) {
+          if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
+          sessionId = undefined;
+          for (const prior of stores.routes.knownSessions(rk)) {
+            if (prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
+            sessionId = prior;
+            await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(selected.role.cwd) });
+            break;
+          }
+        }
+      } catch (error) {
+        if (codeOf(error) === 'role/workspace') return await rejectRole(event, route, messageOf(error));
+        return { status: 'failed', error };
+      }
+    }
     let repaired = false;
     let createdNow = false;
     if (sessionId === undefined) {
       const created = await createSession(event.topic, selected?.role);
       if ('error' in created) {
+        if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error));
         state.recordError(created.error);
         audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
         return { status: 'failed', error: created.error };
@@ -122,8 +150,12 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
       createdNow = true;
       await bindRoute(stores, rk, event, created);
       logger.info(`channel-core: 为 ${rk} 新建会话 ${sessionId}${event.topic?.name === undefined ? '' : `（话题 ${event.topic.name}）`}`);
-      await attachWorkspace?.({ sessionId, cwd: event.topic?.cwd ?? config.workspaceDir });
+      await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
     }
+
+    // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
+    await prepareAttachments?.(event);
+    await transcribeVoice(event);
 
     // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
     const content = composeContent(event, config.maxPromptChars, createdNow ? event.topic?.name : undefined);
@@ -159,8 +191,11 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
           }
           sessionId = created.sessionId;
           await bindRoute(stores, rk, event, created);
+          state.inFlight.delete(rk);
+          state.markInFlight(rk, sessionId);
+          heartbeat.update({ inFlight: state.inFlightCount });
           logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
-          await attachWorkspace?.({ sessionId, cwd: event.topic?.cwd ?? config.workspaceDir });
+          await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
           continue;
         }
         break;
@@ -173,6 +208,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
       heartbeat.update({ inFlight: state.inFlightCount });
       state.recordError(failure);
       audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
+      if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure));
       if (isPermanent(failure)) {
         // 永久性拒绝（内容不合法等）：吞掉并推进，否则会无限重投。
         return await settle(event, 'accepted', { sessionId, detail: `dropped:${codeOf(failure) ?? 'unknown'}` });
@@ -182,6 +218,12 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
 
     audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId });
     return await settle(event, 'accepted', { sessionId });
+  }
+
+  /** @param {import('./protocol.js').InboundEvent} event @param {import('./protocol.js').ChatRef & {channel:string}} route @param {string} message */
+  async function rejectRole(event, route, message) {
+    await notice?.(route, message);
+    return await settle(event, 'accepted', { detail: 'role-unavailable' });
   }
 
   /**
@@ -218,7 +260,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
    * 按话题规则建会话；规则里的 preset/cwd 坏了就回退默认，而不是让这个聊天永久失败。
    * @param {{ name?: string, preset?: string, cwd?: string } | undefined} topic
    * @param {import('./agent-routing.js').AgentRole} [role]
-   * @returns {Promise<{ sessionId: string, agentPreset?: string } | { error: unknown }>}
+   * @returns {Promise<{ sessionId: string, agentPreset?: string, cwd?: string } | { error: unknown }>}
    */
   async function createSession(topic, role) {
     // 话题规则里的 cwd 优先；没写就用默认工作区（$DSH_HOME/workspace），
@@ -233,13 +275,14 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
     try {
       return createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
     } catch (error) {
-      if (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model)) return { error };
+      if (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model || role.persona)) return { error };
       // 只有话题里真的写了东西才值得回退重试：否则这次失败与"话题规则"无关。
       if (topicPreset === undefined && topicCwd === undefined) return { error };
       logger.warn(`channel-core: 话题规则建会话失败（${messageOf(error)}），回退默认配置`);
       audit.record('topic-role-fallback', { channel: 'inbound', topic: topic?.name, error: messageOf(error) });
       try {
-        return await sessionController.create({ cwd: config.workspaceDir });
+        return createRoleSession === undefined ? await sessionController.create({ cwd: config.workspaceDir })
+          : await createRoleSession({ cwd: config.workspaceDir }, role);
       } catch (fallbackError) {
         return { error: fallbackError };
       }
@@ -251,7 +294,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
    * @param {import('./stores.js').ChannelStores} stores
    * @param {string} rk
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ sessionId: string, agentPreset?: string }} created
+   * @param {{ sessionId: string, agentPreset?: string, cwd?: string }} created
    * @returns {Promise<void>}
    */
   async function bindRoute(stores, rk, event, created) {
@@ -259,7 +302,7 @@ export function createInbound({ config, clock, logger, audit, state, heartbeat, 
       sessionId: created.sessionId,
       userId: event.userId,
       ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
-      ...(event.topic?.cwd === undefined ? {} : { cwd: event.topic.cwd }),
+      cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir,
       ...(event.topic?.name === undefined ? {} : { topic: event.topic.name })
     });
   }

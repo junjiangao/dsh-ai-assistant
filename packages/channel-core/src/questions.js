@@ -56,6 +56,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     if (typeof sessionId !== 'string') return await next();
     const resolved = resolveRoute(sessionId);
     if (resolved === undefined) return await next();
+    if (resolved.denied) return { answers: [] };
 
     const questions = normalizeQuestions(request.questions);
     if (questions.length === 0) return await next();
@@ -65,6 +66,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     const record = {
       id: callId ?? shortId('q-'),
       routeKey: resolved.routeKey,
+      ...(resolved.owner === undefined ? {} : { owner: resolved.owner }),
       sessionId,
       agentId: sessionId,
       shortId: shortId('').slice(0, 8),
@@ -156,20 +158,32 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
    */
   async function tryAnswer(event, route) {
     const decoded = event.callback === undefined ? undefined : decodeCallback(event.callback.data);
-    const pending = route.stores.approvals.pendingForRoute(route.routeKey);
-    if (decoded !== undefined) {
-      for (const key of [route.routeKey, ...(route.extraRouteKeys ?? [])]) {
-        const match = route.stores.approvals.pendingForRoute(key).find((record) => record.shortId === decoded.recordShortId);
-        if (match !== undefined) {
-          const matchedRoute = { ...route, routeKey: key };
-          return match.state === 'expired' ? await answerLate(event, match, matchedRoute) : await answerOpenRecord(match, event, matchedRoute);
-        }
+    const keys = new Set([route.routeKey, ...(route.extraRouteKeys ?? [])]);
+    const pending = [...keys].flatMap((key) => route.stores.approvals.pendingForRoute(key));
+    const owned = pending.filter((record) => record.owner === undefined || record.owner === event.userId);
+    if (event.callback !== undefined) {
+      if (decoded === undefined) return { handled: false };
+      const match = owned.find((record) => record.shortId === decoded.recordShortId);
+      if (match === undefined) {
+        await adapterFor(event.channel)?.ackCallback?.(event.callback.id, '此问题已失效');
+        const belongsToAnotherOwner = route.stores.approvals.all().some((record) => record.shortId === decoded.recordShortId &&
+          record.channel === event.channel && record.account === event.account && record.chatId === event.chatId &&
+          record.threadId === event.threadId && record.owner !== undefined && record.owner !== event.userId);
+        return { handled: true, detail: belongsToAnotherOwner ? 'question-owner-mismatch' : 'question-expired' };
       }
+      const matchedRoute = { ...route, routeKey: match.routeKey };
+      return match.state === 'expired' ? await answerLate(event, match, matchedRoute) : await answerOpenRecord(match, event, matchedRoute);
     }
-    if (pending.length === 0) return { handled: false };
-    const record = pending[0];
-    if (record.state === 'expired') return await answerLate(event, record, route);
-    return await answerOpenRecord(record, event, route);
+    const open = owned.filter((record) => record.state === 'open');
+    if (open.length > 1) {
+      await sendDirect(route.route, '当前有多个待答问题，请用原消息上的按钮或短号选择。');
+      return { handled: true, detail: 'multiple-questions' };
+    }
+    const record = open[0] ?? owned.find((item) => item.routeKey === route.routeKey);
+    if (record === undefined) return { handled: false };
+    const matchedRoute = { ...route, routeKey: record.routeKey };
+    if (record.state === 'expired') return await answerLate(event, record, matchedRoute);
+    return await answerOpenRecord(record, event, matchedRoute);
   }
 
   /**
@@ -596,6 +610,8 @@ function createPendingRun() {
  * @property {import('./stores.js').RouteEntry} [entry]
  * @property {string} [taskId]
  * @property {string[]} [extraRouteKeys]
+ * @property {string} [owner]
+ * @property {boolean} [denied]
  * @property {import('./stores.js').ChannelStores} stores
  */
 

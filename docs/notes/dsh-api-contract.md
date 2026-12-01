@@ -544,6 +544,7 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 ## 20. 后台委派（0.2.3-alpha.3）
 
 - `ctx.get('subagents').startActivation(spec)` 的 `spawn` 后端支持预留 `childId`。参数包括 live `parent`、`prompt`、`signal` 和可选的 `cwd`、`agentPreset`、`agentOptions`。未指定 `cwd` 时，宿主解析父会话的实际工作目录。
+- `spawn` 的 `cwd` 会更新子代理的活动工作目录，但 `childSessionMeta` 从父会话继承持久化页头的 `cwd`。原生 `workspaceRegistry.attachSession` 校验持久化页头。跨工作区的角色任务使用 `ctx.agents.create` 写入目标 `meta.cwd`、父会话和委派来源，再由 Agent 的 `followup`、`steer`、`whenIdle` 和 handle 的 `dispose` 管理本次运行。同目录继续使用 `spawn`。
 - 返回的 `result` 在 activation 结算时给出 `stopReason` 与 `output`。设 `delivery: 'caller'` 时，宿主由调用方接收结果，跳过给父会话发送结算消息。台账与 IM 投递由项目处理。
 - `signal` 管理启动阶段；已获 activation 后用 `dispose()` 请求停止。宿主会等本地子代理 idle，保存最终状态并释放 activation。应用等待结算后才释放任务占用的调度名额。
 - 补充消息调用 `sendMessage(parent, childId, blocks, { signal })`，第四个参数必填。请求接受前可由信号取消。

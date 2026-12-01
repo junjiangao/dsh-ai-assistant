@@ -2,19 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomicSync } from './json-store.js';
+import { startRoleTaskSession } from './role-task-session.js';
+import { canonicalWorkspacePath } from './workspace.js';
 import { truncate } from './util.js';
 
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('./agent-routing.js').AgentRole,prompt:string,requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'}} Task */
+/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('./agent-routing.js').AgentRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'}} Task */
 /** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>,diagnostic?:string}} TaskOutcome */
-/** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>}} TaskActivation */
+/** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>,reply?:(text:string)=>void}} TaskActivation */
 /** @typedef {{controller:AbortController, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed-out', 'unknown']);
 
-/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,logger:{warn:(text:string)=>void}}} deps */
-export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger }) {
+/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,prepareWorkspace?:(role:Task['role'])=>string,attachWorkspace?:(childId:string,role:Task['role'],cwd:string)=>Promise<void>,logger:{warn:(text:string)=>void}}} deps */
+export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger, prepareWorkspace, attachWorkspace }) {
   const path = join(dir, 'tasks.json');
   /** @type {Task[]} */
   let tasks = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
@@ -97,25 +99,43 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (!resolved?.agent) throw new Error('父会话不可用');
       const role = task.role;
       const subagents = ctx.get('subagents');
-      if (!subagents?.startActivation) throw new Error('DSH 委派服务不可用');
-      const prompt = role.description === undefined ? task.prompt : '角色职责：' + role.description + '\n\n任务：' + task.prompt;
+      const prerequisites = task.dependsOn?.map((id) => id + '\n' + truncate(get(id)?.result ?? '', 3000));
+      const prompt = [
+        role.description === undefined ? undefined : '角色职责：' + role.description,
+        '任务：' + task.prompt,
+        task.constraints?.length ? '约束\n- ' + task.constraints.join('\n- ') : undefined,
+        task.acceptance?.length ? '验收项\n- ' + task.acceptance.join('\n- ') : undefined,
+        prerequisites?.length ? '前置任务交付\n' + prerequisites.join('\n\n') : undefined
+      ].filter(Boolean).join('\n\n');
+      const agents = ctx.get('agents');
+      const parentCwd = resolved.agent.session?.header?.cwd;
+      const scoped = role.cwd !== undefined && agents?.create !== undefined &&
+        (typeof parentCwd !== 'string' || canonicalWorkspacePath(parentCwd) !== role.cwd);
+      if (!scoped && !subagents?.startActivation) throw new Error('DSH 委派服务不可用');
       /** @type {TaskActivation} */
-      const activation = await subagents.startActivation({
-        provider: 'spawn', childId: task.childId, parent: resolved.agent,
-        prompt: [{ type: 'text', text: prompt }],
-        label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
-        signal,
-        // 角色没写 cwd 时不传：子代理继承父会话的工作目录（父会话默认落在 $DSH_HOME/workspace）。
-        ...(role.cwd === undefined ? {} : { cwd: role.cwd }),
-        ...(role.preset === undefined ? {} : { agentPreset: role.preset }),
-        ...(role.model === undefined ? {} : { agentOptions: role.model })
-      });
+      const activation = scoped && role.cwd !== undefined
+        ? await startRoleTaskSession({ agents, parent: resolved.agent, task, cwd: role.cwd, prompt, signal })
+        : await subagents.startActivation({
+          provider: 'spawn', childId: task.childId, parent: resolved.agent,
+          prompt: [{ type: 'text', text: prompt }],
+          label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
+          signal,
+          // 存量任务可能没有目录快照，保持 DSH 的父目录继承行为。
+          ...(role.cwd === undefined ? {} : { cwd: role.cwd }),
+          ...(role.preset === undefined ? {} : { agentPreset: role.preset }),
+          ...(role.model === undefined ? {} : { agentOptions: role.model })
+        });
       run.activation = activation;
       const outcomePromise = activation.result;
       // DSH 同时提供 result 和 dispose，落盘异常时也必须结算这两条路径。
       outcomePromise.catch(() => {});
       if (signal.aborted) await disposeActivation(run);
-      else set(task.id, { state: 'running' });
+      else {
+        set(task.id, { state: 'running' });
+        if (role.cwd !== undefined) {
+          await attachWorkspace?.(task.childId, role, role.cwd).catch(() => logger.warn('任务 ' + task.id + ' 的会话工作区未能保存'));
+        }
+      }
       result = '任务执行失败';
       const outcome = await outcomePromise;
       result = truncate((outcome.output ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('\n'), 12000);
@@ -155,6 +175,12 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (!authorized(task)) continue;
       if (task.delivery === 'pending' && !deliveries.has(task.id)) deliveries.set(task.id, publish(task));
       if (task.state !== 'queued' || active.size >= 3) continue;
+      const dependencies = task.dependsOn?.map(get) ?? [];
+      if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && prior.state !== 'completed'))) {
+        set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: 'pending' });
+        continue;
+      }
+      if (dependencies.some((prior) => prior?.state !== 'completed')) continue;
       const running = tasks.filter((other) => active.has(other.id));
       // 未指定目录时 DSH 继承父会话实际目录，无法提前判定与另一任务是否重叠。
       if (running.filter((other) => other.owner === task.owner && other.route.channel === task.route.channel).length >= 2 ||
@@ -179,13 +205,24 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       const previous = tasks.find((task) => task.requestId === input.requestId);
       if (previous) return previous.id;
       if (tasks.filter((task) => !TERMINAL.has(task.state)).length >= 50) throw new Error('任务队列已满');
+      for (const id of input.dependsOn ?? []) {
+        const prior = get(id);
+        if (prior === undefined || prior.parentId !== input.parentId || prior.owner !== input.owner ||
+            prior.route.channel !== input.route.channel || prior.route.account !== input.route.account ||
+            prior.route.chatId !== input.route.chatId || prior.route.threadId !== input.route.threadId) {
+          throw new Error('前置任务必须属于同一发起会话和入口');
+        }
+      }
+      const cwd = prepareWorkspace?.(input.role);
+      const role = cwd === undefined ? input.role : { ...input.role, cwd };
       const childId = randomUUID();
       const id = childId.replaceAll('-', '').slice(0, 12);
-      save([...tasks, { ...input, id, childId, state: 'queued' }]);
+      save([...tasks, { ...input, role, id, childId, state: 'queued' }]);
       return id;
     },
     get,
     findChild,
+    recent: () => tasks.slice(-20).reverse(),
     /** @param {string} childId */
     runningChild(childId) {
       const task = findChild(childId);
@@ -213,6 +250,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     async reply(task, text) {
       const run = active.get(task.id);
       if (run === undefined || get(task.id)?.state !== 'running') throw new Error('该任务当前不接收补充消息');
+      if (run.activation?.reply !== undefined) return run.activation.reply(text);
       const parent = await ctx.get('sessionController').resolveAgent(task.parentId);
       const signal = run.controller.signal;
       if (signal.aborted || get(task.id)?.state !== 'running') throw new Error('该任务当前不接收补充消息');

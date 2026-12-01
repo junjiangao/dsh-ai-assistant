@@ -43,7 +43,8 @@ const botDispatcher = {
 export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
   const body = frame?.body;
   const userId = typeof body?.from?.userid === 'string' ? body.from.userid : '';
-  const rawId = body?.msgid ?? frame?.headers?.req_id;
+  const messageId = body?.msgid;
+  const rawId = messageId ?? frame?.headers?.req_id;
   const group = body?.chattype === 'group';
   const chatId = typeof body?.chatid === 'string' && body.chatid !== '' ? body.chatid : group ? '' : userId;
   const plain = body?.text?.content ?? body?.voice?.content;
@@ -53,9 +54,13 @@ export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
     : typeof plain === 'string' ? plain : '';
   const attachments = (Array.isArray(mixed) ? mixed.slice(0, 16) : [body]).map(botAttachment).filter((item) => item !== undefined);
   if (!userId || !chatId || typeof rawId !== 'string' || !rawId || (!text.trim() && attachments.length === 0)) return undefined;
+  const prefix = group ? /^(?:@[^\s@]+\s+){1,16}/u.exec(text)?.[0] : undefined;
+  const groupMentions = prefix?.trim().split(/\s+/u).map((name) => name.slice(1));
   const receivedAt = Date.now();
   return { channel, account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
-    kind: 'message', text: group ? text.replace(/^@\S+\s+/u, '') : text, nextCursor: receivedAt, receivedAt,
+    kind: 'message', text: prefix === undefined ? text : text.slice(prefix.length), nextCursor: receivedAt, receivedAt,
+    ...(groupMentions === undefined ? {} : { groupMentions }),
+    ...(group && typeof messageId === 'string' ? { groupMessageId: messageId } : {}),
     ...(attachments.length === 0 ? {} : { attachments }) };
 }
 

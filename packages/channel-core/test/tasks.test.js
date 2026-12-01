@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -66,6 +66,7 @@ test('主会话按 ID 汇总完成和失败结果，其他会话及子任务无�
     }
   });
   try {
+    for (const role of ['research', 'ops']) mkdirSync(join(fake.home, 'workspace', role), { recursive: true });
     apply(fake.ctx, { home: fake.home, owners: { telegram: ['7', '8'] }, agents: {
       research: { name: '资料员', description: '核验资料来源', cwd: 'research' },
       ops: { cwd: 'ops' }
@@ -101,10 +102,11 @@ test('主会话按 ID 汇总完成和失败结果，其他会话及子任务无�
       const report = read.execute(request, exec).results;
       return report[1]?.state === 'failed' && report;
     });
-    assert.deepEqual(settled, [
-      { id: task, role: 'research', state: 'completed', result: '已核验资料' },
-      { id: second, role: 'ops', state: 'failed', result: '服务暂不可用' }
+    assert.deepEqual(settled.map(({ delivery, ...row }) => row), [
+      { id: task, role: 'research', cwd: join(fake.home, 'workspace', 'research'), state: 'completed', result: '已核验资料' },
+      { id: second, role: 'ops', cwd: join(fake.home, 'workspace', 'ops'), state: 'failed', result: '服务暂不可用' }
     ]);
+    assert.ok(settled.every(({ delivery }) => ['pending', 'sending', 'sent'].includes(delivery)));
     assert.equal(core.memoryScope(child.id), JSON.stringify(['task', task]));
     await eventually(() => adapter.outbox.filter(({ text }) => text.startsWith('任务 ')).length === 2, { timeoutMs: 4000 });
     await host.ingest(inboundEvent({ command: { name: 'task', args: `status ${task}` } }));
@@ -184,5 +186,43 @@ test('补充消息携带任务信号，超时后等待 DSH 停止确认并保留
     stopping.resolve();
     await tasks.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('结构化委派等待前置任务、获取交付并隔离其他会话', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-task-deps-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runs = [];
+  const tasks = createTasks({
+    dir, timeoutMs: 0, authorized: () => true, isReachable: async () => false,
+    send: async () => ({}), logger: { warn: assert.fail },
+    ctx: { get: (name) => name === 'sessionController' ? {
+      async resolveAgent(id) { return { agent: { id } }; }
+    } : {
+      async startActivation(spec) {
+        const outcome = Promise.withResolvers();
+        runs.push({ spec, outcome });
+        return { result: outcome.promise, async dispose() { outcome.resolve({ stopReason: 'aborted' }); } };
+      }
+    } }
+  });
+  try {
+    const base = { ...input, role: { id: 'research', cwd: '/fixtures/research' } };
+    const first = tasks.enqueue(base);
+    const next = tasks.enqueue({ ...base, role: { id: 'review', cwd: '/fixtures/review' }, requestId: 'serial',
+      constraints: ['只读'], acceptance: ['附核对结论'], dependsOn: [first] });
+    const afterFailure = tasks.enqueue({ ...base, requestId: 'after-failure', dependsOn: [next] });
+    assert.throws(() => tasks.enqueue({ ...base, parentId: 'other', requestId: 'invalid', dependsOn: [first] }), /同一发起会话/u);
+    await eventually(() => runs.length === 1, { timeoutMs: 2500 });
+    assert.equal(tasks.get(next).state, 'queued');
+    runs[0].outcome.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '证据清单' }] });
+    await eventually(() => runs.length === 2, { timeoutMs: 2500 });
+    assert.match(runs[1].spec.prompt[0].text, /约束\n- 只读\n\n验收项\n- 附核对结论\n\n前置任务交付\n[0-9a-f]+\n证据清单/u);
+    runs[1].outcome.resolve({ stopReason: 'failed' });
+    await eventually(() => tasks.get(afterFailure).state === 'failed', { timeoutMs: 2500 });
+    assert.match(tasks.get(afterFailure).result, /未执行/u);
+    assert.equal(runs.length, 2);
+  } finally {
+    await tasks.stop();
   }
 });

@@ -414,6 +414,7 @@ function findEntry(entries, id) {
 
 /**
  * @typedef {object} PendingQuestion
+ * @property {string} [owner] 发出提问时的入口所有者
  * @property {string} id
  * @property {string} routeKey
  * @property {string} sessionId
