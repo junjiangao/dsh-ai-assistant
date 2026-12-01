@@ -33,8 +33,14 @@ const botDispatcher = {
   }
 };
 
-/** @param {any} frame @param {string} account @returns {import('@junjiangao/channel-core').InboundEvent | undefined} */
-export function normalizeWecomBotMessage(frame, account) {
+/**
+ * @param {any} frame
+ * @param {string} account
+ * @param {string} [channel] 适配器 id（即实例名）。core 按它索引 stores 与 owners，
+ *   多实例下必须区分，否则所有实例会共用 `wecom` 这一个命名空间。
+ * @returns {import('@junjiangao/channel-core').InboundEvent | undefined}
+ */
+export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
   const body = frame?.body;
   const userId = typeof body?.from?.userid === 'string' ? body.from.userid : '';
   const rawId = body?.msgid ?? frame?.headers?.req_id;
@@ -48,7 +54,7 @@ export function normalizeWecomBotMessage(frame, account) {
   const attachments = (Array.isArray(mixed) ? mixed.slice(0, 16) : [body]).map(botAttachment).filter((item) => item !== undefined);
   if (!userId || !chatId || typeof rawId !== 'string' || !rawId || (!text.trim() && attachments.length === 0)) return undefined;
   const receivedAt = Date.now();
-  return { channel: 'wecom', account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
+  return { channel, account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
     kind: 'message', text: group ? text.replace(/^@\S+\s+/u, '') : text, nextCursor: receivedAt, receivedAt,
     ...(attachments.length === 0 ? {} : { attachments }) };
 }
@@ -140,7 +146,7 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
     const cmd = frame?.cmd;
     const id = frame?.headers?.req_id;
     if (CALLBACKS.has(cmd)) {
-      const event = subscribed ? normalizeWecomBotMessage(frame, config.account) : undefined;
+      const event = subscribed ? normalizeWecomBotMessage(frame, config.account, config.instance) : undefined;
       if (event === undefined || !allowed.has(event.userId)) return;
       if (event.chatType === 'group' && typeof id === 'string') {
         groupReplies.delete(event.chatId);

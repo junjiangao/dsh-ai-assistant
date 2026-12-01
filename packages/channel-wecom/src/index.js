@@ -106,9 +106,10 @@ function mountInstance(ctx, rawConfig, env) {
     maxTextBytes: config.maxTextBytes,
     pollIntervalMs: config.mode === 'simulated' ? 100 : 500,
     logger,
+    // channel = 实例名：core 的 stores、owners、routeKey 全按它索引，写死 'wecom' 会让多实例互相串味。
     normalize: bot !== undefined ? (/** @type {any} */ event) => event : config.mode === 'wecom'
-      ? (/** @type {any} */ fields) => normalizeWecomMessage(fields, { channel: 'wecom', account: config.account })
-      : (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: 'wecom', account: config.account })
+      ? (/** @type {any} */ fields) => normalizeWecomMessage(fields, { channel: config.instance, account: config.account })
+      : (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: config.instance, account: config.account })
   });
 
   // 控制台展示用的健康状态：只维护 ok / state / detail 三项，接口原样转发。

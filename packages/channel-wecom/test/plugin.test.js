@@ -32,13 +32,18 @@ function createCtx({ services = {} } = {}) {
     }
   };
 
+  /** @type {any[]} */
+  const ingested = [];
   /** @type {any} */
   const channelCore = {
     /** @param {any} adapter */
     registerAdapter(adapter) {
       adapters.push(adapter);
       return {
-        ingest: async () => ({ status: 'accepted' }),
+        ingest: async (/** @type {any} */ event) => {
+          ingested.push(event);
+          return { status: 'accepted' };
+        },
         cursor: { get: () => null },
         advanceCursor: async () => ({ advanced: false }),
         reportPoll: () => {},
@@ -93,6 +98,7 @@ function createCtx({ services = {} } = {}) {
     ctx,
     provided,
     adapters,
+    ingested,
     logs,
     webRoutes,
     home: '',
@@ -380,6 +386,7 @@ describe('channel-wecom 插件', () => {
     try {
       apply(host.ctx, { home });
       assert.equal(host.adapters.length, 2);
+      assert.equal(host.ingested.length, 0);
       assert.deepEqual(host.adapters.map((/** @type {any} */ adapter) => adapter.id), ['work', 'home']);
       // 非默认实例挂子路径：两个 exact 路由不会互相覆盖。
       assert.deepEqual(host.webRoutes.map((/** @type {any} */ route) => route.path).sort(), [
@@ -393,6 +400,16 @@ describe('channel-wecom 插件', () => {
       }
       assert.equal(host.logs.some((line) => line.includes('实例=work')), true, host.logs.join('\n'));
       assert.equal(host.logs.some((line) => line.includes('实例=home')), true, host.logs.join('\n'));
+
+      // 最关键的一点：入站事件的 channel 必须是实例名。core 按 event.channel 索引
+      // stores 与 owners，写死 'wecom' 会让两个实例的路由、白名单与账本混在一起。
+      writeFileSync(join(home, 'channels', 'work', 'sim', 'inbox.jsonl'),
+        JSON.stringify({ id: 'w-1', userId: 'zhangsan', chatId: 'zhangsan', text: '工作号' }) + '\n');
+      await sleep(400);
+      const routed = host.ingested.filter((/** @type {any} */ event) => event.rawId === 'w-1');
+      assert.equal(routed.length, 1, '实例 work 没有消费自己的 inbox');
+      assert.equal(routed[0].channel, 'work');
+      assert.equal(routed[0].account, 'default');
       await host.disposeAll();
     } finally {
       multi.restore();
