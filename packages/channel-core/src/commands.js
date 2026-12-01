@@ -1,4 +1,8 @@
+import { randomBytes } from 'node:crypto';
+import { createImControls } from './im-controls.js';
+import { describeEntry, ENTRY_FIELDS } from './entry-settings.js';
 import { describeRole } from './agent-routing.js';
+import { selectionLabel } from './session-controls.js';
 import { routeKey } from './util.js';
 
 /**
@@ -16,20 +20,28 @@ import { routeKey } from './util.js';
 /** 命令注册表：既驱动 /help，也驱动 Telegram 的客户端菜单（单一来源）。 */
 const REGISTRY = Object.freeze([
   { name: 'help', description: '命令说明' },
-  { name: 'status', description: '进程、通道、会话与心跳状态' },
-  { name: 'whoami', description: '当前聊天、话题与用户标识' },
+  { name: 'status', input: '[full]', description: '进程、通道、会话与心跳状态' },
+  { name: 'whoami', input: '[full]', description: '当前聊天、话题与用户标识' },
   { name: 'new', input: '[预设]', description: '开一个新会话（默认沿用当前预设）' },
   { name: 'sessions', input: '[条数]', description: '列出最近会话' },
   { name: 'resume', input: '<序号|session-id>', description: '把当前聊天接回已有会话' },
-  { name: 'model', input: '[provider/model] [effort]', description: '查看或切换模型（同时改默认）' },
+  { name: 'model', input: '[模型] [档位]', description: '查看或切换当前会话的模型' },
+  { name: 'think', input: '[档位|reset]', description: '查看或调整当前模型的推理强度' },
+  { name: 'team_mode', input: '[on|off|status]', description: '切换当前会话的智能体团队' },
+  { name: 'display', input: '[字段 值|status|reset]', description: '配置当前聊天的回复展示' },
+  { name: 'input', input: '[queue|steer|status|reset]', description: '配置聊天繁忙时的发送方式' },
+  { name: 'queue', input: '<消息>', description: '将本条消息排队提交' },
+  { name: 'steer', input: '<消息>', description: '将本条消息插入当前回合' },
+  { name: 'plan', input: '[off|消息]', description: '切换 Harness 计划模式' },
+  { name: 'permission', input: '[预设]', description: '查询或切换允许的会话权限' },
   { name: 'agent', input: 'list | use <角色> | reset', description: '查看或切换对话角色' },
   { name: 'task', input: 'start | list | status | reply | cancel', description: '管理后台任务' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
-  { name: 'goal', input: '<目标描述>', description: '创建或更新目标' },
+  { name: 'goal', input: '[目标|clear|edit 目标|pause|resume]', description: '查看、创建或管理 Harness 目标' },
   { name: 'stop', description: '中断当前回合' },
-  { name: 'skip', description: '跳过当前待答提问' },
-  { name: 'usage', description: '当前会话的模型、轮次与 token 用量' },
+  { name: 'skip', input: '[编号|all]', description: '跳过当前待答提问或拒绝审批' },
+  { name: 'usage', input: '[turn|session]', description: '当前会话的模型、轮次与 token 用量' },
   { name: 'retry', description: '重放上一条消息并重新生成' },
   { name: 'notify', input: '[here|off|status|auto]', description: '定时任务的默认推送目标' }
 ]);
@@ -77,44 +89,80 @@ export function parseCommand(text) {
  * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
  * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
+ * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
+ * @param {ReturnType<import('./session-controls.js').createSessionControls>} deps.sessionControls
+ * @param {ReturnType<import('./entry-settings.js').createEntrySettings>} deps.entrySettings
+ * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} deps.entryPolicy
+ * @param {(event:import('./protocol.js').InboundEvent)=>boolean} deps.canManageEntry
+ * @param {(event:import('./protocol.js').InboundEvent)=>boolean} deps.canManageNotify
  * @param {() => any} deps.commandsService DSH 的 `commands` 服务（未挂载时返回 undefined）
- * @param {{ skip: (routeKey: string, stores: import('./stores.js').ChannelStores) => Promise<number>, tryAnswer?: (event: import('./protocol.js').InboundEvent, route: any) => Promise<{handled: boolean}> }} deps.questions
- * @param {{ skip: (routeKey: string) => number }} deps.approvals
+ * @param {{ skip: (routeKey: string, stores: import('./stores.js').ChannelStores, userId?:string, reference?:string) => Promise<number>, pendingRefs?:(key:string, stores:import('./stores.js').ChannelStores, owner:string)=>string[], tryAnswer?: (event: import('./protocol.js').InboundEvent, route: any) => Promise<{handled: boolean}> }} deps.questions
+ * @param {{ skip: (routeKey: string, userId?:string, reference?:string) => number, pendingRefs?:(key:string,owner:string)=>string[] }} deps.approvals
  * @param {(context?: { routeKey?: string }) => Promise<Record<string, unknown>>} deps.report
- * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string) => Promise<{ messageId?: string }>} deps.sendDirect
+ * @param {(event:import('./protocol.js').InboundEvent,text:string)=>Promise<void>|undefined} deps.ackChoice
+ * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][]}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, roleSessionMatches, tasks, fallbackProviders, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+  const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
+    state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
+  /** @type {Map<string,{shown:string[],expires:number}>} */
+  const recentSessionLists = new Map();
+  /** @type {Map<string,{key:string,userId:string,expires:number,level:string,model:string}>} */
+  const choices = new Map();
+
   /**
-   * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string } }} event
+   * @param {import('./protocol.js').InboundEvent} event @param {string} key
+   * @param {string[]} levels @param {string} model
+   */
+  function effortButtons(event, key, levels, model) {
+    if (event.channel !== 'telegram') return undefined;
+    const buttons = levels.slice(0, 8).map((level) => {
+      if (choices.size >= 256) {
+        const oldest = choices.keys().next().value;
+        if (oldest !== undefined) choices.delete(oldest);
+      }
+      const token = 'im-think:' + randomBytes(9).toString('base64url');
+      choices.set(token, { key, userId: event.userId, expires: Date.now() + 300000, level, model });
+      return { label: level, data: token };
+    });
+    return buttons.length ? [buttons.slice(0, 4), buttons.slice(4)].filter((row) => row.length > 0) : undefined;
+  }
+
+  /** @param {import('./protocol.js').InboundEvent} event @param {string} key */
+  const sessionListKey = (event, key) => JSON.stringify([key, event.userId]);
+
+  /**
+   * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string, expectedModel?:string } }} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
    * @returns {Promise<{ handled: boolean }>}
    */
   async function handle(event, context) {
     const chat = { channel: context.route.channel, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
-    const reply = async (/** @type {string} */ text) => {
+    const reply = async (/** @type {string} */ text,
+      /** @type {import('./protocol.js').Button[][]|undefined} */ buttons = undefined) => {
       // 只有 /status、/whoami 默认把家目录缩成 ~；其它命令（以及显式 full）保留原文，
       // 否则用户要绝对路径时会被抹掉。
-      await sendDirect(chat, text);
+      await sendDirect(chat, text, buttons === undefined ? undefined : { buttons });
     };
     audit.record('command', {
       channel: context.route.channel,
       chatId: context.route.chatId,
       userId: event.userId,
       name: event.command.name,
-      args: event.command.args
+      argumentLength: event.command.args.length
     });
 
     try {
       switch (event.command.name) {
         case 'help':
-          await reply(helpText());
+          await reply(helpText(event.command.args, entryPolicy(context.route).supported));
           return { handled: true };
         case 'status':
-          await reply(await statusText(context));
+          await reply(await statusText(event, context));
           return { handled: true };
         case 'whoami':
-          await reply(identityText(event, context));
+          await reply(identityText(event, context, !['group', 'supergroup'].includes(event.chatType ?? '')));
           return { handled: true };
         case 'sessions':
           await reply(await sessionsText(event, context));
@@ -123,8 +171,45 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
           await reply(await resumeSession(event, context));
           return { handled: true };
         case 'model':
-          await reply(await modelCommand(event, context));
+          await reply(event.command.args === '' ? await modelStatusText(context.stores.routes.get(context.routeKey)) : await controls.model(event, context));
           return { handled: true };
+        case 'think': {
+          /** @type {import('./protocol.js').Button[][]|undefined} */
+          let buttons;
+          const text = await controls.think(event, context, (levels, model) => {
+            buttons = effortButtons(event, context.routeKey, levels, model);
+          });
+          await reply(text, buttons);
+          return { handled: true };
+        }
+        case 'team_mode':
+          await reply(await controls.team(event, context));
+          return { handled: true };
+        case 'display':
+        case 'input':
+          await reply(controls.entry(event, context.route));
+          return { handled: true };
+        case 'steer':
+        case 'queue':
+          await reply('用法：/' + event.command.name + ' <消息>，也可以附上媒体。');
+          return { handled: true };
+        case 'permission': {
+          const id = context.stores.routes.get(context.routeKey)?.sessionId;
+          const preset = event.command.args;
+          if (id === undefined || preset === '') {
+            await reply(await runAgentCommand(event, context, 'permission'));
+          } else {
+            const { agent } = await sessionController.resolveAgent(id);
+            if (!agent || !canManageEntry(event) || !sessionControls.permissionAllowed(preset, agent)) {
+              await reply('请在 Harness 控制台选择该权限预设。');
+            } else if (await controls.busy(context, id)) {
+              await reply('请在当前会话空闲后再更改权限。');
+            } else {
+              await reply(await runAgentCommand(event, context, 'permission'));
+            }
+          }
+          return { handled: true };
+        }
         case 'agent': {
           const args = event.command.args.trim();
           const selected = agentRouting?.current(event, context.stores);
@@ -156,18 +241,27 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
           await reply(await presetCommand(event, context));
           return { handled: true };
         case 'compact':
+        case 'plan':
         case 'goal':
           await reply(await runAgentCommand(event, context, event.command.name));
           return { handled: true };
         case 'skip': {
-          const skipped = await questions.skip(context.routeKey, context.stores);
-          const rejected = approvals.skip(context.routeKey);
+          const reference = event.command.args;
+          const ids = [...(questions.pendingRefs?.(context.routeKey, context.stores, event.userId) ?? []),
+            ...(approvals.pendingRefs?.(context.routeKey, event.userId) ?? [])];
+          if (reference === '' && ids.length > 1) {
+            await reply('有多个待答项。发送 /skip <编号> 或 /skip all。\n' + ids.join('、'));
+            return { handled: true };
+          }
+          const target = reference === '' || reference === 'all' ? undefined : reference;
+          const skipped = await questions.skip(context.routeKey, context.stores, event.userId, target);
+          const rejected = approvals.skip(context.routeKey, event.userId, target);
           const total = skipped + rejected;
           await reply(total === 0 ? '当前没有待回答的提问或审批。' : `已跳过 ${skipped} 个提问，拒绝 ${rejected} 个审批。`);
           return { handled: true };
         }
         case 'usage':
-          await reply(await usageText(context));
+          await reply(await usageText(context, event.command.args));
           return { handled: true };
         case 'retry':
           await reply(await retryCommand(event, context));
@@ -181,9 +275,8 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
             await reply('这个聊天还没有会话。');
             return { handled: true };
           }
-          sessionController.cancel({ sessionId: binding.sessionId });
-          state.clearInFlight(context.routeKey);
-          await reply('⏹️ 已请求中断当前回合。');
+          const result = await sessionController.cancel({ sessionId: binding.sessionId });
+          await reply(result?.accepted ? '⏹️ 已请求中断当前回合。' : '当前会话未受理停止请求。');
           return { handled: true };
         }
         default:
@@ -192,7 +285,8 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     } catch (error) {
       // 命令处理失败不能抛回入站管线：那会被当成"可重试的投递失败"，同一条消息无限重投。
       logger.error(`命令 /${event.command.name} 处理失败：${messageOf(error)}`);
-      await reply(`命令 /${event.command.name} 执行失败：${messageOf(error)}`);
+      const detail = ['group', 'supergroup'].includes(event.chatType ?? '') ? '请在控制台查看原因。' : messageOf(error);
+      await reply(`命令 /${event.command.name} 执行失败：${detail}`);
       return { handled: true };
     }
   }
@@ -334,17 +428,17 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
    * @returns {string}
    */
-  function identityText(event, context) {
+  function identityText(event, context, /** @type {boolean} */ full) {
     const binding = context.stores.routes.get(context.routeKey);
     const chatType = typeof event.chatType === 'string' ? event.chatType : undefined;
-    const cwd = binding?.cwd ?? process.cwd();
+    const cwd = binding?.cwd ?? workspaceDir;
     return [
       '当前聊天：',
       `- 通道：${context.route.channel}/${context.route.account}`,
       `- 聊天：${context.route.chatId}${chatType === undefined ? '' : `（${chatType}${event.isForum === true ? '，forum' : ''}）`}`,
       `- 话题：${context.route.threadId ?? '无（非 topic 消息）'}${binding?.topic === undefined ? '' : `（${binding.topic}）`}`,
       `- 用户：${event.userId}`,
-      `- 目录：${cwd}${binding?.cwd === undefined ? '（默认）' : ''}`,
+      ...(full ? [`- 目录：${cwd}`] : []),
       `- 会话：${binding?.sessionId ?? '尚未建立'}${binding?.agentPreset === undefined ? '' : `（预设 ${binding.agentPreset}）`}`
     ].join('\n');
   }
@@ -368,11 +462,20 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
   async function sessionsText(event, context) {
     if (typeof sessionController.list !== 'function') return '当前组合不支持会话列表。';
     const limit = clampCount(event.command?.args, 10, 50);
-    const visible = new Set(context.stores.routes.knownSessions(context.routeKey));
-    const items = (await sessionItems()).filter((item) => (!agentRouting?.enabled && context.role?.cwd === undefined) || visible.has(item.sessionId));
+    const bound = context.stores.routes.get(context.routeKey);
+    const visible = new Set(bound?.userId !== undefined && bound.userId !== event.userId
+      ? [] : context.stores.routes.knownSessions(context.routeKey));
+    const items = (await sessionItems()).filter((item) => visible.has(item.sessionId));
     if (items.length === 0) return '还没有会话；直接发一条消息就会新建。';
     const binding = context.stores.routes.get(context.routeKey);
     const shown = items.slice(0, limit);
+    if (recentSessionLists.size >= 256) {
+      const oldest = recentSessionLists.keys().next().value;
+      if (oldest !== undefined) recentSessionLists.delete(oldest);
+    }
+    recentSessionLists.set(sessionListKey(event, context.routeKey), {
+      shown: shown.map(({ sessionId }) => sessionId), expires: Date.now() + 600000
+    });
     const lines = [`最近 ${shown.length} 个会话（共 ${items.length} 个）：`];
     shown.forEach((item, index) => {
       const marks = [];
@@ -396,15 +499,27 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     if (reference === '') return '用法：/resume <序号|session-id>。';
     if (state.inFlight.has(context.routeKey)) return '当前回合仍在运行；先 /stop 或等它结束再切换会话。';
     if (typeof sessionController.list !== 'function') return '当前组合不支持会话列表，无法按序号接回。';
-    const visible = new Set(context.stores.routes.knownSessions(context.routeKey));
-    const items = (await sessionItems()).filter((item) => (!agentRouting?.enabled && context.role?.cwd === undefined) || visible.has(item.sessionId));
-    const target = /^\d+$/u.test(reference)
-      ? items[Number(reference) - 1]
-      : items.find((item) => item.sessionId === reference);
+    const bound = context.stores.routes.get(context.routeKey);
+    const visible = new Set(bound?.userId !== undefined && bound.userId !== event.userId
+      ? [] : context.stores.routes.knownSessions(context.routeKey));
+    const items = (await sessionItems()).filter((item) => visible.has(item.sessionId));
+    const list = recentSessionLists.get(sessionListKey(event, context.routeKey));
+    const indexed = /^\d+$/u.test(reference);
+    if (indexed && (!list || list.expires <= Date.now())) return '列表未读取或已过期，请先发 /sessions。';
+    const id = indexed ? list?.shown[Number(reference) - 1] : reference;
+    const exact = items.find((item) => item.sessionId === id);
+    const possible = indexed ? [] : items.filter((item) => item.sessionId.startsWith(reference));
+    const target = exact ?? (possible.length === 1 ? possible[0] : undefined);
+    if (!exact && possible.length > 1) return '会话引用有歧义，请用序号或完整 ID。';
+    if (target?.running === true) return '目标会话正在执行，请等待结束后再接回。';
+    if (target && context.stores.routes.ownerKeyOf(target.sessionId) !== context.routeKey) {
+      return '该会话已绑定其他入口，请在控制台管理。';
+    }
     if (target === undefined) return `没有找到会话 ${reference}；发 /sessions 看可用列表。`;
     const current = context.stores.routes.get(context.routeKey);
     if (context.role?.cwd !== undefined && roleSessionMatches !== undefined &&
         !(await roleSessionMatches(target.sessionId, context.role, target.cwd))) return '该会话不属于当前角色工作区。';
+    if (target.userId !== undefined && target.userId !== event.userId) return '目标会话不属于当前用户。';
     const cwd = target.cwd ?? context.role?.cwd ?? event.topic?.cwd ?? current?.cwd;
     const topicName = event.topic?.name ?? current?.topic;
     await context.stores.routes.bind(context.routeKey, {
@@ -414,49 +529,6 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       ...(topicName === undefined ? {} : { topic: topicName })
     });
     return `✅ 已接回会话 ${target.sessionId}；下一条消息会进入该会话。`;
-  }
-
-  /**
-   * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
-   * @returns {Promise<string>}
-   */
-  async function modelCommand(event, context) {
-    const binding = context.stores.routes.get(context.routeKey);
-    const tokens = (event.command?.args ?? '').split(/\s+/u).filter((token) => token !== '');
-    if (tokens.length === 0) return await modelStatusText(binding);
-    if (binding === undefined) return '这个聊天还没有会话；先发一条消息建立会话。';
-    if (typeof sessionController.selectModel !== 'function') return '当前组合不支持按会话切换模型。';
-    const target = /** @type {string} */ (tokens[0]);
-    const effort = tokens[1];
-    const catalog = typeof sessionController.modelCatalog === 'function' ? await sessionController.modelCatalog() : undefined;
-    const knownProvider = (Array.isArray(catalog?.groups) ? catalog.groups : [])
-      .map((/** @type {{id: string}} */ group) => group.id)
-      .filter((/** @type {string} */ id) => target.startsWith(id + '/'))
-      .sort((/** @type {string} */ a, /** @type {string} */ b) => b.length - a.length)[0];
-    // 模型 ID 也可能带命名空间，已登记的 provider 前缀优先。
-    const slash = knownProvider?.length ?? target.lastIndexOf('/');
-    const provider = slash > 0 ? target.slice(0, slash) : catalog?.default?.provider;
-    const model = slash > 0 ? target.slice(slash + 1) : target;
-    if (typeof provider !== 'string' || provider === '' || model === '') {
-      return '用法：/model <provider/model> [effort]；不带参数查看当前与可用模型。';
-    }
-    try {
-      const result = await sessionController.selectModel({
-        sessionId: binding.sessionId,
-        provider,
-        model,
-        ...(effort === undefined ? {} : { reasoningEffort: effort })
-      });
-      const selected = result?.selected ?? { provider, model, ...(effort === undefined ? {} : { reasoningEffort: effort }) };
-      const effortText = selected.reasoningEffort === undefined ? '' : `（effort ${selected.reasoningEffort}）`;
-      return `✅ 已切换：${selected.provider}/${selected.model}${effortText}。同时写入默认，新会话也沿用（DSH 的 selectModel 语义）。`;
-    } catch (error) {
-      const code = /** @type {any} */ (error)?.code;
-      if (code === 'session/model-unavailable') return `模型不可用：${messageOf(error)}`;
-      if (code === 'session/not-found') return '会话已不存在；发 /new 开个新会话。';
-      return `切换模型失败：${messageOf(error)}`;
-    }
   }
 
   /**
@@ -470,6 +542,8 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       const current = resolved.agent?.model?.current?.();
       if (current !== undefined) {
         lines.push(`当前会话：${current.provider}/${current.model}${current.reasoningEffort === undefined ? '' : `（effort ${current.reasoningEffort}）`}`);
+        const backup = observedFallback?.(binding.sessionId, current);
+        if (backup) lines.push('最近成功请求回退 · ' + selectionLabel(backup));
       }
     }
     if (typeof sessionController.modelCatalog !== 'function') {
@@ -493,7 +567,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     if (Array.isArray(catalog?.failures) && catalog.failures.length > 0) {
       lines.push('', `不可用 provider：${catalog.failures.map((/** @type {any} */ failure) => `${failure.id}（${failure.message}）`).join('；')}`);
     }
-    lines.push('', '切换：/model <provider/model> [effort]（会同时改默认）。');
+    lines.push('', '切换当前会话：/model <模型> [档位]。单独调档：/think [档位|reset]。');
     return lines.join('\n');
   }
 
@@ -507,6 +581,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
    */
   async function runAgentCommand(event, context, name) {
     const binding = context.stores.routes.get(context.routeKey);
+    if (binding?.userId !== undefined && binding.userId !== event.userId) return '当前会话属于该入口的其他用户。';
     if (binding === undefined) return '这个聊天还没有会话；先发一条消息建立会话。';
     const commands = commandsService();
     if (commands === undefined || typeof commands.execute !== 'function') return '当前组合没有挂载命令服务。';
@@ -521,23 +596,43 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     const execution = await commands.execute(agent, line, [], new AbortController().signal);
     if (execution === undefined) return `/${name} 没有被执行（命令名或语法不被接受）。`;
     const result = execution.result;
+    if (result?.kind === 'error' && ['group', 'supergroup'].includes(event.chatType ?? '')) {
+      return '⚠️ /' + name + ' 执行失败，详情可在 Harness 会话中查看。';
+    }
     if (result?.kind === 'error') return `⚠️ /${name} 失败：${result.text ?? '未知错误'}`;
     return result?.text ?? `✅ /${name} 已完成。`;
   }
 
   /**
-   * @param {{ routeKey?: string }} [context]
+   * @param {import('./protocol.js').InboundEvent & {command:{args:string}}} event
+   * @param {import('./session-controls.js').CommandContext} context
    * @returns {Promise<string>}
    */
-  async function statusText(context) {
-    try {
-      const snapshot = await report(context === undefined ? {} : { routeKey: context.routeKey });
-      const lines = ['助理状态'];
-      for (const [key, value] of Object.entries(snapshot)) lines.push(`- ${key}：${format(value)}`);
-      return lines.join('\n');
-    } catch (error) {
-      return `状态读取失败：${messageOf(error)}`;
+  async function statusText(event, context) {
+    const group = ['group', 'supergroup'].includes(event.chatType ?? '');
+    const full = event.command.args === 'full' && !group && canManageEntry(event);
+    const safeKeys = new Set(['进程', '本会话', '在途回合', '队列深度', '未投递', '定时任务']);
+    const snapshot = await report({ routeKey: context.routeKey });
+    const lines = ['助理状态', '入口 · ' + routeKey(context.route), '角色 · ' + (context.role?.id ?? 'default')];
+    const connection = (/** @type {Record<string,string>|undefined} */ (snapshot.通道))?.[context.route.channel];
+    if (connection !== undefined && !full) lines.push('通道 · ' + (connection.startsWith('连通') ? '连通' : '不可用'));
+    for (const [key, value] of Object.entries(snapshot)) {
+      if (full || safeKeys.has(key)) lines.push('- ' + key + ' · ' + format(value));
     }
+    const id = context.stores.routes.get(context.routeKey)?.sessionId;
+    if (id !== undefined) {
+      const { agent } = await sessionController.resolveAgent(id).catch(() => ({ agent: undefined }));
+      const current = agent?.model?.current();
+      if (current) {
+        lines.push('模型 · ' + current.provider + '/' + current.model + ' · ' + (current.reasoningEffort ?? '默认推理档'));
+        const backup = observedFallback?.(id, current);
+        if (backup) lines.push('最近成功请求回退 · ' + selectionLabel(backup));
+      }
+      const teams = sessionControls.teams();
+      if (agent && teams) lines.push('智能体团队 · ' + (teams.isEnabled(agent) ? '开启' : '关闭'));
+    }
+    lines.push(describeEntry(entryPolicy(context.route), ['reply', 'progress', 'input']));
+    return lines.join('\n');
   }
 
   /**
@@ -548,15 +643,19 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
    * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
    * @returns {Promise<string>}
    */
-  async function usageText(context) {
+  async function usageText(context, /** @type {string} */ scope) {
+    if (scope !== '' && scope !== 'turn' && scope !== 'session') return '用法：/usage [turn|session]。';
     const binding = context.stores.routes.get(context.routeKey);
     if (binding === undefined) return '这个聊天还没有会话；直接发一条消息开始。';
     const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
     const agent = resolved.agent;
     if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
-    const usage = sessionUsage(agent);
+    const events = agent.session?.snapshotEvents?.() ?? [];
+    const turn = scope === 'turn' ? events.findLast((/** @type {any} */ event) => event.type === 'turn/end')?.data?.turn : undefined;
+    if (scope === 'turn' && turn === undefined) return '当前会话没有已完成回合。';
+    const usage = sessionUsage(agent, turn);
     const current = agent.model?.current?.();
-    const lines = ['当前会话用量（' + binding.sessionId + '）'];
+    const lines = [turn === undefined ? '当前会话用量（' + binding.sessionId + '）' : '回合 ' + turn + ' 用量'];
     lines.push('- 模型：' + (current === undefined
       ? '未选择（沿用部署默认）'
       : current.provider + '/' + current.model + (current.reasoningEffort === undefined ? '' : '（effort ' + current.reasoningEffort + '）')));
@@ -590,6 +689,11 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
     const last = lastUserMessage(agent);
     if (last === undefined) return '这个会话里还没有可以重放的消息。';
+    const oldRequest = 'retry:' + event.channel + ':' + event.rawId;
+    if ((agent.session?.snapshotEvents?.() ?? []).some((/** @type {any} */ item) =>
+      item.type === 'user/message' && item.data?.message?.source?.rpcId === oldRequest)) {
+      return '该重试请求已受理。';
+    }
     state.markInFlight(context.routeKey, binding.sessionId);
     try {
       await sessionController.prompt({
@@ -597,7 +701,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
         content: last,
         // requestId 必须由**触发这次 /retry 的入站事件**派生，而不是时间戳：
         // 崩溃恢复/平台重投同一个事件时，DSH 按 requestId 幂等，不会把同一轮再跑一遍。
-        requestId: 'retry:' + event.channel + ':' + event.rawId,
+        requestId: 'retry:' + JSON.stringify([event.channel, event.account, event.rawId]),
         mode: 'queue'
       }, new AbortController().signal);
     } catch (error) {
@@ -617,6 +721,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
   async function notifyCommand(event, context) {
     const arg = (event.command?.args ?? '').trim().toLowerCase();
     if (arg === '' || arg === 'status') return notifyStatusText();
+    if (['here', 'off', 'auto'].includes(arg) && !canManageNotify(event)) return '当前入口无权修改默认通知目标。';
     if (arg === 'here') {
       const effective = await notify.setHere({
         channel: context.route.channel,
@@ -656,16 +761,42 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     return lines.join('\n');
   }
 
-  return { handle, parse: parseCommand, list: () => REGISTRY.map(({ name, description }) => ({ name, description })) };
+  /**
+   * @param {import('./protocol.js').InboundEvent} event
+   * @param {Parameters<typeof handle>[1]} context
+   */
+  async function handleChoice(event, context) {
+    const token = event.callback?.data;
+    if (typeof token !== 'string' || !token.startsWith('im-think:')) return false;
+    const choice = choices.get(token);
+    if (!choice || choice.key !== context.routeKey || choice.userId !== event.userId || choice.expires <= Date.now()) {
+      await ackChoice(event, '该选择已失效，请重新发送 /think。')?.catch(() => undefined);
+      return true;
+    }
+    choices.delete(token);
+    await ackChoice(event, '正在应用')?.catch(() => undefined);
+    await handle({ ...event, command: { name: 'think', args: choice.level, expectedModel: choice.model } }, context);
+    return true;
+  }
+
+  return { handle, handleChoice, parse: parseCommand, list: () => REGISTRY.map(({ name, description }) => ({ name, description })) };
 }
 
-/** @returns {string} */
-function helpText() {
+/** @param {string} requested @param {string[]} replyModes @returns {string} */
+function helpText(requested, replyModes) {
+  if (requested !== '') {
+    const item = REGISTRY.find(({ name }) => name === requested.replace(/^\//u, ''));
+    if (!item) return '未识别该命令。发送 /help 查看列表。';
+    const usage = '/' + item.name + (item.input === undefined ? '' : ' ' + item.input);
+    return item.name === 'display' ? usage + '\n' + Object.entries(ENTRY_FIELDS).filter(([name]) => name !== 'input')
+      .map(([name, values]) => name + ' · ' + (name === 'reply' ? replyModes : values).join(' / ')).join('\n') +
+      '\n作用于当前聊天或话题，从下一条消息起生效。' : usage + ' — ' + item.description;
+  }
   const lines = ['可用命令（不会进模型上下文）：'];
   for (const command of REGISTRY) {
     lines.push(`/${command.name}${command.input === undefined ? '' : ` ${command.input}`} — ${command.description}`);
   }
-  lines.push('', '群里可以写 /new@BotName；/compact 与 /goal 由当前会话的预设提供。未识别的 /xxx 会作为消息交给模型。');
+  lines.push('', 'Telegram 群可用 /new@BotName 指定机器人。/compact、/goal、/plan 和 /permission 由当前 Harness 预设提供。');
   return lines.join('\n');
 }
 
@@ -715,7 +846,7 @@ function messageOf(error) {
  * @param {{ session?: any }} agent
  * @returns {{ turns: number, steps: number, calls: number, input: number, output: number, cacheRead: number, cacheWrite: number, reasoning: number }}
  */
-export function sessionUsage(agent) {
+export function sessionUsage(agent, /** @type {number|undefined} */ turn = undefined) {
   const session = agent?.session;
   const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : [];
   const turns = new Set();
@@ -727,6 +858,7 @@ export function sessionUsage(agent) {
   let cacheWrite = 0;
   let reasoning = 0;
   for (const event of events) {
+    if (turn !== undefined && event.data?.turn !== turn) continue;
     if (event?.type === 'turn/start') {
       turns.add(event.data?.turn);
       continue;

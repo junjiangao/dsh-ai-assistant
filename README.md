@@ -95,20 +95,26 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 ### 常用聊天命令
 
-- `/status`：查看服务运行状态与通道健康概况
-- `/model [provider/model] [effort]`：查看模型，或同时切换当前会话和宿主默认模型
+- `/help [命令]` 查看当前命令及用法。用 `/status` 查看入口、角色、当前会话和投递状态
+- `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
+- `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
+- `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能
+- `/display` 查看聊天或 Topic 的投递设置。`/display progress off` 关闭等待、分析与工具进度提示，`/display replies final` 只保留最后回答
+- `/input [queue|steer]` 设置当前入口的忙时输入方式。`/queue <消息>` 和 `/steer <消息>` 仅对这一条输入生效
 - `/agent list`、`/agent use <角色>`、`/agent reset`：查看、切换或恢复当前入口的默认角色
 - `/task start <角色> <任务>`、`/task list`、`/task status <ID>`：分派和查看后台任务
 - `/task reply <ID> <内容>`、`/task cancel <ID>`：补充说明、回答任务提问或取消任务
-- `/usage`：查看当前会话用量统计
+- `/usage [turn|session]` 查看最近已完成回合或当前会话的用量
 - `/retry`：重试最近一次失败或中断的请求
-- `/notify here | off | auto | status`：管理定时任务结果的 IM 推送目标
+- `/notify [here|off|auto|status]` 管理定时任务结果的默认 IM 推送目标
+
+完整命令、作用范围与 Telegram／企微兼容规则见[消息通道命令与设置](docs/design/im-command-and-settings-plan.md)。
 
 ### 模型回退与 Agent 角色
 
-主模型由 DSH 的 `agent-default-model` 保存，`/model` 始终选择真实 provider 和 model。参照 Hermes，在同一 profile 的 `cordis.patch.yml` 中另配按顺序使用的 `fallback_providers`。以下两条路由需要已在 DSH 的 provider 配置中登记。
+部署默认模型由 DSH 的 `agent-default-model` 保存。IM 的 `/model` 与 `/think` 写入当前会话，`/new` 按角色与 Profile 配置初始化。在同一 Profile 的 `cordis.patch.yml` 中可用 `fallback_providers` 配置有序备用路由。以下两条路由需先在 DSH 的 provider 配置中登记。
 
-在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 个人助手」。在「Agent 角色」编辑职责、多行人格、工作目录、预设和模型，在「消息通道」管理角色绑定，在「后台任务」调整执行期限并查看最近任务，在「备用模型」管理模型回退顺序。各页签独立保存，设置会应用到运行中的服务。
+在有图形桌面的机器上运行 `dsh-assistant web`，命令会启动用户服务并打开已认证的本机控制台。从左下角账号菜单进入「设置 → 个人助手」。在「Agent 角色」编辑职责、人格、工作目录、预设和模型，在「消息通道」管理 Bot 默认设置、聊天或 Topic 覆盖与角色绑定，在「后台任务」调整期限并查看任务，在「备用模型」管理回退顺序。
 
 ```yaml
 - id: agent-default-model
@@ -122,7 +128,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
         model: vendor/backup-model
 ```
 
-出现限流、超时等错误时，已配置的备用路由可在主模型产生内容前接管该请求。回退完成后，会话的模型选择和部署默认值仍为主模型。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
+出现限流、超时等错误时，备用路由可在主模型产生内容前接管请求。备用路由使用自己的推理配置，`/model` 和 `/status` 可显示近期已确认的回退。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
 
 角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。具名角色默认有独立目录 `$DSH_HOME/role-workspaces/<roleId>`。各入口中的角色会话独立延续，在 DSH Web 中归到同一个角色工作区。
 

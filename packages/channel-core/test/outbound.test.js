@@ -17,7 +17,7 @@ import { eventually, settle } from './support/wait.js';
 /**
  * 直接装配出站编排（不启动整个插件），时间与 sleep 完全可控。
  */
-async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs } = {}) {
+async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-outbound-'));
   const channelDir = join(dir, 'channels', 'telegram');
   const clock = { now: () => now };
@@ -53,7 +53,7 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs 
     pacer,
     resolveRoute,
     adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined),
-    allRoutes
+    allRoutes, entryPolicy
   });
 
   /** @param {string} sessionId @param {any} event */
@@ -497,4 +497,24 @@ describe('出站编排', () => {
     assert.equal(h.outbound.activeFinalizations, 0);
     assert.equal(h.outbound.activeDeliveries, 0, '投递槽位已清理');
   });
+});
+
+it('仅最后回答 suppresses intermediate drafts and appends usage from the same turn', async () => {
+  const h = await harness({ entryPolicy: () => ({
+    effectiveReply: 'final', policy: { reply: 'stream', replies: 'final', progress: 'off', steps: 'standard', usage: 'compact', input: 'queue' }
+  }) });
+  h.state.markInFlight('telegram:default:42:', 'session-1');
+  await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+  h.delta('阶段旁白');
+  await settle();
+  assert.equal(h.adapter.outbox.length, 0);
+  const events = [
+    { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '阶段旁白' }, { type: 'tool-call', id: 'a', name: 'task' }] } } },
+    { type: 'assistant/message', data: { turn: 2, usage: { inputTokens: 99 }, message: { content: [] } } },
+    { type: 'assistant/message', data: { turn: 1, step: 2, usage: { inputTokens: 5, outputTokens: 2 }, message: { content: [{ type: 'text', text: '最终回答' }] } } }
+  ];
+  await h.outbound.onSessionEvent({ id: 'session-1', snapshotEvents: () => events },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.equal(h.adapter.lastText(), '最终回答\n\n本轮用量 · 7 tokens');
+  assert.equal(h.adapter.outbox.length, 1);
 });

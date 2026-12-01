@@ -224,7 +224,7 @@ describe('命令面', () => {
 
       await core.host.ingest(inboundEvent({ rawId: 'm-2', text: '/model provider-a/model-b high' }));
       assert.deepEqual(core.fake.modelSelections, [{ sessionId, provider: 'provider-a', model: 'model-b', reasoningEffort: 'high' }]);
-      assert.match(core.adapter.lastText(), /已切换：provider-a\/model-b（effort high）/u);
+      assert.match(core.adapter.lastText(), /已切换当前会话模型 · provider-a\/model-b · high/u);
 
       await core.host.ingest(inboundEvent({ rawId: 'm-3', text: '/model provider-a/missing' }));
       assert.match(core.adapter.lastText(), /模型不可用/u);
@@ -403,12 +403,12 @@ describe('用量 / 重试 / 通知命令', () => {
 
     const first = await runRetry('retry-event-1');
     const second = await runRetry('retry-event-1');
-    assert.equal(first, 'retry:telegram:retry-event-1');
+    assert.equal(first, 'retry:["telegram","default","retry-event-1"]');
     assert.equal(second, first, '同一事件（含崩溃后重投）必须命中同一个 requestId 幂等键');
     const other = await runRetry('retry-event-2');
     assert.notEqual(other, first, '不同事件要能各自重放');
     // 形式固定 ⇒ 不含时间戳/随机数，这正是"重投命中幂等"的前提。
-    assert.match(first, /^retry:telegram:retry-event-1$/u);
+    assert.deepEqual(JSON.parse(first.slice('retry:'.length)), ['telegram', 'default', 'retry-event-1']);
   });
 
   it('/retry 在空会话里友好提示', async () => {
@@ -580,6 +580,89 @@ describe('话题角色', () => {
       await core.host.ingest(inboundEvent({ rawId: 'tr-6', text: '/whoami', chatId: '-100', threadId: '2' }));
       assert.match(core.adapter.lastText(), /话题：2（ops）/u);
       assert.match(core.adapter.lastText(), /目录：\/tmp\/ops/u);
+    });
+  });
+});
+
+describe('会话与入口配置命令', () => {
+  it('/think 只改会话，校验档位，重置并避免空查询建会话', async () => {
+    await withCore(async (core) => {
+      const controller = core.fake.services.get('sessionController');
+      controller.selectModel = async () => { throw new Error('不得修改 Host 默认模型'); };
+      await core.host.ingest(inboundEvent({ rawId: 'think-1', text: '/think' }));
+      assert.match(core.adapter.lastText(), /可选 · off \/ low \/ high \/ max/u);
+      assert.equal(core.fake.creates.length, 0);
+      await core.host.ingest(inboundEvent({ rawId: 'think-2', text: '/think unsupported' }));
+      assert.equal(core.fake.creates.length, 0);
+      assert.equal(core.fake.modelSelections.length, 0);
+      await core.host.ingest(inboundEvent({ rawId: 'think-3', text: '/think high' }));
+      assert.deepEqual(core.fake.modelSelections, [{ sessionId: 'session-1', provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }]);
+      await core.host.ingest(inboundEvent({ rawId: 'think-4', text: '/think reset' }));
+      assert.deepEqual(core.fake.modelSelections.at(-1), { sessionId: 'session-1', provider: 'provider-a', model: 'model-a' });
+      assert.equal(core.fake.services.get('agentDefaultModel').currentSelection().reasoningEffort, 'max');
+      assert.equal(core.fake.prompts.length, 0);
+    });
+  });
+
+  it('/team_mode 调用原生服务，状态读取无副作用', async () => {
+    await withCore(async (core) => {
+      const enabled = new Set();
+      core.fake.services.set('agentTeams', {
+        isEnabled: (agent) => enabled.has(agent.id),
+        setEnabled: async (agent, value) => value ? enabled.add(agent.id) : enabled.delete(agent.id)
+      });
+      const send = (rawId, text) => core.host.ingest(inboundEvent({ rawId, text }));
+      await send('team-1', '/team_mode');
+      assert.equal(core.fake.creates.length, 0);
+      await send('team-2', '/team_mode on');
+      assert.deepEqual([...enabled], ['session-1']);
+      await send('team-3', '/team_mode status');
+      assert.match(core.adapter.lastText(), /开启/u);
+      await send('team-4', '/team_mode off');
+      assert.equal(enabled.size, 0);
+      assert.equal(core.fake.prompts.length, 0);
+    });
+  });
+
+  it('入口覆盖按 Topic 保存，重置继承，而忙时输入使用原生 steer', async () => {
+    await withCore(async (core) => {
+      const send = (rawId, text, threadId = '9') => core.host.ingest(inboundEvent({
+        rawId, text, chatId: '-10042', chatType: 'supergroup', threadId
+      }));
+      await send('entry-1', '/display progress off');
+      await send('entry-2', '/display replies final');
+      await send('entry-3', '/input steer');
+      await send('entry-4', '/display status', '10');
+      assert.match(core.adapter.lastText(), /progress · on/u);
+      await send('entry-5', '/display reset progress');
+      assert.match(core.adapter.lastText(), /progress · on/u);
+      assert.match(core.adapter.lastText(), /replies · final/u);
+      const result = await send('entry-6', '普通输入');
+      core.fake.appendSessionEvent(result.sessionId, { type: 'turn/start', data: { turn: 1 } });
+      await eventually(() => core.core.inFlightCount() === 1);
+      await send('entry-7', '/steer 补充要求');
+      assert.equal(core.fake.prompts.at(-1).mode, 'steer');
+      assert.deepEqual(core.fake.prompts.at(-1).content, [{ type: 'text', text: '补充要求' }]);
+      assert.equal(core.core.inFlightCount(), 1);
+      await send('entry-8', '/queue 下一轮任务');
+      assert.equal(core.fake.prompts.at(-1).mode, 'queue');
+      assert.equal(core.core.inFlightCount(), 2);
+    });
+  });
+
+  it('不枚举其他入口会话，恢复序号使用最近一次列表', async () => {
+    await withCore(async (core) => {
+      const original = await bindAndFinish(core);
+      const host = core.fake.services.get('sessionController');
+      const unrelated = await host.create();
+      const send = (rawId, text) => core.host.ingest(inboundEvent({ rawId, text }));
+      await send('resume-1', '/sessions');
+      assert.doesNotMatch(core.adapter.lastText(), new RegExp(unrelated.sessionId, 'u'));
+      await send('resume-2', '/new');
+      await send('resume-3', '/resume 1');
+      assert.match(core.adapter.lastText(), new RegExp('已接回会话 ' + original, 'u'));
+      await send('resume-4', '/resume ' + unrelated.sessionId);
+      assert.match(core.adapter.lastText(), /没有找到/u);
     });
   });
 });

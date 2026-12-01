@@ -1,3 +1,4 @@
+import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
 import { hashText } from './util.js';
 
@@ -33,9 +34,10 @@ import { hashText } from './util.js';
  * @param {(sessionId: string) => { routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores } | undefined} deps.resolveRoute
  * @param {(channel: string) => import('./protocol.js').ChannelAdapter | undefined} deps.adapterFor
  * @param {() => Array<{ routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores }>} deps.allRoutes
+ * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} [deps.entryPolicy]
  * @param {() => (DeliveryRoute | undefined)} [deps.resolveNotify] 默认通知路由（未配置时返回 undefined）
  */
-export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify = () => undefined }) {
+export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined }) {
   /**
    * 以 `(routeKey, turn)` 为键。同一路由可以同时有多个已受理的回合在投递：
    * 排队时后一条消息的 `turn/start` 会早于前一条的 `turn/end` 到达。每路由一个槽位会被后到的回合覆盖，
@@ -79,12 +81,16 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (resolved === undefined) return;
     const reply = takeReply(sessionId, requestId);
     if (reply === undefined) return;
-    const delivery = deliveries.get(keyOf(resolved.routeKey, turn)) ?? beginTurn(resolved, sessionId, turn, 'user');
+    const delivery = deliveries.get(keyOf(resolved.routeKey, turn)) ?? beginTurn(resolved, sessionId, turn, 'user', reply.presentation);
     if (delivery === undefined || delivery.sessionId !== sessionId || delivery.finalized || delivery.reply !== undefined) {
       void reply.cancel('此回复入口已结束。').catch(() => undefined);
       return;
     }
     delivery.reply = reply;
+    if (reply.presentation !== undefined) {
+      delivery.presentation = reply.presentation;
+      delivery.showProgress = reply.presentation.policy.progress === 'on';
+    }
     delivery.kind = 'user';
     reply.update('', '正在处理…');
   }
@@ -103,7 +109,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (resolved === undefined) return;
     const delivery = latestOf(resolved.routeKey);
     if (delivery?.sessionId === sessionId && delivery.reply !== undefined && !delivery.finalized) {
-      delivery.reply.update(draftText(delivery, false), '等待确认…');
+      delivery.reply.update(delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false), '等待确认…');
     }
   }
 
@@ -276,7 +282,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @param {'user'|'unattended'} kind
    * @returns {Delivery | undefined}
    */
-  function beginTurn(resolved, sessionId, turn, kind) {
+  function beginTurn(resolved, sessionId, turn, kind, /** @type {import('./entry-settings.js').EntryView|undefined} */ presentation = entryPolicy?.(resolved.route)) {
     const routeKey = resolved.routeKey;
     const existing = deliveries.get(keyOf(routeKey, turn));
     if (existing !== undefined && !existing.finalized) return existing;
@@ -294,12 +300,15 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       kind,
       messageId: null,
       draftId: randomInt(1, 2147483648),
-      showProgress: adapterFor(resolved.route.channel)?.showProgress?.() ?? true,
+      presentation,
+      showProgress: presentation === undefined ? (adapterFor(resolved.route.channel)?.showProgress?.() ?? true) : presentation.policy.progress === 'on',
       previewDisabled: false,
       extraMessageIds: [],
       text: '',
       steps: new Map(),
       tools: new Map(),
+      toolStarts: new Map(),
+      toolOutcomes: [],
       deliverables: [],
       lastEditAt: 0,
       timer: undefined,
@@ -360,9 +369,9 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   async function flushDraft(delivery) {
     if (delivery.finalized) return;
     if (delivery.reply !== undefined) {
-      const names = [...delivery.tools.values()].filter((name) => /^[a-zA-Z0-9_-]{1,60}$/u.test(name)).slice(0, 3);
-      const stage = names.length ? '正在执行 ' + names.join('、') : (delivery.text ? '' : '正在处理…');
-      delivery.reply.update(draftText(delivery, false), stage);
+      const body = delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false);
+      const stage = progressLine(delivery) || (body ? '' : '正在处理…');
+      delivery.reply.update(body, stage);
       return;
     }
     // 不能编辑的通道没有"草稿"这个概念：中间态一旦发出就撤不回来。
@@ -375,7 +384,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     const text = draftText(delivery, delivery.showProgress);
     if (text.trim() === '') return;
     const adapter = adapterFor(delivery.channel);
-    if (adapter === undefined || adapter.capabilities?.streaming === false) return;
+    if (adapter === undefined || (delivery.presentation === undefined
+      ? adapter.capabilities?.streaming === false : delivery.presentation.effectiveReply !== 'stream')) return;
     const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const body = clampDraft(text, config);
     const chatKey = chatKeyOf({ channel: delivery.channel, chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) });
@@ -387,7 +397,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
           const sent = await pacer.run(chatKey, async () => {
             if (delivery.finalized) return undefined;
             if (!delivery.previewDisabled && adapter.preview !== undefined) {
-              if (await adapter.preview(chat, delivery.draftId, body)) return undefined;
+              if (await adapter.preview(chat, delivery.draftId, body, delivery.presentation?.effectiveReply === 'stream')) return undefined;
               delivery.previewDisabled = true;
               if (delivery.finalized) return undefined;
             }
@@ -462,6 +472,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       if (typeof frame.step === 'number') delivery.steps.set(frame.step, '');
       // 重试的步骤会把工具调用再发一遍；旧 callId 的状态已经失效。
       delivery.tools.clear();
+      delivery.toolStarts.clear();
       return;
     }
     if (frame?.type !== 'chunk') return;
@@ -526,6 +537,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       for (const block of event.data?.message?.content ?? []) {
         if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
           current.tools.set(block.id, block.name);
+          current.toolStarts.set(block.id, clock.now());
           added = true;
         }
       }
@@ -537,7 +549,20 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       const current = deliveryFor(resolved.routeKey, event.data?.turn);
       if (current === undefined || current.finalized) return;
       const callId = event.data?.message?.source?.callId;
-      if (typeof callId === 'string' && current.tools.delete(callId)) scheduleFlush(current);
+      if (typeof callId === 'string') {
+        const name = current.tools.get(callId);
+        if (name === undefined) return;
+        const elapsed = clock.now() - (current.toolStarts.get(callId) ?? clock.now());
+        current.tools.delete(callId);
+        current.toolStarts.delete(callId);
+        if (current.presentation?.policy.steps === 'detailed' && safeToolName(name)) {
+          const message = event.data?.message;
+          const failed = message?.isError === true || event.data?.isError === true;
+          current.toolOutcomes.push(name + ' · ' + (failed ? '失败' : '已结束') + (elapsed >= 1000 ? ' · ' + Math.round(elapsed / 1000) + ' 秒' : ''));
+          if (current.toolOutcomes.length > 3) current.toolOutcomes.shift();
+        }
+        scheduleFlush(current);
+      }
       return;
     }
 
@@ -603,7 +628,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       stopTyping(current);
       current.tools.clear();
       const reason = event.data?.reason ?? { kind: 'completed' };
-      const finalText = finalTextOf(session, turn, current, reason);
+      const summary = finalTextOf(session, turn, current, reason);
+      const toolSummary = current.showProgress && current.presentation?.policy.steps === 'detailed'
+        ? current.toolOutcomes.join('、') : '';
+      const usage = usageFooter(session, turn, current.presentation?.policy.usage ?? 'off');
+      const finalText = [summary, toolSummary, usage].filter(Boolean).join('\n\n');
       const chunks = adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
         ?? splitForDelivery(finalText, config);
       const hash = hashText(finalText);
@@ -747,6 +776,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     onInputClaim,
     onInputDiscard,
     waitForReplyInput,
+    /** @param {string} route */
+    hasActiveTurn: (route) => latestOf(route) !== undefined,
     trackReply,
     takeReply,
     recoverInterrupted,
@@ -784,12 +815,15 @@ async function draftRecord(delivery, patch) {
  * @property {string | null} messageId
  * @property {NativeReply} [reply]
  * @property {number} draftId
+ * @property {import('./entry-settings.js').EntryView|undefined} presentation
  * @property {boolean} showProgress
  * @property {boolean} previewDisabled
  * @property {string[]} extraMessageIds 终稿分条时补发的消息
  * @property {string} text 助手正文（不含工具状态行）
  * @property {Map<number, string>} steps
  * @property {Map<string, string>} tools 正在执行的工具：callId → 名称
+ * @property {Map<string, number>} toolStarts
+ * @property {string[]} toolOutcomes
  * @property {{ path: string, description?: string }[]} deliverables
  * @property {number} lastEditAt
  * @property {NodeJS.Timeout | undefined} timer
@@ -813,12 +847,32 @@ function draftText(delivery, includeTools = true) {
     .filter((text) => text.trim() !== '')
     .join('\n\n');
   if (!includeTools) return body;
-  // 工具调用期间给一行状态：否则长命令跑到一半时消息里只有上一段旁白，看起来像卡住。
-  const names = [...delivery.tools.values()];
-  const status = names.length === 0
-    ? ''
-    : `⏳ 正在执行 ${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}…`;
-  return [body, status].filter((part) => part.trim() !== '').join('\n\n');
+  return [body, progressLine(delivery)].filter((part) => part.trim() !== '').join('\n\n');
+}
+
+ /** @param {string} name */
+function safeToolName(name) {
+  return /^[a-zA-Z0-9_-]{1,60}$/u.test(name);
+}
+
+/** @param {Delivery} delivery */
+function progressLine(delivery) {
+  if (!delivery.showProgress) return '';
+  const names = [...delivery.tools.values()].filter(safeToolName);
+  if (names.length === 0) return delivery.toolOutcomes.at(-1) ?? '';
+  if (delivery.presentation?.policy.steps === 'compact') return '⏳ 正在执行工具…';
+  return '⏳ 正在执行 ' + names.slice(0, 3).join('、') + (names.length > 3 ? ' 等…' : '…');
+}
+
+/** @param {any} session @param {number} turn @param {import('./entry-settings.js').EntryPolicy['usage']} level */
+function usageFooter(session, turn, level) {
+  if (level === 'off') return '';
+  const usage = sessionUsage({ session }, turn);
+  if (!usage.calls) return '';
+  const total = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+  return level === 'compact' ? '本轮用量 · ' + total + ' tokens' :
+    '本轮用量 · 输入 ' + usage.input + ' · 输出 ' + usage.output + ' · 缓存读 ' + usage.cacheRead +
+    ' · 缓存写 ' + usage.cacheWrite + ' · 共 ' + total + ' tokens';
 }
 
 /**
@@ -832,6 +886,7 @@ function draftText(delivery, includeTools = true) {
 export function finalTextOf(session, turn, delivery, reason) {
   /** @type {Map<number, string>} */
   const steps = new Map();
+  let answer = '';
   if (typeof session.snapshotEvents === 'function') {
     for (const event of session.snapshotEvents()) {
       if (event.type !== 'assistant/message') continue;
@@ -842,6 +897,7 @@ export function finalTextOf(session, turn, delivery, reason) {
         .map((/** @type {{text?: string}} */ block) => block.text ?? '')
         .join('');
       if (text.trim() === '') continue;
+      if (!(event.data.message?.content ?? []).some((/** @type {any} */ block) => block.type === 'tool-call')) answer = text;
       steps.set(step, steps.get(step) === undefined ? text : `${steps.get(step)}\n\n${text}`);
     }
   }
@@ -850,7 +906,9 @@ export function finalTextOf(session, turn, delivery, reason) {
     .map(([, value]) => value)
     .filter((value) => value.trim() !== '')
     .join('\n\n');
-  if (text.trim() === '') text = delivery.text.trim();
+  if (delivery.presentation?.policy.replies === 'final') {
+    text = answer || [...steps.values()].at(-1) || [...delivery.steps.values()].at(-1) || '';
+  } else if (text.trim() === '') text = delivery.text.trim();
   if (reason.kind === 'error') {
     const code = reason.error?.code ?? 'ERROR';
     const message = reason.error?.message ?? '回合失败';

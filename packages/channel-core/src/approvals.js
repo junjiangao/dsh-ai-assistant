@@ -62,7 +62,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     void Promise.resolve().then(async () => {
       if (entry.settled) return;
       const task = resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n';
-      const sent = await sendDirect(route, task + `⚠️ 请求批准：${tool}\n${reason}\n\n仅批准本次操作。`, {
+      const sent = await sendDirect(route, task + `⚠️ 请求批准：${tool}\n${reason}\n\n仅批准本次操作。\n编号 ap-${nonce}`, {
         buttons: [[{ label: '批准一次', data: data('y') }, { label: '拒绝', data: data('n') }]]
       });
       if (sent?.messageId === undefined) settle('unavailable');
@@ -101,10 +101,18 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     return { handled: true, detail: 'approval-decided' };
   }
 
-  /** @param {string} routeKey */
-  function skip(routeKey) {
+  /** @param {string} routeKey @param {string} [owner] */
+  function pendingFor(routeKey, owner) {
+    return [...pending.values()].filter((entry) => entry.routeKey === routeKey &&
+      (owner === undefined || entry.owner === undefined || owner === entry.owner));
+  }
+
+  /** @param {string} routeKey @param {string} [owner] @param {string} [reference] */
+  function skip(routeKey, owner, reference) {
     let count = 0;
-    for (const entry of pending.values()) if (entry.routeKey === routeKey && entry.settle?.('rejected')) count += 1;
+    for (const entry of pendingFor(routeKey, owner)) {
+      if ((reference === undefined || reference === 'ap-' + entry.nonce) && entry.settle?.('rejected')) count += 1;
+    }
     return count;
   }
 
@@ -113,5 +121,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     for (const entry of pending.values()) entry.settle?.('cancelled');
   }
 
-  return { request, handleEvent, skip, dispose };
+  return { request, handleEvent, skip, dispose,
+    pendingRefs: (/** @type {string} */ key, /** @type {string} */ owner) =>
+      pendingFor(key, owner).map((entry) => 'ap-' + entry.nonce) };
 }

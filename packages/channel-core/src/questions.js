@@ -364,10 +364,11 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
    * @param {import('./stores.js').ChannelStores} stores
    * @returns {Promise<number>}
    */
-  async function skip(routeKey, stores) {
+  async function skip(routeKey, stores, /** @type {string|undefined} */ owner = undefined, /** @type {string|undefined} */ ref = undefined) {
     let count = 0;
     for (const record of stores.approvals.pendingForRoute(routeKey)) {
-      if (record.state === 'expired') continue;
+      if (record.state === 'expired' || (owner !== undefined && record.owner !== undefined && record.owner !== owner) ||
+          (ref !== undefined && ref !== record.shortId && ref !== 'q-' + record.shortId)) continue;
       const answers = record.questions.map((question) => ({ id: question.id, selected: [], custom: '（用户跳过该提问）' }));
       record.state = 'skipped';
       record.updatedAt = clock.now();
@@ -428,7 +429,10 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     }
   }
 
-  return { handleRequest, tryAnswer, skip, expireStale, activeCount, dispose };
+  return { handleRequest, tryAnswer, pendingRefs: (/** @type {string} */ key, /** @type {import('./stores.js').ChannelStores} */ stores, /** @type {string} */ owner) =>
+      stores.approvals.pendingForRoute(key).filter((record) => record.state !== 'expired' &&
+        (record.owner === undefined || record.owner === owner)).map((record) => 'q-' + record.shortId),
+    skip, expireStale, activeCount, dispose };
 }
 
 /**
@@ -492,7 +496,7 @@ export function normalizeQuestions(questions) {
  * @returns {{ text: string, buttons: import('./protocol.js').Button[][] }}
  */
 export function renderQuestions(record) {
-  const lines = [];
+  const lines = ['提问编号 q-' + record.shortId];
   /** @type {import('./protocol.js').Button[][]} */
   const buttons = [];
   record.questions.forEach((question, questionIndex) => {

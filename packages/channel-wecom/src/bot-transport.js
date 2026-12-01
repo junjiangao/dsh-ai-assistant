@@ -273,14 +273,16 @@ export function createWecomBotTransport({
 
   return {
     id: 'bot',
-    /** @param {import('@junjiangao/channel-core').InboundEvent} event @param {boolean} queued */
-    openReply(event, queued) {
+     /** @param {import('@junjiangao/channel-core').InboundEvent} event @param {boolean} queued
+     * @param {Parameters<NonNullable<import('@junjiangao/channel-core').ChannelAdapter['openReply']>>[2]} [presentation] */
+    openReply(event, queued, presentation) {
       const original = requests.get(event.rawId);
       if (original === undefined || original.event.chatId !== event.chatId || original.event.userId !== event.userId ||
           original.event.account !== event.account || original.event.channel !== event.channel) return undefined;
       requests.delete(event.rawId);
       return createBotReply({
-        mode: replyMode(), showThinking: showThinking(),
+        mode: presentation === undefined ? replyMode() : presentation.effectiveReply === 'final' ? 'off' : presentation.effectiveReply,
+        showThinking: presentation === undefined ? showThinking() : presentation.policy.progress === 'on',
         receivedAt: original.event.receivedAt, maxBytes: config.maxTextBytes, queued, timing: replyTiming,
         active: () => socket === original.ws && subscribed,
         respond: (body, limit) => respond(original.ws, original.reqId, body, limit),

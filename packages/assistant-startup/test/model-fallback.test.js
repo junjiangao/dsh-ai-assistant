@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createFallbackMiddleware } from '../src/model-fallback.js';
+import { apply, createFallbackMiddleware } from '../src/model-fallback.js';
 
 const primary = { provider: 'primary', model: 'p' };
 const secondary = { provider: 'secondary', model: 's' };
@@ -55,4 +55,21 @@ test('已经输出或明确指定其他调用用途时保留原失败', async ()
   assert.deepEqual(await run(), [delta, error]);
   assert.deepEqual(await run({ purpose: 'compaction' }), [delta, error]);
   assert.deepEqual(attempts, ['primary', 'primary']);
+});
+
+test('回退状态只记录对应会话和主模型的成功请求，主模型恢复后清除记录', async () => {
+  let middleware;
+  let service;
+  apply({
+    on(_event, handler) { middleware = handler; },
+    provide(_key, value) { service = value; },
+    get() { return { async prepareCall(config) { return { config, stream: async function* () { yield completed; } }; } }; },
+    logger: { info() {}, warn() {} }
+  }, { fallback_providers: [secondary] });
+  await Array.fromAsync(middleware({ ...primary, sessionId: 'first' }, async function* () { yield failed('TIMEOUT'); }));
+  assert.deepEqual(service.observed('first', primary), secondary);
+  assert.equal(service.observed('other', primary), undefined);
+  assert.equal(service.observed('first', secondary), undefined);
+  await Array.fromAsync(middleware({ ...primary, sessionId: 'first' }, async function* () { yield completed; }));
+  assert.equal(service.observed('first', primary), undefined);
 });

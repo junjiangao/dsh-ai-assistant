@@ -38,7 +38,7 @@ export function apply(ctx, rawConfig = {}) {
     ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs, ...(config.proxy === undefined ? {} : { proxy: config.proxy }) })
     : createSimulatedTransport({ dir: config.simulateDir });
 
-  const adapter = createTelegramAdapter({
+  const transportAdapter = createTelegramAdapter({
     id: 'telegram',
     account: config.account,
     transport,
@@ -53,6 +53,14 @@ export function apply(ctx, rawConfig = {}) {
     }
   });
 
+  /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
+  const adapter = { ...transportAdapter, entryDefaults: () => {
+    const current = replies.read();
+    return { streaming: true, selected: { reply: config.streaming === 'off' ? 'final' : 'stream',
+      progress: current.showThinking ? 'on' : 'off' },
+      source: { reply: '部署', progress: current.override ? 'Web' : '部署' } };
+  } };
+
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
   registerTelegramSettingsOverview(ctx, config, settings, replies);
@@ -63,12 +71,12 @@ export function apply(ctx, rawConfig = {}) {
 
   // 客户端 "/" 菜单：一次启动注册一次。失败只告警——菜单看不到不影响长轮询与命令本身。
   if (typeof channelCore.botCommands === 'function') {
-    void adapter.setCommandMenu(channelCore.botCommands())
+    void transportAdapter.setCommandMenu(channelCore.botCommands())
       .then((count) => ctx.logger.info(`channel-telegram: 已注册 ${count} 条命令菜单`))
       .catch((error) => ctx.logger.warn(`channel-telegram: 命令菜单注册失败：${error instanceof Error ? error.message : String(error)}`));
   }
 
   ctx.effect(() => async () => {
-    await adapter.stop();
+    await transportAdapter.stop();
   }, 'channel-telegram: poll loop');
 }

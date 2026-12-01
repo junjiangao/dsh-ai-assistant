@@ -58,9 +58,10 @@ function withoutReplay(messages) {
 /**
  * 主路由使用 DSH 已准备的原始调用。只有备用路由重新准备请求，
  * 以便沿用供应商自己的能力校验、鉴权和协议实现。
- * @param {{llm: any, routes: Candidate[], timeoutMs: number, attemptMs: number, logger: any}} deps
+ * @param {{llm: any, routes: Candidate[], timeoutMs: number, attemptMs: number, logger: any,
+ *   observe?:(sessionId:string, primary:Route, backup?:Candidate)=>void}} deps
  */
-export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, logger }) {
+export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, logger, observe }) {
   const attempts = new WeakSet();
   /** @type {WeakMap<AbortSignal, Map<string, Candidate>>} */
   const turns = new WeakMap();
@@ -131,6 +132,7 @@ export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, lo
             if (turnKey !== undefined) {
               if (isPrimary) turn?.delete(turnKey);
               else turn?.set(turnKey, route);
+              observe?.(request.sessionId, primary, isPrimary ? undefined : route);
             }
             if (isPrimary) yield chunk;
             else {
@@ -173,8 +175,26 @@ export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, lo
 export function apply(ctx, config = {}) {
   const policy = readFallbackPolicy(config);
   if (policy.routes.length === 0) return;
-  ctx.on('llm/stream', createFallbackMiddleware({ ...policy, llm: ctx.get('llm'), logger: ctx.logger }), { global: true });
+  /** @type {Map<string,{primary:string,backup:Candidate}>} */
+  const recent = new Map();
+  ctx.on('llm/stream', createFallbackMiddleware({
+    ...policy, llm: ctx.get('llm'), logger: ctx.logger,
+    observe(sessionId, primary, backup) {
+      recent.delete(sessionId);
+      if (backup === undefined) return;
+      recent.set(sessionId, { primary: keyOf(primary), backup });
+      if (recent.size > 256) {
+        const oldest = recent.keys().next().value;
+        if (oldest !== undefined) recent.delete(oldest);
+      }
+    }
+  }), { global: true });
   ctx.provide('assistantModelFallback', {
-    providers: () => policy.routes.map(({ provider, model }) => ({ provider, model }))
+    providers: () => policy.routes.map(({ provider, model }) => ({ provider, model })),
+    /** @param {string} sessionId @param {Route} primary */
+    observed(sessionId, primary) {
+      const result = recent.get(sessionId);
+      return result?.primary === keyOf(primary) ? result.backup : undefined;
+    }
   });
 }

@@ -39,6 +39,8 @@
  * @property {'message'|'callback'} kind
  * @property {string} text 纯文本；callback 事件为空串
  * @property {{ name: string, args: string }} [command] 若适配器已识别为命令
+ * @property {boolean} [unrecognizedCommand] 平台明确标记的未知命令
+ * @property {boolean} [otherBotCommand] 目标是其他机器人
  * @property {{ id: string, data: string }} [callback] 按钮回传
  * @property {AttachmentRef[]} [attachments]
  * @property {string} [mediaKind] 适配器识别出的、无法转成文本或附件的消息类型（贴纸/位置/投票/服务消息…），仅用于诊断
@@ -63,6 +65,7 @@
  * 原始入站请求对应的短期回复，只有精准关联 DSH 输入后才可投递正文。
  * @typedef {object} NativeReply
  * @property {'off'|'status'|'stream'} mode
+ * @property {import('./entry-settings.js').EntryView} [presentation]
  * @property {(text:string,stage:string)=>void} update
  * @property {(text:string)=>Promise<{messageId:string}>} finish
  * @property {(text:string)=>Promise<void>} cancel
@@ -78,8 +81,9 @@
  * @property {() => Promise<void>} stop 停止收事件
  * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean, proactive?: boolean }) => Promise<{ messageId: string }>} send
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
- * @property {(event: InboundEvent, queued:boolean) => NativeReply | undefined} [openReply]
- * @property {(chat: ChatRef, draftId: number, text: string) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
+ * @property {(event: InboundEvent, queued:boolean, presentation?:import('./entry-settings.js').EntryView) => NativeReply | undefined} [openReply]
+ * @property {(chat: ChatRef, draftId: number, text: string, streamingOverride?:boolean) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
+ * @property {() => import('./entry-settings.js').EntryDefaults} [entryDefaults]
  * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
  * @property {() => boolean} [showProgress] 每回合开始时读取，控制输入状态和工具进度草稿
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”；不支持时 core 跳过
@@ -164,6 +168,8 @@ export function assertInboundEvent(event) {
     chatId: /** @type {string} */ (event.chatId),
     ...(event.threadId === undefined ? {} : { threadId: event.threadId }),
     ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
+    ...(event.otherBotCommand === true ? { otherBotCommand: true } : {}),
+    ...(event.unrecognizedCommand === true ? { unrecognizedCommand: true } : {}),
     ...(Array.isArray(event.groupMentions) ? { groupMentions: event.groupMentions.filter((value) => typeof value === 'string').slice(0, 16) } : {}),
     ...(typeof event.groupMessageId === 'string' && event.groupMessageId.length > 0 ? { groupMessageId: event.groupMessageId } : {}),
     ...(event.isForum === true ? { isForum: true } : {}),

@@ -84,11 +84,11 @@ export function createGroupClaims({ policies, dir, warn }) {
     return selected;
   }
 
-  return (/** @type {import('./protocol.js').InboundEvent} */ event) => decide(event, policies, pick, readable);
+  return (/** @type {import('./protocol.js').InboundEvent} */ event, control = false) => decide(event, policies, pick, readable, control);
 }
 
-/** @param {import('./protocol.js').InboundEvent} event @param {GroupPolicy[]} policies @param {(policy:GroupPolicy,id:string)=>string} pick @param {boolean} readable */
-function decide(event, policies, pick, readable) {
+/** @param {import('./protocol.js').InboundEvent} event @param {GroupPolicy[]} policies @param {(policy:GroupPolicy,id:string)=>string} pick @param {boolean} readable @param {boolean} control */
+function decide(event, policies, pick, readable, control) {
   if (event.chatType !== 'group' || event.channel === 'telegram') return undefined;
   const policy = policies.find((row) => row.chatId === event.chatId);
   if (policy === undefined) return undefined;
@@ -101,6 +101,10 @@ function decide(event, policies, pick, readable) {
   if (policy.botUsers.has(event.userId)) {
     selected = [];
     reason = 'bot-sender';
+  } else if (control) {
+    const matches = mentioned.filter((alias) => aliases.includes(alias));
+    selected = matches.length === 1 ? matches : mentioned.length === 0 ? [policy.primary] : [];
+    reason = 'command-target';
   } else if (mentioned.length > 0) {
     selected = mentioned.filter((alias) => aliases.includes(alias)).slice(0, policy.maxResponders);
     reason = 'mention';

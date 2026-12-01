@@ -122,7 +122,7 @@ function mountInstance(ctx, config, streaming) {
     logger
   });
 
-  const adapter = createWecomAdapter({
+  const transportAdapter = createWecomAdapter({
     // 适配器 id = 实例名：core 的 registerAdapter 按 id 去重，多实例各占一个 id 才都能注册。
     id: config.instance,
     account: config.account,
@@ -136,6 +136,14 @@ function mountInstance(ctx, config, streaming) {
       ? (/** @type {any} */ fields) => normalizeWecomMessage(fields, { channel: config.instance, account: config.account })
       : (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: config.instance, account: config.account })
   });
+
+  /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
+  const adapter = { ...transportAdapter, entryDefaults: () => {
+    const current = streaming();
+    return { streaming: bot !== undefined, status: bot !== undefined,
+      selected: { reply: current.mode === 'off' ? 'final' : current.mode, progress: current.showThinking ? 'on' : 'off' },
+      source: { reply: current.source, progress: current.thinkingOverride ? 'Web' : '部署' } };
+  } };
 
   // 控制台展示用的健康状态：只维护 ok / state / detail 三项，接口原样转发。
   // 初始值是"正在启动"：apply 返回时适配器仍在异步启动，如实报告而不是假装就绪。
@@ -161,7 +169,7 @@ function mountInstance(ctx, config, streaming) {
       config,
       logger,
       // 返回即表示已落盘；未就绪/失败都会抛给 server 变成 5xx，让平台重试。
-      accept: (payload) => adapter.accept(payload)
+      accept: (payload) => transportAdapter.accept(payload)
     });
   if (server !== undefined) {
     ctx.effect(() => async () => {
@@ -178,7 +186,7 @@ function mountInstance(ctx, config, streaming) {
       return;
     }
     if (bot !== undefined) {
-      bot.start(adapter.accept, (status) => {
+      bot.start(transportAdapter.accept, (status) => {
         host.reportHealth(status);
         setHealth({
           ok: status.ok === true,

@@ -187,7 +187,11 @@ export function createFakeDsh({ dshHome } = {}) {
       }
     };
     sessions.set(sessionId, session);
-    agents.set(sessionId, { id: sessionId, session, model: { current: () => currentModels.get(sessionId) } });
+    agents.set(sessionId, { id: sessionId, session, model: { current: () => currentModels.get(sessionId),
+      select(selection) {
+        currentModels.set(sessionId, { ...selection });
+        modelSelections.push({ sessionId, ...selection });
+      } } });
     return session;
   }
 
@@ -272,7 +276,7 @@ export function createFakeDsh({ dshHome } = {}) {
       return {
         default: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
         routableProviders: ['provider-a'],
-        groups: [{ id: 'provider-a', name: 'Provider A', models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }] }],
+        groups: [{ id: 'provider-a', name: 'Provider A', models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }, { id: 'vendor/model-b', name: 'Vendor B' }] }],
         failures: []
       };
     }
@@ -283,9 +287,22 @@ export function createFakeDsh({ dshHome } = {}) {
     get(sessionId) {
       return sessions.get(sessionId);
     },
-    async flush() {}
+    async flush() { return true; }
   };
 
+  services.set('agentDefaultModel', { currentSelection: () => ({
+    provider: 'provider-a', model: 'model-a', reasoningEffort: 'max'
+  }) });
+  const efforts = ['off', 'low', 'high', 'max'];
+  services.set('llm', {
+    resolveModelInfo: async () => ({ reasoning: { efforts: efforts.map((id) => ({ id })) } }),
+    async resolveCallConfig(selection) {
+      if (selection.reasoningEffort !== undefined && !efforts.includes(selection.reasoningEffort)) {
+        throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+      }
+      return { reasoningEffort: 'max', ...selection };
+    }
+  });
   services.set('sessionController', sessionController);
   services.set('sessions', sessionsService);
   services.set('agents', {

@@ -176,6 +176,9 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 | `modelCatalog()` | `{ default, routableProviders, groups, failures }`；group = `{ id, name, models: [{ id, name, reasoning?, badge? }] }` | 不需要会话，按 provider 隔离失败（`:455-520`，服务方法 `:3942-3950`） |
 | `resolveAgent(sessionId)` | `{ agent } \| { error }` | 冷会话会被 resume（`:3882-3884`） |
 | `agent.model.current()` | `{ provider, model, reasoningEffort? }` 或 `undefined` | 未选择时回落到会话头的路由（`dsh-agent/lib/index.js:191-200`） |
+| `agent.model.select(selection)` + `ctx.sessions.flush(agent.session)` | 会话模型事件、持久化确认 | IM 的 `/model` 与 `/think` 使用会话级接口。在等待写盘后确认目标选择 |
+| `llm.resolveModelInfo`、`llm.resolveCallConfig` | 模型能力及有效调用配置 | 从目录查询档位，交给当前供应商校验并解析有效推理档 |
+| `agentTeams.isEnabled(agent)`、`agentTeams.setEnabled(agent, enabled)` | 根会话 Team 模式 | IM 与原生 Web 使用同一状态。当前预设提供的 Plan、Goal、Compact 和 Permission 通过 `ctx.commands` 查找和执行 |
 
 来源文件：`dsh-api-session-controller/lib/index.js`（`$DSH_NM` 下的 npm 全局安装）。
 
@@ -184,7 +187,7 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 - Bot API `getMe` 返回 `can_join_groups`、`can_read_all_group_messages`：后者为 `true` 表示群隐私模式关闭（bot 能读到群里所有消息），`/status` 与 doctor 用它诊断。
 - `setMyCommands` 的 `scope` 是对象（`{ type: 'default' }`、`{ type: 'all_group_chats' }`、`{ type: 'chat', chat_id }`）；命令名 `[a-z0-9_]{1,32}`，描述 3–256 字符。
 - `sendMessage` 拒绝 `message_thread_id = 1`（General），而 `sendChatAction` **需要** 1 才能显示在 General：两条路径故意不对称。
-- 群里的命令形如 `/new@BotName`，命令名后带 `@` 与 bot 用户名；解析时必须兼容。
+- 群里的命令形如 `/new@BotName`，目标与 `getMe` 返回的机器人用户名比较。Telegram 标记为 `bot_command` 的未知命令返回帮助，普通斜杠路径仍可作为文本提交。
 
 ## 13. 调度投递与会话目标
 

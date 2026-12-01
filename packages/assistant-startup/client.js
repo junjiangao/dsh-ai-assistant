@@ -668,6 +668,98 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const entryFieldNames = { reply: '正文回复', progress: '思考与进度提示', steps: '工作步骤详略',
+      replies: '保留哪些回复', usage: '回合用量', input: '繁忙时发送' };
+    const entryValueNames = { final: '仅最终', stream: '流式正文', status: '进度与终稿',
+      on: '开启', off: '关闭', compact: '简洁', standard: '标准', detailed: '详细',
+      all: '全部阶段回复', queue: '排队', steer: '插话' };
+
+    function EntrySettings() {
+      const [data, setData] = useState(null);
+      const [selected, setSelected] = useState('');
+      const [bindingKey, setBindingKey] = useState('');
+      const [sessionId, setSessionId] = useState('');
+      const [saving, setSaving] = useState(false);
+      const [feedback, setFeedback] = useState(null);
+      const path = '/assistant-settings/entries';
+      useEffect(() => {
+        const controller = new AbortController();
+        fetch(path, { signal: controller.signal }).then(async (response) => {
+          if (!response.ok) throw new Error('暂时无法读取入口设置。');
+          const next = await response.json();
+          if (!controller.signal.aborted) setData(next);
+        }).catch((error) => {
+          if (!controller.signal.aborted) setFeedback({ error: true, text: error.message });
+        });
+        return () => controller.abort();
+      }, []);
+      const current = data?.entries.find((entry) => entry.key === selected) ?? data?.entries[0];
+
+      const binding = current?.bindings.find((item) => item.key === bindingKey) ?? current?.bindings[0];
+
+      async function save(changes, attach = false) {
+        setSaving(true);
+        setFeedback(null);
+        try {
+          const body = attach ? { key: binding.key, previous: binding.sessionId, sessionId: sessionId.trim() } :
+            { revision: current.revision, changes };
+          const response = await fetch(path, { method: attach ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ route: current.route, ...body }) });
+          const next = await response.json();
+          if (response.status === 409) {
+            const fresh = await fetch(path);
+            if (fresh.ok) setData(await fresh.json());
+          }
+          if (!response.ok) throw new Error(next.error ?? '保存入口设置失败。');
+          setData(next);
+          if (attach) setSessionId('');
+          setFeedback({ error: false, text: attach ? '已接入该会话。' : '已保存，从下一条消息起生效。' });
+        } catch (error) {
+          setFeedback({ error: true, text: error.message });
+        } finally {
+          setSaving(false);
+        }
+      }
+
+      return h('section', { className: 'assistant-policy' },
+        h('div', { className: 'assistant-policy-heading' }, h('h3', null, '聊天与话题设置')),
+        feedback ? h('p', { className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success',
+          role: feedback.error ? 'alert' : 'status' }, feedback.text) : null,
+        current === undefined ? h('p', { className: 'assistant-policy-note' }, data ? '暂无会话入口。' : '正在读取会话入口…') :
+          h('div', { className: 'assistant-task-card' },
+            field('当前入口', h('select', { value: current.key, disabled: saving, onChange: (event) => {
+              setSelected(event.target.value);
+              setBindingKey('');
+              setSessionId('');
+              setFeedback(null);
+            } }, ...data.entries.map(({ key, route }) => h('option', { value: key, key },
+              [route.channel, route.account, route.chatId, route.threadId && 'Topic ' + route.threadId].filter(Boolean).join(' / '))))),
+            h('div', { className: 'assistant-role-fields' }, ...Object.entries(data.fields).map(([name, choices]) =>
+              field(entryFieldNames[name] + ' · ' + current.source[name], h('select', {
+                value: current.source[name] === '入口覆盖' ? current.policy[name] : '',
+                disabled: saving || !data.writable, onChange: (event) => void save({ [name]: event.target.value || null })
+              }, h('option', { value: '' }, '使用默认（' + (entryValueNames[current.policy[name]] ?? current.policy[name]) + '）'),
+              ...(name === 'reply' ? current.supported : choices).map((value) =>
+                h('option', { key: value, value }, entryValueNames[value] ?? value)))))),
+            h('div', { className: 'assistant-policy-actions' },
+              h('p', { className: 'assistant-policy-note' }, '实际正文模式 · ' + entryValueNames[current.effectiveReply]),
+              Object.values(current.source).includes('入口覆盖') ? h(Button, { type: 'button', variant: 'outline', size: 'sm',
+                disabled: saving || !data.writable, onClick: () => void save(null) }, '清除入口覆盖') : null),
+            binding === undefined ? null : h('details', { className: 'assistant-role-card' },
+              h('summary', { className: 'assistant-role-summary' }, '接入已有 Harness 会话'),
+              h('div', { className: 'assistant-role-detail' },
+                field('当前会话绑定', h('select', { value: binding.key, disabled: saving,
+                  onChange: (event) => setBindingKey(event.target.value) },
+                ...current.bindings.map((item) => h('option', { key: item.key, value: item.key },
+                  [item.userId, item.sessionId].filter(Boolean).join(' / '))))),
+                field('目标会话 ID', h('input', { value: sessionId, disabled: saving,
+                  onChange: (event) => setSessionId(event.target.value) })),
+                h('p', { className: 'assistant-policy-note' }, '接入同一工作区内尚未绑定的空闲根会话。'),
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving || !sessionId.trim(),
+                  onClick: () => void save(null, true) }, '接入会话')))));
+
+    }
+
     // 消息通道页签：按"有没有配置"决定显示哪几张卡片，都不存在时给一句说明而不是留白。
     function ChannelSettingsPanel({ data, onSaved, placeholder }) {
       const [present, setPresent] = useState({ telegram: true, wecom: true });
@@ -678,6 +770,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'assistant-policy' },
         h(TelegramSettingsOverview, { onAbsent: mark('telegram') }),
         h(WecomSettingsOverview, { onAbsent: mark('wecom') }),
+        anyPresent ? h(EntrySettings) : null,
         data ? h(RoleBindingSettings, { initial: data, onSaved }) : placeholder,
         anyPresent
           ? null

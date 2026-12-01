@@ -12,10 +12,12 @@ import { canonicalWorkspacePath } from './workspace.js';
  *
  * @param {object} deps
  * @param {import('./config.js').CoreConfig} deps.config
- * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean)=>import('./protocol.js').NativeReply|undefined,
+ * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined,
  * track:(sessionId:string,requestId:string,reply:import('./protocol.js').NativeReply)=>void,
  * take:(sessionId:string,requestId:string)=>import('./protocol.js').NativeReply|undefined }} [deps.nativeReplies]
  * @param {ReturnType<import('./group-routing.js').createGroupClaims>} [deps.claimGroup]
+ * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} [deps.entryPolicy]
+ * @param {(key:string)=>boolean} [deps.hasActiveTurn]
  * @param {import('./util.js').Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
  * @param {import('./audit.js').AuditLog} deps.audit
@@ -29,14 +31,14 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(id:string, role:import('./agent-routing.js').AgentRole) => Promise<boolean>} [deps.roleSessionMatches]
  * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
- * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }> }} deps.commands
+ * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @param {(input: { sessionId: string, cwd: string }) => Promise<boolean>} [deps.attachWorkspace]
  *   新会话建好后挂到 cwd 对应的工作区（Web 侧才有归组）；失败不影响收消息
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, nativeReplies, claimGroup, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -87,8 +89,10 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
       return await settle(event, 'denied');
     }
 
+    if (event.otherBotCommand) return await settle(event, 'accepted', { detail: 'other-bot-command' });
+    const command = event.command ?? commands.parse(event.text);
     if (event.callback === undefined) {
-      const claim = claimGroup?.(event);
+      const claim = claimGroup?.(event, command !== undefined || event.unrecognizedCommand === true);
       if (claim !== undefined) {
         audit.record('group-claim', { channel: event.channel, account: event.account, chatId: event.chatId, rawId: event.rawId, ...claim });
         if (!claim.accepted) return await settle(event, 'accepted', { detail: 'group-not-selected' });
@@ -100,11 +104,31 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
     const route = { channel: event.channel, account: event.account, chatId: event.chatId, ...(event.threadId === undefined ? {} : { threadId: event.threadId }) };
 
     // 3. 命令拦截：不进模型上下文。
-    const command = event.command ?? commands.parse(event.text);
-    if (command !== undefined) {
-      if (selected?.invalid && command.name !== 'agent') return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
+    const promptMode = /** @type {'queue'|'steer'|undefined} */ (
+      command && (command.name === 'queue' || command.name === 'steer') &&
+      (command.args !== '' || event.attachments?.length) ? command.name : undefined);
+    if (command !== undefined && promptMode === undefined) {
+      if (selected?.invalid && !['agent', 'help', 'display', 'input', 'whoami', 'status'].includes(command.name)) {
+        return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
+      }
+      if (command.name === 'plan' && event.attachments?.length && command.args !== 'off' && stores.routes.get(rk)) {
+        await prepareAttachments?.(event);
+        await transcribeVoice(event);
+        command.args = (composeContent({ ...event, text: command.args }, config.maxPromptChars, undefined) ?? [])
+          .map(({ text }) => text).join('\n');
+      }
       const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
       if (handled.handled) return await settle(event, 'command', { detail: command.name });
+    }
+    if (command === undefined && event.unrecognizedCommand) {
+      await notice?.(route, '未识别该命令。发 /help 查看列表。');
+      return await settle(event, 'command', { detail: 'unknown-command' });
+    }
+    if (promptMode !== undefined && command !== undefined) event.text = command.args;
+
+    if (event.callback !== undefined && !selected?.invalid &&
+        await commands.handleChoice?.(event, { route, routeKey: rk, stores, role: selected?.role })) {
+      return await settle(event, 'command', { detail: 'think-choice' });
     }
 
     if (event.callback !== undefined && approvals !== undefined) {
@@ -119,8 +143,14 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
     if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
 
     const requestId = `${event.channel}:${event.rawId}`;
+    const display = entryPolicy?.(route);
+    const requestedMode = promptMode ?? display?.policy.input ?? 'queue';
+    const steeringActive = requestedMode === 'steer' && (hasActiveTurn?.(rk) ?? false);
+    const receiptDisplay = steeringActive && display !== undefined
+      ? { ...display, effectiveReply: /** @type {const} */ ('final'),
+        policy: { ...display.policy, progress: /** @type {const} */ ('off') } } : display;
     const reply = event.text.trim() || event.attachments?.length
-      ? nativeReplies?.open(event, state.inFlight.has(rk)) : undefined;
+      ? nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
     let submitted = false;
     let trackedSession;
     try {
@@ -179,17 +209,18 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
 
       // 必须在 submit **之前**置位：turn/start 可能在 prompt() 返回前就同步发出，
       // 先置位才能把这一轮判定为"用户回合"（编辑同一条消息）而不是"无人值守"（另发一条）。
-      state.markInFlight(rk, sessionId);
+      let inserting = steeringActive && (hasActiveTurn?.(rk) ?? false);
+      if (!inserting) state.markInFlight(rk, sessionId);
       heartbeat.update({ inFlight: state.inFlightCount, lastError: state.lastError });
       let failure;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          if (reply !== undefined && trackedSession !== sessionId) {
+          if (!inserting && reply !== undefined && trackedSession !== sessionId) {
             if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);
             nativeReplies?.track(sessionId, requestId, reply);
             trackedSession = sessionId;
           }
-          await sessionController.prompt({ sessionId, content, requestId, mode: 'queue' }, new AbortController().signal);
+          await sessionController.prompt({ sessionId, content, requestId, mode: inserting ? 'steer' : 'queue' }, new AbortController().signal);
           submitted = true;
           failure = undefined;
           break;
@@ -206,6 +237,7 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
             sessionId = created.sessionId;
             await bindRoute(stores, rk, event, created);
             state.inFlight.delete(rk);
+            inserting = false;
             state.markInFlight(rk, sessionId);
             heartbeat.update({ inFlight: state.inFlightCount });
             logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
@@ -218,7 +250,7 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
 
       if (failure !== undefined) {
         // 只回收本次提交占用的那一个名额，别把同路由上排队的其它消息一起抹掉。
-        state.consumeInFlight(rk);
+        if (!inserting) state.consumeInFlight(rk);
         heartbeat.update({ inFlight: state.inFlightCount });
         state.recordError(failure);
         audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
@@ -230,8 +262,15 @@ export function createInbound({ config, nativeReplies, claimGroup, clock, logger
         return { status: 'failed', sessionId, error: failure };
       }
 
-      audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId });
-      return await settle(event, 'accepted', { sessionId });
+      audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId, mode: inserting ? 'steer' : 'queue' });
+      const result = await settle(event, 'accepted', { sessionId });
+      if (inserting && reply !== undefined) {
+        void reply.finish('已受理插话，结果将随当前回合回复。').catch((error) => logger.warn('企微插话回执失败：' + messageOf(error)));
+      } else if (promptMode !== undefined && reply === undefined) {
+        void notice?.(route, inserting ? '已受理插话。' : steeringActive || state.inFlight.get(rk)?.count === 1
+          ? '已受理消息。' : '已排队。').catch(() => undefined);
+      }
+      return result;
     } finally {
       if (!submitted && reply !== undefined) {
         if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);

@@ -130,6 +130,8 @@ export function normalizeUpdate(update, { channel, account, receivedAt = Date.no
       ...(message.chat?.is_forum === true ? { isForum: true } : {}),
       kind: 'message',
       text,
+      ...((message.entities ?? message.caption_entities)?.some((/** @type {any} */ entity) =>
+        entity?.type === 'bot_command' && entity.offset === 0) ? { unrecognizedCommand: true } : {}),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(mediaKind === undefined ? {} : { mediaKind }),
       nextCursor,

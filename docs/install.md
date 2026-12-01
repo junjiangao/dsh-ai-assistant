@@ -154,7 +154,25 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 - 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单可从 `DSH_WECOM_WECOM_ALLOWED_USERS` 读取。
 - 智能机器人展示可用 `off`（仅终稿，默认）、`status`（进度与终稿）或 `stream`（原位流式正文）。优先级为实例 Web 覆盖、实例环境变量、全局 `DSH_WECOM_STREAMING`、默认值。通过「设置 → 个人助手 → 消息通道」修改展示或恢复部署默认。传输配置仍通过环境文件重启生效。自建应用与桥接提供终稿投递。
 - 每个智能机器人可在同一页面关闭「显示思考与进度提示」，从下一条消息起生效。部署默认由实例的 `DSH_WECOM_<实例名大写>_SHOW_THINKING`、全局 `DSH_WECOM_SHOW_THINKING` 依次决定，缺省为 `true`。关闭后，`status` 等待终稿，`stream` 等首段正文再开流。若正文超过企微 5 秒的流式首帧窗口才出现，改为投递终稿。
-- DeepSeek Harness 的 `llm-deepseek.config.thinking` 管理模型推理策略，`reasoningEffort` 管理默认推理强度。企微的开关只控制通道里的状态提示，模型仍按 Harness 的配置推理。实际的提问与审批仍会发送。
+
+### 4.3 Telegram 和企业微信聊天设置
+
+在「设置 → 个人助手 → 消息通道 → 聊天与话题设置」选择已连接的聊天或 Topic。页面显示字段继承来源、实际回复模式和平台降级原因。可单独恢复某个字段，也可清除该入口的全部覆盖。聊天与 Topic 的覆盖优先于 Bot 的 Web 默认值和部署环境，写入 `$DSH_HOME/channels/entry-settings.json`。设定从下一次输入起生效，当前打开的回复沿用原设置。
+
+| 设置 | 聊天命令 | 行为 |
+| --- | --- | --- |
+| 正文投递 | `/display reply final\|stream\|status` | Telegram 支持终稿和流式草稿或编辑。企微智能机器人还支持进度与终稿模式。自建应用和桥接投递终稿 |
+| 等待与工作提示 | `/display progress on\|off` | 控制输入、分析、排队与工具进度。提问、审批、错误和附件按相应事件送达 |
+| 工作步骤 | `/display steps compact\|standard\|detailed` | 分别展示阶段、工具名称、工具结算结果及有记录的耗时 |
+| 终稿范围 | `/display replies all\|final` | 全部公开阶段文本或最后回答。仅最后回答时，回合结束后才发送正文 |
+| 用量尾注 | `/display usage off\|compact\|detailed` | 关闭、显示总量或显示输入、输出和已记录的缓存用量 |
+| 忙时输入 | `/input queue\|steer` | 为当前入口选择排队或插话。发送 `/queue <消息>` 或 `/steer <消息>` 可临时覆盖，支持附带媒体 |
+
+`/display reset [字段]` 恢复指定展示设置或全部展示设置，`/input reset` 恢复输入默认值。用 `/think` 查看当前模型允许的推理档，直接发送 `/think high` 修改当前会话。Harness 的 `llm-deepseek.config.thinking` 约束 DeepSeek 的推理策略，`reasoningEffort` 设置默认档。用 `/team_mode on` 开启当前会话的智能体团队协作。可用的 `/plan` 和 `/permission` 由当前 Agent 预设提供，扩大权限需在 Harness 控制台操作。
+
+群聊有多位 owner 时，可用 Profile 的 `channel-core.config.entryAdministrators` 指定聊天或 Topic 的管理者。每项填写 `channel`、`account`、`chatId`、`userId` 和可选的 `threadId`。多实例企微使用对应的适配器 ID。保留原有 `config` 中的其他字段。
+
+`/sessions` 只列出当前入口和操作者可接回的会话。将 Web 或 CLI 已创建的会话接到指定入口时，宿主所有者可在「聊天与话题设置」明确接入同工作区、空闲、尚无 IM 绑定的根会话。之后用 `/resume` 切换回该入口的历史会话。
 
 ---
 

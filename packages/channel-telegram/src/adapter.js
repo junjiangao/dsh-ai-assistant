@@ -48,6 +48,7 @@ export function createTelegramAdapter({
    * @type {Set<string>}
    */
   const forumChats = new Set();
+  let botUsername = '';
 
   /** @param {string} text @param {boolean} markdown @param {(content:{text:string,entities?:import('./markdown.js').Entity[]})=>Promise<any>} sendText */
   async function transmit(text, markdown, sendText) {
@@ -162,10 +163,10 @@ export function createTelegramAdapter({
     });
   }
 
-  /** @param {{ chatId:string, threadId?:string }} chat @param {number} draftId @param {string} text */
-  async function preview(chat, draftId, text) {
+  /** @param {{ chatId:string, threadId?:string }} chat @param {number} draftId @param {string} text @param {boolean} [override] */
+  async function preview(chat, draftId, text, override) {
     const chatId = numericChatId(chat.chatId);
-    if (streaming !== 'auto' || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
+    if ((streaming !== 'auto' && !(streaming === 'off' && override === true)) || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
     try {
       return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId), draftId, text: clampText(text) }) === true;
     } catch (error) {
@@ -192,6 +193,7 @@ export function createTelegramAdapter({
   async function probe() {
     try {
       const me = await transport.getMe();
+      if (typeof me.username === 'string') botUsername = me.username.toLowerCase();
       return { ok: true, detail: `@${me.username ?? 'unknown'}${transport.id === 'simulated' ? '（占位符传输）' : ''}` };
     } catch (error) {
       return { ok: false, detail: error instanceof Error ? error.message : String(error) };
@@ -241,6 +243,11 @@ export function createTelegramAdapter({
           if (signal.aborted) break;
           const event = (normalize ?? fallbackNormalize)(update, { channel: id, account, receivedAt: clock.now() });
           // 记住 forum 聊天：General 的 typing 需要 message_thread_id=1，而路由里没有 threadId。
+          const addressed = /^\/[a-z][a-z0-9_-]*@([a-z0-9_]+)(?:\s|$)/iu.exec(event.text ?? '')?.[1];
+          if (addressed !== undefined) {
+            if (botUsername === '') await probe();
+            if (addressed.toLowerCase() !== botUsername) event.otherBotCommand = true;
+          }
           if (event.isForum === true && typeof event.chatId === 'string') forumChats.add(event.chatId);
           if (event.unsupported === true) {
             // 未识别的 update 类型：只推进游标，不写收据（丢了也不影响正确性）。

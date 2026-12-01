@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { AuditLog } from './audit.js';
 import { createApprovals } from './approvals.js';
 import { createCommands } from './commands.js';
+import { registerEntrySettings } from './entry-settings-web.js';
+import { maskProxyUrl } from './proxy.js';
+import { createEntrySettings, validEntryRoute } from './entry-settings.js';
 import { resolveCoreConfig } from './config.js';
 import { configuredGroupRouting, createGroupClaims } from './group-routing.js';
 import { Heartbeat } from './heartbeat.js';
@@ -17,6 +20,7 @@ import { createOutbound } from './outbound.js';
 import { createQuestions } from './questions.js';
 import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
+import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
 import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
@@ -71,6 +75,11 @@ export function apply(ctx, rawConfig = {}) {
   if (startup !== undefined && startup.mode !== 'daemon') return;
   const config = resolveCoreConfig(rawConfig);
   const groupPolicies = configuredGroupRouting(rawConfig.groupRouting);
+  const admins = rawConfig.entryAdministrators ?? [];
+  if (!Array.isArray(admins) || admins.some((row) => !validEntryRoute(row) || typeof (/** @type {any} */ (row)).userId !== 'string')) {
+    throw new TypeError('entryAdministrators 必须列出入口与 userId');
+  }
+  const administrators = new Set(admins.map((row) => JSON.stringify([routeKeyOf(row), row.userId])));
   const clock = systemClock;
   const logger = {
     debug: (/** @type {string} */ message) => ctx.logger.debug(`[channel-core] ${message}`),
@@ -241,7 +250,7 @@ export function apply(ctx, rawConfig = {}) {
     return resolveRoute(sessionId) ?? allRoutes().find(({ stores, routeKey }) => stores.routes.knownSessions(routeKey).includes(sessionId));
   }
 
-  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify });
+  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify, entryPolicy });
   const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
   const agentSettings = createAgentSettings({
     path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
@@ -251,6 +260,17 @@ export function apply(ctx, rawConfig = {}) {
     workspaceDir: config.workspaceDir, owners: config.owners, logger });
   const roleWorkspaces = createRoleWorkspaces({ dshHome: config.dshHome, dir: config.channelsDir,
     registry: () => ctx.get('workspaceRegistry'), roles: () => agentRouting.roles, warn: logger.warn });
+  const entrySettings = createEntrySettings(join(config.channelsDir, 'entry-settings.json'), logger.warn);
+  const sessionControls = createSessionControls(ctx);
+  /** @param {import('./entry-settings.js').EntryRoute} route */
+  function entryPolicy(route) {
+    const adapter = adapterFor(route.channel);
+    return entrySettings.read(route, adapter?.entryDefaults?.() ?? {
+      streaming: adapter !== undefined && adapter.capabilities?.edit !== false && adapter.capabilities?.streaming !== false,
+      selected: { reply: adapter?.capabilities?.streaming === false || adapter?.capabilities?.edit === false ? 'final' : 'stream',
+        progress: adapter?.showProgress?.() === false ? 'off' : 'on' }
+    });
+  }
   const tasks = createTasks({
     dir: config.channelsDir, timeoutMs: () => agentSettings.read().taskTimeoutMs, ctx, logger,
     authorized: (task) => agentRouting.enabled && (config.owners[task.route.channel] ?? []).includes(task.owner),
@@ -327,6 +347,21 @@ export function apply(ctx, rawConfig = {}) {
   });
   if (ctx.get('systemPrompt')?.section) registerPersona(ctx);
   else ctx.inject?.(['systemPrompt'], registerPersona);
+  /** @type {Map<string,Promise<unknown>>} */
+  const inputQueue = new Map();
+  /**
+   * @template T
+   * @param {import('./entry-settings.js').EntryRoute} route
+   * @param {()=>Promise<T>} action
+   */
+  async function serializeEntry(route, action) {
+    const key = routeKeyOf(route);
+    const work = (inputQueue.get(key) ?? Promise.resolve()).catch(() => undefined).then(action);
+    inputQueue.set(key, work);
+    try { return await work; }
+    finally { if (inputQueue.get(key) === work) inputQueue.delete(key); }
+  }
+
   const commands = createCommands({
     logger,
     audit,
@@ -339,6 +374,17 @@ export function apply(ctx, rawConfig = {}) {
     roleSessionMatches,
     tasks,
     fallbackProviders: () => ctx.get('assistantModelFallback')?.providers() ?? [],
+    observedFallback: (id, primary) => ctx.get('assistantModelFallback')?.observed?.(id, primary),
+    sessionControls,
+    ackChoice: (event, text) => event.callback ? adapterFor(event.channel)?.ackCallback?.(event.callback.id, text) : undefined,
+    entrySettings,
+    entryPolicy,
+    /** @param {InboundEvent} event */
+    canManageEntry: (event) => (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
+      config.owners[event.channel]?.length === 1 || administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
+    /** @param {InboundEvent} event */
+    canManageNotify: (event) => config.owners[event.channel]?.length === 1 ||
+      administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
     commandsService: () => /** @type {any} */ (ctx.get('commands')),
     questions,
     approvals,
@@ -349,11 +395,16 @@ export function apply(ctx, rawConfig = {}) {
   const inbound = createInbound({
     config,
     nativeReplies: {
-      open: (event, queued) => adapterFor(event.channel)?.openReply?.(event, queued),
+      open: (event, queued, options) => {
+        const reply = adapterFor(event.channel)?.openReply?.(event, queued, options);
+        return reply === undefined ? undefined : { ...reply, presentation: options };
+      },
       track: outbound.trackReply,
       take: outbound.takeReply
     },
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
+    entryPolicy,
+    hasActiveTurn: outbound.hasActiveTurn,
     clock,
     logger,
     audit,
@@ -519,7 +570,7 @@ export function apply(ctx, rawConfig = {}) {
 
     /** @type {import('./protocol.js').ChannelHost} */
     const host = {
-      ingest: (event, options) => inbound.ingest(event, options),
+      ingest: (event, options) => serializeEntry(event, () => inbound.ingest(event, options)),
       cursor: { get: () => store.cursor.get() },
       advanceCursor: async (next) => await store.cursor.advance(next),
       reportPoll: (ts) => {
@@ -657,7 +708,7 @@ export function apply(ctx, rawConfig = {}) {
       版本: `channel-core ${VERSION} / DSH_HOME=${config.dshHome}`,
       进程: `pid ${process.pid}，已运行 ${Math.round((clock.now() - heartbeatSnapshot.startedAt) / 1000)}s`,
       通道: channels,
-      代理: proxy === undefined || proxy === '' ? '未设置（Telegram 需要出网代理）' : `${proxy}${process.env.NODE_USE_ENV_PROXY === '1' ? '' : '（NODE_USE_ENV_PROXY 未开）'}`,
+      代理: proxy === undefined || proxy === '' ? '未设置（Telegram 需要出网代理）' : `${maskProxyUrl(proxy)}${process.env.NODE_USE_ENV_PROXY === '1' ? '' : '（NODE_USE_ENV_PROXY 未开）'}`,
       本会话: currentSession ?? '—',
       路由: `${routes.length} 条`,
       在途回合: state.inFlightCount,
@@ -749,6 +800,61 @@ export function apply(ctx, rawConfig = {}) {
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();
   };
+
+  /** @param {import('./entry-settings.js').EntryRoute} route */
+  function entryBindings(route) {
+    return allRoutes().filter((item) => routeKeyOf(item.route) === routeKeyOf(route));
+  }
+  const attachingSessions = new Set();
+  registerEntrySettings(ctx, { store: entrySettings, read: entryPolicy,
+    routes: () => {
+      const keys = new Set([...allRoutes().map(({ route }) => routeKeyOf(route)), ...entrySettings.keys()]);
+      return [...keys].map(parseRouteKey).filter(validEntryRoute).filter((route) => adapters.has(route.channel));
+    },
+    bindings: (route) => entryBindings(route).map(({ routeKey, entry }) => ({
+      key: routeKey, sessionId: entry.sessionId, userId: entry.userId
+    })),
+    attach: (route, action) => serializeEntry(route, async () => {
+      if (attachingSessions.has(action.sessionId)) return '目标会话正在接入，请重试。';
+      attachingSessions.add(action.sessionId);
+      try {
+        const binding = entryBindings(route).find((item) => item.routeKey === action.key);
+        if (binding === undefined || binding.entry.sessionId !== action.previous) return '入口的会话绑定已变更。';
+        const { routeKey, stores: storage, entry } = binding;
+        if (outbound.hasActiveTurn(routeKey) || state.inFlight.has(routeKey) || !entry.cwd || !entry.userId ||
+            !(config.owners[route.channel] ?? []).includes(entry.userId)) return '需要一个空闲且有工作区的有效入口会话。';
+        const list = await ctx.get('sessionController').list({}, AbortSignal.timeout(8000));
+        const items = list?.items ?? [];
+        const target = items.find((/** @type {any} */ item) => item.sessionId === action.sessionId);
+        if (!target || target.running === true || target.parentSessionId !== undefined || typeof target.cwd !== 'string' ||
+            items.some((/** @type {any} */ item) => item.sessionId === action.previous && item.running === true) ||
+            canonicalWorkspacePath(entry.cwd) !== canonicalWorkspacePath(target.cwd)) {
+          return '只能接入同一工作区的空闲根会话。';
+        }
+        if ([...stores.values()].some((item) => item.routes.ownerKeyOf(action.sessionId) !== undefined)) {
+          return '该会话已属于消息通道。请从原入口接回。';
+        }
+        const previousRole = roleWorkspaces.get(entry.sessionId);
+        const targetRole = roleWorkspaces.get(action.sessionId);
+        const roleId = previousRole?.roleId ?? 'default';
+        if (targetRole && targetRole.roleId !== roleId) return '目标会话属于其他角色。';
+        if (!targetRole) {
+          const role = agentRouting.roles.get(roleId);
+          if (!role || !(await roleSessionMatches(action.sessionId, role, target.cwd))) return '目标会话不符合入口角色。';
+        }
+        if (outbound.hasActiveTurn(routeKey) || state.inFlight.has(routeKey) ||
+            [...stores.values()].some((item) => item.routes.ownerKeyOf(action.sessionId) !== undefined)) {
+          return '入口或目标会话已变更。';
+        }
+        await storage.routes.bind(routeKey, { sessionId: action.sessionId, cwd: entry.cwd, userId: entry.userId,
+          ...(entry.topic === undefined ? {} : { topic: entry.topic }) });
+        audit.record('entry-session-attached', { channel: route.channel, routeKey, sessionId: action.sessionId });
+        return undefined;
+      } finally {
+        attachingSessions.delete(action.sessionId);
+      }
+    })
+  });
 
   registerAgentSettings(ctx, agentSettings, () => ({
     workspaceStatus: roleWorkspaces.status(agentSettings.read().workspaces),
