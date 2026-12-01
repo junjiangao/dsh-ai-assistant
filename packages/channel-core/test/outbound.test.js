@@ -85,6 +85,26 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs 
 }
 
 describe('出站编排', () => {
+  it('原生流式预览复用草稿 ID，终稿只写入一条持久消息', async () => {
+    const h = await harness();
+    const frames = [];
+    h.adapter.adapter.preview = async (_chat, id, text) => { frames.push({ id, text }); return true; };
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.start();
+    h.delta('你好');
+    await eventually(() => frames.length === 1);
+    h.advance(1000);
+    h.delta('，世界');
+    await eventually(() => frames.length === 2);
+    assert.equal(frames[0].id, frames[1].id);
+    assert.equal(frames[1].text, '你好，世界');
+    assert.equal(h.adapter.outbox.length, 0);
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.deepEqual(h.adapter.outbox.map(({ kind, text }) => [kind, text]), [['send', '你好，世界']]);
+    assert.equal(h.stores.ledger.findByTurn('session-1', 1).state, 'final');
+  });
+
   it('首个文本块新建消息，后续文本块编辑同一条', async () => {
     const h = await harness();
     h.state.markInFlight('telegram:default:42:', 'session-1');

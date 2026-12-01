@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { hashText } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
@@ -228,6 +229,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       turn,
       kind,
       messageId: null,
+      draftId: randomInt(1, 2147483648),
+      previewDisabled: false,
       extraMessageIds: [],
       text: '',
       steps: new Map(),
@@ -301,7 +304,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     const text = draftText(delivery);
     if (text.trim() === '') return;
     const adapter = adapterFor(delivery.channel);
-    if (adapter === undefined) return;
+    if (adapter === undefined || adapter.capabilities?.streaming === false) return;
     const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const body = clampDraft(text, config);
     const chatKey = chatKeyOf({ channel: delivery.channel, chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) });
@@ -312,6 +315,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         if (delivery.messageId === null) {
           const sent = await pacer.run(chatKey, async () => {
             if (delivery.finalized) return undefined;
+            if (!delivery.previewDisabled && adapter.preview !== undefined) {
+              if (await adapter.preview(chat, delivery.draftId, body)) return undefined;
+              delivery.previewDisabled = true;
+              if (delivery.finalized) return undefined;
+            }
             return await adapter.send(chat, body, {});
           });
           if (sent?.messageId !== undefined) {
@@ -520,21 +528,22 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       current.tools.clear();
       const reason = event.data?.reason ?? { kind: 'completed' };
       const finalText = finalTextOf(session, turn, current, reason);
-      const chunks = splitForDelivery(finalText, config);
+      const chunks = adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
+        ?? splitForDelivery(finalText, config);
       const hash = hashText(finalText);
 
       if (adapter === undefined) throw new Error(`通道 ${current.channel} 未注册`);
       // 第一条复用流式那条消息；超长终稿的其余部分作为新消息补发，保证一份终稿不丢内容。
       const first = chunks[0] ?? '';
       if (current.messageId === null || !canEdit(current.channel)) {
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, {}));
+        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, adapter.splitFinal === undefined ? {} : { markdown: true }));
         current.messageId = sent.messageId;
       } else {
-        await pacer.run(chatKey, async () => await adapter.edit(chat, /** @type {string} */ (current.messageId), first, {}));
+        await pacer.run(chatKey, async () => await adapter.edit(chat, /** @type {string} */ (current.messageId), first, adapter.splitFinal === undefined ? {} : { markdown: true }));
       }
       for (let index = 1; index < chunks.length; index += 1) {
         const prefix = `（${index + 1}/${chunks.length}）\n`;
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, `${prefix}${chunks[index]}`, {}));
+        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, `${prefix}${chunks[index]}`, adapter.splitFinal === undefined ? {} : { markdown: true }));
         current.extraMessageIds.push(sent.messageId);
       }
       const ledgerEntry = await current.ledgerReady;
@@ -677,6 +686,8 @@ async function draftRecord(delivery, patch) {
  * @property {number} turn
  * @property {'user'|'unattended'} kind
  * @property {string | null} messageId
+ * @property {number} draftId
+ * @property {boolean} previewDisabled
  * @property {string[]} extraMessageIds 终稿分条时补发的消息
  * @property {string} text 助手正文（不含工具状态行）
  * @property {Map<number, string>} steps

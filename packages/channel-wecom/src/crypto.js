@@ -71,6 +71,14 @@ function unpad(buffer) {
   return buffer.subarray(0, buffer.length - padLength);
 }
 
+/** @param {Buffer} ciphertext @param {string} encodedKey */
+export function decryptBotMedia(ciphertext, encodedKey) {
+  const key = decodeEncodingKey(encodedKey.replace(/=$/u, ''));
+  const decipher = createDecipheriv('aes-256-cbc', key, key.subarray(0, 16));
+  decipher.setAutoPadding(false);
+  return unpad(Buffer.concat([decipher.update(ciphertext), decipher.final()]));
+}
+
 /**
  * 加密一条回调消息，返回可以直接放进 XML 的 `Encrypt` 字段。
  * @param {{ encodingAESKey: string, message: string, receiveId: string, random?: () => Buffer }} input

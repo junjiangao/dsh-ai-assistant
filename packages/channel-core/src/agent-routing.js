@@ -78,7 +78,7 @@ export function createAgentRouting({ policy, dir, owners, logger }) {
     if (!enabled) return { key: base, role: defaultRole };
     loadSelections();
     const id = /** @type {any} */ (store.data).selections?.[actor(event)];
-    const role = roles.get(id) ?? defaultRole;
+    const role = roles.get(id) ?? (event.topic?.role === undefined ? undefined : roles.get(event.topic.role)) ?? defaultRole;
     const existing = stores.routes.get(base);
     const ownerMatches = existing?.userId === event.userId ||
       (existing?.userId === undefined && (owners[event.channel]?.length ?? 0) === 1);

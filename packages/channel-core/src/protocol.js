@@ -33,7 +33,7 @@
  * @property {string} [threadId] 话题/线程；General 归一化后**不设置**
  * @property {string} [chatType] 平台聊天类型（private/group/supergroup/channel），仅用于诊断与门控
  * @property {boolean} [isForum] 是否 forum（Telegram 话题群），仅用于诊断与门控
- * @property {{ name?: string, preset?: string, cwd?: string }} [topic] 话题级角色提示（适配器按平台配置填充）
+ * @property {{ name?: string, preset?: string, cwd?: string, role?: string }} [topic] 话题级角色提示（适配器按平台配置填充）
  * @property {'message'|'callback'} kind
  * @property {string} text 纯文本；callback 事件为空串
  * @property {{ name: string, args: string }} [command] 若适配器已识别为命令
@@ -60,13 +60,15 @@
 /**
  * @typedef {object} ChannelAdapter
  * @property {string} id
- * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean }} [capabilities]
+ * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean, streaming?: boolean }} [capabilities]
  *   平台能力声明；缺省视为全支持。`edit: false` 的通道（企业微信/微信）不会收到流式草稿编辑，
  *   core 只在回合结束时发一条终稿。
  * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅/回调推送）
  * @property {() => Promise<void>} stop 停止收事件
- * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean }) => Promise<{ messageId: string }>} send
- * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][] }) => Promise<'ok' | 'unchanged'>} edit
+ * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean }) => Promise<{ messageId: string }>} send
+ * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
+ * @property {(chat: ChatRef, draftId: number, text: string) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
+ * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
  * @property {(chat: ChatRef, input: { path: string, caption?: string }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
@@ -129,7 +131,7 @@ export function assertInboundEvent(event) {
     if (topic === null || typeof topic !== 'object' || Array.isArray(topic)) {
       throw new TypeError('inbound event 字段 topic 若存在必须是对象');
     }
-    for (const key of ['name', 'preset', 'cwd']) {
+    for (const key of ['name', 'preset', 'cwd', 'role']) {
       if (topic[key] !== undefined && (typeof topic[key] !== 'string' || topic[key] === '')) {
         throw new TypeError(`inbound event 字段 topic.${key} 若存在必须是非空字符串`);
       }
