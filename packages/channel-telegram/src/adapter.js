@@ -17,6 +17,7 @@ import { renderMarkdown, splitMarkdown } from './markdown.js';
  * @param {any} options.transport
  * @param {number} [options.pollIntervalMs]
  * @param {'auto'|'edit'|'off'} [options.streaming]
+ * @param {() => boolean} [options.showProgress]
  * @param {number} [options.initialBackoffMs]
  * @param {number} [options.backoffMaxMs]
  * @param {{ now: () => number }} [options.clock]
@@ -29,6 +30,7 @@ export function createTelegramAdapter({
   transport,
   pollIntervalMs = 1000,
   streaming = 'auto',
+  showProgress,
   initialBackoffMs = 1000,
   backoffMaxMs = 30000,
   clock = { now: () => Date.now() },
@@ -284,7 +286,7 @@ export function createTelegramAdapter({
     }
   }
 
-  return { id, account, transport, start, stop, send, edit, sendDocument, typing, preview, splitFinal: splitMarkdown,
+  return { id, account, transport, start, stop, send, edit, sendDocument, showProgress, typing, preview, splitFinal: splitMarkdown,
     capabilities: { streaming: streaming !== 'off' }, ackCallback, probe, setCommandMenu };
 }
 

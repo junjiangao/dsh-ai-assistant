@@ -129,6 +129,8 @@
 
 修改 `env` 后重启服务。在「设置 → 个人助手 → 消息通道」核对 Telegram 的生效配置和企业微信各实例的健康状态。已启用的 Telegram 支持用 `DSH_TELEGRAM_STREAMING` 选择 `auto`、`edit` 或 `off`。两个通道可分别设置 `DSH_TELEGRAM_PROXY` 和 `DSH_WECOM_PROXY`。
 
+在同一页的 Telegram 区域可关闭「显示思考与进度提示」，从下一回合起隐藏「正在输入」和工具进度。私聊和群组话题的正文按原流式模式发送，提问和审批仍会作为消息投递。部署默认值为 `DSH_TELEGRAM_SHOW_THINKING=true`。Web 覆盖写入 `$DSH_HOME/channels/telegram/reply-settings.json`，可在页面恢复部署默认。模型推理强度由 DeepSeek Harness 设置。
+
 ### 4.2 企业微信多实例
 
 在同一个 `assistant` 进程中接入多个企业微信账号时，用 `DSH_WECOM_INSTANCES` 列出全部实例。下面以两个智能机器人为例，在环境文件中替换示例凭据和成员 ID。

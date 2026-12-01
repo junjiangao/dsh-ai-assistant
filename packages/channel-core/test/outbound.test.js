@@ -309,6 +309,34 @@ describe('出站编排', () => {
     await eventually(() => h.adapter.lastText() === '结果出来了', { label: 'status cleared by text' });
   });
 
+  it('隐藏提示时保留流式正文，设置变更从下一回合采纳', async () => {
+    const h = await harness({ typingIntervalMs: 20 });
+    let showProgress = false;
+    h.adapter.adapter.showProgress = () => showProgress;
+    const frames = [];
+    h.adapter.adapter.preview = async (_chat, _id, text) => { frames.push(text); return true; };
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    showProgress = true;
+    await h.sessionEvent('session-1', {
+      type: 'assistant/message',
+      data: { turn: 1, step: 0, message: { content: [{ type: 'tool-call', id: 'check', name: 'example' }] } }
+    });
+    await settle();
+    assert.deepEqual(frames, []);
+    assert.deepEqual(h.adapter.typings, []);
+    h.delta('正文');
+    await eventually(() => frames.length === 1);
+    assert.deepEqual(frames, ['正文']);
+    assert.deepEqual(h.adapter.typings, []);
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.deepEqual(h.adapter.outbox.map(({ kind, text }) => [kind, text]), [['send', '正文']]);
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 2 } });
+    assert.equal(h.adapter.typings.length, 1);
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+  });
+
   it('流式草稿超长时只显示首段并提示分条补发', async () => {
     const h = await harness({ maxMessageChars: 260, editIntervalMs: 1 });
     h.state.markInFlight('telegram:default:42:', 'session-1');

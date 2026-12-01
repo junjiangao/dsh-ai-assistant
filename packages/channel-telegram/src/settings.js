@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 
 /**
  * 频道运行期配置：群/topic → 角色（preset）与工作目录。
@@ -148,13 +149,58 @@ function optionalString(value, where, field) {
   return value.trim();
 }
 
+/** @param {string} path @param {boolean} defaultShowThinking */
+export function createTelegramReplySettings(path, defaultShowThinking) {
+  /** @type {{revision: number, showThinking: boolean|null}} */
+  let state = { revision: 0, showThinking: null };
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || saved.revision < 0 ||
+        (saved.showThinking !== null && typeof saved.showThinking !== 'boolean')) {
+      throw new TypeError('无效的 Telegram 回复展示配置');
+    }
+    state = saved;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') throw new Error('无法读取 Telegram 回复展示配置');
+  }
+  return {
+    read() {
+      return { revision: state.revision, showThinking: state.showThinking ?? defaultShowThinking, override: state.showThinking !== null };
+    },
+    /** @param {number} revision @param {boolean|null} showThinking */
+    save(revision, showThinking) {
+      if (revision !== state.revision) return false;
+      const next = { revision: revision + 1, showThinking };
+      writeJsonAtomicSync(path, next);
+      state = next;
+      return true;
+    }
+  };
+}
+
+const MAX_BODY_BYTES = 2048;
+
+/** @param {import('node:http').IncomingMessage} request */
+async function readUpdate(request) {
+  let bytes = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    const data = Buffer.from(chunk);
+    bytes += data.length;
+    if (bytes > MAX_BODY_BYTES) throw new Error('配置体积超限');
+    chunks.push(data);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
 /**
- * 在控制台展示启动时采纳的配置。只序列化界面所需字段。
+ * 显示 Telegram 生效配置，并允许所有者修改回复提示。
  * @param {any} ctx
  * @param {Readonly<import('./config.js').TelegramConfig>} config
  * @param {TelegramSettings} settings
+ * @param {ReturnType<typeof createTelegramReplySettings>} replies
  */
-export function registerTelegramSettingsOverview(ctx, config, settings) {
+export function registerTelegramSettingsOverview(ctx, config, settings, replies) {
   // 没配 TELEGRAM_BOT_TOKEN 时通道跑在占位符传输上：控制台不注册这个接口（前端按 404 隐藏卡片），
   // 否则"未配置"会被渲染成"本地模拟"，看起来像已启用的通道。
   if (config.transport !== 'http') return;
@@ -167,14 +213,37 @@ export function registerTelegramSettingsOverview(ctx, config, settings) {
     child.effect(() => child.webServer.register({
       kind: 'exact', path: '/assistant-settings/telegram', auth: 'required',
       /** @param {import('node:http').IncomingMessage} request @param {import('node:http').ServerResponse} response @param {{principal?:{kind?:string}}} [peer] */
-      handler(request, response, peer) {
+      async handler(request, response, peer) {
         const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+        const view = () => response.writeHead(200, headers).end(JSON.stringify({ ...overview, replyDisplay: replies.read() }));
+        const fail = (/** @type {number} */ status, /** @type {string} */ error) =>
+          response.writeHead(status, headers).end(JSON.stringify({ error }));
         if (peer?.principal?.kind !== 'owner') {
-          response.writeHead(403, headers).end(JSON.stringify({ error: '需要宿主所有者权限' }));
-        } else if (request.method !== 'GET') {
-          response.writeHead(405, { ...headers, Allow: 'GET' }).end(JSON.stringify({ error: '此方法不可用' }));
-        } else {
-          response.writeHead(200, headers).end(JSON.stringify(overview));
+          return fail(403, '需要宿主所有者权限');
+        }
+        if (request.method === 'GET') return view();
+        if (request.method !== 'PUT') {
+          return response.writeHead(405, { ...headers, Allow: 'GET, PUT' }).end(JSON.stringify({ error: '此方法不可用' }));
+        }
+        if (request.headers.origin !== child.webServer.protocol + '//' + request.headers.host) {
+          return fail(403, '请求来源无效');
+        }
+        if (request.headers['content-type']?.split(';', 1)[0]?.trim() !== 'application/json' ||
+            Number(request.headers['content-length'] ?? 0) > MAX_BODY_BYTES) {
+          return fail(400, '请求格式无效');
+        }
+        let input;
+        try { input = await readUpdate(request); }
+        catch { return fail(400, '请求格式无效'); }
+        if (!Number.isSafeInteger(input?.revision) || input.revision < 0 ||
+            (input.showThinking !== null && typeof input.showThinking !== 'boolean')) {
+          return fail(400, '展示设置或版本无效');
+        }
+        try {
+          if (!replies.save(input.revision, input.showThinking)) return fail(409, '设置已在其他页面更新，请刷新后重试');
+          return view();
+        } catch {
+          return fail(500, '无法保存回复展示设置');
         }
       }
     }), 'channel-telegram: settings overview');

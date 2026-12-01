@@ -81,6 +81,7 @@
  * @property {(event: InboundEvent, queued:boolean) => NativeReply | undefined} [openReply]
  * @property {(chat: ChatRef, draftId: number, text: string) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
  * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
+ * @property {() => boolean} [showProgress] 每回合开始时读取，控制输入状态和工具进度草稿
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
  * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径

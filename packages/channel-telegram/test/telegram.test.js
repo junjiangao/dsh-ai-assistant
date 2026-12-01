@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { createTelegramAdapter } from '../src/adapter.js';
 import { isPlaceholderToken, resolveTelegramConfig } from '../src/config.js';
 import { attachmentsOf, normalizeUpdate, threadForAction, threadForSend, threadIdOf } from '../src/normalize.js';
 import { clampText, commandMenu, inlineKeyboard } from '../src/render.js';
-import { attachTopic, loadTelegramSettings, registerTelegramSettingsOverview } from '../src/settings.js';
+import { attachTopic, createTelegramReplySettings, loadTelegramSettings, registerTelegramSettingsOverview } from '../src/settings.js';
 import { createHttpTransport, createSimulatedTransport } from '../src/transport.js';
 
 describe('归一化', () => {
@@ -409,6 +410,13 @@ describe('topic 角色配置', () => {
   });
 });
 
+it('默认显示提示，部署可以关闭', () => {
+  assert.equal(resolveTelegramConfig({}, {}).showThinking, true);
+  assert.equal(resolveTelegramConfig({}, { DSH_TELEGRAM_SHOW_THINKING: 'false' }).showThinking, false);
+  assert.equal(resolveTelegramConfig({ showThinking: false }, { DSH_TELEGRAM_SHOW_THINKING: 'true' }).showThinking, false);
+  assert.throws(() => resolveTelegramConfig({}, { DSH_TELEGRAM_SHOW_THINKING: 'yes' }), /true \/ false/u);
+});
+
 it('未配置 TELEGRAM_BOT_TOKEN 时不注册控制台接口（前端据此隐藏卡片）', () => {
   /** @type {any[]} */
   const routes = [];
@@ -422,28 +430,46 @@ it('未配置 TELEGRAM_BOT_TOKEN 时不注册控制台接口（前端据此隐�
   assert.deepEqual(routes, []);
 });
 
-it('Web 控制台只向所有者展示正在使用的 Telegram 非敏感配置', () => {
+it('只有所有者可读取和同源修改 Telegram 提示，保存检查版本并支持恢复', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-reply-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'reply-settings.json');
+  const replies = createTelegramReplySettings(path, false);
   let route;
   registerTelegramSettingsOverview({
     inject(keys, callback) {
       assert.deepEqual(keys, ['webServer']);
-      callback({ effect: (apply) => apply(), webServer: { register: (value) => { route = value; } } });
+      callback({ effect: (apply) => apply(), webServer: { protocol: 'http:', register: (value) => { route = value; } } });
     }
   }, resolveTelegramConfig({ token: '123:secret', streaming: 'edit' }), {
     topics: [{ chatId: '-10000', threadId: '7', role: 'researcher', cwd: '/private' }]
-  });
+  }, replies);
   assert.equal(route.auth, 'required');
-  function invoke(principal, method = 'GET') {
+  async function invoke(principal, method = 'GET', body = {}, origin = 'http://local') {
     const result = {};
-    route.handler({ method }, {
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      method, headers: { origin, host: 'local', 'content-type': 'application/json' }
+    });
+    await route.handler(request, {
       writeHead(status, headers) { result.status = status; assert.equal(headers['Cache-Control'], 'no-store'); return this; },
       end(body) { result.body = JSON.parse(body); }
     }, { principal: { kind: principal } });
     return result;
   }
-  assert.equal(invoke('guest').status, 403);
-  assert.equal(invoke('owner', 'PUT').status, 405);
-  assert.deepEqual(invoke('owner'), {
-    status: 200, body: { transport: 'http', streaming: 'edit', topics: [{ chatId: '-10000', threadId: '7', role: 'researcher' }] }
+  assert.equal((await invoke('guest')).status, 403);
+  assert.equal((await invoke('guest', 'PUT', { revision: 0, showThinking: true })).status, 403);
+  assert.equal((await invoke('owner', 'POST')).status, 405);
+  assert.deepEqual(await invoke('owner'), {
+    status: 200, body: {
+      transport: 'http', streaming: 'edit', topics: [{ chatId: '-10000', threadId: '7', role: 'researcher' }],
+      replyDisplay: { revision: 0, showThinking: false, override: false }
+    }
   });
+  assert.equal((await invoke('owner', 'PUT', { revision: 0, showThinking: true }, 'http://other')).status, 403);
+  assert.equal((await invoke('owner', 'PUT', { revision: 0, showThinking: 'true' })).status, 400);
+  assert.equal((await invoke('owner', 'PUT', { revision: 0, showThinking: true })).status, 200);
+  assert.deepEqual(createTelegramReplySettings(path, false).read(), { revision: 1, showThinking: true, override: true });
+  assert.equal((await invoke('owner', 'PUT', { revision: 0, showThinking: false })).status, 409);
+  assert.equal((await invoke('owner', 'PUT', { revision: 1, showThinking: null })).status, 200);
+  assert.deepEqual(replies.read(), { revision: 2, showThinking: false, override: false });
 });
