@@ -81,16 +81,7 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   else if (isAlive(holder.pid)) add('单实例', 'ok', `pid ${holder.pid} 存活并持锁`);
   else add('单实例', 'warn', `pid ${holder.pid} 的锁是陈旧的（进程已不存在），下次启动会自动接管`);
 
-  // 5. 代理（Telegram 只能出网，代理是显式依赖）
-  const proxy = env.https_proxy ?? env.HTTPS_PROXY ?? env.http_proxy ?? env.HTTP_PROXY;
-  const noProxy = env.no_proxy ?? env.NO_PROXY;
-  const proxyIssues = [];
-  if (proxy === undefined || proxy === '') proxyIssues.push('未设置 http(s)_proxy');
-  if (noProxy === undefined || !noProxy.includes('localhost')) proxyIssues.push('no_proxy 未包含 localhost');
-  if (env.NODE_USE_ENV_PROXY !== '1') proxyIssues.push('NODE_USE_ENV_PROXY 未设为 1（Node fetch 默认不读代理）');
-  add('代理', proxyIssues.length === 0 ? 'ok' : 'warn', proxyIssues.length === 0 ? '已配置出站代理，Node 环境代理已启用' : proxyIssues.join('；'));
-
-  // 6. 通道连通性：按实际启用的通道分条报告（reviewer #5）
+  // 5. 通道连通性：按实际启用的通道分条报告。
   if (channels.length === 0) {
     add('通道', 'warn', '没有可用的探活实现');
   } else {
@@ -110,7 +101,7 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     }
   }
 
-  // 7. 调度存储与任务数
+  // 6. 调度存储与任务数
   const scheduleFile = join(config.dshHome, 'storages', 'schedule.json');
   const scheduleService = /** @type {any} */ (ctx.get?.('schedule'));
   if (existsSync(scheduleFile)) {
@@ -128,7 +119,7 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     add('调度', 'ok', '还没有 schedule.json（没有创建过定时任务）');
   }
 
-  // 8. 预设
+  // 7. 预设
   const presets = /** @type {any} */ (ctx.get?.('agentPresets'));
   if (presets === undefined) {
     add('预设', 'warn', '当前组合没有 agentPresets 服务');
@@ -142,7 +133,7 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     }
   }
 
-  // 9. 会话目录
+  // 8. 会话目录
   const sessionsDir = join(config.dshHome, 'sessions');
   if (!existsSync(sessionsDir)) {
     add('会话', 'warn', `${sessionsDir} 不存在（还没有会话）`);

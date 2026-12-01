@@ -10,15 +10,13 @@
 #                  systemd 用户单元拿不到版本管理器的 shell 初始化 PATH，裸 node 会找不到。
 #   @PNPM_BIN_DIR@ pnpm 的 bin 目录
 #
-# 三个刻意的写法：
+# 单元的运行约定：
 #  1. PATH 里放绝对路径；用 fnm 的 aliases/default 跟随默认版本，升级 node 后无需重跑 install.sh；
-#  2. 代理依赖是可选的：需要 `Wants/After=<proxy>.service` 时，在
-#     ~/.config/systemd/user/dsh-assistant.service.d/ 加一个 drop-in；
-#  3. 不写 network-online.target：它不属于用户管理器，写了是无效依赖。
+#  2. 不写 network-online.target：它不属于用户管理器，写了是无效依赖。
 #
-# Web 控制台由本单元内的 dsh 进程提供，只监听 127.0.0.1:3080（DSH_ASSISTANT_WEB_PORT 可改，
+# Web 控制台由本单元内的 dsh 进程提供，默认监听 127.0.0.1:18080（DSH_ASSISTANT_WEB_PORT 可改，
 # 见 EnvironmentFile）。远程访问用 SSH 端口转发，不要改成对外地址：
-#   ssh -N -L 3080:127.0.0.1:3080 <本机>   →   http://127.0.0.1:3080/
+#   ssh -N -L 18080:127.0.0.1:18080 <本机>   →   http://127.0.0.1:18080/
 #
 # 存活自证分两层，都由本单元承担，**不再有独立的 health service/timer**：
 #  - DSH_ASSISTANT_WATCHDOG=1：channel-core 在**进程内**起一个 Worker 探针。主线程被同步阻塞
@@ -46,8 +44,6 @@ Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
 Environment=DSH_ASSISTANT_WATCHDOG=1
 EnvironmentFile=@CONFIG_DIR@/env
-# 代理（http_proxy/https_proxy/no_proxy/NODE_USE_ENV_PROXY）放在 EnvironmentFile 里：
-# 地址属于本机环境，不进仓库。
 # 基础进程约束：禁止提权并隔离 /tmp；文件写入策略由 DSH 配置决定。
 NoNewPrivileges=yes
 PrivateTmp=yes

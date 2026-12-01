@@ -1,5 +1,6 @@
 mod backup;
 mod upgrade;
+mod upgrade_transaction;
 mod web;
 
 use std::env;
@@ -58,6 +59,13 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
         Some("web") => web::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
+        Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
+        Some("__upgrade-commit") => upgrade_transaction::commit().map(|()| 0),
+        Some("__upgrade-start") => upgrade_transaction::start().map(|()| 0),
+        Some("__upgrade-stage-runtime") => {
+            upgrade_transaction::stage_runtime(&args[1..]).map(|()| 0)
+        }
+        Some("upgrade") => upgrade_transaction::run(&repo_root(repo.as_deref())?, &args[1..]),
         Some("service") => {
             if args
                 .get(1)
@@ -76,20 +84,14 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 _ => Err("用法：dsh-assistant service <status|start|stop|restart>".into()),
             }
         }
-        Some(command @ ("install" | "upgrade" | "doctor")) => {
+        Some(command @ ("install" | "doctor")) => {
             let script = match command {
                 "install" => "deploy/install.sh",
-                "upgrade" => "deploy/upgrade.sh",
                 _ => "deploy/bin/doctor.sh",
             };
             let root = repo_root(repo.as_deref())?;
             let mut child = Command::new("bash");
             child.arg(root.join(script)).args(&args[1..]);
-            if command == "upgrade" {
-                let probe =
-                    env::current_exe().map_err(|error| format!("无法定位运维 CLI：{error}"))?;
-                child.env("DSH_ASSISTANT_UPGRADE_PROBE", probe);
-            }
             exit_status(child.status(), script)
         }
         _ => Err("未知命令，请运行 dsh-assistant --help".into()),

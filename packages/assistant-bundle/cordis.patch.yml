@@ -1,7 +1,7 @@
 # @junjiangao/assistant-bundle —— 个人 AI 助理的组合补丁
 #
 # 这一层在 dsh-base 与 dsh-web-app 之后应用（profile 的 bundles 顺序决定），做四件事：
-#   1. 保留 dsh-web-app 的 Web 控制台，但把监听钉在 127.0.0.1（默认端口 3080）且不自动开浏览器，
+#   1. 保留 dsh-web-app 的 Web 控制台，但把监听钉在 127.0.0.1（默认端口 18080）且不自动开浏览器，
 #      远程访问走 SSH 端口转发；不再自己维护一份"禁用表现层"的 row 名单；
 #   2. 把身份装配交给我们自己的 assistant-startup（system-prompt 的 persona 置空）；
 #   3. 让 connection 在 --once / --doctor 这类没有 webStartup 的模式下仍然可用；
@@ -46,11 +46,11 @@
 # ── Web 控制台：保留 dsh-web-app 的表现层，只把监听钉在 loopback ─────────────────
 #
 # 为什么要覆盖 webserver / web-runtime：
-#   * host 固定 127.0.0.1：助理进程不对局域网暴露；端口默认 3080，DSH_ASSISTANT_WEB_PORT 可改。
+#   * host 固定 127.0.0.1，助理默认端口 18080，避开 DSH Web Profile 的默认端口 3080。
 #   * openBrowser 固定 false：常驻进程在 SSH 会话里没人看浏览器，跳转只会制造失败噪音。
 #   * printUrl 保留 true：systemd 日志里能看到控制台地址，方便排障。
 #   * `--host` 因此不再生效（拒绝把监听从 loopback 上挪走）；`--port` 仍作为兜底：
-#     环境变量 > --port > 3080。
+#     DSH_ASSISTANT_WEB_PORT > --port > 18080。
 #
 # 为什么 --once / --doctor / --help 下要关掉 web-startup、webserver、web-runtime：
 #   * web-startup 用 commander 解析**同一份** argv，遇到 --once / --doctor 会按"未知选项"
@@ -70,7 +70,7 @@
   disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
   config:
     host: 127.0.0.1
-    port: !!js "Number(process.env.DSH_ASSISTANT_WEB_PORT ?? ctx.webStartup?.port ?? 3080)"
+    port: !!js "Number(process.env.DSH_ASSISTANT_WEB_PORT?.trim() || (ctx.webStartup?.port ?? 18080))"
     tls: !!js "ctx.webStartup?.tls"
     compression: gzip
     compressionLevel: 1

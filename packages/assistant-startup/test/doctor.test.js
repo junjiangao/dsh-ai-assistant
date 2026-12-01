@@ -26,7 +26,7 @@ function healthyHome() {
   return {
     home,
     now,
-    env: { https_proxy: 'http://proxy.test:3128', no_proxy: 'localhost', NODE_USE_ENV_PROXY: '1' },
+    env: {},
     ctx: {
       get: (/** @type {string} */ name) => {
         if (name === 'agentPresets') return { list: async () => [{ id: 'standard' }, { id: 'minimal' }] };
@@ -38,7 +38,7 @@ function healthyHome() {
 }
 
 describe('doctor', () => {
-  it('健康数据根全绿，输出一页结论', async () => {
+  it('无代理配置时按 Telegram 探活结果报告通道状态', async () => {
     const fixture = healthyHome();
     const report = await runDoctor({
       ctx: fixture.ctx,
@@ -49,10 +49,12 @@ describe('doctor', () => {
     });
     assert.equal(report.ok, true);
     assert.equal(report.checks.filter((check) => check.status === 'fail').length, 0);
+    assert.equal(report.checks.find((check) => check.name === '通道 telegram')?.status, 'ok');
     assert.match(report.text, /助理诊断（DSH_HOME=/u);
     assert.match(report.text, /结论：可运行/u);
     const names = report.checks.map((check) => check.name);
-    for (const name of ['数据根', '身份', '心跳', '单实例', '代理', '通道 telegram', '调度', '预设', '会话', '留痕']) {
+    assert.ok(!names.includes('代理'));
+    for (const name of ['数据根', '身份', '心跳', '单实例', '通道 telegram', '调度', '预设', '会话', '留痕']) {
       assert.ok(names.includes(name), `缺少检查项 ${name}`);
     }
   });

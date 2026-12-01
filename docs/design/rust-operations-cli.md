@@ -6,7 +6,7 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 | 命令 | 当前职责 |
 | --- | --- |
 | `install`、`doctor` | 调用现有部署脚本完成安装和诊断。 |
-| `upgrade` | Rust 探测安装来源。部署脚本核对 systemd 与 preset 并执行升级。 |
+| `upgrade` | Rust 探测安装来源、管理升级锁和回滚点、停启服务，并在独立前缀准备目标运行时。部署脚本负责 Profile 刷新与运行验收。 |
 | `service status\|start\|stop\|restart` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
 | `backup --output <路径>` | Rust 管理人可读的命令入口、运行锁、归档范围和原子发布，调用 GNU tar 生成 gzip 归档。 |
 
@@ -21,8 +21,10 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 从 PATH 探测且发现 npm、pnpm 两份全局安装时，需要明确指定 `--dsh-bin`。
 
 `--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。源码校验只读本地 Git，继续检查目标 tag 与 preset。
-正式升级核对 `dsh --version`；即将更新 pnpm 全局包时，还核对当前 pnpm 返回的 bin 与全局根和磁盘探测一致。
-直接运行 `deploy/upgrade.sh` 会走原有兼容路径，其 dry-run 仍可能调用 pnpm。
+正式升级核对 `dsh --version`。受管的 npm/pnpm 跨版本升级把目标 DSH 安装在数据根下的独立发布前缀。
+直接运行 `deploy/upgrade.sh` 使用原有兼容路径，其 dry-run 仍可能调用 pnpm。
+
+运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口。目标运行时准备后再停止旧服务，保存 Profile 和用户单元，校验新的启动进程、心跳与 doctor。失败时恢复旧配置并拉起升级前运行的实例。异常中断后可用 `dsh-assistant upgrade --recover --home <数据根>` 恢复。停启前会核对生效单元的文件和数据根是否对应本次事务，发现其他部署占用单元时保留恢复点。回滚点只覆盖本次管理的 Profile 与单元，历史会话和通道账本持续使用原数据根。`link:` 模式的代码仍指向部署 checkout。
 
 ## 备份与恢复演练
 
@@ -54,4 +56,4 @@ ASSISTANT_CONFIG_DIR="$recovery/config" dsh-assistant install --home "$recovery/
 
 ## 后续迁移
 
-下一阶段由 Rust 接管停机门禁、包更新、profile 刷新和启动后验收。保留现有三路升级回归，逐一核对执行顺序与失败处理。
+进一步把 Profile 依赖准备移出维护窗口，并在真实 systemd 环境验证源代码、npm/pnpm 跨版本切换及失败回滚。单实例停止后模块连接需要重新建立。

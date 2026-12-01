@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
     } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const endpoint = '/assistant-settings/model-fallback';
     const agentEndpoint = '/assistant-settings/agent';
-    const tabs = ['Agent 角色', '后台任务', '备用模型'];
+    const tabs = ['Agent 角色', '后台任务', '备用模型', '消息通道'];
     const durationUnits = [['分钟', 60000], ['秒', 1000], ['毫秒', 1]];
 
     function routeId({ provider, model }) {
@@ -429,6 +429,51 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function TelegramSettingsOverview() {
+      const [data, setData] = useState(null);
+      const [error, setError] = useState(null);
+      const [attempt, setAttempt] = useState(0);
+      useEffect(() => {
+        const controller = new AbortController();
+        (async () => {
+          const response = await fetch('/assistant-settings/telegram', { signal: controller.signal });
+          if (response.status === 404) throw new Error('当前实例未启用 Telegram。');
+          if (!response.ok) throw new Error('暂时无法读取 Telegram 配置。');
+          const overview = await response.json();
+          if (!controller.signal.aborted) setData(overview);
+        })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
+        return () => controller.abort();
+      }, [attempt]);
+
+      const streaming = { auto: '私聊原生草稿，群聊编辑消息', edit: '编辑消息', off: '关闭，仅发送终稿' };
+      return h('div', { className: 'assistant-policy' },
+        h('div', { className: 'assistant-policy-heading' },
+          h('div', null, h('h3', null, 'Telegram'),
+            h('p', { className: 'assistant-policy-note' }, '显示当前服务生效的流式模式与话题路由。'))),
+        !data ? error
+          ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
+            h('p', null, error),
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
+          : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取通道配置…')
+          : h('div', { className: 'assistant-policy' },
+            h('dl', { className: 'assistant-task-card assistant-channel-details' },
+              h('dt', null, '传输'), h('dd', null, data.transport === 'http' ? 'Telegram Bot API' : '本地模拟'),
+              h('dt', null, '流式输出'), h('dd', null, streaming[data.streaming])),
+            h('h4', { className: 'assistant-channel-heading' }, '话题路由'),
+            data.topics.length === 0
+              ? h('p', { className: 'assistant-policy-note' }, '未配置话题路由。')
+              : h('ul', { className: 'assistant-role-list assistant-channel-topics' }, data.topics.map((topic) =>
+                h('li', { key: topic.chatId + '/' + (topic.threadId ?? '1'), className: 'assistant-role-card' },
+                  h('div', { className: 'assistant-role-summary' },
+                    h('div', { className: 'assistant-role-title' },
+                      h('h4', null, topic.name ?? (topic.threadId && topic.threadId !== '1' ? '话题 ' + topic.threadId : 'General')),
+                      h('code', null, topic.chatId + ' / ' + (topic.threadId ?? '1')),
+                      h('p', { className: 'assistant-policy-note' },
+                        topic.role ? '角色 ' + topic.role : topic.preset ? '预设 ' + topic.preset : '使用默认角色')))))),
+            h('p', { className: 'assistant-policy-note' }, '修改 DSH_TELEGRAM_STREAMING 或 Telegram settings.json 后重启服务。'))
+      );
+    }
+
     function PersonalAssistantSettings() {
       const [active, setActive] = useState(0);
       const [data, setData] = useState(null);
@@ -465,13 +510,14 @@ window.__ModuleLoader__.load({
       const panels = [
         data ? h(AgentRoleSettings, { initial: data }) : placeholder,
         data ? h(AgentTaskSettings, { initial: data }) : placeholder,
-        h(ModelFallbackSettings)
+        h(ModelFallbackSettings),
+        h(TelegramSettingsOverview)
       ];
 
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },
         h('header', { className: 'assistant-settings-heading' },
           h('h2', { id: prefix + '-title' }, '个人助手'),
-          h('p', { className: 'assistant-policy-note' }, '配置保存在当前 DSH Profile。')
+          h('p', { className: 'assistant-policy-note' }, '管理当前 DSH Profile 的角色、任务、模型和通道。')
         ),
         h('div', { className: 'assistant-settings-tabs', role: 'tablist', 'aria-label': '个人助手设置' },
           tabs.map((label, index) => h('button', { key: label, type: 'button', role: 'tab',
@@ -539,6 +585,11 @@ window.__ModuleLoader__.load({
     .assistant-field input[aria-invalid=true] { border-color: var(--dsw-alias-state-error-primary); }
     .assistant-settings .assistant-role-remove { justify-self: start; color: var(--dsw-alias-state-error-primary); }
     .assistant-task-card { padding: 14px; gap: 14px; }
+    .assistant-channel-details { grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
+    .assistant-channel-details dt { color: var(--dsw-alias-label-secondary); }
+    .assistant-channel-details dd, .assistant-channel-heading { margin: 0; overflow-wrap: anywhere; }
+    .assistant-channel-heading { font-size: 14px; font-weight: 600; }
+    .assistant-channel-topics { list-style: none; }
     .assistant-task-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; width: fit-content; }
     .assistant-task-toggle input { margin: 0; inline-size: 16px; block-size: 16px; accent-color: var(--dsw-alias-brand-primary); }
     .assistant-task-duration { display: grid; grid-template-columns: minmax(70px, 120px) minmax(90px, 120px); gap: 10px; }
@@ -552,7 +603,7 @@ window.__ModuleLoader__.load({
     .assistant-policy-placeholder p { margin: 0; }
     @container assistant-settings (max-width: 420px) {
       .assistant-settings-tabs { width: 100%; box-sizing: border-box; }
-      .assistant-settings-tabs button { min-width: 0; padding-inline: 6px; flex: 1 1 0; }
+      .assistant-settings-tabs button { min-width: 0; padding-inline: 4px; flex: 1 1 0; font-size: 12px; }
       .assistant-role-fields { grid-template-columns: minmax(0, 1fr); }
       .assistant-policy-buttons { max-width: 100%; }
     }

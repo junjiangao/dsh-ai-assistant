@@ -1,7 +1,7 @@
 /**
  * 启动参数解析（设计文档 §9.6）。
  *
- * 启动器只解析自己的 flag，其余原样交给被启动的树；因此这里自己解析，不引入 commander，
+ * 启动器解析模式，并跳过由 DSH Web 启动器处理的端口参数；这里自己解析，不引入 commander，
  * 也不依赖 dsh-cmdline 的解析器（它在 help/错误路径上会自行 exit，反而不利于单测）。
  *
  * @typedef {{ mode: 'daemon'|'once'|'doctor'|'help', task?: string, errors: string[] }} ParsedArgs
@@ -10,6 +10,7 @@
 const HELP = `用法：dsh --profile assistant [选项] [任务]
 
 选项：
+  --port <端口>         设置 Web 控制台端口，可用 DSH_ASSISTANT_WEB_PORT 覆盖
   --once, -o <任务>   跑一个回合、把结果打印到 stdout 后退出（不挂 Telegram、不挂 schedule、不取 pid 锁）
   --doctor            打印一页诊断后退出
   --help, -h          这条说明
@@ -28,6 +29,13 @@ export function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === undefined) continue;
+    const inlinePort = argument.startsWith('--port=');
+    if (argument === '--port' || inlinePort) {
+      const value = inlinePort ? argument.slice('--port='.length) : argv[index + 1];
+      if (!/^\d+$/u.test(value ?? '')) result.errors.push('--port 需要数字端口');
+      else if (!inlinePort) index += 1;
+      continue;
+    }
     if (argument === '--help' || argument === '-h') {
       setMode(result, 'help');
       continue;

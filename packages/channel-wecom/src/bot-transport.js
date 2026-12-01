@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { botAttachment, downloadBotFile, uploadBotFile } from './bot-media.js';
 
 const CALLBACKS = new Set(['aibot_msg_callback', 'aibot_callback']);
 
@@ -43,10 +44,12 @@ export function normalizeWecomBotMessage(frame, account) {
   const text = Array.isArray(mixed)
     ? mixed.map((item) => typeof item?.text?.content === 'string' ? item.text.content : '').filter(Boolean).join('\n')
     : typeof plain === 'string' ? plain : '';
-  if (!userId || !chatId || typeof rawId !== 'string' || !rawId || !text.trim()) return undefined;
+  const attachments = (Array.isArray(mixed) ? mixed.slice(0, 16) : [body]).map(botAttachment).filter((item) => item !== undefined);
+  if (!userId || !chatId || typeof rawId !== 'string' || !rawId || (!text.trim() && attachments.length === 0)) return undefined;
   const receivedAt = Date.now();
   return { channel: 'wecom', account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
-    kind: 'message', text: group ? text.replace(/^@\S+\s+/u, '') : text, nextCursor: receivedAt, receivedAt };
+    kind: 'message', text: group ? text.replace(/^@\S+\s+/u, '') : text, nextCursor: receivedAt, receivedAt,
+    ...(attachments.length === 0 ? {} : { attachments }) };
 }
 
 /**
@@ -55,8 +58,9 @@ export function normalizeWecomBotMessage(frame, account) {
  * @param {import('./config.js').WecomConfig} options.config
  * @param {typeof WebSocket} [options.WebSocketImpl]
  * @param {number} [options.heartbeatMs]
+ * @param {typeof fetch} [options.fetchImpl]
  */
-export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000 }) {
+export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl = fetch }) {
   /** @type {WebSocket | undefined} */
   let socket;
   let subscribed = false;
@@ -72,7 +76,7 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
   let accept;
   /** @type {(health: {ok: boolean, detail: string}) => void} */
   let report;
-  /** @type {Map<string, { resolve: (value: string) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }>} */
+  /** @type {Map<string, { resolve: (value: {id:string,body?:any}) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }>} */
   const awaiting = new Map();
   /** @type {Map<string, string>} */
   const groupReplies = new Map();
@@ -104,7 +108,7 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
     backoff = Math.min(backoff * 2, 30000);
   }
 
-  /** @param {WebSocket} ws @param {string} cmd @param {object} body @param {string} [id] */
+  /** @param {WebSocket} ws @param {string} cmd @param {object} body @param {string} [id] @returns {Promise<{id:string,body?:any}>} */
   function request(ws, cmd, body, id = randomUUID()) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -153,7 +157,7 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
     if (item === undefined || typeof frame?.errcode !== 'number') return;
     awaiting.delete(id);
     clearTimeout(item.timer);
-    if (frame.errcode === 0) item.resolve(id);
+    if (frame.errcode === 0) item.resolve({ id, body: frame.body });
     else {
       const error = new Error('channel-wecom: 智能机器人接口错误 ' + String(frame.errcode));
       if (frame.errcode === 846607) Object.assign(error, { code: 'WECOM_RATE_LIMITED', retryAfterMs: 2000 });
@@ -188,17 +192,19 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
     });
   }
 
-  /** @param {{ chatId: string, text: string }} input */
-  async function sendMessage({ chatId, text }) {
+  /** @param {string} chatId @param {(ws:WebSocket)=>Promise<object>} build */
+  async function send(chatId, build) {
     const previous = sends.get(chatId);
     const operation = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
       if (socket === undefined || !subscribed) throw new Error('channel-wecom: 智能机器人长连接未就绪');
-      const body = { msgtype: 'markdown', markdown: { content: text } };
       const reply = groupReplies.get(chatId);
-      const id = reply === undefined
-        ? await request(socket, 'aibot_send_msg', { chatid: chatId, ...body })
-        : await request(socket, 'aibot_respond_msg', body, reply);
-      return { message_id: String(id) };
+      const ws = socket;
+      const body = await build(ws);
+      if (socket !== ws || !subscribed) throw new Error('channel-wecom: 智能机器人连接已更换');
+      const ack = reply === undefined
+        ? await request(ws, 'aibot_send_msg', { chatid: chatId, ...body })
+        : await request(ws, 'aibot_respond_msg', body, reply);
+      return { message_id: ack.id };
     });
     sends.set(chatId, operation);
     try { return await operation; }
@@ -221,8 +227,24 @@ export function createWecomBotTransport({ config, WebSocketImpl = WebSocket, hea
       reconnect = undefined;
       disconnect('智能机器人长连接已停止');
     },
-    sendMessage,
-    async downloadFile() { throw new Error('channel-wecom: 智能机器人附件下载未启用'); },
+    /** @param {{chatId:string,text:string}} input */
+    sendMessage({ chatId, text }) {
+      return send(chatId, async () => ({ msgtype: 'markdown', markdown: { content: text } }));
+    },
+    /** @param {{chatId:string,path:string}} input */
+    sendDocument({ chatId, path }) {
+      return send(chatId, async (ws) => {
+        const mediaId = await uploadBotFile(path, (cmd, body) => {
+          if (socket !== ws || !subscribed) throw new Error('channel-wecom: 上传期间智能机器人连接已更换');
+          return request(ws, cmd, body);
+        });
+        return { msgtype: 'file', file: { media_id: mediaId } };
+      });
+    },
+    /** @param {{fileId:string}} input */
+    async downloadFile({ fileId }) {
+      return await downloadBotFile(fileId, config.timeoutMs, fetchImpl);
+    },
     async probe() { return { ok: subscribed, detail: subscribed ? '智能机器人长连接已订阅' : '智能机器人长连接未订阅' }; }
   };
 }

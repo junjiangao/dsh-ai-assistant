@@ -1,8 +1,7 @@
 /**
  * 出站渲染：core 只给纯文本与按钮，Telegram 的形状在这里落地。
  *
- * 刻意**不用** Markdown 解析模式：模型输出里的下划线、星号会把消息打乱，
- * 而"发错格式"比"少一点装饰"严重得多。
+ * 终稿使用 Telegram entities，命令、审批与流式草稿保留原始文本。
  */
 
 /**
@@ -51,5 +50,7 @@ export function commandMenu(commands) {
  */
 export function clampText(text, limit = 4096) {
   if (text.length <= limit) return text;
-  return `${[...text].slice(0, limit).join('')}\n…（已截断）`;
+  const marker = '\n…（已截断）';
+  if (limit <= marker.length) return marker.slice(0, limit);
+  return text.slice(0, limit - marker.length).replace(/[\uD800-\uDBFF]$/u, '') + marker;
 }

@@ -1297,6 +1297,28 @@ export function unitMatchesTarget({ unit = UNIT_NAME, dshBin, home, nodeBin = un
 }
 
 /**
+ * 核对本次事务拥有的单元文件和数据根。中断恢复可能晚于另一次部署，
+ * 因此必须在按固定单元名停启之前重新读取生效属性。
+ * @param {{ unit?: string, unitFile: string, home: string }} input
+ * @returns {{ exists: 'yes'|'no' }}
+ */
+function unitBinding({ unit = UNIT_NAME, unitFile, home }) {
+  const effective = readEffectiveUnit({ unit });
+  if (!effective.exists) return { exists: 'no' };
+  const wantHome = realpathOrResolve(home);
+  if (realpathOrResolve(effective.fragmentPath) !== realpathOrResolve(unitFile)
+      || effective.dshHome === '' || realpathOrResolve(effective.dshHome) !== wantHome
+      || effective.assistantHome === '' || realpathOrResolve(effective.assistantHome) !== wantHome) {
+    fail('生效单元的文件或数据根与升级事务不一致：' + effective.fragmentPath);
+  }
+  const { envFile } = verifyEnvFileLayout({ envFiles: effective.envFiles });
+  if (envFile !== '' && verifyEnvFileTargets({ file: envFile, home }).conflicts.length > 0) {
+    fail('生效单元的 EnvironmentFile 覆盖了升级事务的数据根：' + envFile);
+  }
+  return { exists: 'yes' };
+}
+
+/**
  * 在 PATH 字符串里找第一个存在的可执行文件，返回其 realpath。
  * @param {string} pathEnv
  * @param {string} name
@@ -1775,6 +1797,14 @@ export function main(argv) {
       emit(unitState({ ...(flags.unit === undefined ? {} : { unit: flags.unit }) }));
       return 0;
     }
+    if (command === 'unit-binding') {
+      emit(unitBinding({
+        ...(flags.unit === undefined ? {} : { unit: flags.unit }),
+        unitFile: flags.file ?? fail('缺少 --file'),
+        home: flags.home ?? fail('缺少 --home')
+      }));
+      return 0;
+    }
     if (command === 'unit-match') {
       emit(unitMatchesTarget({
         ...(flags.unit === undefined ? {} : { unit: flags.unit }),
@@ -1833,7 +1863,7 @@ export function main(argv) {
       return 0;
     }
     process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|source-verify|source-worktree|'
-      + 'source-build-verify|install-tree|profile|freshness|unit|unit-effective|unit-state|unit-match|'
+      + 'source-build-verify|install-tree|profile|freshness|unit|unit-effective|unit-state|unit-binding|unit-match|'
       + 'env-check|writable|preset-clean|toolchain|heartbeat|pid> [--key value]\n');
     return 2;
   } catch (error) {

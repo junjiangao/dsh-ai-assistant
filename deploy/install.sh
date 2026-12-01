@@ -286,15 +286,19 @@ render() {
     say "  + 渲染 $target"
     return
   fi
-  sed -e "s#@REPO_ROOT@#$REPO_ROOT#g" \
+  local temporary
+  temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
+  if ! sed -e "s#@REPO_ROOT@#$REPO_ROOT#g" \
       -e "s#@DSH_BIN@#$DSH_BIN#g" \
       -e "s#@ASSISTANT_HOME@#$ASSISTANT_HOME#g" \
       -e "s#@DSH_HOME@#$DSH_HOME#g" \
       -e "s#@CONFIG_DIR@#$CONFIG_DIR#g" \
       -e "s#@NODE_BIN_DIR@#$NODE_BIN_DIR#g" \
       -e "s#@PNPM_BIN_DIR@#$PNPM_BIN_DIR#g" \
-      "$template" > "$target"
-  chmod 644 "$target"
+      "$template" > "$temporary" || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
 }
 
 if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
@@ -303,7 +307,9 @@ if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   # 不再安装 dsh-assistant-health.service / .timer。
   render "$REPO_ROOT/deploy/systemd/dsh-assistant.service.in" "$UNIT_DIR/dsh-assistant.service"
   run systemctl --user daemon-reload
-  run systemctl --user enable dsh-assistant.service
+  if [ "${DSH_ASSISTANT_PRESERVE_ENABLE:-0}" != 1 ]; then
+    run systemctl --user enable dsh-assistant.service
+  fi
   if [ "$START" -eq 1 ]; then
     run systemctl --user restart dsh-assistant.service
   else
@@ -330,7 +336,7 @@ cat <<EOF
   3. 一次性自检：DSH_HOME=$DSH_HOME $DSH_BIN --profile assistant --once "报一下今天的日期"
   4. 常驻：systemctl --user restart dsh-assistant.service
   5. 无登录也常驻：sudo loginctl enable-linger "\$(id -un)"
-  6. Web 控制台（仅 loopback）：ssh -N -L ${DSH_ASSISTANT_WEB_PORT:-3080}:127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080} <本机>
-     然后打开 http://127.0.0.1:${DSH_ASSISTANT_WEB_PORT:-3080}/
+  6. Web 控制台默认监听 http://127.0.0.1:18080/，可在 $CONFIG_DIR/env 设置 DSH_ASSISTANT_WEB_PORT。
+     远程访问时，使用诊断输出中的 SSH 端口转发命令。
 占位符模式：把一行 JSON 追加到 $DSH_HOME/channels/telegram/sim/inbox.jsonl 即可对话。
 EOF

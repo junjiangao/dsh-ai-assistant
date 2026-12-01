@@ -16,6 +16,9 @@ function makeHome(home) {
 describe('启动参数', () => {
   it('三种模式与错误路径', () => {
     assert.deepEqual(parseArgs([]), { mode: 'daemon', errors: [] });
+    assert.deepEqual(parseArgs(['--port', '18081']), { mode: 'daemon', errors: [] });
+    assert.deepEqual(parseArgs(['--port=0']), { mode: 'daemon', errors: [] });
+    assert.match(parseArgs(['--port']).errors[0], /--port 需要数字端口/u);
     assert.deepEqual(parseArgs(['--once', '报一下时间']), { mode: 'once', errors: [], task: '报一下时间' });
     assert.deepEqual(parseArgs(['--once=报一下时间']), { mode: 'once', errors: [], task: '报一下时间' });
     assert.equal(parseArgs(['--doctor']).mode, 'doctor');

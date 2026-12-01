@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { createCipheriv } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createWecomBotTransport } from '../src/bot-transport.js';
@@ -48,4 +52,64 @@ test('智能机器人以订阅和发送回执结算，只有授权用户能进�
   } finally {
     transport.stop();
   }
+});
+
+test('智能机器人媒体回调解密，分片上传完成后发送文件回执', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'wecom-media-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'result.txt');
+  const outgoing = Buffer.alloc(512 * 1024 + 7, 65);
+  await writeFile(file, outgoing);
+  const bytes = Buffer.from('fixture media');
+  const key = Buffer.alloc(32, 42);
+  const pad = 32 - bytes.length;
+  const cipher = createCipheriv('aes-256-cbc', key, key.subarray(0, 16));
+  cipher.setAutoPadding(false);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.concat([bytes, Buffer.alloc(pad, pad)])), cipher.final()]);
+  const frames = [];
+  let socket;
+  class Socket extends EventTarget {
+    constructor() { super(); socket = this; }
+    receive(frame) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) })); }
+    send(text) {
+      const frame = JSON.parse(text);
+      frames.push(frame);
+      const body = frame.cmd === 'aibot_upload_media_init' ? { upload_id: 'upload-fixture' }
+        : frame.cmd === 'aibot_upload_media_finish' ? { media_id: 'media-fixture' } : {};
+      queueMicrotask(() => this.receive({ headers: frame.headers, errcode: 0, body }));
+    }
+    close() {}
+  }
+  const config = resolveWecomConfig({ mode: 'bot', botId: 'example', botSecret: 'fixture', allowedUsers: ['owner'] });
+  const transport = createWecomBotTransport({ config, WebSocketImpl: Socket,
+    async fetchImpl(url, opts) {
+      assert.equal(url.hostname, 'ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com');
+      assert.equal(opts.redirect, 'error');
+      return new Response(ciphertext, { headers: { 'Content-Disposition': "attachment; filename*=UTF-8''report.txt" } });
+    }
+  });
+  const accepted = [];
+  transport.start(async (event) => accepted.push(event), () => {});
+  t.after(() => transport.stop());
+  socket.dispatchEvent(new Event('open'));
+  await setImmediate();
+  const image = {
+    url: 'https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/example',
+    aeskey: key.toString('base64')
+  };
+  socket.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'group-request' },
+    body: { msgid: 'media-message', chattype: 'group', chatid: 'group-room', from: { userid: 'owner' },
+      msgtype: 'mixed', mixed: { msg_item: [{ msgtype: 'image', image }] } } });
+  assert.equal(accepted[0].attachments[0].kind, 'photo');
+  assert.deepEqual(await transport.downloadFile({ fileId: accepted[0].attachments[0].fileId }), { bytes, name: 'report.txt' });
+  const result = await transport.sendDocument({ chatId: 'group-room', path: file });
+  assert.equal(result.message_id, 'group-request');
+  assert.deepEqual(frames.slice(1).map(({ cmd }) => cmd), [
+    'aibot_upload_media_init', 'aibot_upload_media_chunk', 'aibot_upload_media_chunk',
+    'aibot_upload_media_finish', 'aibot_respond_msg'
+  ]);
+  assert.equal(frames[1].body.total_size, outgoing.length);
+  assert.equal(frames[1].body.total_chunks, 2);
+  assert.deepEqual(Buffer.concat(frames.slice(2, 4).map(({ body }) => Buffer.from(body.base64_data, 'base64'))), outgoing);
+  assert.deepEqual(frames.at(-1).body, { msgtype: 'file', file: { media_id: 'media-fixture' } });
 });

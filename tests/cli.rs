@@ -194,6 +194,7 @@ fn web_starts_the_unit_and_opens_its_current_private_url() {
 #[test]
 fn deployment_subcommands_forward_arguments_and_status() {
     let fixture = Fixture::new("deployment");
+    fixture.file("instance with spaces/profiles/assistant/package.json", "{}");
     for script in [
         "deploy/install.sh",
         "deploy/upgrade.sh",
@@ -212,6 +213,122 @@ fn deployment_subcommands_forward_arguments_and_status() {
             .unwrap();
         assert_eq!(output.status.code(), Some(12));
         assert_eq!(output.stdout, b"--home\ninstance with spaces\n");
+    }
+}
+
+#[test]
+fn upgrade_restores_previous_profile_and_unit_after_failed_start_or_interruption() {
+    for scenario in ["prepare", "start", "doctor", "interrupt", "success"] {
+        let fixture = Fixture::new(scenario);
+        fixture.file(
+            "assistant data/profiles/assistant/package.json",
+            "previous-profile",
+        );
+        fixture.file("assistant data/sessions/conversation", "persistent-session");
+        fixture.file("service", "active");
+        fixture.file("unit", "previous-unit");
+        fixture.file("deploy/install.sh", "");
+        fixture.file("deploy/bin/doctor.sh", "");
+        fixture.file("deploy/upgrade-lib.mjs", r#"
+import { readFileSync } from 'node:fs';
+if (process.argv[2] === 'unit-state') {
+  const state = readFileSync('service','utf8');
+  console.log(state === 'active' ? 'activeState\tactive\nmainPid\t401' : 'activeState\tinactive\nsafe\tyes');
+} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#);
+        fixture.file(
+            "systemctl",
+            r#"#!/bin/sh
+printf '%s\n' "$2" >> calls
+case "$2" in
+  stop) printf inactive > service ;;
+  start)
+    if [ "$SCENARIO" = start ] && [ "$(cat unit)" = target-unit ]; then exit 1; fi
+    printf active > service ;;
+esac
+"#,
+        );
+        fs::set_permissions(
+            fixture.0.join("systemctl"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fixture.file(
+            "deploy/upgrade.sh",
+            r#"
+set -eu
+if [ "$SCENARIO" = prepare ]; then exit 11; fi
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes yes 3
+printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
+printf target-unit > unit
+if [ "$SCENARIO" = interrupt ]; then kill -KILL "$PPID"; exit 13; fi
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start
+if [ "$SCENARIO" = doctor ]; then exit 14; fi
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
+"#,
+        );
+        let path = std::env::join_paths(
+            std::iter::once(fixture.0.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let result = fixture
+            .cli()
+            .env("PATH", &path)
+            .env("SCENARIO", scenario)
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap();
+        if scenario == "success" {
+            assert_success(result);
+            assert_eq!(
+                fs::read_to_string(fixture.0.join("unit")).unwrap(),
+                "target-unit"
+            );
+        } else {
+            assert!(!result.status.success());
+        }
+        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
+        if scenario == "interrupt" {
+            assert!(journal.is_dir());
+            assert_success(
+                fixture
+                    .cli()
+                    .env("PATH", &path)
+                    .args(["upgrade", "--recover"])
+                    .output()
+                    .unwrap(),
+            );
+        }
+        assert!(!journal.exists(), "遗留事务：{scenario}");
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("service")).unwrap(),
+            "active"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("assistant data/sessions/conversation")).unwrap(),
+            "persistent-session"
+        );
+        let profile = fs::read_to_string(
+            fixture
+                .0
+                .join("assistant data/profiles/assistant/package.json"),
+        )
+        .unwrap();
+        if scenario == "success" {
+            assert_eq!(profile, "target-profile");
+        } else {
+            assert_eq!(profile, "previous-profile", "{scenario}");
+            assert_eq!(
+                fs::read_to_string(fixture.0.join("unit")).unwrap(),
+                "previous-unit"
+            );
+        }
+        if scenario == "prepare" {
+            assert!(!fixture.0.join("calls").exists());
+        }
     }
 }
 
