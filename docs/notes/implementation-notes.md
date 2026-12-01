@@ -14,6 +14,11 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   等它注入后再注册。启动器只 `inject: ['cmdlineArgs']`，daemon 下 apply 时 `systemPrompt`
   通常还没挂上——早先这里直接 `return`，`SOUL.md`/`SYSTEM.md` 整层从未进入 system prompt，
   而日志里没有任何提示。判断"是否注入"以会话的 `system/message` 事件为准，不要只看文件存在。
+- 两条通道在 patch 层按 env 整行门控：企业微信看 `DSH_WECOM_MODE`，Telegram 看
+  `TELEGRAM_BOT_TOKEN`（空或占位符即关闭）。关闭的含义是通道不存在——不注册适配器、
+  不建数据目录、控制台不出现卡片，而不是挂一个占位符适配器空转。
+  Telegram 的判据必须与 `channel-telegram/src/config.js` 的 `PLACEHOLDER` 保持一致：
+  `!!js` 里不能 require，所以正则抄在 patch 里，改一处就要改另一处。
 - 新会话建好后由 `channel-core` 调 `workspaceRegistry.resolveByPath(cwd).attachSession(sessionId)`
   挂到 `Assistant` 工作区。宿主不会因为"有会话用过这个目录"就自动建条目或挂接，
   只 `ensureWorkspace` 登记目录的话，Web 侧归组里只有 `schedule` 走 `joinWorkspace` 建的会话。

@@ -165,11 +165,16 @@
           # 企业微信/微信通道的 owner 白名单：空白名单 = 拒绝所有人（通道本身也未启用时无所谓）。
           wecom: !!js "(process.env.DSH_WECOM_ALLOWED_USERS ?? '').split(',').map((value) => value.trim()).filter((value) => value !== '')"
 
-    # Telegram 通道。默认占位符传输（本地 sim/inbox.jsonl）；给真实 token 即切到 Bot API。
+    # Telegram 通道。**没配置真实 TELEGRAM_BOT_TOKEN 就整行关闭**，与下面企业微信的
+    # "没配 DSH_WECOM_MODE 就关" 同一条口径：通道不存在（不注册适配器、不建数据目录、
+    # 控制台也不出现卡片），而不是挂一个占位符适配器空转。
+    #
+    # 判据必须与 channel-telegram/src/config.js 的 PLACEHOLDER 保持一致，否则会出现
+    # "行已挂载但传输退回 simulated" 或"行被关掉但配置齐全"的分叉。改一处就要改另一处。
     - id: channel-telegram
       name: '@junjiangao/channel-telegram'
       inject: [assistantStartup, channelCore]
-      disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+      disabled: !!js "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"
 
     # 企业微信 / 微信通道（simulated / wecom / bot / bridge 四种传输）。
     # **没配置 DSH_WECOM_MODE 就整行关闭**：不起回调服务器、不占端口，纯 Telegram 部署完全不受影响。
