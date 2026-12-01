@@ -19,6 +19,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   不建数据目录、控制台不出现卡片，而不是挂一个占位符适配器空转。
   Telegram 的判据必须与 `channel-telegram/src/config.js` 的 `PLACEHOLDER` 保持一致：
   `!!js` 里不能 require，所以正则抄在 patch 里，改一处就要改另一处。
+- 企业微信多实例共用一个 daemon，每个实例有单独的适配器 ID、收件箱和路由。控制台聚合已挂载实例的状态。`--doctor` 读取无实例前缀的企业微信设置。`bot` 的配置检查与实际 WebSocket 订阅状态分别由诊断和运行中的服务提供。
 - 新会话建好后由 `channel-core` 调 `workspaceRegistry.resolveByPath(cwd).attachSession(sessionId)`
   挂到 `Assistant` 工作区。宿主不会因为"有会话用过这个目录"就自动建条目或挂接，
   只 `ensureWorkspace` 登记目录的话，Web 侧归组里只有 `schedule` 走 `joinWorkspace` 建的会话。
@@ -70,8 +71,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   等异步清理——否则正常重启时一次慢 stop 可能拖过一个探针窗口，白白挨一次 SIGKILL。
 - `worker.unref()` 必须在 `message`/`error`/`exit` 监听器都注册之后：注册 `message` 会让消息端口重新 ref，
   先 unref 再 listen 等于没 unref，空闲 daemon 会因此退不出去（有隔离子进程回归测试守着）。
-- `--doctor` 按实际启用的通道分条探活： Telegram 始终探；企业微信只在 `DSH_WECOM_MODE` 已配置时探，
-  未配置记 ok「未启用」——纯 Telegram 部署不该每天看到一条"通道不可用"的告警。
+- `--doctor` 有真实 Telegram token 时调用 `getMe`，空或占位 token 只记录跳过。未配置企业微信时同样报告未启用。
 - 企业微信/桥接入站**先落盘再 ACK**：回调只等 5 秒且没有游标可回退，"先 ACK 再处理"会在崩溃时丢消息。
   收件箱用 JSONL 追加 + fsync（队列）与有界收据（去重），后台串行消费、失败退避重试、重启从未结算处继续；
   落盘失败回 5xx 让平台重试，而不是假装成功。
@@ -106,7 +106,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 `pnpm verify` 包含 JSDoc 类型检查、Node.js 业务回归（`assistant-memory` 的存储/配置/提示词/工具/插件面，
 通知路由、调度推送、语音转写与 `/usage`、`/retry`、`/notify` 的命令面，
-以及 `channel-wecom` 的加解密、XML、归一化、三种传输、入站 HTTP 服务、适配器与插件面）、preset 快照与本 bundle 的 row 引用核对。
+以及 `channel-wecom` 的加解密、XML、四种传输、媒体处理、多实例和状态接口）、preset 快照与本 bundle 的 row 引用核对。
 工具与提示词契约另用 DSH 自身的 `assertSupportedJsonSchema` / `validateJsonSchemaValue` / `projectToolSchema` 做过一次性核对（不入库、不成为 CI 依赖）。
 假宿主按 [DSH 接口契约](dsh-api-contract.md) 提供事件和服务，审批测试只覆盖普通请求的生命周期，
 不执行需要扩大权限的真实文件或命令操作。安全修复采用静态复核。
@@ -115,7 +115,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 | 项目 | 当前范围或所需验证 |
 |---|---|
-| 真实 Telegram 附件、菜单、typing、话题与分条呈现 | 公开版本需要客户端业务验收 |
+| 真实 Telegram 客户端 | 需要验证附件、菜单、私聊草稿、群话题、typing、原生表格及降级后的分条呈现。 |
 | 聊天审批 | 普通生命周期回归；真实 DSH 工具请求与 Telegram 按钮交互需要环境验收 |
 | DSH 沙箱 | 依赖宿主执行后端及系统支持，工作区写入模式不隔离整机读权限或网络 |
 | 既有会话 | 会话保留原权限策略，新默认值不自动修改既有记录 |
@@ -147,7 +147,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | Web 控制台 | 上游表现层整层保留，只钉 loopback；浏览器侧能力（话题、菜单、SSE 重连）与 `api-remotes` 协同需真实浏览器验收。`--host` 被有意忽略；`DSH_ASSISTANT_WEB_PORT` 未做端口占用/权限失败的专项回归。 |
 | 会话归属分流 | waterfall 只认领有 IM 路由的会话（单测覆盖提问与审批的 `next()` 放行）；真实 Web 会话与 IM 会话并存、同一会话两边切换的交互需环境验收。 |
 | `deploy/upgrade.sh` 真机验收 | 来源识别（pnpm/npm/源码/未知/双安装、pnpm shim 无全局记录、npm shim 与清单不一致）、执行顺序、失败保护（脏树、缺 tag、tag 冲突、构建失败、preset 手改、插件安装失败、跨树链接、全局目录不可写、工具链不符）、过渡态（`activating`/`deactivating`/查询失败）拒写、运行中的发布目录不重建、连续两次源码升级、`--link` 保持、`file:` 快照三种脏法、`--no-restart`/`--no-systemd`、心跳/PID 验收失败与 doctor 后复查失败都在沙盒里用假 pnpm/npm/systemctl/git 覆盖；真实机器上的一次完整升级（源码模式的 `pnpm install && pnpm run build` 耗时、真实 `git worktree`、systemd Stop 与 `ControlPID` 时序）仍需部署环境验收。 |
-| 升级的 pnpm/npm 全局写操作 | 单测只断言"调用顺序与参数正确"，没有真的执行 `pnpm add -g`/`npm install -g`：全局装的权限、网络与 store 锁竞争需真机确认。 |
+| 跨版本运行时准备 | Rust 用 npm 安装到数据根下的独立前缀，保留原全局运行时。此前用真实 DSH `0.2.3-alpha.3` 在隔离实例验证过版本切换。实际托管实例的停启、回滚耗时及通道重连仍需验收。旧脚本直接运行时的全局包更新由模拟用例覆盖。 |
 | 升级的写入门禁与单元核对 | 过渡态/PID 缺失或非纯数字/`--no-systemd` 下的 pid 锁、`EnvironmentFile` 多份或自定义文件名、env 里覆盖数据根或 `DSH_BIN`、安装后 `ExecStart`/数据根/node 不一致，都在沙盒里用假 systemctl 覆盖；真实 systemd 的 `ControlPID` 时序与 drop-in 覆盖情况仍需部署环境确认。 |
 | `--dry-run` 的探测副作用 | Rust CLI 读取 npm、pnpm 10/11 和源码树的安装记录。直接调用旧 `deploy/upgrade.sh` 仍可能运行 pnpm 或 Corepack 的全局探测。 |
 | 心跳新鲜度阈值 | 默认 `UPGRADE_HEARTBEAT_MAX_AGE_MS=90000`（约两个心跳周期）；极慢盘/极大间隔的部署需要按实际心跳周期调大，否则复查会误判。 |

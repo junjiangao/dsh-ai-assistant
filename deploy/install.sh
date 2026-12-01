@@ -11,8 +11,8 @@
 #        （默认 main）同步到 $DSH_HOME/repo（首次 git clone --depth 1，之后 fetch + checkout），
 #        再用这份缓存做 file: 快照安装、preset 生成与 systemd 单元渲染。单元里的
 #        ExecStartPre 因此指向 $DSH_HOME/repo/deploy/bin/identity-snapshot.sh。
-#   --local：用当前 checkout，不联网（升级、本地开发与 CI 用）。
-#   --offline：不联网，直接复用已有的 $DSH_HOME/repo。
+#   --local：用当前 checkout，跳过 Git 同步（升级、本地开发与 CI 用）。
+#   --offline：跳过 Git 同步，复用已有的 $DSH_HOME/repo，补齐脚本依赖时使用 pnpm 离线缓存。
 #   --link：本地开发，link: 挂载当前 checkout（隐含不拉取）。
 #   仓库地址/分支也可用环境变量 DSH_ASSISTANT_REPO_URL / DSH_ASSISTANT_REPO_REF。
 #
@@ -135,7 +135,7 @@ sync_repository() {
       echo "install: --offline 需要已有的本地缓存 $REPO_ROOT；先联网安装一次，或改用 --local" >&2
       exit 1
     fi
-    say "install: --offline 复用本地缓存 $REPO_ROOT（不联网）"
+    say "install: --offline 复用本地缓存 $REPO_ROOT（跳过 Git 同步）"
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ] && [ ! -d "$REPO_ROOT" ]; then
@@ -435,7 +435,8 @@ fi
 cat <<EOF
 
 安装完成。下一步：
-  1. 填 $CONFIG_DIR/env（至少 DEEPSEEK_API_KEY；接真实 Telegram 时填 TELEGRAM_BOT_TOKEN 与 TELEGRAM_OWNER_ID）
+  1. 在 DSH 中配置模型供应商，或在 $CONFIG_DIR/env 中设置 DEEPSEEK_API_KEY。
+     接入 Telegram 时填写 TELEGRAM_BOT_TOKEN 和 TELEGRAM_OWNER_ID。纯 Web 部署可保留 Telegram 占位值。
      可选：直接编辑 $DSH_HOME/memory/{MEMORY,USER}.md 预置长期记忆（助理也会用 memory_update 自己维护）
   2. 诊断：$REPO_ROOT/deploy/bin/doctor.sh
   3. 一次性自检：DSH_HOME=$DSH_HOME $DSH_BIN --profile assistant --once "报一下今天的日期"
@@ -443,5 +444,4 @@ cat <<EOF
   5. 无登录也常驻：sudo loginctl enable-linger "\$(id -un)"
   6. Web 控制台默认监听 http://127.0.0.1:18080/，可在 $CONFIG_DIR/env 设置 DSH_ASSISTANT_WEB_PORT。
      远程访问时，使用诊断输出中的 SSH 端口转发命令。
-占位符模式：把一行 JSON 追加到 $DSH_HOME/channels/telegram/sim/inbox.jsonl 即可对话。
 EOF

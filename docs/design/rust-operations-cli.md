@@ -5,13 +5,14 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 
 | 命令 | 当前职责 |
 | --- | --- |
-| `install`、`doctor` | 调用现有部署脚本完成安装和诊断。 |
+| `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。 |
 | `upgrade` | Rust 探测安装来源、管理升级锁和回滚点、停启服务，并在独立前缀准备目标运行时。部署脚本负责 Profile 刷新与运行验收。 |
 | `service status\|start\|stop\|restart` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
+| `web` | 启动用户单元，从本次启动日志取得登录地址并调用本机浏览器。 |
 | `backup --output <路径>` | Rust 管理人可读的命令入口、运行锁、归档范围和原子发布，调用 GNU tar 生成 gzip 归档。 |
 
-安装、升级和诊断需要可读的项目 checkout。CLI 从 `--repo`、`DSH_ASSISTANT_REPO` 或当前目录向上定位。
-服务管理和离线备份可独立运行。数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
+安装、升级和诊断会依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级和数据根下的 `repo`。首次安装可建立该缓存，升级和诊断使用已找到的 checkout。安装来源和选项见[安装指南](../install.md)。
+服务管理、Web 和离线备份可独立运行。部署和备份命令的数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
 
 ## 升级探测
 
@@ -21,7 +22,7 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 从 PATH 探测且发现 npm、pnpm 两份全局安装时，需要明确指定 `--dsh-bin`。
 
 `--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。源码校验只读本地 Git，继续检查目标 tag 与 preset。
-正式升级核对 `dsh --version`。受管的 npm/pnpm 跨版本升级把目标 DSH 安装在数据根下的独立发布前缀。
+正式升级核对 `dsh --version`。受管的 npm/pnpm 跨版本升级通过 npm 把目标 DSH 安装在数据根下的独立发布前缀。
 直接运行 `deploy/upgrade.sh` 使用原有兼容路径，其 dry-run 仍可能调用 pnpm。
 
 运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口。目标运行时准备后再停止旧服务，保存 Profile 和用户单元，校验新的启动进程、心跳与 doctor。失败时恢复旧配置并拉起升级前运行的实例。异常中断后可用 `dsh-assistant upgrade --recover --home <数据根>` 恢复。停启前会核对生效单元的文件和数据根是否对应本次事务，发现其他部署占用单元时保留恢复点。回滚点只覆盖本次管理的 Profile 与单元，历史会话和通道账本持续使用原数据根。`link:` 模式的代码仍指向部署 checkout。
@@ -33,7 +34,7 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 归档写到数据根外已存在的目录，文件权限为 0600，同名文件会保留。
 
 `data/` 包含数据根里的身份、记忆、会话、调度、通道状态、工作区和 profile 清单。跳过 `run/`、
-`backups/`、`dsh-releases/`、profile 的 `node_modules` 和会话锁。目录树内的符号链接保留原目标。
+`backups/`、`dsh-releases/`、`repo/`、profile 的 `node_modules` 和会话锁。目录树内的符号链接保留原目标。
 传入 `--include-env` 时，另外把 `$ASSISTANT_CONFIG_DIR/env` 保存为 `config/env`，默认配置目录是 `~/.config/dsh-assistant`。
 归档可能包含会话内容和 DSH 凭据，按敏感文件保存。
 
@@ -47,11 +48,11 @@ if [ -f "$profile_lock" ]; then
   mv "$profile_lock" "$recovery/original-profile-pnpm-lock.yaml"
 fi
 mkdir -p "$recovery/config"
-ASSISTANT_CONFIG_DIR="$recovery/config" dsh-assistant install --home "$recovery/data" --no-systemd
+ASSISTANT_CONFIG_DIR="$recovery/config" dsh-assistant --repo /path/to/checkout install --local --home "$recovery/data" --no-systemd
 ```
 
 原 lockfile 保存在恢复目录中供核对。pnpm 的 `file:` 解析记录是相对于原 profile 的路径，换目录后需根据清单重建。
-若原 profile 使用 `link:` 模式，安装时加 `--link`。迁移机器时核对 env 中的本机路径和凭据，以及历史会话记录引用的工作目录。
+若原 Profile 使用 `link:` 模式，安装时加 `--link`。归档中的 `config/env` 如存在，先检查其中的凭据和本机路径，再合并到恢复实例的配置文件中。迁移机器时还需核对历史会话记录引用的工作目录。
 真实恢复演练还需确认目标实例可读取原会话和调度状态，再按部署安排切换用户服务。
 
 ## 后续迁移
