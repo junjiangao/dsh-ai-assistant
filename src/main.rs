@@ -24,7 +24,7 @@ install、upgrade、backup、doctor 支持 --help。
 部署命令依次从 --repo、DSH_ASSISTANT_REPO、当前目录、数据根下的 repo 缓存定位项目 checkout；
 install 找不到本地 checkout 时，按 --repo-url（默认 GitHub）与 --ref（默认 main）同步到
 数据根下的 repo（数据根由 --home / ASSISTANT_HOME 决定，默认 ~/.dsh-assistant）。
---local / --offline 交给 deploy/install.sh：前者用当前 checkout，后者只用已有缓存、不联网。";
+--local 用选中的 checkout，--offline 复用已有的 repo 缓存。两者都跳过 Git 同步。";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1).collect()) {
@@ -202,8 +202,8 @@ fn home_dir(args: &[OsString]) -> Result<PathBuf, String> {
 
 /// install 自举：把远端仓库同步到数据根内的缓存，返回该目录。
 ///
-/// `--local` / `--link` / `--offline` 都表达"不联网"，此时必须已有本地 checkout，直接报错。
-/// 返回值是刚同步好的缓存目录；调用方会让 deploy/install.sh 以 `--offline` 复用它。
+/// `--local`、`--link` 和 `--offline` 跳过 Git 同步，因此需要可用的本地 checkout 或缓存。
+/// 返回刚同步好的缓存，调用方让 deploy/install.sh 复用它并跳过重复 Git 同步。
 fn install_from_remote(args: &[OsString], home: &Path) -> Result<PathBuf, String> {
     let target = home.join("repo");
     if has_flag(args, "--offline") {

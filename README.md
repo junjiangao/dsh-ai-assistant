@@ -8,11 +8,11 @@
 
 | 能力 | 说明 |
 |---|---|
-| **多通道接入** | 内置 **Telegram**（Bot API 长轮询，支持群组话题与流式回复）及可选的 **企业微信 / 微信** 通道，统一受 owner 白名单与投递治理约束。 |
+| **多通道接入** | 按配置启用 **Telegram**（Bot API 长轮询、群话题与流式回复）和 **企业微信 / 微信**（支持同进程多实例）。各通道按适配器 ID 应用 owner 白名单。 |
 | **本机 Web 控制台** | daemon 模式下同步提供 DSH Web UI，仅绑定回环地址，远程维护通过 SSH 端口转发访问；IM 与 Web 会话审批自动隔离分流。 |
 | **跨会话长期记忆** | 维护长期事实与用户偏好两类记忆文档，按需注入对话上下文并提供受控读写工具。 |
 | **会话全文检索** | 默认启用 sqlite 会话索引（`openAt: first-search`，首次搜索才打开），跨重启可检索历史会话内容。 |
-| **会话日志不上传** | 默认关闭官方 API 的 Session Log 上传（`session-log-deepseek`），会话内容不随模型请求外发。 |
+| **会话日志不上传** | 默认关闭官方 API 的额外 Session Log 上传（`session-log-deepseek`）。模型请求仍按 DSH 规则发送当前上下文。 |
 | **定时推送与指令** | 支持将独立定时任务的产出推送至指定聊天，提供 `/status`、`/usage`、`/retry`、`/notify` 等快捷命令。 |
 | **语音消息转写** | 可选接入兼容的外部转写接口或本地命令，自动转写语音内容并保留原始附件。 |
 | **常驻与自愈** | 单一 systemd 用户服务托管，内置进程健康监测与异常自动恢复机制。 |
@@ -20,7 +20,7 @@
 ## 环境要求
 
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
-- **运行时**：Node.js >= 22.18、pnpm 10
+- **运行时**：Node.js >= 22.18、pnpm（项目固定为 `10.18.3`）
 - **运维 CLI 构建**：Rust >= 1.74
 - **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.3`（安装脚本会校验本机 DSH 版本与项目基线一致）
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
@@ -31,7 +31,7 @@
 
 ```sh
 pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
-cargo install --path . --locked
+cargo install --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
 dsh-assistant install
 ```
 
@@ -43,17 +43,17 @@ dsh-assistant install
 | 场景 | 用法 |
 |---|---|
 | 默认（从 GitHub 安装/更新） | `dsh-assistant install` |
-| 用当前 checkout（不联网） | 在 checkout 内：`dsh-assistant install --local`；在 checkout 外：`dsh-assistant --repo <目录> install --local` |
-| 只用已有缓存（不联网） | `dsh-assistant install --offline` |
-| 本地开发（`link:` 挂载） | `dsh-assistant install --link`，改代码后重装并重启生效 |
-| 指定仓库/分支 | `--repo-url <url>` `--ref <tag-or-branch>`，或 `DSH_ASSISTANT_REPO_URL` / `DSH_ASSISTANT_REPO_REF` |
+| 用当前 checkout | 在 checkout 内运行 `dsh-assistant install --local`，或用 `dsh-assistant --repo <目录> install --local` |
+| 跳过仓库同步并复用已有缓存 | `dsh-assistant install --offline`。所需包应已缓存，见[安装选项](docs/install.md#常用安装选项速查) |
+| 本地开发（`link:` 挂载） | 在本地 checkout 运行 `dsh-assistant install --link`，修改运行时代码后重启服务 |
+| 指定仓库和版本 | `dsh-assistant install --repo-url <url> --ref <tag-or-branch>`，或设置 `DSH_ASSISTANT_REPO_URL` 和 `DSH_ASSISTANT_REPO_REF` |
 
-> 升级（`dsh-assistant upgrade`）始终使用它所在的 checkout（等价于 `--local`），不会再按远端分支换代码。
+> `dsh-assistant upgrade` 使用 CLI 选中的本地 checkout，通常是数据根下的 `repo` 缓存。要升级到指定代码版本，先选好对应的 checkout，再运行升级。
 > 缓存目录由安装器维护（会被强制对齐到远端 ref），不要在里面改代码；删除它会让单元的 `ExecStartPre` 找不到脚本，重跑一次安装即可恢复。
 
 ### 2. 配置环境变量
 
-参照 [deploy/templates/env.example](deploy/templates/env.example) 创建并编辑环境文件，务必限制文件权限为 `600`，切勿将凭据提交至仓库。
+安装器在环境文件缺失时从[模板](deploy/templates/env.example)写入默认值。编辑 `~/.config/dsh-assistant/env`，保持权限为 `600`。消息通道可按需启用，纯 Web 部署可以保留默认占位值。
 
 ### 3. 自检并启动服务
 
@@ -66,13 +66,15 @@ dsh-assistant service restart
 
 助理 Web 控制台默认监听 `127.0.0.1:18080`，可以与默认监听 `127.0.0.1:3080` 的 DSH `web` Profile 同时运行。修改端口可在实例配置文件 `~/.config/dsh-assistant/env` 中设置 `DSH_ASSISTANT_WEB_PORT`。直接启动 `assistant` Profile 时，可向 DSH 进程传入同名环境变量，其优先级高于 `--port`。
 
-从旧版升级时，若实例的 `env` 显式设置了 `DSH_ASSISTANT_WEB_PORT=3080`，改为 `18080` 或删除该设置后重启助理服务，即可使用新版默认端口。
+从旧版升级时，若实例的 `env` 显式设置了 `DSH_ASSISTANT_WEB_PORT=3080`，改为 `18080` 或删除该设置后重启助理服务，即可使用新版默认端口。在服务所在机器的图形桌面运行 `dsh-assistant web`，可直接打开当前服务的登录地址。
 
 远程访问使用 SSH 端口转发，下面以默认端口为例。
 
 ```sh
 ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 ```
+
+转发建立后，在本机打开服务日志中当前的 `dsh web:` 登录地址，保留地址的 `?token=…` 参数。登录地址含凭据。
 
 > 一次性执行（`--once`）与诊断模式（`--doctor`）不启动 Web 服务。
 
@@ -84,8 +86,8 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 |---|---|---|
 | **模型与权限** | `DEEPSEEK_API_KEY`、`DSH_PERMISSION_MODE` | 模型凭据（留空可复用 DSH 凭据库）与 DSH 文件写入策略（默认工作区受限模式） |
 | **Web 控制台** | `DSH_ASSISTANT_WEB_PORT` | 本机回环监听端口，默认 `18080` |
-| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | Bot 凭据与 owner 授权白名单；支持按需通过 `DSH_TELEGRAM_PROXY` 覆盖网络配置，留空沿用部署主机默认网络 |
-| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS` | 智能机器人使用 `bot` 长连接；企业应用和桥接使用仅监听回环地址的 HTTP 回调；支持按需通过 `DSH_WECOM_PROXY` 覆盖网络配置 |
+| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | 有效 token 启用 Bot API，owner ID 可用逗号分隔。可选 `DSH_TELEGRAM_STREAMING` 和 `DSH_TELEGRAM_PROXY`。 |
+| **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS`、`DSH_WECOM_INSTANCES` | 智能机器人使用 `bot` 长连接，企业应用和桥接默认在回环地址接收 HTTP 回调。可选 `DSH_WECOM_PROXY`。多实例部署见[安装指南](docs/install.md#42-企业微信多实例)。 |
 | **定时推送** | `DSH_ASSISTANT_NOTIFY_ROUTE` | 独立定时任务的默认 IM 推送路由（可由 `/notify` 覆盖） |
 | **语音转写（STT）** | `DSH_ASSISTANT_STT_URL` / `DSH_ASSISTANT_STT_CMD` | 可选；二选一，留空则仅保留音频附件 |
 
@@ -102,7 +104,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 - `/retry`：重试最近一次失败或中断的请求
 - `/notify here | off | auto | status`：管理定时任务结果的 IM 推送目标
 
-### 模型回退、角色与企业微信智能机器人
+### 模型回退与 Agent 角色
 
 主模型由 DSH 的 `agent-default-model` 保存，`/model` 始终选择真实 provider 和 model。参照 Hermes，在同一 profile 的 `cordis.patch.yml` 中另配按顺序使用的 `fallback_providers`。以下两条路由需要已在 DSH 的 provider 配置中登记。
 
@@ -126,9 +128,13 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
-启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。长连接兼容 Node 22–26，支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。
+### 消息通道
 
-Telegram 对话终稿优先使用 Bot API 10.1 `sendRichMessage` 原生渲染 Markdown（含表格），在不支持或解析被拒时自动回退至 `sendMessage` + `entities`（含表格列表降级）。私聊默认使用原生流式草稿，群组和群话题使用消息编辑，IM 会话的审批与提问内联按钮按路由归属优先认领，与 Web 控制台互不干扰。可设 `DSH_TELEGRAM_STREAMING=edit` 统一使用消息编辑，或用 `off` 只发终稿。要给一个群话题绑定角色，在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 添加 `role`，例如 `"role": "researcher"`，重启服务后生效。在「设置 → 个人助手 → 消息通道」查看当前生效的模式和话题路由；企业微信通道的模式与连接状态在同一页展示。
+启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。长连接的实际订阅状态可在「设置 → 个人助手 → 消息通道」按实例查看。
+
+Telegram 新发的 Markdown 终稿可用 `sendRichMessage` 渲染表格，接口不支持或解析被拒时回退至 `sendMessage` + `entities`，表格以列表呈现。默认 `auto` 模式下，私聊优先使用原生流式草稿，群聊与话题使用消息编辑。`edit` 统一使用消息编辑，`off` 只发终稿。IM 的审批与提问按会话路由优先认领。
+
+在 `$DSH_HOME/channels/telegram/settings.json` 的 `topics` 中为对应 `chatId` 和 `threadId` 增加 `role`，例如 `"role": "researcher"`，重启后生效。「消息通道」页签以只读方式展示已启用通道的配置。没有启用任何通道时显示空态。
 
 ### 默认工作区与新建会话
 
@@ -160,7 +166,7 @@ dsh-assistant upgrade --dry-run
 dsh-assistant upgrade --maintenance
 ```
 
-在 checkout 外执行安装、升级或诊断时，使用 `dsh-assistant --repo <checkout> <命令>` 或设置 `DSH_ASSISTANT_REPO`。
+在 checkout 外执行安装、升级或诊断时，CLI 可查找数据根下的 `repo` 缓存。也可用 `dsh-assistant --repo <checkout> <命令>` 或 `DSH_ASSISTANT_REPO` 显式指定。
 安装和诊断沿用部署脚本。Rust 管理升级切换与回滚，底层 Profile 安装沿用部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。运行中的实例在升级前完成可预备的运行时准备，切换后用新 PID 心跳和 doctor 验收。升级失败会恢复旧 Profile 和用户单元，并重新拉起原本运行的实例。进程异常中断后可执行 `dsh-assistant upgrade --recover`。单实例切换期间，通道连接会重新建立。
 `dsh-assistant upgrade --dry-run` 从磁盘读取当前 DSH 的安装来源和版本，运行本地 Git、systemd 与 preset 校验。
 日志可用 `journalctl --user -u dsh-assistant.service` 查看。
@@ -172,7 +178,7 @@ dsh-assistant service stop
 dsh-assistant backup --output ./assistant-backup.tar.gz
 ```
 
-备份包含会话、调度状态、工作区和 profile 清单，跳过运行锁、发布构建和已安装依赖。
+备份包含会话、调度状态、工作区和 Profile 清单，跳过运行锁、仓库缓存、发布构建和已安装依赖。
 设置 `--include-env` 才归档外部环境文件。数据根本身也可能包含凭据，应按敏感文件保存归档。
 自定义实例可传 `--home`，外部环境文件从 `ASSISTANT_CONFIG_DIR` 读取。恢复演练步骤见 [运维 CLI 设计](docs/design/rust-operations-cli.md)。
 

@@ -367,18 +367,14 @@ core 的 `registerAdapter` 以 `adapter.id` 为键去重，重复即抛错；账
 | 收件箱与 sim 目录 | `$DSH_HOME/channels/<instance>/<account>/`、`…/channels/<instance>/sim/` | — |
 | 状态接口 | `/assistant-settings/wecom` 返回全部实例（`instances` 数组）；非默认实例另挂 `/assistant-settings/wecom/<instance>` 单实例视图 | — |
 
-默认实例名固定为 `wecom`，既有数据目录、设置页路径与文档引用因此不受影响。
+保留实例名 `wecom` 即可继续使用既有数据目录和默认设置接口。
 
-**控制台只显示"确实配了"的通道**：Telegram 未设置 `TELEGRAM_BOT_TOKEN`（传输仍是占位符）
-或企业微信一个实例都未启用时，后端**不注册**对应的 `/assistant-settings/<channel>` 接口，
-前端收到 404 即整张卡片隐藏；两个都不存在时显示一句"尚未配置任何消息通道"。
-不要为了"总是返回 200"而注册空接口——那会把"未配置"渲染成"已启用（本地模拟）"。
+默认 Profile 与控制台使用相同的启用口径。空或占位的 `TELEGRAM_BOT_TOKEN` 会让 bundle 跳过 Telegram；手动挂载模拟适配器时也没有 Telegram 设置路由。企业微信没有启用实例时同样没有设置路由。前端收到 404 即隐藏对应卡片，两个都不存在时显示空态。
 
 **状态接口按"一次看全"设计**：每个实例各注册一次同路径会互相覆盖，所以注册动作由 `apply`
-在所有实例挂载完成后执行一次。默认路径的响应体把默认实例的字段摊在顶层（旧脚本读
+在所有实例挂载完成后执行一次。默认路径的响应体把 `wecom` 实例（缺失时取首个实例）的字段摊在顶层（旧脚本读
 `mode`/`account`/`health` 不受影响），另附 `instances: [{ instance, mode, account, allowedUserCount, health }]`。
-控制台按数组逐实例渲染，否则"只显示默认实例"会让另一个实例的断线、启动失败完全隐形。
-一个实例都没启用时不注册路由，前端据此显示"当前实例未启用企业微信"。
+控制台按数组逐实例显示启动、连接和错误状态。`allowedUserCount` 来自该实例的传输配置，实际入站权限再由 core 的同名 `owners` 校验。
 
 **多实例由 env 驱动，不靠 patch 行数。** 原因：`applyPatches` 只按**已存在的顶层行 id** 覆盖 config，
 实例 profile 补丁里新增的 id 会被跳过（只告警），所以"每个实例一行 patch"根本不生效。
@@ -395,18 +391,16 @@ DSH_WECOM_PORT=28790
 DSH_WECOM_WORK_MODE=bot
 DSH_WECOM_WORK_BOT_ID=...
 DSH_WECOM_WORK_BOT_SECRET=...
-DSH_WECOM_WORK_ALLOWED_USERS=gaojunjian
+DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
 ```
 
 - 实例名只认 env；patch 里手写不一致的 `instance` 会在启动时直接报错，而不是被静默改写。
-- `raw` 配置（patch 里的 `config` 块）**只作用于默认实例**：里面的 `port` 与凭据是单份值，
-  套到每个实例上会撞端口。其余实例一律来自 env 前缀。
-- 某实例没配 `MODE` 时只跳过该实例，其它实例照常启动。
+- bundle 使用无实例前缀的 `DSH_WECOM_MODE` 启用整条插件行。默认 `wecom` 实例读取普通环境变量和 patch 中的 `config`。
+- 非默认实例的前缀键覆盖同名共享环境变量。显式设置每个实例的模式、凭据与白名单，避免意外继承共享值。某实例合并配置后的模式为空时跳过该实例。
 - `wecom`/`bridge` 模式各占一个监听端口，多实例要各自分配（例如 28790 / 28791）。
 
 还有一处不在插件里、但漏了就"静默失败"：**`channel-core` 的 `owners` 按适配器 id 索引**。
-非默认实例必须在 `owners` 里出现同名键，否则 `(owners[channel] ?? [])` 为空会让该实例拒收所有人的消息
-（插件启动时会 warn，但不会阻止启动）。
+非默认实例需要在 `owners` 中配置同名键，缺失时核心按空白名单拒绝入站。传输配置本身要求非空白名单。配置示例见[安装指南](../install.md#42-企业微信多实例)。
 
 ### 18.4 桥接协议（`bridge` 模式）
 

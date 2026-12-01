@@ -124,8 +124,8 @@ export function apply(ctx, rawConfig = {}) {
 /**
  * `--doctor` 的通道探活清单（reviewer #5）。
  *
- * - Telegram 始终探活：它是默认通道，占位符传输也应如实说明；
- * - 企业微信只在 `DSH_WECOM_MODE` 已配置时探活，未配置时只标"未启用"，不误报 fail；
+ * - Telegram 只有真实 token 才调用 Bot API，其他情况记录跳过。
+ * - 企业微信使用无实例前缀的 `DSH_WECOM_MODE` 和相关凭据，未配置时记录未启用。
  * - 通道包没装（或只是占位符）都不该让诊断崩掉。
  * @param {{ probeTimeoutMs: number }} config
  * @returns {Promise<import('./doctor.js').ChannelProbe[]>}

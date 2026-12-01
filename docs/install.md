@@ -10,7 +10,7 @@
 
 | 组件 | 定位 | 主要职责 |
 |---|---|---|
-| `dsh-assistant`（Rust CLI，`src/`） | 统一运维与生命周期入口 | 定位仓库（`--repo` → `DSH_ASSISTANT_REPO` → 当前目录 → `$DSH_HOME/repo`）；首次安装无本地 checkout 时从 GitHub 克隆到 `$DSH_HOME/repo`，再调用其中的 `deploy/install.sh`；另负责跨版本升级事务与回滚（`upgrade`）、归档备份与恢复（`backup` / `restore`）、服务快捷操作（`service`）与 Web 快捷入口（`web`）。 |
+| `dsh-assistant`（Rust CLI，`src/`） | 统一运维与生命周期入口 | 依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级、数据根下的 `repo`。首次安装可从 GitHub 自举，再调用 `deploy/install.sh`。同时提供升级及事务恢复（`upgrade`、`upgrade --recover`）、离线备份（`backup`）、服务操作（`service`）和 Web 入口（`web`）。归档恢复使用 tar 后重建依赖，见[恢复演练](design/rust-operations-cli.md#备份与恢复演练)。 |
 | `deploy/install.sh` | 底层 Profile 与单元安装脚本 | 同步/更新 `$DSH_HOME/repo` 本地缓存（`--local` / `--link` 时使用本地 checkout）、校验 `@deepseek-ai/dsh` 基线版本、初始化数据与配置目录权限、写入不覆盖已有内容的模板文件、安装 `@junjiangao/assistant-bundle` 快照、生成 preset 并渲染 `systemd --user` 服务单元。 |
 
 调用关系：
@@ -40,7 +40,7 @@
 
 - **操作系统**：Linux（支持 `systemd --user`；容器或无 systemd 环境可用 `--no-systemd`）
 - **基础工具**：`bash`、`git`、`tar`（GNU tar，用于备份/恢复）
-- **Node.js 运行时**：Node.js 22+（支持 Node 22–26）与 `pnpm`
+- **Node.js 运行时**：Node.js 22.18+，项目指定 `pnpm 10.18.3`
 - **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.3`
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
 
@@ -92,14 +92,18 @@
 
 | 选项 | 说明 |
 |---|---|
-| `--local` | 使用当前项目 checkout，不联网拉取远端仓库 |
-| `--offline` | 不联网，仅复用已有的 `$DSH_HOME/repo` 本地缓存 |
+| `--local` | 使用选中的本地 checkout，跳过 Git 仓库同步 |
+| `--offline` | 复用已有的 `$DSH_HOME/repo`。补齐部署脚本依赖时使用 pnpm 的离线模式 |
 | `--link` | 使用当前 checkout 的工作区包以 `link:` 协议挂载（用于本地开发调试） |
 | `--repo-url <url>` | 指定仓库地址（也可通过 `DSH_ASSISTANT_REPO_URL` 设置） |
 | `--ref <branch-or-tag>` | 指定分支或标签（也可通过 `DSH_ASSISTANT_REPO_REF` 设置） |
 | `--home <dir>` | 指定数据根（默认 `~/.dsh-assistant`，也可通过 `ASSISTANT_HOME` 设置） |
 | `--no-systemd` | 跳过 `systemd --user` 单元写入与启用（适用于无 systemd 环境） |
-| `--dry-run` | 打印将执行的安装计划，不修改磁盘文件 |
+| `--dry-run` | 打印脚本安装计划。首次通过 CLI 在空白主机上执行时，CLI 仍可能先克隆仓库；需要只读预览时，在已有 checkout 运行 `dsh-assistant install --local --dry-run` |
+
+`--local` 和 `--offline` 均跳过 Git 同步。新建或重装 Profile 时，DSH 仍需解析插件依赖。离线安装前应准备好本地包和缓存。
+
+安装器会按需复制内置 skill 模板，如 `herdr-dev`，到实例的 `$DSH_HOME/skills/`。已有的 `SKILL.md` 会保留。
 
 ---
 
@@ -111,12 +115,39 @@
    chmod 600 ~/.config/dsh-assistant/env
    ```
 
-   - 配置至少一个消息通道：
-     - **Telegram**：设置 `TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_ALLOWED_USERS`；
-     - **企业微信智能机器人**：设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 与 `DSH_WECOM_ALLOWED_USERS`。
-   - 设置 Web 控制台访问令牌 `DSH_WEB_AUTH_TOKEN`（用于回环地址访问鉴权）。
+   凭据与选项见[环境变量模板](../deploy/templates/env.example)。消息通道可按需启用，纯 Web 部署可跳过下面的通道配置。
 
 2. 按需通过 DSH 配置模型供应商（或启动后在仅监听 `127.0.0.1` 的 Web 控制台中完成模型与备用模型配置）。
+
+### 4.1 消息通道
+
+| 通道 | 启用配置 |
+| --- | --- |
+| Telegram | 填写 BotFather 签发的 `TELEGRAM_BOT_TOKEN`，并用 `TELEGRAM_OWNER_ID` 配置一个或多个数字用户 ID（逗号分隔）。Token 为空或占位值时，默认 Profile 跳过 Telegram。 |
+| 企业微信智能机器人 | `DSH_WECOM_MODE=bot`，并设置 `DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和逗号分隔的成员白名单 `DSH_WECOM_ALLOWED_USERS`。 |
+| 企业微信自建应用 / 微信桥接 | 分别用 `DSH_WECOM_MODE=wecom` 或 `bridge`，按[模板](../deploy/templates/env.example)填写凭据和回调配置。两种模式默认监听本机，外部回调通过反向代理或隧道到达。 |
+
+修改 `env` 后重启服务。在「设置 → 个人助手 → 消息通道」核对 Telegram 的生效配置和企业微信各实例的健康状态。已启用的 Telegram 支持用 `DSH_TELEGRAM_STREAMING` 选择 `auto`、`edit` 或 `off`。两个通道可分别设置 `DSH_TELEGRAM_PROXY` 和 `DSH_WECOM_PROXY`。
+
+### 4.2 企业微信多实例
+
+在同一个 `assistant` 进程中接入多个企业微信账号时，用 `DSH_WECOM_INSTANCES` 列出全部实例。下面以两个智能机器人为例，在环境文件中替换示例凭据和成员 ID。
+
+```sh
+DSH_WECOM_INSTANCES=wecom,work
+DSH_WECOM_MODE=bot
+DSH_WECOM_BOT_ID=default-bot-id
+DSH_WECOM_BOT_SECRET=default-bot-secret
+DSH_WECOM_ALLOWED_USERS=owner-id
+DSH_WECOM_WORK_MODE=bot
+DSH_WECOM_WORK_BOT_ID=work-bot-id
+DSH_WECOM_WORK_BOT_SECRET=work-bot-secret
+DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
+```
+
+- 默认实例 `wecom` 读取无实例前缀的配置。Bundle 用非空的 `DSH_WECOM_MODE` 启用整条插件行，即使使用了实例前缀也要配置该变量。
+- 每个命名实例通过 `DSH_WECOM_<实例名大写>_` 覆盖共享变量，实例名中的连字符转为下划线。请为各实例显式写明模式、凭据和白名单。`wecom` 与 `bridge` 实例使用独立回调端口。
+- 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。详见 [Profile 配置示例](design/agent-delegation.md#yaml-默认值)及[多实例接口契约](notes/dsh-api-contract.md#183a-实例同进程多账号)。
 
 ---
 
@@ -130,7 +161,7 @@
    # ~/.dsh-assistant/repo/deploy/bin/doctor.sh
    ```
 
-2. **启动并设为开机自启**：
+2. **启动并检查服务**。默认安装时已启用用户单元，用户退出登录后继续运行还需要 lingering。
 
    ```sh
    dsh-assistant service start
@@ -150,17 +181,21 @@
    journalctl --user -u dsh-assistant.service -f
    ```
 
-   Web 控制台默认绑定 `127.0.0.1:18080`；在远程主机部署时，可通过 SSH 端口转发访问：
+   Web 控制台默认绑定 `127.0.0.1:18080`。在服务所在机器的图形桌面运行 `dsh-assistant web`，CLI 会使用当前服务日志中的 DSH 登录地址。在远程部署时，通过 SSH 端口转发访问：
 
    ```sh
    ssh -N -L 18080:127.0.0.1:18080 <remote-host>
    ```
+
+   在本机打开当前服务日志中以 `dsh web:` 开头的地址，保留 `?token=…`。若两端转发端口不同，使用本地端口。登录地址含凭据。
 
 ---
 
 ## 6. 常见问题与排错
 
 - **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3` 后重新运行安装即可。
-- **无 `systemd --user` 会话**：在容器或未启用用户级 systemd 的环境下，安装时添加 `--no-systemd`，改由前台运行 `dsh --profile assistant` 或自行托管进程。
+- **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
 - **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
+- **Telegram 卡片缺失**：确认受管服务已读取真实的 `TELEGRAM_BOT_TOKEN`，修改后重启服务。使用占位值的默认 Profile 不会启动 Telegram。
+- **企业微信实例已连接但收不到消息**：在 `channel-core.config.owners` 中检查实例同名白名单。连接状态只反映传输，授权由通道核心判断。
