@@ -259,6 +259,17 @@ if [ -f "$CONFIG_DIR/env" ] && [ "$(stat -c '%a' "$CONFIG_DIR/env")" != "600" ];
   run chmod 600 "$CONFIG_DIR/env"
 fi
 
+# 内置 skills 模板：只在缺失时落地，保留用户在本机对 skill 的自定义修改。
+if [ -d "$REPO_ROOT/deploy/templates/skills" ]; then
+  for skill_dir in "$REPO_ROOT/deploy/templates/skills"/*; do
+    [ -d "$skill_dir" ] || continue
+    skill_name="$(basename "$skill_dir")"
+    [ -f "$skill_dir/SKILL.md" ] || continue
+    run mkdir -p "$DSH_HOME/skills/$skill_name"
+    copy_if_missing "$skill_dir/SKILL.md" "$DSH_HOME/skills/$skill_name/SKILL.md" 600
+  done
+fi
+
 # ── 3. preset 快照 ────────────────────────────────────────────────────────────
 say "install: 生成 preset 快照并核对 row 引用（--web-app $WEB_APP_DIR）"
 # --strict：本 bundle 引用的 row id / 包名必须全部命中（安装时不允许"悄悄失效"的补丁）。
