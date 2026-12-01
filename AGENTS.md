@@ -1,55 +1,51 @@
-# 项目约定（dsh-ai-assistant）
+# dsh-ai-assistant 仓库开发约定
 
-设计见 `docs/design/`，DSH 接口事实见 `docs/notes/dsh-api-contract.md`。
+本仓库为 DeepSeek Harness（DSH）提供 `assistant` Profile。DSH 提供模型、工具、会话、调度、权限和 Web 控制台。本项目负责助理身份、长期记忆、IM 通道、消息治理和 Linux 部署运维。
 
-## 修改前
+宿主基线为 DSH `0.2.3-alpha.3`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 Node.js 22.18+、ESM 与 JSDoc，pnpm 版本见 [package.json](package.json)。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
 
-- 改通道、会话或事件代码前，阅读 `docs/notes/dsh-api-contract.md`。
-- 改 bundle 或 preset 前，阅读 `packages/assistant-bundle/cordis.patch.yml` 顶部说明及 `deploy/gen-preset.mjs` 的修改次数校验。
-- 改工具或 prompt section 前，阅读 `docs/notes/dsh-api-contract.md` §16（`ctx.tools.register` 与 `systemPrompt.section` 的确切契约）。
-- 改通道适配器前，阅读 `ChannelAdapter` 契约（`packages/channel-core/src/protocol.js`）与 §18（`capabilities`、企业微信回调事实）。
-- 已知实现限制见 `docs/notes/implementation-notes.md`；不要把待验证项描述为已完成。
-- `docs/design/backlog.md` 是滚动待办；历史调研和实例记录属于本地资料，不作为当前设计依据。
+## 架构与源码入口
+
+| 模块 | 职责及入口 |
+| --- | --- |
+| `assistant-bundle` | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)组合插件、配置 Web 回环监听和模式门控，随包交付生成的 [standard preset](packages/assistant-bundle/generated/preset-standard.patch.yml)。 |
+| `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)解析 daemon、`--once`、`--doctor` 模式并注册身份，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
+| `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批、角色与后台任务，以及锁、心跳和看门狗。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
+| `channel-telegram` / `channel-wecom` | 分别实现 [Telegram](packages/channel-telegram/src/index.js) 和[企业微信](packages/channel-wecom/src/index.js)的传输、归一化、渲染和平台交互，通过 `channelCore.registerAdapter` 接入核心。 |
+| `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从通道服务获取角色或任务的可选记忆作用域。 |
+| `src/` / `deploy/` | [Rust CLI](src/main.rs)提供运维入口，[升级事务](src/upgrade_transaction.rs)负责切换、回滚和恢复。[安装脚本](deploy/install.sh)装配 Profile、实例文件与 [systemd 用户单元](deploy/systemd/dsh-assistant.service.in)，[升级脚本](deploy/upgrade.sh)负责运行时准备及 Profile 安装等步骤。 |
+
+`assistant` Profile 按 `dsh-base` → `dsh-web-app` → `assistant-bundle` 加载，实例的 Profile 补丁最后应用。daemon 在同一 DSH 进程内运行 Web、调度和启用的通道。`--once` 和 `--doctor` 保留身份与记忆装配，关闭 Web 服务、调度和通道。
+
+仓库根 `AGENTS.md` 供维护本仓库的开发代理使用。[部署模板](deploy/templates/AGENTS.md.tmpl)由安装器在文件缺失时写入实例的 `$DSH_HOME/AGENTS.md`。实例数据、身份、用户配置和凭据留在各实例目录，凭据环境文件权限为 `600`。实例补丁写入对应 Profile。
+
+## 修改前查阅
+
+| 修改范围 | 入口文档 |
+| --- | --- |
+| 通道、会话、事件、审批和调度 | [DSH 接口契约](docs/notes/dsh-api-contract.md) §3–7、§13–14、§17，以及 [Profile 设计](docs/design/v4-定稿与实施计划.md) §7。 |
+| 通道适配器、入站回调和平台降级 | [ChannelAdapter 契约](packages/channel-core/src/protocol.js)、DSH 接口契约 §18 和[消息通道设计](docs/design/reliable-upgrade-and-messaging.md)。 |
+| 工具、动态提示词、角色委派和 Web 设置 | DSH 接口契约 §16、§20–21 和[角色与后台任务设计](docs/design/agent-delegation.md)。 |
+| Bundle、preset 或宿主版本 | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)顶部说明、[生成器](deploy/gen-preset.mjs)的替换次数与引用校验，以及 DSH 接口契约 §2、§9、§15。 |
+| 安装、服务生命周期、升级或备份 | [运维 CLI 设计](docs/design/rust-operations-cli.md)、[升级事务设计](docs/design/reliable-upgrade-and-messaging.md)和 DSH 接口契约 §19。 |
+
+[实现说明](docs/notes/implementation-notes.md)记录已知限制与真实环境验收缺口，[Backlog](docs/design/backlog.md)记录待办。当前设计以对应的设计文档、接口契约和源码为准。改动行为或接口时同步更新对应文档，记录与变更直接相关的验证缺口。
+
+## 维护约束
+
+- 带 carrier 的 DSH 事件使用 `ctx.on(name, fn, { global: true })`。IM 提问和审批还需 `prepend: true`，按会话绑定认领，未认领时调用 `next()` 交还宿主。
+- Patch 按 row ID 覆盖，`config` 整段替换。启动模式的 `disabled: !!js` 只使用全局对象与进程参数或环境变量，求值时服务尚未注入。保持一次性模式下的 Web 启动行与依赖行成组门控。
+- 入站先查收据和 owner 白名单，再下载附件。保持平台确认、通道收据与 DSH `requestId` 的各自语义。终稿按会话与回合结算，崩溃恢复只处理已有投递状态，不重放工具副作用。
+- `channel-core` 的 JSON 状态快照用 [`writeJsonAtomicSync`](packages/channel-core/src/json-store.js) 写入。收件箱日志、记忆 Markdown 和升级事务沿用各自的持久化实现。
+- 插件通过 `ctx.effect` 登记清理，由 DSH 启动器统一处理进程退出与信号。受管 daemon 由单一 systemd 用户单元托管，进程内 Worker 探测主线程停摆，systemd 按 `Restart=on-failure` 重启异常退出的实例。
 
 ## 开发与验证
 
-```sh
-pnpm install
-pnpm verify
-pnpm test
-pnpm typecheck
-node deploy/gen-preset.mjs --check
-```
+- 初始化开发依赖时运行 `pnpm install`。Node.js 测试使用 `node:test`，用例位于各包的 `test/` 或 `deploy/test/`。按改动运行对应文件，例如 `node --test packages/channel-core/test/outbound.test.js`。需要假宿主时优先复用[现有实现](packages/channel-core/test/support/fake-dsh.js)。
+- 修改 bundle、preset 或宿主基线时运行 `pnpm check:preset`，核对匹配基线的 DSH 安装树、快照与补丁引用。Shell 或 Rust 改动按实际影响选择脚本语法检查及相关测试，Rust 用例可使用 `cargo test --locked` 加测试名过滤。
+- 根目录 `pnpm typecheck` 按 [tsconfig.json](tsconfig.json) 检查各包的 `src/`、`types/` 及 `deploy/*.mjs`。`pnpm test` 运行各业务包和部署的 Node.js 测试，`pnpm verify` 汇总两者及 preset 检查。无过滤的 `cargo test --locked` 运行整个 Rust 测试套件。仅在任务授权相应范围时运行这些全量命令，纯文档改动检查 diff、格式和引用。
+- 真实 IM、模型、Web 和 systemd 行为以目标环境验收为准。安全问题仅采用静态分析、语法或类型检查、构建及不触发漏洞的常规回归。禁止漏洞复现、构造或运行利用载荷、模拟攻击及攻击性探测，同样适用于合成样本。
 
-- 使用纯 ESM JavaScript 与 JSDoc 类型；`pnpm typecheck` 必须通过。
-- `channel-core`、`channel-telegram`、`channel-wecom`、`assistant-startup` 和 `assistant-memory` 运行时只依赖 Node.js 内建模块和本项目包。
-- 带 carrier 的 DSH 事件监听必须使用 `ctx.on(name, fn, { global: true })`。
-- Patch 中的 `disabled: !!js` 表达式只能依赖全局对象；求值时注入服务尚不可用。
-- 状态文件写入必须使用 `writeJsonAtomicSync`。
-- 插件不得注册 `process.exit` 或 signal handler；进程退出由启动器处理。
-- 注释说明设计原因和边界，避免重复代码行为。
+## Herdr 协作
 
-测试使用 `node:test`，放在 `packages/<pkg>/test/`。需要 DSH 宿主时使用 `test/support/fake-dsh.js`，并按 API 契约维护。真实 Telegram、模型和 systemd 行为须在对应环境验证，不用 mock 结果替代真实环境结论。
-
-## 凭据与本地配置
-
-不得将凭据、个人运行配置或生成的实例数据提交到仓库。运行凭据保存在用户配置目录的环境文件中，并限制为 owner 可读写。项目 patch 使用 bundle 和 profile 配置，不写入共享 DSH 数据根的全局 patch。
-
-## 变更与安全验证
-
-- 代码与配置变更同步维护当前设计，已知验证缺口集中保存在实现说明中。
-- 崩溃恢复不重放副作用，重投依赖收据与请求 id 幂等。
-- 安全问题仅采用静态分析、类型/语法检查和不触发漏洞的常规回归；不构造或运行利用载荷、模拟攻击及攻击性探测，包括合成样本。
-
-## 当前项目状态
-
-- 宿主与结构：基于 DSH `0.2.3-alpha.3` 构建，包含 `channel-core`、`channel-telegram`、`channel-wecom`、`assistant-startup`、`assistant-memory`、`assistant-bundle` 六个工作区包、Rust CLI（`src/`，`dsh-assistant`）与 `deploy/` 部署升级脚本。
-- 已落地能力：Telegram 通道（含 Bot API 富文本表格与内联交互按钮优先认领）、企业微信通道（`bot` 智能机器人长连接 / `wecom` / `bridge` / `simulated`）、通道独立代理、备用模型回退、跨版本原地升级与 systemd user 常驻服务。
-- 限制与滚动计划：仍待验证项与已知限制以 `docs/notes/implementation-notes.md` 为准，后续规划见 `docs/design/backlog.md`。
-
-## Herdr 协作编排
-
-- 角色分工：
-  - `architect`：负责架构设计、需求澄清、任务拆解与统筹、改动审查与最终交付把关。
-  - `worker`：作为主要开发执行者，负责代码实现、测试编写、文档更新与全量验证（如 `pnpm verify`、`cargo test --locked`）。
-- 执行流程：方案确认 → `architect` 拆解并向 `worker` 下发明确范围与验收标准 → `worker` 实施并自动运行全量验证 → `architect` 审查 diff 与验证输出（无需重复跑全量验证；若发现缺陷并修复则做定向复验）→ 汇报交付。
+使用 Herdr 协作时，`architect` 负责设计、任务边界、验收标准和最终审查，`worker` 负责实现、文档更新和约定范围内的验证。`architect` 查看 diff 与验证结果，针对审查发现的问题安排定向复验。
