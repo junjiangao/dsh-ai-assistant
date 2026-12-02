@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -20,6 +20,7 @@ import {
   readUnitInfo,
   satisfiesRange,
   shimTarget,
+  toolchainInfo,
   unitMatchesTarget,
   unitState,
   verifyEnvFileLayout,
@@ -619,12 +620,14 @@ describe('P1-6：本地依赖从已安装 bundle 的解析作用域定位', () =
     }
   });
 
-  it('声明的本地依赖根本没装上：直接失败（绝不跳过）', () => {
+  it('声明的本地依赖根本没装上：判成 missing 并列出 absent（明确陈旧，绝不跳过）', () => {
     const root = tempDir();
     try {
       const repoRoot = join(root, 'repo');
       const ctx = seedBundle(root, repoRoot);
-      assert.throws(() => bundleFreshness({ home: ctx.home, repoRoot }), /找不到它声明的本地依赖 @junjiangao\/channel-core/u);
+      const freshness = bundleFreshness({ home: ctx.home, repoRoot });
+      assert.equal(freshness.state, 'missing');
+      assert.deepEqual(freshness.absent, ['@junjiangao/channel-core']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -792,6 +795,237 @@ describe('P1-5：unit-match 核对生效单元与本次目标', () => {
           /PATH 里找不到 node|不是同一份/u);
       } finally {
         process.env.PATH = savedPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('快照比对：明确陈旧 vs 读取错误', () => {
+  /** @param {string} root */
+  function seed(root) {
+    const repoRoot = join(root, 'repo');
+    const source = join(repoRoot, 'packages', 'assistant-bundle');
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, 'package.json'), JSON.stringify({
+      name: '@junjiangao/assistant-bundle',
+      dependencies: { '@junjiangao/channel-core': 'file:../channel-core' }
+    }));
+    writeFileSync(join(source, 'index.js'), 'export {};\n');
+    mkdirSync(join(repoRoot, 'packages', 'channel-core'), { recursive: true });
+    writeFileSync(join(repoRoot, 'packages', 'channel-core', 'package.json'), JSON.stringify({ name: '@junjiangao/channel-core' }));
+    writeFileSync(join(repoRoot, 'packages', 'channel-core', 'index.js'), 'export {};\n');
+    return { repoRoot, source };
+  }
+
+  it('profile 里没有 bundle 时给 missing（明确没装），不是读取错误', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot } = seed(root);
+      const freshness = bundleFreshness({ home: join(root, 'home'), repoRoot });
+      assert.equal(freshness.state, 'missing');
+      assert.deepEqual(freshness.absent, []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('声明了本地子包却没装出来：state=missing 且列在 absent 里', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot, source } = seed(root);
+      const installed = join(root, 'home', 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
+      mkdirSync(installed, { recursive: true });
+      writeFileSync(join(installed, 'package.json'), JSON.stringify({
+        name: '@junjiangao/assistant-bundle',
+        dependencies: { '@junjiangao/channel-core': 'file:../channel-core' }
+      }));
+      writeFileSync(join(installed, 'index.js'), readFileSync(join(source, 'index.js')));
+      const freshness = bundleFreshness({ home: join(root, 'home'), repoRoot });
+      assert.equal(freshness.state, 'missing');
+      assert.deepEqual(freshness.absent, ['@junjiangao/channel-core']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('仓库里的清单是坏 JSON：直接报错，不判成陈旧', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot, source } = seed(root);
+      writeFileSync(join(source, 'package.json'), '{"name":');
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /不是合法 JSON/u
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('仓库里根本没有 assistant-bundle：报错而不是当成 fresh', () => {
+    const root = tempDir();
+    try {
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /仓库里找不到/u
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('快照目录读不动（权限）：报错而不是判成缺文件', () => {
+    const root = tempDir();
+    const bundleDir = join(root, 'home', 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
+    const blocked = join(bundleDir, 'generated');
+    try {
+      const { repoRoot } = seed(root);
+      mkdirSync(blocked, { recursive: true });
+      writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({ name: '@junjiangao/assistant-bundle', dependencies: {} }));
+      writeFileSync(join(blocked, 'preset.yml'), 'x\n');
+      chmodSync(blocked, 0o000);
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /无法列出|无法读取/u
+      );
+    } finally {
+      chmodSync(blocked, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('安装端 bundle 整个缺失时也要先验仓库清单：子包目录没了就报错', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot } = seed(root);
+      rmSync(join(repoRoot, 'packages', 'channel-core'), { recursive: true, force: true });
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /源目录不存在：checkout 不完整/u,
+        '半个 checkout 不能判成 missing 去触发冷重建'
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('安装端 bundle 缺失 + 仓库子包 package.json 损坏：报错而不是 missing', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot } = seed(root);
+      writeFileSync(join(repoRoot, 'packages', 'channel-core', 'package.json'), '{"name":');
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /不是合法 JSON/u
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('本地子包没装出来（absent）同样先验仓库清单：坏了就报错', () => {
+    const root = tempDir();
+    try {
+      const { repoRoot } = seed(root);
+      // 安装端 bundle 在、但 channel-core 没装出来：正常会记 absent -> missing。
+      const installed = join(root, 'home', 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
+      mkdirSync(installed, { recursive: true });
+      writeFileSync(join(installed, 'package.json'), JSON.stringify({
+        name: '@junjiangao/assistant-bundle',
+        dependencies: { '@junjiangao/channel-core': 'file:../channel-core' }
+      }));
+      writeFileSync(join(installed, 'index.js'), 'export {};\n');
+      rmSync(join(repoRoot, 'packages', 'channel-core', 'package.json'));
+      assert.throws(
+        () => bundleFreshness({ home: join(root, 'home'), repoRoot }),
+        /没有可用的 package\.json/u
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('compareTrees 的源清单缺失：报错，不退回"比全部文件"', () => {
+    const root = tempDir();
+    try {
+      const source = join(root, 'source');
+      const target = join(root, 'target');
+      mkdirSync(source, { recursive: true });
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(source, 'index.js'), 'export {};\n');
+      writeFileSync(join(target, 'index.js'), 'export {};\n');
+      assert.throws(() => compareTrees(source, target), /没有可用的 package\.json/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('预检工具链信息：pnpm 路径与实跑版本', () => {
+  it('dry-run 只报 package.json 声明，绝不执行 pnpm', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    try {
+      mkdirSync(binDir, { recursive: true });
+      const marker = join(root, 'pnpm-called');
+      writeFileSync(join(binDir, 'pnpm'), '#!/bin/sh\ntouch ' + marker + '\n');
+      chmodSync(join(binDir, 'pnpm'), 0o755);
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ packageManager: 'pnpm@10.18.3' }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        const info = toolchainInfo({ home: join(root, 'home'), repoRoot, dryRun: true });
+        assert.equal(info.repopm, 'pnpm@10.18.3');
+        assert.equal(info.pnpmversion, '');
+        assert.equal(info.profilepnpm, '');
+        assert.ok(!existsSync(marker), 'dry-run 不许执行 pnpm');
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('真实执行时同时报 PATH 版本与 profile 目录里的版本（带禁止自动切换的开关）', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    try {
+      mkdirSync(binDir, { recursive: true });
+      const marker = join(root, 'pnpm-args');
+      // 假 pnpm 记下参数与开关，并按 cwd 给出不同版本，证明"profile 实跑"确实换了目录。
+      writeFileSync(join(binDir, 'pnpm'),
+        '#!/bin/sh\n'
+        + 'printf "%s|%s\n" "$*" "${npm_config_manage_package_manager_versions:-}" >> ' + marker + '\n'
+        + 'case "$PWD" in\n'
+        + '  *profiles/assistant) echo 12.25.1 ;;\n'
+        + '  *) echo 10.18.3 ;;\n'
+        + 'esac\n');
+      chmodSync(join(binDir, 'pnpm'), 0o755);
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ packageManager: 'pnpm@10.18.3' }));
+      const home = join(root, 'home');
+      mkdirSync(join(home, 'profiles', 'assistant'), { recursive: true });
+      writeFileSync(join(home, 'profiles', 'assistant', 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.25.1' }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        const info = toolchainInfo({ home, repoRoot });
+        assert.equal(info.pnpmversion, '10.18.3');
+        assert.equal(info.profilepnpm, '12.25.1');
+        assert.equal(info.profilepm, 'pnpm@12.25.1');
+        const calls = readFileSync(marker, 'utf8').trim().split('\n');
+        assert.equal(calls.length, 2, 'PATH 一次 + profile 目录一次');
+        for (const call of calls) assert.match(call, /--version\|false$/u, '必须带 manage-package-manager-versions=false');
+      } finally {
+        process.env.PATH = originalPath;
       }
     } finally {
       rmSync(root, { recursive: true, force: true });

@@ -34,6 +34,26 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 
 升级事务进入最终状态（`committed` / `rolled_back` / `failed`）时，CLI 原子写入 `$DSH_HOME/run/upgrade-result.json`（权限 `0600`，含 `status`、`finishedAt`、`fromDshVersion`、`toDshVersion`、`summary` 及可选 `logPath`，读取 `DSH_ASSISTANT_UPGRADE_LOG`）。锁竞争拒绝场景不会覆写正在进行的升级结果。
 
+结果里另记三个应用侧 commit，用来区分"仓库已同步到哪个 commit"与"Profile 里实际生效的是哪个 commit"（DSH 版本相同不代表应用代码升级了）。**三者语义严格分开，没有可靠来源时写 `null`，绝不拿当前 repo HEAD 冒充 Profile 版本**：
+
+| 字段 | 含义 | 何时为 `null` |
+|---|---|---|
+| `fromAppCommit` | 本进程开始升级（`--sync` 之前）时读到的仓库 HEAD | 当时读不到仓库/没有 HEAD（`git` 不可用、`$DSH_HOME/repo` 还没初始化） |
+| `toAppCommit` | 升级结束时（成功、回滚、回滚失败、`--sync` 失败）**重新读取**的仓库 HEAD | 结束时读不到 |
+| `effectiveAppCommit` | Profile 里实际生效的应用 commit | 见下 |
+
+`effectiveAppCommit` 的取值来源：提交 → 本次 `__upgrade-commit` 记下的安装后 HEAD；回滚成功 → `checkpoint` 时从上一份 `upgrade-result.json` 取出并写入 journal 的 `previousEffectiveAppCommit`（首次升级没有历史，为 `null`）；回滚失败 → `null`（Profile 内容未知，不能声称已恢复）；`--sync` 失败（未触碰 Profile）→ 上一份结果里的 `effectiveAppCommit`。因此"连续两次失败回滚"或"运维先 `git pull` 再升级失败"都不会把 repo 的新 HEAD 误报成 Profile 的版本。
+
+`effectiveAppCommit` 的**持久化顺序**：提交成功时先原子写入 `upgrade-result.json`（含该字段）并确认成功，**之后**才清理事务目录；写入失败就保留事务目录（唯一恢复依据）并让本次升级显式失败，不吞错、不宣告成功。`--recover`（以及任何后续升级开始前）遇到 `phase == "committed"` 的残留事务时，先用事务里的 `appCommit` **幂等补齐**结果文件，落盘成功后再清理事务目录；补齐失败同样保留事务并报错。因此"提交后、写结果前"崩溃不会丢掉已经生效的版本。
+
+有残留事务目录时，"上一次已确立的生效 commit"**不读** `upgrade-result.json`（那份结果可能还是旧的）：`committed` 事务取它自己的 `appCommit`；其它未完成阶段（`stopping`/`protected`/`restored`）或事务日志损坏一律视为未知（`null`）。本次事务自己的事务目录不算残留。
+
+另有 `coldRebuild`（`{attempted, state, backupPath, reason, moved}` 或 `null`）。`deploy/upgrade.sh` 的预检还会打印 PATH 的 pnpm 路径与"禁止自动切换时可用版本"、根仓库 `packageManager`、Profile 目录里实跑的 pnpm 版本与 Profile 自己声明的 `packageManager`、repo commit。
+
+零写入范围限定**普通 `--dry-run`**：它不建事务、不写 `upgrade-result.json`、不执行包管理器。`--sync --dry-run` 仍会拉取并切换 `$DSH_HOME/repo` 缓存，不属于零写入。
+
+`file:` 快照在同路径升级时可能整体停在旧内容。受管事务把它当可恢复的写入：先把 `profiles/assistant/node_modules` 整份 rename 进 `<journal>/stale-node-modules`（`__upgrade-cold-rebuild-prepare`，先落 `state=moving`，rename 后落 `moved`；`__upgrade-cold-rebuild-done` 落 `rebuilt`），再 `dsh plugin --profile assistant install`，二次校验仍不一致即失败。rename 跨文件系统（EXDEV）或备份位置已存在时直接报错，**不退化成删除后重装**；本次已尝试过冷重建时拒绝重试。中断在这三个状态点都能用 `upgrade --recover` 从 `previous-profile` 离线恢复（不调 pnpm、不联网），提交或回滚清理事务目录时一并删除 `stale-node-modules`，原实例本来没在运行时恢复后仍保持停机。
+
 ### IM `/upgrade` 协同
 
 `channel-core` 提供 `/upgrade [check|run|status]` 命令，仅允许私聊 owner、单 owner 或群管理员（`entryAdministrators`）调用，全部操作写入审计日志：

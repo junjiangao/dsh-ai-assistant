@@ -382,6 +382,29 @@ else
 fi
 say "upgrade: 单元来源    $([ "$UNITEFFECTIVE" = "yes" ] && echo "systemctl 生效属性" || echo "磁盘模板")"
 say "upgrade: preset 校验 $PRESET_CHECK"
+# pnpm 现场：升级事故里最常见的是"以为用的 pnpm 与实际子进程用的不是一个版本"。
+# 三者都如实打印（PATH 的、仓库 package.json 声明的、profile 目录里实跑出来的），
+# 子进程带 manage-package-manager-versions=false，预检不会为此去下载另一个 pnpm。
+toolinfo_args=(toolinfo --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")
+tool_missing="未知"
+if [ "$DRY_RUN" -eq 1 ]; then
+  toolinfo_args+=(--dry-run)
+  tool_missing="dry-run 未执行"
+fi
+if toolinfo="$(lib "${toolinfo_args[@]}")"; then
+  tool_pnpm_path="$(kv "$toolinfo" pnpmpath)"
+  tool_pnpm_version="$(kv "$toolinfo" pnpmversion)"
+  tool_profile_pnpm="$(kv "$toolinfo" profilepnpm)"
+  repo_pnpm="$(kv "$toolinfo" repopm)"
+  profile_pm="$(kv "$toolinfo" profilepm)"
+  say "upgrade: pnpm        ${tool_pnpm_path:-（PATH 里没有 pnpm）}（禁止自动切换时可用版本 ${tool_pnpm_version:-$tool_missing}）"
+  say "upgrade: 仓库 pnpm   ${repo_pnpm:-（未声明）}（根 package.json 的 packageManager）"
+  say "upgrade: Profile pnpm ${tool_profile_pnpm:-$tool_missing}（在 profile 目录实跑；禁止自动切换时的可用版本）"
+  say "upgrade: Profile 声明 ${profile_pm:-（未声明）}（profile package.json 的 packageManager）"
+  say "upgrade: 仓库 commit $(kv "$toolinfo" repocommit)"
+else
+  warn "读不到 pnpm / 仓库 commit 的预检信息（不影响继续，但排障时缺少现场）"
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   say "upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor"
@@ -489,17 +512,41 @@ if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
   say "upgrade: 生效单元已指向 $DSH_TARGET（$(kv "$unit_match_out" unitFile)）"
 fi
 if [ "$PROTOCOL" = "file" ]; then
-  freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"
+  # 只接受两种明确结论：fresh 放行；stale/missing 走冷重建。读不动（权限/坏清单）直接失败，
+  # 绝不把"读不出来"当成"陈旧"去动 node_modules。
+  if ! freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"; then
+    die "无法比对 file: 快照与仓库（权限/清单读取失败）：本次没有动 node_modules，先修好再升级"
+  fi
   if [ "$(kv "$freshness" state)" != "fresh" ]; then
-    say "upgrade: file: 快照与仓库不一致（缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)），重新 add 一次"
-    require_stopped "重新 add file: 快照前"
-    DSH_BIN="$DSH_TARGET" "$DSH_TARGET" plugin --profile assistant add \
-      "file:$REPO_ROOT/packages/assistant-bundle" \
-      || die "重新 add file: 快照失败；服务保持停机"
-    freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"
-    if [ "$(kv "$freshness" state)" != "fresh" ]; then
-      die "file: 快照刷新后仍与仓库不一致（缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)）：pnpm 的硬链接快照在同路径升级下无法保证新内容生效。换一个独立 checkout 后重跑，或改用 link: 开发模式"
+    detail="缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)｜未装本地包 $(kv "$freshness" absent)"
+    if [ "$NATIVE_TRANSACTION" -eq 0 ]; then
+      die "file: 快照与仓库不一致（$detail）
+upgrade: 当前不是受管升级入口：不会移动/删除 node_modules（移走后无法自动回滚）。
+upgrade: 改用 dsh-assistant upgrade（Rust 事务，失败可离线恢复旧 Profile），
+upgrade: 或人工停服后移走 $ASSISTANT_HOME/profiles/assistant/node_modules 再重跑本脚本"
     fi
+    # pnpm 的 file: 依赖是硬链接快照：同路径升级时可能整体停在旧内容（pnpm 10 甚至会在无 TTY 时
+    # 直接 abort 删除 modules 目录）。唯一确定有效的做法是整份移走 node_modules 再装一次。
+    say "upgrade: file: 快照与仓库不一致（$detail）：冷重建 Profile 依赖"
+    reason="state=$(kv "$freshness" state) missing=$(kv "$freshness" missing) changed=$(kv "$freshness" changed) extra=$(kv "$freshness" extra) absent=$(kv "$freshness" absent)"
+    if ! "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "$reason"; then
+      die "无法把旧的 node_modules 移进事务目录（跨文件系统或权限问题）：已停在安装前，升级事务会离线恢复旧 Profile"
+    fi
+    require_stopped "冷重建 profile 依赖前"
+    say "upgrade: 重新安装 profile 依赖（node_modules 已由事务移走）"
+    DSH_BIN="$DSH_TARGET" ASSISTANT_CONFIG_DIR="$CONFIG_DIR" \
+      "$DSH_TARGET" plugin --profile assistant install \
+      || die "冷重建后重装 profile 失败：升级事务会离线恢复旧 Profile"
+    "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-done \
+      || die "冷重建状态未落盘：升级事务会离线恢复旧 Profile"
+    if ! freshness="$(lib freshness --home "$ASSISTANT_HOME" --repo "$REPO_ROOT")"; then
+      die "冷重建后无法比对新快照：升级事务会离线恢复旧 Profile"
+    fi
+    if [ "$(kv "$freshness" state)" != "fresh" ]; then
+      die "冷重建后 file: 快照仍与仓库不一致（缺失 $(kv "$freshness" missing)｜残留 $(kv "$freshness" extra)｜内容陈旧 $(kv "$freshness" changed)｜未装本地包 $(kv "$freshness" absent)）
+upgrade: 本次不再重试（pnpm 12.25.1 实测冷重建可刷新；仍不一致说明安装没写进 profile），升级事务会离线恢复旧 Profile"
+    fi
+    say "upgrade: 冷重建完成，file: 快照已与仓库一致"
   fi
 fi
 say "upgrade: 安装后校验通过（dsh-web-app=$INSTALLED_WEBAPP，dsh-base=$INSTALLED_BASE）"

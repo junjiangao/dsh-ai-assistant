@@ -11,7 +11,8 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -60,6 +61,47 @@ export function readJson(file) {
     return JSON.parse(readFileSync(file, 'utf8'));
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * 严格读 JSON：只有"文件不存在"返回 undefined。
+ *
+ * 权限、磁盘、语法错误必须直接失败 —— 把 EACCES 或半截 JSON 当成"没装过"会让升级做出
+ * 错误判断（例如把读不出来的快照判成 missing，然后去动 node_modules）。
+ * @param {string} file
+ * @returns {any}
+ */
+export function readJsonStrict(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    const code = String(/** @type {any} */ (error)?.code ?? '');
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    fail('读取 ' + file + ' 失败（' + (code || String(error)) + '）：权限或磁盘错误不能被当成"没装过"');
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    fail(file + ' 不是合法 JSON（' + (error instanceof Error ? error.message : String(error)) + '）');
+  }
+}
+
+/**
+ * 路径是否存在：ENOENT/ENOTDIR 算"明确不存在"，其它错误直接失败。
+ * existsSync 会把 EACCES 也当成 false，正是"权限问题被误判成没装"的来源。
+ * @param {string} path
+ * @returns {'present'|'absent'}
+ */
+export function pathPresence(path) {
+  try {
+    lstatSync(path);
+    return 'present';
+  } catch (error) {
+    const code = String(/** @type {any} */ (error)?.code ?? '');
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent';
+    fail('无法读取 ' + path + '（' + (code || String(error)) + '）：先修权限，别把读不出来当成"没装"');
   }
 }
 
@@ -228,7 +270,7 @@ export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMism
  * 执行一条命令并抓 stdout；失败时返回 ok:false 而不是抛错（判定逻辑要自己给消息）。
  * @param {string} command
  * @param {string[]} args
- * @param {{ cwd?: string }} [options]
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv }} [options]
  * @returns {{ ok: boolean, out: string, err: string }}
  */
 export function run(command, args, options = {}) {
@@ -848,8 +890,12 @@ function collectFiles(dir, into, budget = 4000) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
+  } catch (error) {
+    const code = String(/** @type {any} */ (error)?.code ?? '');
+    // 只有"目录不存在"可以安静跳过；读不动一个存在的目录意味着这一侧的清单不完整，
+    // 继续比下去会得出"文件缺失"这种假结论。
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    fail('无法列出 ' + dir + '（' + (code || String(error)) + '）：权限或磁盘错误会让快照比对失真');
   }
   for (const entry of entries) {
     if (into.length >= budget) return;
@@ -867,13 +913,18 @@ function collectFiles(dir, into, budget = 4000) {
  * @returns {{ missing: string[], extra: string[], changed: string[] }}
  */
 export function compareTrees(source, installed) {
+  // 源清单是"该有哪些文件"的唯一依据：缺失/损坏时不能退回"比全部文件"，
+  // 否则一个半坏 checkout 会被判成 stale，进而去冷重建真实 Profile。
+  const manifest = readJsonStrict(join(source, 'package.json'));
+  if (manifest === undefined) {
+    fail(source + ' 里没有可用的 package.json（缺失、不可读或不是合法 JSON）：无法判断快照该有哪些文件');
+  }
   /** @type {string[]} */
   const sourceFiles = [];
   /** @type {string[]} */
   const installedFiles = [];
   collectFiles(source, sourceFiles);
   collectFiles(installed, installedFiles);
-  const manifest = readJson(join(source, 'package.json'));
   const bin = typeof manifest?.bin === 'string' ? [manifest.bin] : Object.values(manifest?.bin ?? {});
   const packPaths = Array.isArray(manifest?.files)
     ? [...manifest.files, manifest.main, ...bin]
@@ -912,23 +963,47 @@ function hashFile(file) {
 }
 
 /**
+ * 校验仓库侧源包：目录必须存在且可读，package.json 必须存在、可读、是合法 JSON。
+ * 这里失败一律抛错（不是 stale/missing）：升级不能因为"仓库 checkout 不完整"去动 Profile 的
+ * node_modules——把半个 checkout 判成陈旧比直接失败危险得多。
+ * @param {string} name 包名（报错定位用）
+ * @param {string} source 源包目录
+ */
+function requireSourceManifest(name, source) {
+  if (pathPresence(source) === 'absent') {
+    fail('仓库里声明了本地依赖 ' + name + '（' + source + '），但源目录不存在：checkout 不完整');
+  }
+  if (readJsonStrict(join(source, 'package.json')) === undefined) {
+    fail(source + ' 里没有可用的 package.json（缺失、不可读或不是合法 JSON）：无法确定 ' + name + ' 的快照内容');
+  }
+}
+
+/**
  * file: 快照是否真的被刷新过。
  *
  * 只查"同名文件在不在"不够：pnpm 的 file: 快照会把包文件硬链接进 profile，
  * 于是"内容被改过但没重新 add"、"源包删了文件而快照还留着"、以及 **同级的本地 workspace 依赖**
  * （channel-core / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
  * 所以这里逐文件比内容哈希，并同时比对 bundle 声明为本地依赖的那些同级包。
+ *
+ * 结论分三类，供 upgrade.sh 决定能不能动 node_modules：
+ *   fresh          —— 一致；
+ *   stale/missing  —— **明确**认得出旧内容（含"本地子包整个没装上"，记在 absent 里）；
+ *   其它读取错误   —— 直接失败（readJsonStrict / pathPresence / collectFiles 抛出），不当成 stale。
  * @param {{ home: string, repoRoot: string }} input
- * @returns {{ state: 'fresh'|'stale'|'missing', missing: string[], extra: string[], changed: string[], packages: string[] }}
+ * @returns {{ state: 'fresh'|'stale'|'missing', missing: string[], extra: string[], changed: string[], absent: string[], packages: string[] }}
  */
 export function bundleFreshness({ home, repoRoot }) {
   const profileDir = join(home, 'profiles', 'assistant');
   const sourceDir = join(repoRoot, 'packages', 'assistant-bundle');
   const installed = join(profileDir, 'node_modules', BUNDLE_NAME);
-  const empty = { missing: [], extra: [], changed: [], packages: [] };
-  if (!existsSync(installed)) return { state: 'missing', ...empty };
-
-  const sourceBundleManifest = readJson(join(sourceDir, 'package.json'));
+  const empty = { missing: [], extra: [], changed: [], absent: [], packages: [] };
+  if (pathPresence(sourceDir) === 'absent') {
+    fail('仓库里找不到 ' + sourceDir + '：--repo 指错了，或这份 checkout 不完整');
+  }
+  // 先校验仓库侧清单：它坏了就没法定义"正确内容"，这时连 missing 都不能给（否则会拿坏清单去重装）。
+  const sourceBundleManifest = readJsonStrict(join(sourceDir, 'package.json'));
+  if (sourceBundleManifest === undefined) fail(sourceDir + ' 里没有 package.json，无法判断快照该有哪些本地依赖');
   /** @type {string[]} */
   const packages = [BUNDLE_NAME];
   /**
@@ -940,9 +1015,15 @@ export function bundleFreshness({ home, repoRoot }) {
   for (const [name, spec] of Object.entries(sourceBundleManifest?.dependencies ?? {})) {
     const text = String(spec);
     if (!/^(file|link):/u.test(text)) continue;
-    localDeps.push({ name, source: resolve(sourceDir, text.replace(/^(file|link):/u, '')) });
+    const source = resolve(sourceDir, text.replace(/^(file|link):/u, ''));
+    // 必须在任何 missing / absent 提前返回之前把仓库侧验完：半个 checkout 会让
+    // "装出来的和仓库不一样"看起来像快照陈旧，从而去移走真实 Profile 的 node_modules。
+    requireSourceManifest(name, source);
+    localDeps.push({ name, source });
     packages.push(name);
   }
+  // 仓库侧全部可读之后才允许给出 missing/absent 结论；读不动就是错误，不是陈旧。
+  if (pathPresence(installed) === 'absent') return { state: 'missing', ...empty };
 
   /** @type {string[]} */
   const missing = [];
@@ -950,32 +1031,67 @@ export function bundleFreshness({ home, repoRoot }) {
   const extra = [];
   /** @type {string[]} */
   const changed = [];
+  /** @type {string[]} */
+  const absent = [];
   for (const { name, source } of [{ name: BUNDLE_NAME, source: sourceDir }, ...localDeps]) {
-    if (!existsSync(source)) continue;
     // 从**已安装 bundle 自己的解析作用域**找依赖：pnpm 把它放在 <bundle>/node_modules（或
     // 虚拟 store 里），profile 顶层的 node_modules 不一定有；直接从 profile 顶层找会漏判。
     const target = name === BUNDLE_NAME ? installed : resolvePackageDir(installed, name);
     if (target === undefined) {
-      // 声明了却没装出来 ⇒ 快照是半装的。这里必须直接失败：跳过会让"旧代码还在跑"看起来像已升级。
-      fail([
-        '已安装的 ' + BUNDLE_NAME + ' 里找不到它声明的本地依赖 ' + name + '：',
-        '  已安装 bundle = ' + installed,
-        '  （从 bundle 的解析作用域逐级向上找 node_modules/' + name + ' 都没有）',
-        '重装 profile：deploy/install.sh（' + name + ' 必须与 bundle 一起装上）'
-      ].join('\n'));
+      // 声明了却没装出来 ⇒ 快照是半装的。这是**明确认得**的陈旧形态（resolved 后没落盘），
+      // 交给 upgrade.sh 走冷重建；绝不能当成 fresh 放过去。
+      absent.push(name);
+      continue;
     }
     const diff = compareTrees(source, target);
     for (const file of diff.missing) missing.push(name + '/' + file);
     for (const file of diff.extra) extra.push(name + '/' + file);
     for (const file of diff.changed) changed.push(name + '/' + file);
   }
-  const state = missing.length === 0 && extra.length === 0 && changed.length === 0 ? 'fresh' : 'stale';
+  const clean = missing.length === 0 && extra.length === 0 && changed.length === 0 && absent.length === 0;
   return {
-    state,
+    state: clean ? 'fresh' : (absent.length > 0 && missing.length === 0 && changed.length === 0 && extra.length === 0 ? 'missing' : 'stale'),
     missing: missing.slice(0, 20),
     extra: extra.slice(0, 20),
     changed: changed.slice(0, 20),
+    absent: absent.slice(0, 20),
     packages: packages.slice(0, 20)
+  };
+}
+
+/**
+ * 预检用：实际会使用的 pnpm 与仓库状态。
+ *
+ * 升级现场最常见的事故是"以为用的 pnpm 与实际子进程用的不是一个版本"，所以三者都要如实打印：
+ * PATH 的 pnpm 与实际解析到的版本、仓库 package.json 声明的 packageManager、以及 profile 目录里
+ * 再跑一次 `pnpm --version` 得到的版本。子进程带 manage-package-manager-versions=false，
+ * 避免预检为了报版本去下另一个 pnpm（升级预检必须能在离线/弱网下跑完）。
+ * dry-run 保持"只读预检不执行任何包管理器"的约定：那时只报路径与 package.json 声明，
+ * 版本字段留空（由调用方显示成"dry-run 未执行"）。
+ * @param {{ home: string, repoRoot: string, dryRun?: boolean }} input
+ * @returns {Record<string, string>}
+ */
+export function toolchainInfo({ home, repoRoot, dryRun = false }) {
+  const offline = { npm_config_manage_package_manager_versions: 'false' };
+  const viaPath = run('sh', ['-c', 'command -v pnpm']);
+  const pnpmPath = viaPath.ok ? viaPath.out : '';
+  const repoManifest = readJson(join(repoRoot, 'package.json'));
+  const profileDir = join(home, 'profiles', 'assistant');
+  const profileManifest = readJson(join(profileDir, 'package.json'));
+  /** @param {string} cwd @returns {string} */
+  const spawn = (cwd) => (dryRun || pnpmPath === '' || pathPresence(cwd) === 'absent'
+    ? ''
+    : run(pnpmPath, ['--version'], { cwd, env: { ...process.env, ...offline } }).out);
+  const pnpmVersion = spawn(tmpdir());
+  const profileVersion = spawn(profileDir);
+  const head = run('git', ['-C', repoRoot, 'rev-parse', 'HEAD']);
+  return {
+    pnpmpath: pnpmPath,
+    pnpmversion: pnpmVersion.split('\n').at(-1) ?? '',
+    repopm: typeof repoManifest?.packageManager === 'string' ? repoManifest.packageManager : '',
+    profilepm: typeof profileManifest?.packageManager === 'string' ? profileManifest.packageManager : '',
+    profilepnpm: profileVersion.split('\n').at(-1) ?? '',
+    repocommit: head.ok ? head.out : ''
   };
 }
 
@@ -993,7 +1109,7 @@ export function resolvePackageDir(fromDir, name) {
   let current = realpathOrResolve(fromDir);
   for (let depth = 0; depth < 40; depth += 1) {
     const candidate = join(current, 'node_modules', name);
-    if (existsSync(join(candidate, 'package.json'))) return candidate;
+    if (pathPresence(join(candidate, 'package.json')) === 'present') return candidate;
     const parent = dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -1785,6 +1901,14 @@ export function main(argv) {
       emit(bundleFreshness({ home: flags.home ?? fail('缺少 --home'), repoRoot: flags.repo ?? fail('缺少 --repo') }));
       return 0;
     }
+    if (command === 'toolinfo') {
+      emit(toolchainInfo({
+        home: flags.home ?? fail('缺少 --home'),
+        repoRoot: flags.repo ?? fail('缺少 --repo'),
+        dryRun: flags['dry-run'] !== undefined
+      }));
+      return 0;
+    }
     if (command === 'unit') {
       emit(readUnitInfo({ unitFile: flags.file ?? fail('缺少 --file') }));
       return 0;
@@ -1863,7 +1987,7 @@ export function main(argv) {
       return 0;
     }
     process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|source-verify|source-worktree|'
-      + 'source-build-verify|install-tree|profile|freshness|unit|unit-effective|unit-state|unit-binding|unit-match|'
+      + 'source-build-verify|install-tree|profile|freshness|toolinfo|unit|unit-effective|unit-state|unit-binding|unit-match|'
       + 'env-check|writable|preset-clean|toolchain|heartbeat|pid> [--key value]\n');
     return 2;
   } catch (error) {

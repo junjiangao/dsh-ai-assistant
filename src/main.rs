@@ -81,6 +81,10 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
         Some("__upgrade-commit") => upgrade_transaction::commit().map(|()| 0),
         Some("__upgrade-start") => upgrade_transaction::start().map(|()| 0),
+        Some("__upgrade-cold-rebuild-prepare") => {
+            upgrade_transaction::cold_rebuild_prepare(&args[1..]).map(|()| 0)
+        }
+        Some("__upgrade-cold-rebuild-done") => upgrade_transaction::cold_rebuild_done().map(|()| 0),
         Some("__upgrade-stage-runtime") => {
             upgrade_transaction::stage_runtime(&args[1..]).map(|()| 0)
         }
@@ -159,6 +163,13 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
 
+    // 先记下 repo 当前的 HEAD 与"上一次已确立的 Profile 生效 commit"：--sync 之后
+    // 仓库 HEAD 会变，而 Profile 生效版本只能来自上一次升级结果，绝不拿当前 HEAD 冒充。
+    let resolved = repo_root(explicit_repo, &home)?;
+    let from_app_commit = resolved.as_deref().and_then(upgrade_transaction::app_commit);
+    let previous_effective = upgrade_transaction::previous_effective(&home);
+    let head_repo = resolved.clone();
+
     let root = if sync {
         let effective_url = repo_url
             .or_else(|| {
@@ -176,7 +187,6 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
 
         let cache = home.join("repo");
-        let resolved = repo_root(explicit_repo, &home)?;
         let sync_result = match resolved {
             None => sync_repo_cache(&home, &effective_url, &effective_ref),
             Some(root) => {
@@ -203,12 +213,27 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             Err(error) => {
                 if !is_dry_or_help && home.exists() {
                     let from_ver = upgrade_transaction::probe_dsh_version(None);
-                    let _ = upgrade_transaction::write_upgrade_result(
+                    // 同步可能在 checkout 到目标 commit 之后才失败（例如新代码缺部署脚本），
+                    // 所以结束时必须重新读一次 HEAD；Profile 没被碰过，生效版本沿用上一次的。
+                    let cache = home.join("repo");
+                    let repo_at_end = head_repo
+                        .clone()
+                        .or_else(|| cache.exists().then_some(cache));
+                    let facts = upgrade_transaction::UpgradeFacts {
+                        from_app_commit: from_app_commit.clone(),
+                        to_app_commit: repo_at_end
+                            .as_deref()
+                            .and_then(upgrade_transaction::app_commit),
+                        effective_app_commit: previous_effective.clone(),
+                        cold_rebuild: None,
+                    };
+                    let _ = upgrade_transaction::write_upgrade_result_with(
                         &home,
                         "failed",
                         &from_ver,
                         &from_ver,
                         &error,
+                        Some(&facts),
                     );
                 }
                 return Err(error);
@@ -219,7 +244,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?
     };
 
-    upgrade_transaction::run(&root, &forwarded)
+    upgrade_transaction::run(&root, &forwarded, from_app_commit.as_deref())
 }
 
 fn parse_upgrade_sync_args(

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TRANSACTION_ENV: &str = "DSH_ASSISTANT_UPGRADE_TRANSACTION";
 const PROFILE: &str = "profiles/assistant";
+/// Linux/macOS/BSD 的 EXDEV：rename 跨文件系统。冷重建遇到它必须报错，不能退化成"删了再装"。
+const EXDEV: i32 = 18;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 const F_SETFD: i32 = 2;
@@ -22,7 +24,7 @@ extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
-pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
+pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>) -> Result<u8, String> {
     let current_exe = env::current_exe().map_err(|error| error.to_string())?;
     let mut legacy = Command::new("bash");
     legacy
@@ -85,53 +87,132 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
         legacy.env(TRANSACTION_ENV, &journal).status(),
         "deploy/upgrade.sh",
     );
+    // 提交标记、冷重建记录、checkpoint 记下的"上次已确立的生效 commit"都要在事务目录
+    // 被清掉之前读出来：升级结果里必须能看出 "repo 同步到了哪个 commit" 与
+    // "Profile 实际生效的是哪个 commit"。
+    let record = read_journal(&journal)?;
+    let record_app_commit = record
+        .as_ref()
+        .and_then(|v| v["appCommit"].as_str())
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_owned);
+    let previous_effective_app = record
+        .as_ref()
+        .and_then(|v| v["previousEffectiveAppCommit"].as_str())
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_owned);
+    // 只有"脚本成功 AND 事务已提交"才算升级成功；commit() 提交时会把 appCommit 更新为安装后的 HEAD。
+    // 判定依据是事务里的阶段，不是脚本退出码：脚本可能在 __upgrade-commit 已经落盘之后
+    // 才在收尾（例如最后一行输出）失败，此时 Profile 里就是这次装进去的代码。
+    let phase_committed = record.as_ref().and_then(|v| v["phase"].as_str()) == Some("committed");
+    let cold_rebuild = record.as_ref().and_then(|v| v["coldRebuild"].as_object().map(|_| v["coldRebuild"].clone()));
     match outcome {
-        Ok(0)
-            if read_journal(&journal)?
-                .as_ref()
-                .and_then(|v| v["phase"].as_str())
-                == Some("committed") =>
-        {
-            remove_journal(&journal)?;
+        Ok(0) if phase_committed => {
             let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
-            let _ = write_upgrade_result(
+            let facts = UpgradeFacts {
+                from_app_commit: from_app_commit.map(str::to_owned),
+                // 结束时重新读 HEAD：脚本自己也可能提交了代码。
+                to_app_commit: app_commit(repo),
+                // 提交：装进 Profile 的就是 commit 阶段记下的那个 HEAD。
+                effective_app_commit: record_app_commit,
+                cold_rebuild,
+            };
+            // 先把"已提交"的结果（含 effectiveAppCommit）原子落盘，**再**清理事务目录：
+            // 事务目录是唯一能说清"到底装了什么"的依据，顺序反了或吞掉写入错误都会丢掉它。
+            write_upgrade_result_with(
                 &home,
                 "committed",
                 &from_dsh_version,
                 &to_dsh_version,
                 "升级完成",
-            );
+                Some(&facts),
+            )?;
+            remove_journal(&journal)?;
             Ok(0)
         }
-        other => {
-            if let Err(rb_err) = rollback(repo, &home, &journal) {
-                let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
-                let summary = format!("升级失败且回滚失败：{rb_err}");
-                let _ = write_upgrade_result(
-                    &home,
-                    "failed",
-                    &from_dsh_version,
-                    &to_dsh_version,
-                    &summary,
-                );
-                return Err(rb_err);
-            }
+        other if phase_committed => {
+            // 已提交但脚本收尾失败：绝不能走回滚分支——rollback 会按"回滚成功"把
+            // status 写成 rolled_back、effective 写成上一版，把已经生效的 B 覆盖丢掉。
             let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
-            let summary = match &other {
-                Ok(0) => "升级脚本缺少提交标记，已回滚到原安装".to_owned(),
-                Ok(code) => format!("升级失败（退出码 {code}），已回滚到原安装"),
-                Err(err) => format!("升级失败（{err}），已回滚到原安装"),
+            let reason = match &other {
+                Ok(code) => format!("升级脚本退出码 {code}"),
+                Err(err) => format!("升级脚本失败（{err}）"),
             };
-            let _ = write_upgrade_result(
+            let facts = UpgradeFacts {
+                from_app_commit: from_app_commit.map(str::to_owned),
+                to_app_commit: app_commit(repo),
+                // Profile 里装的就是 commit 阶段记下的那个 HEAD。
+                effective_app_commit: record_app_commit,
+                cold_rebuild,
+            };
+            let summary = format!("升级已提交生效，但提交后收尾失败：{reason}");
+            write_upgrade_result_with(
                 &home,
-                "rolled_back",
+                "failed",
                 &from_dsh_version,
                 &to_dsh_version,
                 &summary,
-            );
+                Some(&facts),
+            )?;
+            // 结果落盘成功后才发现的事务目录才算"已经说清楚了"，顺序不能反。
+            remove_journal(&journal)?;
             match other {
-                Ok(0) => Err("升级脚本缺少提交标记，已恢复原安装".into()),
-                result => result,
+                // 原样返回非零退出码：调用方看到的失败原因不变。
+                Ok(code) => Ok(code),
+                Err(err) => Err(err),
+            }
+        }
+        other => {
+            let rollback_result = rollback(repo, &home, &journal);
+            let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
+            let to_app_commit = app_commit(repo);
+            match rollback_result {
+                Err(rb_err) => {
+                    // 回滚失败：Profile 与事务快照都还在原地，绝不能说"已恢复到某个 commit"。
+                    let facts = UpgradeFacts {
+                        from_app_commit: from_app_commit.map(str::to_owned),
+                        to_app_commit,
+                        effective_app_commit: None,
+                        cold_rebuild,
+                    };
+                    let summary = format!("升级失败且回滚失败：{rb_err}");
+                    let _ = write_upgrade_result_with(
+                        &home,
+                        "failed",
+                        &from_dsh_version,
+                        &to_dsh_version,
+                        &summary,
+                        Some(&facts),
+                    );
+                    return Err(rb_err);
+                }
+                Ok(()) => {
+                    let facts = UpgradeFacts {
+                        from_app_commit: from_app_commit.map(str::to_owned),
+                        to_app_commit,
+                        // 恢复出来的是"上一次升级确立的那个 commit"，不是本次的 from：
+                        // 连续两次失败回滚时 from 已经跟着 repo HEAD 变了（git pull / --sync）。
+                        effective_app_commit: previous_effective_app,
+                        cold_rebuild,
+                    };
+                    let summary = match &other {
+                        Ok(0) => "升级脚本缺少提交标记，已回滚到原安装".to_owned(),
+                        Ok(code) => format!("升级失败（退出码 {code}），已回滚到原安装"),
+                        Err(err) => format!("升级失败（{err}），已回滚到原安装"),
+                    };
+                    let _ = write_upgrade_result_with(
+                        &home,
+                        "rolled_back",
+                        &from_dsh_version,
+                        &to_dsh_version,
+                        &summary,
+                        Some(&facts),
+                    );
+                    match other {
+                        Ok(0) => Err("升级脚本缺少提交标记，已恢复原安装".into()),
+                        result => result,
+                    }
+                }
             }
         }
     }
@@ -199,12 +280,148 @@ pub(crate) fn probe_dsh_version(dsh_bin: Option<&Path>) -> String {
         .to_owned()
 }
 
+/// 升级结果里的应用侧事实。
+///
+/// DSH 版本相同不代表应用代码升级了：--sync 会把 repo 切到新 commit，但 Profile 里的
+/// file: 快照可能还是旧的（冷重建存在的原因）。三个字段的语义必须严格区分，
+/// 而且没有可靠来源时一律写 null——拿当前 repo HEAD 冒充 Profile 实际生效的版本，
+/// 会在"连续两次失败回滚"或"先 git pull 再升级失败"时给出错误结论：
+///   fromAppCommit      —— 本进程开始升级（--sync 之前）时 repo 的 HEAD
+///   toAppCommit        —— 升级结束（成功 / 回滚 / 回滚失败 / --sync 失败）时重新读取的 repo HEAD
+///   effectiveAppCommit —— Profile 里**实际生效**的代码：
+///                         提交           → 本次装进 Profile 的那个 HEAD
+///                         回滚成功       → checkpoint 记下的"上一次已确立的"生效 commit（可能 null）
+///                         回滚失败       → null（不能声称已恢复）
+///                         --sync 失败    → 上一次已确立的生效 commit（Profile 没被碰过）
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UpgradeFacts {
+    pub from_app_commit: Option<String>,
+    pub to_app_commit: Option<String>,
+    pub effective_app_commit: Option<String>,
+    pub cold_rebuild: Option<Value>,
+}
+
+impl UpgradeFacts {
+    fn fields(&self) -> Value {
+        json!({
+            "fromAppCommit": self.from_app_commit.as_deref(),
+            "toAppCommit": self.to_app_commit.as_deref(),
+            "effectiveAppCommit": self.effective_app_commit.as_deref(),
+            "coldRebuild": self.cold_rebuild.clone().unwrap_or(Value::Null),
+        })
+    }
+}
+
+/// repo 的 HEAD。git 不可用（例如 tarball 安装）或不在仓库里时返回 None，不当作错误。
+pub(crate) fn app_commit(repo: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit)
+    }
+}
+
+/// 上一次升级已经确立的"Profile 实际生效的 commit"。
+///
+/// 有残留事务目录时**不能**直接读 upgrade-result.json：那份结果可能还是上一次的旧值。
+///   - phase == committed：Profile 里就是该事务装的代码，取它的 appCommit；
+///   - 其它未完成状态（stopping/protected/restored）或日志损坏：Profile 状态未定，返回 None；
+/// 没有残留事务时才读 upgrade-result.json；读不出来/字段为 null 同样返回 None。
+pub(crate) fn previous_effective(home: &Path) -> Option<String> {
+    let journal = home.join("run/upgrade-transaction");
+    // 本次事务的日志也是"存在的目录"：checkpoint 自己会写它，必须先排除，
+    // 否则每次 checkpoint 都把自己的日志当成残留，把历史生效版本当成未知。
+    if journal.exists() && !is_current_journal(&journal) {
+        let record = read_journal(&journal).ok().flatten();
+        let committed = record
+            .as_ref()
+            .filter(|value| value["phase"] == "committed");
+        return committed
+            .and_then(|value| value["appCommit"].as_str())
+            .filter(|commit| !commit.is_empty())
+            .map(str::to_owned);
+    }
+    let text = fs::read_to_string(home.join("run/upgrade-result.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    match value.get("effectiveAppCommit").and_then(Value::as_str) {
+        Some(commit) if !commit.is_empty() => Some(commit.to_owned()),
+        _ => None,
+    }
+}
+
+/// @returns 该事务目录是不是本进程正在执行的那一个（由 TRANSACTION_ENV 指定）。
+fn is_current_journal(journal: &Path) -> bool {
+    let Some(current) = env::var_os(TRANSACTION_ENV).map(PathBuf::from) else {
+        return false;
+    };
+    match (current.canonicalize(), journal.canonicalize()) {
+        (Ok(current), Ok(journal)) => current == journal,
+        _ => current == journal,
+    }
+}
+
+/// 残留的"已提交"事务：Profile 已经是新内容，只差结果文件没落盘（提交与清理之间崩溃）。
+/// 幂等补齐 upgrade-result.json（effectiveAppCommit = 事务里 commit 阶段记下的 HEAD），
+/// 写成功后才清理事务目录；写失败就保留事务目录作为唯一依据并报错。
+fn finish_committed(home: &Path, journal: &Path) -> Result<(), String> {
+    let record = read_journal(journal)?.ok_or_else(|| "缺少升级回滚点".to_owned())?;
+    let effective = record["appCommit"]
+        .as_str()
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_owned);
+    let to_app_commit = record["repo"]
+        .as_str()
+        .and_then(|repo| app_commit(Path::new(repo)));
+    let cold_rebuild = record
+        .get("coldRebuild")
+        .filter(|value| value.is_object())
+        .cloned();
+    let version = probe_dsh_version(None);
+    let facts = UpgradeFacts {
+        // 补齐时已经无法知道这次升级从哪个 HEAD 开始：不猜，写 null。
+        from_app_commit: None,
+        to_app_commit,
+        effective_app_commit: effective,
+        cold_rebuild,
+    };
+    write_upgrade_result_with(
+        home,
+        "committed",
+        &version,
+        &version,
+        "升级完成（残留事务补齐结果）",
+        Some(&facts),
+    )?;
+    remove_journal(journal)
+}
+
 pub(crate) fn write_upgrade_result(
     home: &Path,
     status: &str,
     from_dsh_version: &str,
     to_dsh_version: &str,
     summary: &str,
+) -> Result<(), String> {
+    write_upgrade_result_with(home, status, from_dsh_version, to_dsh_version, summary, None)
+}
+
+pub(crate) fn write_upgrade_result_with(
+    home: &Path,
+    status: &str,
+    from_dsh_version: &str,
+    to_dsh_version: &str,
+    summary: &str,
+    facts: Option<&UpgradeFacts>,
 ) -> Result<(), String> {
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
@@ -213,7 +430,7 @@ pub(crate) fn write_upgrade_result(
         .map_err(|error| error.to_string())?
         .as_millis() as u64;
     let log_path = env::var("DSH_ASSISTANT_UPGRADE_LOG").unwrap_or_default();
-    let payload = json!({
+    let mut payload = json!({
         "status": status,
         "finishedAt": finished_at,
         "fromDshVersion": from_dsh_version,
@@ -221,6 +438,13 @@ pub(crate) fn write_upgrade_result(
         "summary": summary,
         "logPath": log_path,
     });
+    if let Some(facts) = facts {
+        if let (Some(target), Some(extra)) = (payload.as_object_mut(), facts.fields().as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
     let tmp = run_dir.join(format!("upgrade-result.{}.tmp", std::process::id()));
     let target = run_dir.join("upgrade-result.json");
     let outcome = (|| -> io::Result<()> {
@@ -340,8 +564,13 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     if unit_exists {
         copy(unit, &journal.join("previous-unit"))?;
     }
+    // repo / appCommit 一起落盘：冷重建要按 repo 复核"确实停稳"，rollback 之后也要能说清
+    // 恢复出来的 Profile 是哪个应用 commit 的内容。
     let mut record = json!({ "phase": "stopping", "managed": managed, "running": running,
         "unit": unit.to_str().ok_or("无法编码用户单元路径")?, "unitExists": unit_exists,
+        "repo": repo.to_str().ok_or("无法编码仓库路径")?,
+        "appCommit": app_commit(Path::new(repo)),
+        "previousEffectiveAppCommit": previous_effective(home),
         "wait": wait.as_secs() });
     write_journal(&journal, &record)?;
     if running {
@@ -360,8 +589,106 @@ pub fn commit() -> Result<(), String> {
     if record["phase"] != "protected" {
         return Err("升级事务尚未进入可提交阶段".into());
     }
+    // 提交前再记一次 HEAD：升级结果里的 effectiveAppCommit 就是它——repo 已同步的 commit
+    // 与实际装进 Profile 的代码是否一致，靠这两个字段区分。
+    if let Some(repo) = record["repo"].as_str() {
+        record["appCommit"] = json!(app_commit(Path::new(repo)));
+    }
     record["phase"] = json!("committed");
     write_journal(&journal, &record)
+}
+
+/// 冷重建第一步：把 profile 的 node_modules 整份移进事务目录。
+///
+/// 为什么必须先挪走再装：pnpm 的 file: 依赖是硬链接快照，同路径重装时可能整份沿用旧内容
+/// （pnpm 10 甚至会在非交互环境直接 abort 删除 modules 目录）。挪走是唯一确定有效的刷新方式，
+/// 而且原快照留在事务目录里，回滚时不需要联网、不需要 pnpm。
+pub fn cold_rebuild_prepare(args: &[OsString]) -> Result<(), String> {
+    let mut record = current_record()?;
+    if record["coldRebuild"]["attempted"] == true {
+        // 二次失败只能回滚：循环重装会把"服务停机"无限拉长。
+        return Err("本次升级已经尝试过冷重建，拒绝重试".into());
+    }
+    let journal = journal_path()?;
+    let home = journal
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or("升级事务目录不在数据根下")?;
+    let repo = PathBuf::from(record["repo"].as_str().ok_or("升级恢复日志缺少仓库路径")?);
+    let managed = record["managed"]
+        .as_bool()
+        .ok_or("升级恢复日志缺少服务管理状态")?;
+    if record["phase"] != "protected" {
+        return Err("升级事务尚未进入保护阶段，不能冷重建".into());
+    }
+    let wait = Duration::from_secs(record["wait"].as_u64().ok_or("升级恢复日志缺少等待时间")?);
+    wait_stopped(&repo, &home, managed, wait)?;
+    let backup = journal.join("stale-node-modules");
+    let source = home.join(PROFILE).join("node_modules");
+    let reason = args
+        .first()
+        .map(|arg| arg.to_string_lossy().chars().take(500).collect::<String>())
+        .unwrap_or_default();
+    // 先把 state 落成 moving 再动目录：中断在这里也能靠 --recover 判定"挪到一半"。
+    record["coldRebuild"] = json!({
+        "attempted": true,
+        "state": "moving",
+        "backupPath": backup.to_str().ok_or("无法编码冷重建备份路径")?,
+        "reason": reason,
+        "moved": false,
+    });
+    write_journal(&journal, &record)?;
+    let moved = present(&source)?;
+    if moved {
+        if present(&backup)? {
+            return Err(format!(
+                "冷重建备份目录已存在，拒绝覆盖：{}",
+                backup.display()
+            ));
+        }
+        fs::rename(&source, &backup).map_err(|error| {
+            if is_cross_device(&error) {
+                format!(
+                    "无法把 {} 移到 {}：跨文件系统（EXDEV）。这里不会退化成删除后重装，原 node_modules 保持不动",
+                    source.display(),
+                    backup.display()
+                )
+            } else {
+                format!(
+                    "无法移走 {}：{error}（原 node_modules 保持不动）",
+                    source.display()
+                )
+            }
+        })?;
+        sync_directory(&home.join(PROFILE))?;
+        sync_directory(&journal)?;
+    }
+    record["coldRebuild"]["state"] = json!("moved");
+    record["coldRebuild"]["moved"] = json!(moved);
+    write_journal(&journal, &record)?;
+    println!("upgrade: 冷重建已移走旧 node_modules（moved={moved}）");
+    Ok(())
+}
+
+/// 冷重建第二步：安装完成后落盘 rebuilt，再进入第二次快照校验。
+pub fn cold_rebuild_done() -> Result<(), String> {
+    let mut record = current_record()?;
+    if record["coldRebuild"]["state"] != "moved" {
+        return Err("冷重建还没把旧 node_modules 移走（状态不是 moved）".into());
+    }
+    record["coldRebuild"]["state"] = json!("rebuilt");
+    let journal = journal_path()?;
+    write_journal(&journal, &record)
+}
+
+fn current_record() -> Result<Value, String> {
+    let journal = journal_path()?;
+    read_journal(&journal)?.ok_or_else(|| "缺少升级回滚点".to_owned())
+}
+
+fn is_cross_device(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(EXDEV)
 }
 
 fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
@@ -370,7 +697,8 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
     };
     let phase = record["phase"].as_str().ok_or("升级恢复日志缺少阶段")?;
     if phase == "committed" {
-        return remove_journal(journal);
+        // 已提交：Profile 就是新内容，不能回滚。补齐结果文件后再清理（顺序不能反）。
+        return finish_committed(home, journal);
     }
     let managed = record["managed"]
         .as_bool()
@@ -388,6 +716,11 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
     } else {
         None
     };
+    if record["coldRebuild"].is_object() {
+        // 冷重建后的 node_modules 是新装的：回滚一律用事务目录里的 previous-profile 离线恢复，
+        // 不调 pnpm、不联网，恢复出来的旧 Profile 连 node_modules 一起回到升级前。
+        println!("upgrade: 冷重建后回滚，用事务快照离线恢复 Profile 与 node_modules");
+    }
     match phase {
         "protected" => {
             println!("upgrade: 恢复旧 Profile 和用户服务配置");
@@ -656,6 +989,13 @@ fn present(path: &Path) -> Result<bool, String> {
 }
 
 fn remove_journal(dir: &Path) -> Result<(), String> {
+    // 冷重建把旧 node_modules 移进了事务目录：显式先删这一项，提交/回滚都不留残留，
+    // 也不会因为一棵大目录树让 remove_dir_all 的失败看起来像"事务还开着"。
+    let stale = dir.join("stale-node-modules");
+    if present(&stale)? {
+        fs::remove_dir_all(&stale)
+            .map_err(|error| format!("清理冷重建备份失败：{error}"))?;
+    }
     fs::remove_dir_all(dir).map_err(|error| format!("清理升级恢复点失败：{error}"))?;
     sync_directory(dir.parent().ok_or("升级日志目录缺少父路径")?)
 }
@@ -664,4 +1004,44 @@ fn sync_directory(dir: &Path) -> Result<(), String> {
     File::open(dir)
         .and_then(|file| file.sync_all())
         .map_err(|error| format!("同步目录失败：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exdev_counts_as_cross_device() {
+        assert!(is_cross_device(&io::Error::from_raw_os_error(EXDEV)));
+        assert!(!is_cross_device(&io::Error::from_raw_os_error(1)));
+        assert!(!is_cross_device(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!is_cross_device(&io::Error::from(io::ErrorKind::AlreadyExists)));
+    }
+
+    #[test]
+    fn upgrade_facts_keep_repo_and_effective_commit_distinct() {
+        let facts = UpgradeFacts {
+            from_app_commit: Some("synced".into()),
+            to_app_commit: Some("synced".into()),
+            effective_app_commit: Some("installed".into()),
+            cold_rebuild: Some(json!({ "attempted": true, "state": "rebuilt" })),
+        };
+        let fields = facts.fields();
+        assert_eq!(fields["fromAppCommit"], json!("synced"));
+        assert_eq!(fields["toAppCommit"], json!("synced"));
+        assert_eq!(
+            fields["effectiveAppCommit"],
+            json!("installed"),
+            "Profile 实际生效的 commit 不能跟着 repo HEAD 走"
+        );
+        assert_eq!(fields["coldRebuild"]["state"], json!("rebuilt"));
+    }
+
+    #[test]
+    fn unknown_app_commits_serialize_as_null() {
+        let fields = UpgradeFacts::default().fields();
+        for key in ["fromAppCommit", "toAppCommit", "effectiveAppCommit", "coldRebuild"] {
+            assert_eq!(fields[key], Value::Null, "{key} 未知时必须写 null，绝不冒充");
+        }
+    }
 }

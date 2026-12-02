@@ -1214,3 +1214,769 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
     assert!(!data_home.exists());
     assert!(!cfg_dir.exists());
 }
+
+
+/// 冷重建的两个中断断点：都在事务里留下"做了一半"的状态，都必须能纯离线恢复。
+///
+///   before-rename：journal 已写 coldRebuild.state=moving，node_modules 还在原位
+///   after-rename ：node_modules 已在 <journal>/stale-node-modules，journal 仍停 moving
+#[test]
+fn upgrade_cold_rebuild_interruptions_recover_offline() {
+    for scenario in ["before-rename", "after-rename"] {
+        let fixture = Fixture::new(&format!("cold-recover-{scenario}"));
+        fixture.file(
+            "assistant data/profiles/assistant/package.json",
+            "previous-profile",
+        );
+        fixture.file(
+            "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
+            "previous-modules",
+        );
+        fixture.file("assistant data/sessions/conversation", "persistent-session");
+        fixture.file("service", "inactive");
+        fixture.file("unit", "previous-unit");
+        fixture.file("deploy/install.sh", "");
+        fixture.file("deploy/bin/doctor.sh", "");
+        fixture.file("deploy/upgrade-lib.mjs", r#"
+if (process.argv[2] === 'unit-state') {
+  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
+} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#);
+        fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(
+            fixture.0.join("systemctl"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let mutate = r#"
+node -e '
+const fs = require("node:fs");
+const journal = process.argv[1];
+const file = journal + "/state.json";
+const record = JSON.parse(fs.readFileSync(file, "utf8"));
+record.coldRebuild = { attempted: true, state: "moving", backupPath: journal + "/stale-node-modules", reason: "test", moved: false };
+fs.writeFileSync(file, JSON.stringify(record));
+' "$DSH_ASSISTANT_UPGRADE_TRANSACTION"
+"#;
+        let prepare = if scenario == "before-rename" {
+            ""
+        } else {
+            r#"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale missing=src/schedule-routes.js"
+"#
+        };
+        fixture.file(
+            "deploy/upgrade.sh",
+            &format!(
+                r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
+{prepare}{mutate}
+kill -KILL "$PPID"
+exit 13
+"#
+            ),
+        );
+        let result = fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{scenario}");
+        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
+        assert!(journal.is_dir(), "{scenario} 没有留下事务目录");
+        let modules = fixture
+            .0
+            .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js");
+        if scenario == "before-rename" {
+            assert!(modules.is_file(), "{scenario}: rename 还没发生，node_modules 必须还在原位");
+            assert!(!journal.join("stale-node-modules").exists(), "{scenario}");
+        } else {
+            assert!(
+                journal.join("stale-node-modules").is_dir(),
+                "{scenario}: 旧 node_modules 应已在事务目录"
+            );
+            assert!(!modules.exists(), "{scenario}");
+        }
+
+        assert_success(
+            fixture
+                .cli()
+                .args(["upgrade", "--recover"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!journal.exists(), "{scenario}: 恢复后不应留下事务目录");
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .0
+                    .join("assistant data/profiles/assistant/package.json")
+            )
+            .unwrap(),
+            "previous-profile",
+            "{scenario}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules).unwrap(),
+            "previous-modules",
+            "{scenario}: 恢复必须把旧 node_modules 一起带回来（不联网、不调 pnpm）"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("assistant data/sessions/conversation")).unwrap(),
+            "persistent-session"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("service")).unwrap(),
+            "inactive",
+            "{scenario}: 原实例本来就没运行，恢复后必须仍是停止状态"
+        );
+    }
+}
+
+/// 冷重建成功路径：提交后事务目录（含 stale-node-modules）不留残留，
+/// 升级结果要能区分 repo 已同步的 commit 与 Profile 实际生效的 commit。
+#[test]
+fn upgrade_cold_rebuild_commits_and_records_app_commits() {
+    let fixture = Fixture::new("cold-commit");
+    fixture.file(
+        "assistant data/profiles/assistant/package.json",
+        "previous-profile",
+    );
+    fixture.file(
+        "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
+        "previous-modules",
+    );
+    fixture.file("service", "inactive");
+    fixture.file("unit", "previous-unit");
+    fixture.file("deploy/install.sh", "");
+    fixture.file("deploy/bin/doctor.sh", "");
+    fixture.file("deploy/upgrade-lib.mjs", r#"
+if (process.argv[2] === 'unit-state') {
+  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
+} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#);
+    fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(
+        fixture.0.join("systemctl"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fixture.file(
+        "deploy/upgrade.sh",
+        r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale missing=src/schedule-routes.js"
+mkdir -p "$ASSISTANT_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle"
+printf rebuilt > "$ASSISTANT_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-done
+printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
+git -c user.name=Test -c user.email=test@example.invalid add -A > /dev/null
+git -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m "app next"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
+"#,
+    );
+    init_git(&fixture.0);
+    let from_commit = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_success(
+        fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap(),
+    );
+    let journal = fixture.0.join("assistant data/run/upgrade-transaction");
+    assert!(!journal.exists(), "提交后不应留下事务目录");
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .0
+                .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js")
+        )
+        .unwrap(),
+        "rebuilt",
+        "冷重建后的新 node_modules 必须保留"
+    );
+    let to_commit = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_ne!(from_commit, to_commit);
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "committed");
+    assert_eq!(result["fromAppCommit"], from_commit.as_str());
+    assert_eq!(result["toAppCommit"], to_commit.as_str());
+    assert_eq!(
+        result["effectiveAppCommit"],
+        to_commit.as_str(),
+        "提交后生效的是装完的代码，而不是 repo 同步前的 commit"
+    );
+    assert_eq!(result["coldRebuild"]["state"], "rebuilt");
+    assert_eq!(result["coldRebuild"]["attempted"], true);
+}
+
+/// 冷重建绝不"删了再装"：备份位置不可用或本次已尝试过时直接失败，旧 node_modules 保持不动。
+#[test]
+fn upgrade_cold_rebuild_refuses_to_retry_or_overwrite() {
+    for scenario in ["backup-exists", "second-attempt"] {
+        let fixture = Fixture::new(&format!("cold-guard-{scenario}"));
+        fixture.file(
+            "assistant data/profiles/assistant/package.json",
+            "previous-profile",
+        );
+        fixture.file(
+            "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
+            "previous-modules",
+        );
+        fixture.file("service", "inactive");
+        fixture.file("unit", "previous-unit");
+        fixture.file("deploy/install.sh", "");
+        fixture.file("deploy/bin/doctor.sh", "");
+        fixture.file("deploy/upgrade-lib.mjs", r#"
+if (process.argv[2] === 'unit-state') {
+  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
+} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#);
+        fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(
+            fixture.0.join("systemctl"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let body = if scenario == "backup-exists" {
+            r#"
+mkdir -p "$DSH_ASSISTANT_UPGRADE_TRANSACTION/stale-node-modules/filled"
+printf stale > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/stale-node-modules/filled/file"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale"
+"#
+        } else {
+            r#"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "first"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "second"
+"#
+        };
+        fixture.file(
+            "deploy/upgrade.sh",
+            &format!(
+                r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+{body}
+exit 0
+"#
+            ),
+        );
+        let result = fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success(), "{scenario} 应当失败：{stderr}");
+        // 失败原因必须来自冷重建自身的保护，而不是"根本没跑到"。
+        let needle = if scenario == "backup-exists" { "拒绝覆盖" } else { "拒绝重试" };
+        assert!(stderr.contains(needle), "{scenario}: {stderr}");
+        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
+        assert!(!journal.exists(), "{scenario}: 失败后应回滚并清掉事务目录");
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .0
+                    .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js")
+            )
+            .unwrap(),
+            "previous-modules",
+            "{scenario}: 旧代码不能被删除，必须离线恢复"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .0
+                    .join("assistant data/profiles/assistant/package.json")
+            )
+            .unwrap(),
+            "previous-profile",
+            "{scenario}"
+        );
+    }
+}
+
+fn git_stdout(checkout: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(checkout)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_success(output.clone());
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// 最小可回滚的升级夹具：只提供 checkpoint 需要的 unit/pid/心跳桩，脚本内容由调用方给。
+fn app_commit_fixture(name: &str, script: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.file("assistant data/profiles/assistant/package.json", "previous-profile");
+    fixture.file("service", "inactive");
+    fixture.file("unit", "previous-unit");
+    fixture.file("deploy/install.sh", "");
+    fixture.file("deploy/bin/doctor.sh", "");
+    fixture.file(
+        "deploy/upgrade-lib.mjs",
+        r#"
+if (process.argv[2] === 'unit-state') {
+  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
+} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#,
+    );
+    fixture.file("deploy/upgrade.sh", script);
+    fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(
+        fixture.0.join("systemctl"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    init_git(&fixture.0);
+    fixture
+}
+
+fn read_upgrade_result(fixture: &Fixture) -> serde_json::Value {
+    serde_json::from_str(
+        &fs::read_to_string(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn commit_all(checkout: &Path, message: &str) {
+    run_git(checkout, &["add", "-A"]);
+    run_git(
+        checkout,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+const UPDATE_OK_SCRIPT: &str = r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
+"#;
+
+const UPDATE_FAIL_SCRIPT: &str = r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
+exit 1
+"#;
+
+/// 没有历史记录时，升级失败回滚后不能声称"Profile 生效的是某个 commit"。
+#[test]
+fn failed_upgrade_without_history_reports_null_effective_commit() {
+    let fixture = app_commit_fixture("app-commit-null", UPDATE_FAIL_SCRIPT);
+    let head = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "rolled_back");
+    assert_eq!(result["fromAppCommit"], head.as_str());
+    assert_eq!(result["toAppCommit"], head.as_str());
+    assert_eq!(
+        result["effectiveAppCommit"],
+        serde_json::Value::Null,
+        "首次升级没有可继承的历史，生效版本必须写 null 而不是拿 repo HEAD 顶上"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("assistant data/profiles/assistant/package.json")).unwrap(),
+        "previous-profile"
+    );
+}
+
+/// 连续两次失败回滚：repo 已经跟着 --sync/git pull 走到 B，但 Profile 里生效的仍是上次提交的 A。
+#[test]
+fn consecutive_failed_upgrades_keep_previous_effective_commit() {
+    let fixture = app_commit_fixture("app-commit-chain", UPDATE_OK_SCRIPT);
+    let commit_a = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_success(
+        fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap(),
+    );
+    let first = read_upgrade_result(&fixture);
+    assert_eq!(first["status"], "committed");
+    assert_eq!(first["effectiveAppCommit"], commit_a.as_str());
+
+    // 仓库前进到 B（等同运维先 git pull / --sync 到新 commit）。
+    fixture.file("marker.txt", "b\n");
+    commit_all(&fixture.0, "app next");
+    let commit_b = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    // 之后两次升级都失败并回滚（repo 停在 B）。
+    fixture.file("deploy/upgrade.sh", UPDATE_FAIL_SCRIPT);
+    for attempt in ["first", "second"] {
+        let outcome = fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap();
+        assert!(!outcome.status.success(), "{attempt} 次应当失败");
+        let result = read_upgrade_result(&fixture);
+        assert_eq!(result["status"], "rolled_back");
+        assert_eq!(result["fromAppCommit"], commit_b.as_str(), "{attempt}");
+        assert_eq!(result["toAppCommit"], commit_b.as_str(), "{attempt}");
+        assert_eq!(
+            result["effectiveAppCommit"],
+            commit_a.as_str(),
+            "{attempt} 次回滚后 Profile 里生效的仍是上次提交的 A，不能跟着 repo HEAD 变成 B"
+        );
+    }
+}
+
+/// 回滚本身失败时，Profile 里是什么内容没人知道：生效版本必须是 null。
+#[test]
+fn failed_rollback_reports_null_effective_commit() {
+    let fixture = app_commit_fixture(
+        "app-commit-rb-fail",
+        r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+rm -rf "$DSH_ASSISTANT_UPGRADE_TRANSACTION/previous-profile"
+exit 1
+"#,
+    );
+    let head = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["fromAppCommit"], head.as_str());
+    assert_eq!(result["toAppCommit"], head.as_str());
+    assert_eq!(
+        result["effectiveAppCommit"],
+        serde_json::Value::Null,
+        "回滚失败不能声称 Profile 已恢复到某个 commit"
+    );
+    assert!(
+        result["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("回滚失败"),
+        "{}",
+        result["summary"]
+    );
+}
+
+/// --sync 已经把缓存 checkout 到 B 但后续校验失败：结束时 HEAD 是 B，不能写"三个都一样"。
+#[test]
+fn sync_failure_after_checkout_reports_real_head() {
+    let fixture = Fixture::new("sync-app-commit");
+    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file("remote/deploy/upgrade.sh", "#!/bin/sh\nexit 0\n");
+    init_git(&fixture.0.join("remote"));
+    let commit_a = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
+
+    // 缓存先停在 A（等同上一次升级留下的状态）。
+    let cache = fixture.0.join("assistant data/repo");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    assert_success(
+        Command::new("git")
+            .args(["clone", "--depth", "1", "--branch", "master"])
+            .arg(fixture.0.join("remote"))
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    );
+    fs::create_dir_all(fixture.0.join("assistant data/profiles/assistant")).unwrap();
+    fs::write(
+        fixture.0.join("assistant data/profiles/assistant/package.json"),
+        "{}\n",
+    )
+    .unwrap();
+
+    // 远端前进到 B，但 B 缺部署脚本：checkout 成功、仓库校验失败。
+    fs::remove_file(fixture.0.join("remote/deploy/bin/doctor.sh")).unwrap();
+    commit_all(&fixture.0.join("remote"), "broken checkout");
+    let commit_b = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--sync", "--repo-url"])
+        .arg(fixture.0.join("remote"))
+        .args(["--ref", "master"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    assert!(
+        String::from_utf8_lossy(&outcome.stderr).contains("不是有效的项目 checkout"),
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    assert_eq!(
+        git_stdout(&cache, &["rev-parse", "HEAD"]),
+        commit_b,
+        "缓存应当已经被 checkout 到 B"
+    );
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["fromAppCommit"], commit_a.as_str());
+    assert_eq!(
+        result["toAppCommit"],
+        commit_b.as_str(),
+        "结束时必须重新读 HEAD：checkout 已经发生，不能报成同步前的 commit"
+    );
+    assert_eq!(
+        result["effectiveAppCommit"],
+        serde_json::Value::Null,
+        "同步失败没碰 Profile，也没有历史生效版本可继承"
+    );
+}
+
+fn write_upgrade_result_stub(fixture: &Fixture, effective: &str) {
+    fixture.file(
+        "assistant data/run/upgrade-result.json",
+        &format!("{{\"status\":\"committed\",\"effectiveAppCommit\":\"{effective}\"}}\n"),
+    );
+}
+
+/// 制造"提交阶段写完 journal 却没能落盘结果"的残留事务（提交与清理之间崩溃）。
+fn write_committed_journal(fixture: &Fixture, app_commit: &str) {
+    let repo = fixture.0.display().to_string();
+    fixture.file(
+        "assistant data/run/upgrade-transaction/state.json",
+        &format!(
+            "{{\"phase\":\"committed\",\"appCommit\":\"{app_commit}\",\"repo\":\"{repo}\",\"managed\":false,\"running\":false,\"wait\":5}}\n"
+        ),
+    );
+}
+
+fn journal_state_path(fixture: &Fixture) -> std::path::PathBuf {
+    fixture
+        .0
+        .join("assistant data/run/upgrade-transaction/state.json")
+}
+
+/// 残留 committed journal 时 --recover 必须先补齐结果再清理事务目录；之后的回滚继承它。
+#[test]
+fn recover_fills_result_from_committed_journal_before_cleanup() {
+    let fixture = app_commit_fixture("recover-committed", UPDATE_FAIL_SCRIPT);
+    write_upgrade_result_stub(&fixture, "commit-old-a");
+    write_committed_journal(&fixture, "commit-new-b");
+    assert_success(
+        fixture
+            .cli()
+            .args(["upgrade", "--recover"])
+            .output()
+            .unwrap(),
+    );
+    let recovered = read_upgrade_result(&fixture);
+    assert_eq!(recovered["status"], "committed");
+    assert_eq!(
+        recovered["effectiveAppCommit"],
+        "commit-new-b",
+        "已提交事务的 appCommit 才是 Profile 实际内容"
+    );
+    assert!(
+        !journal_state_path(&fixture).exists(),
+        "结果补齐并落盘后才允许清理事务目录"
+    );
+
+    // 之后一次失败回滚：生效版本继承 B，不退回旧的 A。
+    let failed = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let rolled_back = read_upgrade_result(&fixture);
+    assert_eq!(rolled_back["status"], "rolled_back");
+    assert_eq!(rolled_back["effectiveAppCommit"], "commit-new-b");
+}
+
+/// --sync 失败时，残留 committed journal 里的生效版本不能被旧结果覆盖掉，且事务目录要留着。
+#[test]
+fn sync_failure_prefers_residual_committed_journal_over_stale_result() {
+    let fixture = Fixture::new("sync-residual-committed");
+    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file("remote/deploy/upgrade.sh", "#!/bin/sh\nexit 0\n");
+    init_git(&fixture.0.join("remote"));
+    let commit_a = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
+
+    let cache = fixture.0.join("assistant data/repo");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    assert_success(
+        Command::new("git")
+            .args(["clone", "--depth", "1", "--branch", "master"])
+            .arg(fixture.0.join("remote"))
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    );
+    fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
+    // 残留 committed journal（B）压着旧结果（A）。
+    write_upgrade_result_stub(&fixture, "commit-old-a");
+    write_committed_journal(&fixture, "commit-new-b");
+
+    fs::remove_file(fixture.0.join("remote/deploy/bin/doctor.sh")).unwrap();
+    commit_all(&fixture.0.join("remote"), "broken checkout");
+    let commit_b = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--sync", "--repo-url"])
+        .arg(fixture.0.join("remote"))
+        .args(["--ref", "master"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["toAppCommit"], commit_b.as_str());
+    assert_eq!(
+        result["effectiveAppCommit"],
+        "commit-new-b",
+        "Profile 里装的仍是残留事务提交的代码，不能报成旧的 A"
+    );
+    assert!(
+        journal_state_path(&fixture).exists(),
+        "同步失败不能顺手丢掉唯一的结果依据"
+    );
+}
+
+/// 提交阶段写 upgrade-result.json 失败：命令必须失败，且 committed journal 留在磁盘上。
+#[test]
+fn commit_keeps_journal_when_result_write_fails() {
+    let fixture = app_commit_fixture("commit-result-fail", UPDATE_OK_SCRIPT);
+    // 把结果路径占成目录：原子的 rename 一定失败。
+    fs::create_dir_all(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap();
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(
+        !outcome.status.success(),
+        "结果写不进去不能宣告升级成功"
+    );
+    assert!(
+        String::from_utf8_lossy(&outcome.stderr).contains("写入升级结果失败"),
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    let journal: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(journal_state_path(&fixture))
+            .expect("写结果失败时必须保留 committed journal 作为恢复依据"),
+    )
+    .unwrap();
+    assert_eq!(journal["phase"], "committed");
+    assert!(
+        journal["appCommit"].as_str().unwrap_or("").len() > 0,
+        "journal 里要留着这次装进去的 HEAD"
+    );
+}
+
+/// 脚本在 __upgrade-commit 之后才失败（例如最后一行输出/收尾出错）：
+/// Profile 已经是新内容，不能当"回滚成功"把生效版本写回上一版。
+#[test]
+fn post_commit_script_failure_keeps_effective_commit_and_skips_rollback() {
+    let fixture = app_commit_fixture("commit-then-exit", UPDATE_OK_SCRIPT);
+    let commit_a = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_success(
+        fixture
+            .cli()
+            .args(["upgrade", "--maintenance"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        read_upgrade_result(&fixture)["effectiveAppCommit"],
+        commit_a.as_str()
+    );
+
+    fixture.file(
+        "deploy/upgrade.sh",
+        r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
+git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m "app b"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
+exit 1
+"#,
+    );
+    let outcome = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    assert_eq!(outcome.status.code(), Some(1), "原样返回脚本的退出码");
+    let commit_b = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(
+        result["status"], "failed",
+        "已提交生效就不能写成 rolled_back"
+    );
+    assert!(
+        result["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("升级已提交生效，但提交后收尾失败"),
+        "{}",
+        result["summary"]
+    );
+    assert_eq!(
+        result["effectiveAppCommit"],
+        commit_b.as_str(),
+        "Profile 里装的就是这次提交的 B"
+    );
+    assert_eq!(result["fromAppCommit"], commit_a.as_str());
+    assert!(
+        !journal_state_path(&fixture).exists(),
+        "结果落盘之后才允许清理事务目录"
+    );
+
+    // 紧接着一次普通失败回滚：仍继承 B，而不是退回 A。
+    fixture.file("deploy/upgrade.sh", UPDATE_FAIL_SCRIPT);
+    let failed = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let rolled_back = read_upgrade_result(&fixture);
+    assert_eq!(rolled_back["status"], "rolled_back");
+    assert_eq!(rolled_back["effectiveAppCommit"], commit_b.as_str());
+}

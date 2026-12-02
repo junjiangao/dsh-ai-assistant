@@ -43,7 +43,8 @@ function json(path, value) {
  * @param {'match'|'none'|'otherdsh'|'otherhome'|'custom'} [options.unit]
  * @param {string} [options.unitExec] unit='custom' 时的 ExecStart
  * @param {string} [options.unitEnvFile] 单元里的 EnvironmentFile（用来验证 env 路径被保留）
- * @param {'fresh'|'stale'|'changed'|'extra'} [options.freshness]
+ * @param {'fresh'|'stale'|'changed'|'extra'|'missing'|'absent'} [options.freshness]
+ * @param {boolean} [options.native] 模拟 Rust 受管事务（提供 DSH_ASSISTANT_UPGRADE_TRANSACTION/PROBE）
  * @param {'fresh'|'old'|'wrongpid'} [options.heartbeat]
  * @param {{ active: string, subState: string, mainPid?: number, controlPid?: number }} [options.unitState]
  * @param {Record<string, string>} [options.flags] FAKE_* 开关（见假命令实现）
@@ -96,6 +97,20 @@ export function makeSandbox(options = {}) {
   };
 
   writeFileSync(join(state, 'dsh-version'), version + '\n');
+  // 冷重建走 "dsh plugin --profile assistant install"：假 dsh 要像真 install.sh 一样把
+  // file: 快照按仓库内容重铺一遍（FAKE_COLD_REBUILD_NO_REFRESH=1 时故意不铺，用来验证"二次仍不一致"）。
+  const refreshSnapshots = 'target="$FAKE_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle"\n'
+    + 'rm -rf "$target"; mkdir -p "$target"\n'
+    + 'cp -r "$FAKE_REPO/packages/assistant-bundle/." "$target/"\n'
+    + 'dep="$FAKE_HOME/profiles/assistant/node_modules/@junjiangao/channel-core"\n'
+    + 'rm -rf "$dep"; mkdir -p "$dep"\n'
+    + 'cp -r "$FAKE_REPO/packages/channel-core/." "$dep/"\n';
+  const pluginBranch = 'if [[ " $* " == *" plugin "*" install "* ]]; then\n'
+    // 用状态文件而不是环境变量：假脚本带 set -u，未设置的变量会直接报错。
+    + '  if [ ! -f "$FAKE_STATE/cold-no-refresh" ]; then\n'
+    + refreshSnapshots
+    + '  fi\n'
+    + 'fi\n';
   writeFileSync(join(state, 'pnpm-version'), (options.pnpmVersion ?? '10.18.3') + '\n');
 
   // pnpm 全局：shim 是脚本（带 cmd-shim-target），包与 dsh-web-app/dsh-base 同作用域。
@@ -106,7 +121,8 @@ export function makeSandbox(options = {}) {
   const pnpmShim = join(pnpmBinDir, 'dsh');
   script(pnpmShim, '#! /usr/bin/env bash\n# cmd-shim-target=' + join(pnpmPkg, 'lib', 'bin.js') + '\n'
     + 'printf "dsh %s\\n" "$*" >> "' + log + '"\n'
-    + 'if [ "${1:-}" = "--version" ]; then cat "' + state + '/dsh-version"; exit 0; fi\nexit 0\n');
+    + 'if [ "${1:-}" = "--version" ]; then cat "' + state + '/dsh-version"; exit 0; fi\n'
+    + pluginBranch + 'exit 0\n');
 
   // npm 全局：bin/dsh 是指向包内 bin.js 的符号链接。
   mkdirSync(join(npmPrefix, 'bin'), { recursive: true });
@@ -179,12 +195,8 @@ export function makeSandbox(options = {}) {
     + '[ "${FAKE_INSTALL_FAIL:-0}" = "1" ] && { echo "install failed" >&2; exit 1; }\n'
     + 'case "${FAKE_FRESHNESS:-fresh}" in\n'
     + '  fresh)\n'
-    + '    target="$FAKE_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle"\n'
-    + '    rm -rf "$target"; mkdir -p "$target"\n'
-    + '    cp -r "$FAKE_REPO/packages/assistant-bundle/." "$target/"\n'
-    + '    dep="$FAKE_HOME/profiles/assistant/node_modules/@junjiangao/channel-core"\n'
-    + '    rm -rf "$dep"; mkdir -p "$dep"\n'
-    + '    cp -r "$FAKE_REPO/packages/channel-core/." "$dep/" ;;\n'
+    + refreshSnapshots
+    + '    ;;\n'
     + 'esac\n'
     + 'if [ "${FAKE_INSTALL_REACTIVATE:-0}" = "1" ]; then\n'
     + '  printf "active\\n" > "$FAKE_STATE/active"; printf "running\\n" > "$FAKE_STATE/substate"; printf "777\\n" > "$FAKE_STATE/mainpid"\n'
@@ -393,6 +405,9 @@ export function makeSandbox(options = {}) {
 
   writeFileSync(join(fixture, 'tagname'), 'dsh-v' + BASELINE + '\n');
 
+  const probeBody = "#!/usr/bin/env node\n// \u539f\u751f\u4e8b\u52a1\u7684\u5047 probe\uff1a\u53ea\u8bb0\u5f55\u8c03\u7528\u987a\u5e8f\uff0c\u5e76\u6a21\u62df checkpoint / \u51b7\u91cd\u5efa\u72b6\u6001\u843d\u76d8\u3002\n// \u771f\u6b63\u7684\"\u79fb\u8d70 node_modules\"\u4e0e\u79bb\u7ebf\u56de\u6eda\u8bed\u4e49\u7531 cargo \u96c6\u6210\u6d4b\u8bd5\u8986\u76d6\u3002\nconst { execFileSync } = require('node:child_process');\nconst fs = require('node:fs');\n\nconst args = process.argv.slice(2);\nconst journal = process.env.DSH_ASSISTANT_UPGRADE_TRANSACTION;\nconst state = process.env.FAKE_STATE;\nconst home = process.env.FAKE_HOME;\nfs.appendFileSync(process.env.FAKE_LOG, 'probe ' + args.join(' ') + '\\n');\n\nif (args[0] === '__upgrade-probe') {\n  const out = execFileSync(process.execPath, [\n    process.env.FAKE_REPO + '/deploy/upgrade-lib.mjs', 'classify', '--bin', args[1]\n  ], { encoding: 'utf8' });\n  const rows = {};\n  for (const line of out.split('\\n')) {\n    const at = line.indexOf('\\t');\n    if (at > 0) rows[line.slice(0, at)] = line.slice(at + 1);\n  }\n  process.stdout.write(JSON.stringify({\n    kind: rows.kind,\n    real: rows.real,\n    root: rows.root,\n    version: rows.version,\n    entry: rows.entry,\n    prefix: rows.prefix || null,\n    globalRoot: rows.globalroot || null\n  }));\n  process.exit(0);\n}\n\nfs.mkdirSync(journal, { recursive: true });\nconst write = (record) => fs.writeFileSync(journal + '/state.json', JSON.stringify(record));\nif (args[0] === '__upgrade-checkpoint') {\n  write({ phase: 'protected', managed: false, running: false, wait: 2, repo: process.env.FAKE_REPO, appCommit: 'test' });\n} else if (args[0] === '__upgrade-cold-rebuild-prepare') {\n  if (fs.existsSync(state + '/cold-prepare-fail')) {\n    process.stderr.write('\u8de8\u6587\u4ef6\u7cfb\u7edf\uff08EXDEV\uff09\\n');\n    process.exit(1);\n  }\n  write({ phase: 'protected', coldRebuild: { attempted: true, state: 'moved' } });\n  const modules = home + '/profiles/assistant/node_modules';\n  if (fs.existsSync(modules)) fs.renameSync(modules, journal + '/stale-node-modules');\n} else if (args[0] === '__upgrade-cold-rebuild-done') {\n  write({ phase: 'protected', coldRebuild: { attempted: true, state: 'rebuilt' } });\n} else if (args[0] === '__upgrade-commit') {\n  fs.writeFileSync(state + '/committed', '');\n}\nprocess.exit(0);\n"
+  if (options.native === true) script(join(bin, 'upgrade-probe'), probeBody);
+
   const pathDsh = kind === 'npm' ? join(npmPrefix, 'bin', 'dsh') : pnpmShim;
   symlinkSync(pathDsh, join(bin, 'dsh'));
 
@@ -416,6 +431,9 @@ export function makeSandbox(options = {}) {
       if (freshness === 'stale') rmSync(join(installed, 'generated', 'preset-standard.patch.yml'), { force: true });
       if (freshness === 'extra') writeFileSync(join(installed, 'obsolete.js'), 'old\n');
       if (freshness === 'changed') writeFileSync(join(dep, 'index.js'), 'export const stale = true;\n');
+      // 更彻底的两类"没装好"：整份 bundle 缺失、同级本地子包缺失。
+      if (freshness === 'missing') rmSync(installed, { recursive: true, force: true });
+      if (freshness === 'absent') rmSync(dep, { recursive: true, force: true });
     }
   }
 
@@ -476,6 +494,13 @@ export function makeSandbox(options = {}) {
     FAKE_NEXT_PID: '4242',
     FAKE_HEARTBEAT: options.heartbeat ?? 'fresh',
     FAKE_FRESHNESS: options.freshness ?? 'fresh',
+    // native：模拟"由 Rust CLI 发起"的受管事务（升级脚本据此允许冷重建并提交）。
+    ...(options.native === true
+      ? {
+        DSH_ASSISTANT_UPGRADE_TRANSACTION: join(home, 'run', 'upgrade-transaction'),
+        DSH_ASSISTANT_UPGRADE_PROBE: join(bin, 'upgrade-probe')
+      }
+      : {}),
     ...flags
   };
   mkdirSync(env.HOME, { recursive: true });

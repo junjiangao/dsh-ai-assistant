@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { makeSandbox } from './support/upgrade-sandbox.js';
@@ -149,12 +149,21 @@ describe('失败保护：执行期失败保持停机', () => {
     assert.equal(box.logIndex('systemctl --user start'), -1);
   });
 
-  it('file: 快照刷新后仍然不是最新：报错并要求换独立 checkout，不拉起', () => {
+  it('file: 快照不一致但入口不是受管事务：拒绝自动移走 node_modules，只报差异', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, protocol: 'file', freshness: 'stale' });
     const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /独立 checkout/u);
-    assert.ok(box.logLines().some((line) => line.startsWith('dsh plugin')), '要真的尝试重新 add 一次');
+    assert.match(result.stderr, /不是受管升级入口/u);
+    assert.match(result.stderr, /dsh-assistant upgrade/u, '要给出可执行的替代路径');
+    assert.equal(
+      box.logLines().filter((line) => line.includes('plugin')).length,
+      0,
+      '没有事务回滚点就不许动 node_modules'
+    );
+    assert.ok(
+      existsSync(join(box.home, 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle')),
+      '旧快照必须原地保留'
+    );
     assert.equal(box.logIndex('systemctl --user start'), -1);
   });
 
@@ -525,6 +534,103 @@ describe('file: 快照的新鲜度覆盖三种脏法', () => {
 });
 
 
+describe('file: 快照冷重建（受管事务）', () => {
+  it('移走 node_modules 后重装一次，成功则继续升级并提交', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'stale', native: true });
+    const stdout = box.run(['--home', box.home], FAST);
+    assert.match(stdout, /冷重建 Profile 依赖/u);
+    const prepare = box.logIndex('probe __upgrade-cold-rebuild-prepare');
+    const reinstall = box.logIndex('dsh plugin --profile assistant install');
+    const done = box.logIndex('probe __upgrade-cold-rebuild-done');
+    assert.ok(prepare >= 0, '要先通过事务把旧 node_modules 移走');
+    assert.ok(reinstall > prepare, '移走之后再重装 profile');
+    assert.ok(done > reinstall, '装完才落盘 rebuilt');
+    assert.match(stdout, /冷重建完成/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('__upgrade-cold-rebuild-prepare')).length,
+      1,
+      '冷重建最多一次'
+    );
+    assert.ok(existsSync(join(box.state, 'committed')), '成功路径要提交事务');
+    // 旧快照被移进了事务目录（由 Rust 侧在提交/回滚时清掉）。
+    assert.ok(
+      existsSync(join(box.home, 'run', 'upgrade-transaction', 'stale-node-modules')),
+      '旧 node_modules 应先整份移进事务目录，而不是就地删除'
+    );
+  });
+
+  it('冷重建后仍不一致：不再重试，直接失败并保持停机', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'stale', native: true });
+    // 让假 dsh 的 "plugin install" 不刷新快照，模拟"装了但没生效"。
+    writeFileSync(join(box.state, 'cold-no-refresh'), '');
+    const result = box.runExpectFailure(['--home', box.home], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /冷重建后 file: 快照仍与仓库不一致/u);
+    assert.match(result.stderr, /不再重试/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('__upgrade-cold-rebuild-prepare')).length,
+      1,
+      '严禁循环重试冷重建'
+    );
+    assert.ok(!existsSync(join(box.state, 'committed')), '失败不得提交事务');
+    assert.equal(box.logIndex('systemctl --user start'), -1);
+  });
+
+  it('事务拒绝移走旧 node_modules（跨文件系统/权限）：停在安装前，不重装', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'stale', native: true });
+    writeFileSync(join(box.state, 'cold-prepare-fail'), '');
+    const result = box.runExpectFailure(['--home', box.home], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /无法把旧的 node_modules 移进事务目录/u);
+    assert.equal(box.logLines().filter((line) => line.includes('plugin')).length, 0, '没移走就不能重装');
+    assert.ok(!existsSync(join(box.state, 'committed')));
+  });
+
+
+  it('仓库 checkout 不完整（子包目录没了）：直接失败，绝不冷重建', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'missing', native: true });
+    rmSync(join(box.repo, 'packages', 'channel-core'), { recursive: true, force: true });
+    const result = box.runExpectFailure(['--home', box.home], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /无法比对 file: 快照与仓库/u);
+    assert.match(result.stderr, /源目录不存在：checkout 不完整/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('__upgrade-cold-rebuild-prepare')).length,
+      0,
+      '半个 checkout 不是"快照陈旧"，不能移走 Profile 的 node_modules'
+    );
+  });
+
+  it('本地子包没装出来 + 仓库该子包清单损坏：同样不冷重建', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'absent', native: true });
+    writeFileSync(join(box.repo, 'packages', 'channel-core', 'package.json'), '{"name":');
+    const result = box.runExpectFailure(['--home', box.home], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /无法比对 file: 快照与仓库/u);
+    assert.match(result.stderr, /不是合法 JSON/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('__upgrade-cold-rebuild-prepare')).length,
+      0
+    );
+  });
+
+  it('快照清单损坏：直接失败，绝不当成陈旧去冷重建', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'fresh', native: true });
+    // 仓库里的 bundle 清单坏掉（半截 JSON / 权限问题同样处理）：这不是"快照陈旧"，不许动 node_modules。
+    writeFileSync(join(box.repo, 'packages', 'assistant-bundle', 'package.json'), '{"name":');
+    const result = box.runExpectFailure(['--home', box.home], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /无法比对 file: 快照与仓库/u);
+    assert.match(result.stderr, /不是合法 JSON/u);
+    assert.match(result.stderr, /本次没有动 node_modules/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('__upgrade-cold-rebuild-prepare')).length,
+      0,
+      '读不出来 != 陈旧'
+    );
+  });
+});
+
 describe('写入门禁：没有 systemd 时也必须确认手工实例已停', () => {
   it('--no-systemd + 存活的 pid 锁：任何写入之前就失败', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, pidLock: process.pid, flags: { FAKE_NO_SYSTEMD: '1' } });
@@ -556,15 +662,21 @@ describe('写入门禁：没有 systemd 时也必须确认手工实例已停', (
     });
   }
 
-  it('file: 二次 add 之前重新核对：期间服务被拉起就不写入', () => {
+  it('冷重建之前重新核对：期间服务被拉起就不写入', () => {
     const box = sandbox({
-      kind: 'pnpm', version: '9.9.9', running: true, protocol: 'file', freshness: 'stale',
+      kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', freshness: 'stale', native: true,
       flags: { FAKE_ACTIVATE_ON_PRESET: '1' }
     });
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
+    const result = box.runExpectFailure(['--home', box.home], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /服务未停稳（重新 add file: 快照前）/u);
-    assert.equal(box.logLines().filter((line) => line.includes('plugin')).length, 0, '不得在服务运行时重写快照');
+    // 沙盒在预检的 preset 校验里就把服务拉起来，所以在事务回滚点那一步就被拦下；
+    // 关键是不进入重装、不写入。
+    assert.match(result.stderr, /服务未停稳/u);
+    assert.equal(
+      box.logLines().filter((line) => line.includes('plugin')).length,
+      0,
+      '不得在服务运行时重装 profile'
+    );
   });
 });
 

@@ -161,8 +161,12 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 7. **权限行**：`sandbox-policy.mode`、`approval.policy`、`permission.presets` + `defaultPreset` 三处共同决定
    会话头里的 `permission/preset`、`sandbox/mode`、`approval/policy`；只改 `sandbox-policy` 不改 `permission.presets`
    会得到 "custom" 状态并可能启动失败（`dsh-permission-presets` 显式拒绝该组合）。
-8. **pnpm 的 `file:` 与 `link:`**：`file:` 会复制包及其依赖，`link:` 只链接包本身、不展开依赖。
-   本地开发用 `install.sh --link`（会把三个同级包显式 link 进 profile），生产用 `file:`。
+8. **pnpm 的 `file:` 与 `link:`**：`file:` 会把包文件硬链接进 profile（`.pnpm/<name>@file+...` 里一份），
+   `link:` 只链接包本身、不展开依赖。本地开发用 `install.sh --link`（把清单里的同级包显式 link 进 profile），生产用 `file:`。
+   **快照清单必须从 bundle 的 `dependencies` 派生，不能写死包名个数**：production 的
+   `assistant-bundle` 当前声明 5 个本地依赖（`channel-core`、`channel-telegram`、`channel-wecom`、
+   `assistant-startup`、`assistant-memory`），每个都是独立的一份 `file:` 快照，
+   漏掉任何一个都会让"旧代码还在跑"看起来像已升级。
 ## 12. 命令面与会话/模型接口
 
 ### 12.1 人类命令注册表 `ctx.commands`
