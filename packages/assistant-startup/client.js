@@ -472,6 +472,9 @@ window.__ModuleLoader__.load({
       const [absent, setAbsent] = useState(false);
       const [attempt, setAttempt] = useState(0);
       const [saving, setSaving] = useState(false);
+      const [topicChat, setTopicChat] = useState('');
+      const [topicName, setTopicName] = useState('');
+      const topicRequest = useRef(crypto.randomUUID());
       const [feedback, setFeedback] = useState(null);
       const report = useRef(onAbsent);
       report.current = onAbsent;
@@ -514,6 +517,23 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function createTopic() {
+        setSaving(true);
+        setFeedback(null);
+        try {
+          const response = await fetch('/assistant-settings/telegram', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatId: topicChat.trim(), name: topicName.trim(), requestId: topicRequest.current }) });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error ?? '话题创建失败');
+          const confirmed = result.message.startsWith('已创建话题');
+          setFeedback({ text: result.message, error: !confirmed });
+          if (confirmed) topicRequest.current = crypto.randomUUID();
+          setAttempt((value) => value + 1);
+        } catch (failure) { setFeedback({ text: failure.message, error: true }); }
+        finally { setSaving(false); }
+      }
+
       const streaming = { auto: '私聊原生草稿，群聊编辑消息', edit: '编辑消息', off: '关闭，仅发送终稿' };
       return h('div', { className: 'assistant-policy' },
         h('div', { className: 'assistant-policy-heading' },
@@ -539,6 +559,13 @@ window.__ModuleLoader__.load({
               h('p', { className: 'assistant-policy-note' }, '关闭后只隐藏思考与工具进度提示，「正在输入」仍会显示。正文按上方的流式模式发送。'),
               feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
                 className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success' }, feedback.text) : null),
+            data.topicManager ? h('details', { className: 'assistant-task-card' },
+              h('summary', null, '私聊角色话题'),
+              h('p', { className: 'assistant-policy-note' }, data.topicManager.hasTopics ? '已启用私聊话题。创建后可在下方的角色入口绑定中选择角色。' : '请在 BotFather 的 Threads Settings 启用私聊话题。'),
+              field('已授权的私聊用户 ID', h('input', { value: topicChat, onChange: (event) => { setTopicChat(event.target.value); topicRequest.current = crypto.randomUUID(); } })),
+              field('话题名称', h('input', { value: topicName, maxLength: 80, onChange: (event) => { setTopicName(event.target.value); topicRequest.current = crypto.randomUUID(); } })),
+              h(Button, { disabled: saving || !data.topicManager.hasTopics || !topicChat.trim() || !topicName.trim(), onClick: () => void createTopic() }, '创建话题'),
+              ...data.topicManager.created.map((topic) => h('p', { key: topic.chatId + '/' + topic.id, className: 'assistant-policy-note' }, topic.name + ' · ' + topic.chatId + ' / ' + topic.id))) : null,
             h('h4', { className: 'assistant-channel-heading' }, '话题路由'),
             data.topics.length === 0
               ? h('p', { className: 'assistant-policy-note' }, '未配置话题路由。')
@@ -705,10 +732,10 @@ window.__ModuleLoader__.load({
       );
     }
 
-    const entryFieldNames = { reply: '正文回复', progress: '思考与进度提示', steps: '工作步骤详略',
+    const entryFieldNames = { anchor: '引用原输入', typing: '正在输入', trigger: '群聊触发', reply: '正文回复', progress: '思考与进度提示', steps: '工作步骤详略',
       replies: '保留哪些回复', usage: '回合用量', input: '繁忙时发送' };
     const entryValueNames = { final: '仅最终', stream: '流式正文', status: '进度与终稿',
-      on: '开启', off: '关闭', compact: '简洁', standard: '标准', detailed: '详细',
+      first: '仅首段', legacy: '兼容原有触发', mention: '点名或回复机器人', on: '开启', off: '关闭', compact: '简洁', standard: '标准', detailed: '详细',
       all: '全部阶段回复', queue: '排队', steer: '插话' };
 
     function EntrySettings() {
@@ -771,13 +798,13 @@ window.__ModuleLoader__.load({
               setFeedback(null);
             } }, ...data.entries.map(({ key, route }) => h('option', { value: key, key },
               [route.channel, route.account, route.chatId, route.threadId && 'Topic ' + route.threadId].filter(Boolean).join(' / '))))),
-            h('div', { className: 'assistant-role-fields' }, ...Object.entries(data.fields).map(([name, choices]) =>
+            h('div', { className: 'assistant-role-fields' }, ...Object.entries(data.fields).filter(([name]) => current.route.channel === 'telegram' || !['typing', 'trigger', 'anchor'].includes(name)).map(([name, choices]) =>
               field(entryFieldNames[name] + ' · ' + current.source[name], h('select', {
                 value: current.source[name] === '入口覆盖' ? current.policy[name] : '',
                 disabled: saving || !data.writable, onChange: (event) => void save({ [name]: event.target.value || null })
               }, h('option', { value: '' }, '使用默认（' + (entryValueNames[current.policy[name]] ?? current.policy[name]) + '）'),
               ...(name === 'reply' ? current.supported : choices).map((value) =>
-                h('option', { key: value, value }, entryValueNames[value] ?? value)))))),
+                h('option', { key: value, value }, name === 'trigger' && value === 'all' ? '授权成员直接对话' : name === 'anchor' && value === 'all' ? '每段引用' : entryValueNames[value] ?? value)))))),
             h('div', { className: 'assistant-policy-actions' },
               h('p', { className: 'assistant-policy-note' }, '实际正文模式 · ' + entryValueNames[current.effectiveReply]),
               Object.values(current.source).includes('入口覆盖') ? h(Button, { type: 'button', variant: 'outline', size: 'sm',

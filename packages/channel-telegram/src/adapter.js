@@ -1,3 +1,10 @@
+import { rm } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { writeJsonAtomicSync } from '@junjiangao/channel-core';
+import { extname, join } from 'node:path';
+import { createTelegramBudget } from './budget.js';
+import { createTopicManager } from './topics.js';
+import { createReceiver } from './receiver.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { threadForAction, threadForSend } from './normalize.js';
 import { clampText, commandMenu, inlineKeyboard } from './render.js';
@@ -6,7 +13,7 @@ import { renderMarkdown, splitMarkdown } from './markdown.js';
 /**
  * Telegram 适配器：长轮询 + 出站调用 + 探活。
  *
- * 它**不**做去重、路由、账本、限速——那些在 channel-core。这里只负责：
+ * core 管理 DSH 会话、输入收据和终稿账本；适配器持有 Telegram 接收队列与平台共享配额。
  * 1. 把 `getUpdates` 的 update 归一化后交给 `host.ingest`；
  * 2. 把 send/edit 翻成 Bot API 调用（含 `callback_data` 与 General 话题的处理）；
  * 3. 失败退避并上报 `host.reportError`，成功轮询上报 `reportPoll`。
@@ -15,6 +22,9 @@ import { renderMarkdown, splitMarkdown } from './markdown.js';
  * @param {string} [options.id]
  * @param {string} [options.account]
  * @param {any} options.transport
+ * @param {string} [options.stateDir]
+ * @param {'legacy'|'mention'|'all'|'off'} [options.groupTrigger]
+ * @param {string[]} [options.allowedChats]
  * @param {number} [options.pollIntervalMs]
  * @param {'auto'|'edit'|'off'} [options.streaming] 默认 auto：私聊先试原生草稿，群聊只用编辑
  * @param {() => boolean} [options.showProgress]
@@ -28,6 +38,9 @@ export function createTelegramAdapter({
   id = 'telegram',
   account = 'default',
   transport,
+  stateDir,
+  groupTrigger = 'legacy',
+  allowedChats = [],
   pollIntervalMs = 1000,
   streaming = 'auto',
   showProgress,
@@ -49,6 +62,44 @@ export function createTelegramAdapter({
    */
   const forumChats = new Set();
   let botUsername = '';
+  let botId = '';
+  let identityUpdatedAt = 0;
+  let hasTopics = false;
+  const budget = createTelegramBudget();
+  /** @type {ReturnType<typeof createTopicManager>|undefined} */
+  let topics;
+  let rawPrefix = '';
+  /** @type {ReturnType<typeof createReceiver>|undefined} */
+  let receiver;
+  /** @type {NodeJS.Timeout|undefined} */
+  let receiverTimer;
+  /** @type {Map<string,string>} */
+  const replyAnchors = new Map();
+  const anchorKey = (/** @type {{chatId:string,threadId?:string}} */ chat) => JSON.stringify([chat.chatId, chat.threadId ?? '']);
+  /** @param {import('@junjiangao/channel-core').InboundEvent} event @param {import('../../channel-core/src/entry-settings.js').EntryView} view */
+  async function admit(event, view) {
+    if (!botId || clock.now() - identityUpdatedAt > 60000) await probe();
+    if (event.telegram?.senderBot) return false;
+    if (allowedChats.length && !allowedChats.includes(event.chatId)) return false;
+    if (event.otherBotCommand) return false;
+    topics?.observe(event);
+    const mentions = event.telegram?.mentions ?? [];
+    if (mentions.length && !mentions.includes(botUsername)) return false;
+    if (event.chatType === 'group' || event.chatType === 'supergroup') {
+      const mode = view.source.trigger === '默认' ? groupTrigger : view.policy.trigger;
+      if (mode === 'off' && event.kind !== 'callback') return false;
+      if (mode === 'mention' && event.kind !== 'callback' && event.telegram?.replyToBot !== botId && !mentions.includes(botUsername)) return false;
+    }
+    if (event.telegram?.messageId) replyAnchors.set(anchorKey(event), event.telegram.messageId);
+    if (replyAnchors.size > 512) replyAnchors.delete(replyAnchors.keys().next().value ?? '');
+    return true;
+  }
+
+  /** @param {{chatId:string,threadId?:string,replyTo?:string|null}} chat */
+  function replyFor(chat) {
+    const id = Object.hasOwn(chat, 'replyTo') ? chat.replyTo : replyAnchors.get(anchorKey(chat));
+    return id ? { replyTo: id } : {};
+  }
 
   /** @param {string} text @param {boolean} markdown @param {(content:{text:string,entities?:import('./markdown.js').Entity[]})=>Promise<any>} sendText */
   async function transmit(text, markdown, sendText) {
@@ -66,14 +117,14 @@ export function createTelegramAdapter({
   }
 
   /**
-   * @param {{ chatId: string, threadId?: string }} chat
+   * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
    * @param {string} text
    * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], markdown?: boolean }} [options]
    * @returns {Promise<{ messageId: string }>}
    */
   async function send(chat, text, options = {}) {
     const chatId = numericChatId(chat.chatId);
-    const threadId = threadForSend(chat.threadId);
+    const threadId = threadForSend(chat.threadId, chatId > 0);
     const keyboard = inlineKeyboard(options.buttons);
     if (options.markdown === true && typeof transport.sendRichMessage === 'function') {
       try {
@@ -81,7 +132,7 @@ export function createTelegramAdapter({
           chatId,
           threadId,
           markdown: clampText(text, 32768),
-          keyboard
+          keyboard, ...replyFor(chat)
         });
         return { messageId: String(result.message_id) };
       } catch (error) {
@@ -93,19 +144,27 @@ export function createTelegramAdapter({
       chatId,
       threadId,
       ...content,
-      keyboard
+      keyboard, ...replyFor(chat)
     }));
     return { messageId: String(result.message_id) };
   }
 
   /**
-   * @param {{ chatId: string, threadId?: string }} chat
+   * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
    * @param {string} messageId
    * @param {string} text
    * @param {{ buttons?: import('@junjiangao/channel-core').Button[][], markdown?: boolean }} [options]
    * @returns {Promise<'ok' | 'unchanged'>}
    */
   async function edit(chat, messageId, text, options = {}) {
+    if (options.markdown === true && typeof transport.editRichMessage === 'function') {
+      try {
+        await transport.editRichMessage({ chatId: numericChatId(chat.chatId), messageId: Number(messageId), markdown: text, keyboard: inlineKeyboard(options.buttons) });
+        return 'ok';
+      } catch (error) {
+        if (![400, 404].includes(/** @type {any} */ (error)?.telegramCode)) throw error;
+      }
+    }
     const result = await transmit(text, options.markdown === true, (content) => transport.editMessageText({
       chatId: numericChatId(chat.chatId),
       messageId: Number(messageId),
@@ -117,16 +176,24 @@ export function createTelegramAdapter({
 
   /**
    * 发送 `present` 产出的交付物（文件）。
-   * @param {{ chatId: string, threadId?: string }} chat
+   * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
    * @param {{ path: string, caption?: string }} input
    * @returns {Promise<{ messageId: string }>}
    */
   async function sendDocument(chat, { path, caption }) {
     if (typeof transport.sendDocument !== 'function') throw new Error('channel-telegram: 传输不支持发送文件');
-    void chatAction(chat, 'upload_document').catch(() => {});
+    const input = { chatId: numericChatId(chat.chatId), threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0), path, ...(caption === undefined ? {} : { caption: clampText(caption, 1024) }) };
+    const extension = extname(path).toLowerCase();
+    const kind = ['.jpg', '.jpeg', '.png', '.webp'].includes(extension) ? 'photo'
+      : ['.mp4', '.mov'].includes(extension) ? 'video' : ['.mp3', '.m4a'].includes(extension) ? 'audio'
+        : ['.ogg', '.opus'].includes(extension) ? 'voice' : extension === '.gif' ? 'animation' : 'document';
+    if (kind !== 'document' && typeof transport.sendMedia === 'function') {
+      try { const media = await transport.sendMedia(kind, input); return { messageId: String(media.message_id) }; }
+      catch (error) { if (/** @type {any} */ (error)?.telegramCode !== 400) throw error; }
+    }
     const result = await transport.sendDocument({
       chatId: numericChatId(chat.chatId),
-      threadId: threadForSend(chat.threadId),
+      threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0),
       path,
       ...(caption === undefined ? {} : { caption: clampText(caption, 1024) })
     });
@@ -144,14 +211,14 @@ export function createTelegramAdapter({
 
   /**
    * 回合进行中的“正在输入”。Telegram 侧 5 秒过期，由 core 按间隔续期。
-   * @param {{ chatId: string, threadId?: string }} chat
+   * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
    * @returns {Promise<void>}
    */
   async function typing(chat) {
     await chatAction(chat, 'typing');
   }
 
-  /** @param {{ chatId: string, threadId?: string }} chat @param {string} action */
+  /** @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat @param {string} action */
   async function chatAction(chat, action) {
     if (typeof transport.sendChatAction !== 'function') return;
     // General 主题：路由里没有 threadId，但 typing 必须显式带 1。
@@ -180,7 +247,7 @@ export function createTelegramAdapter({
     const allowDraft = streaming === 'auto' || (streaming === 'off' && override === true);
     if (!allowDraft || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
     try {
-      return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId), draftId, text: clampText(text) }) === true;
+      return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0), draftId, text: clampText(text) }) === true;
     } catch (error) {
       if (Number.isFinite(/** @type {any} */ (error)?.retryAfterMs)) throw error;
       logger?.warn?.('Telegram 原生草稿暂不可用，本回合改用消息编辑');
@@ -206,6 +273,9 @@ export function createTelegramAdapter({
     try {
       const me = await transport.getMe();
       if (typeof me.username === 'string') botUsername = me.username.toLowerCase();
+      if (me.id !== undefined) botId = String(me.id);
+      identityUpdatedAt = clock.now();
+      hasTopics = me.has_topics_enabled === true;
       return { ok: true, detail: `@${me.username ?? 'unknown'}${transport.id === 'simulated' ? '（占位符传输）' : ''}` };
     } catch (error) {
       return { ok: false, detail: error instanceof Error ? error.message : String(error) };
@@ -227,7 +297,9 @@ export function createTelegramAdapter({
   /** @returns {Promise<void>} */
   async function stop() {
     polling?.abort();
+    clearInterval(receiverTimer);
     await loop;
+    await receiver?.stop();
     polling = undefined;
     loop = undefined;
   }
@@ -241,20 +313,53 @@ export function createTelegramAdapter({
     let backoff = initialBackoffMs;
     while (!signal.aborted) {
       try {
-        const cursor = current.cursor.get();
+        if (stateDir && !receiver) {
+          const me = await transport.getMe();
+          if (!Number.isSafeInteger(me.id)) throw new Error('Telegram 身份响应缺少有效 Bot ID');
+          botId = String(me.id);
+          hasTopics = me.has_topics_enabled === true;
+          identityUpdatedAt = clock.now();
+          const identityPath = join(stateDir, 'bot-identity.json');
+          const identity = existsSync(identityPath) ? JSON.parse(readFileSync(identityPath, 'utf8')) : { legacyBot: botId };
+          rawPrefix = identity.legacyBot === botId ? '' : botId + ':';
+          writeJsonAtomicSync(identityPath, { ...identity, currentBot: botId });
+          topics = createTopicManager(join(stateDir, 'topics-' + botId + '.json'), transport);
+          botUsername = String(me.username ?? '').toLowerCase();
+          receiver = createReceiver({ path: join(stateDir, 'receiver-' + botId + '.json'),
+            initialOffset: rawPrefix ? 0 : Number(current.cursor.get() ?? 0),
+            ingest: async (event) => await current.ingest(event, { prepareAttachments: (accepted) => attachFiles(current, accepted) }),
+            error: (error) => current.reportError(error) });
+          receiver.refreshGeneration();
+          receiverTimer = setInterval(() => receiver?.pump(), 100).unref();
+        }
+        receiver?.refreshGeneration();
+        const cursor = receiver?.offset() ?? current.cursor.get();
         const offset = typeof cursor === 'number' ? cursor : 0;
         const updates = await transport.getUpdates({ offset, timeoutSeconds: transport.longPoll === true ? 25 : 0, signal });
         if (signal.aborted) break;
         // 空轮询也要记一笔：否则 `lastPoll` 永远是 null，doctor/健康检查会把"安静"误判成"停摆"。
         current.reportPoll(clock.now());
+        current.reportHealth({ ok: true, state: 'polling', botId, pending: receiver?.size() ?? 0 });
         if (!Array.isArray(updates) || updates.length === 0) {
           await sleep(pollIntervalMs);
           continue;
         }
+        const acceptedEvents = [];
+        const rejected = [];
+        let nextOffset = offset;
         for (const update of updates) {
+          if (Number.isSafeInteger(update.update_id)) nextOffset = Math.max(nextOffset, update.update_id + 1);
           if (signal.aborted) break;
-          const event = (normalize ?? fallbackNormalize)(update, { channel: id, account, receivedAt: clock.now() });
+          let event;
+          try { event = (normalize ?? fallbackNormalize)(update, { channel: id, account, receivedAt: clock.now() }); }
+          catch (error) {
+            if (!receiver) throw error;
+            rejected.push({ id: update.update_id, update, reason: '归一化失败' });
+            current.reportError(error);
+            continue;
+          }
           // 记住 forum 聊天：General 的 typing 需要 message_thread_id=1，而路由里没有 threadId。
+          if (event.rawId !== undefined) event.rawId = rawPrefix + event.rawId;
           const addressed = /^\/[a-z][a-z0-9_-]*@([a-z0-9_]+)(?:\s|$)/iu.exec(event.text ?? '')?.[1];
           if (addressed !== undefined) {
             if (botUsername === '') await probe();
@@ -263,9 +368,10 @@ export function createTelegramAdapter({
           if (event.isForum === true && typeof event.chatId === 'string') forumChats.add(event.chatId);
           if (event.unsupported === true) {
             // 未识别的 update 类型：只推进游标，不写收据（丢了也不影响正确性）。
-            await current.advanceCursor(event.nextCursor);
+            if (!receiver) await current.advanceCursor(event.nextCursor);
             continue;
           }
+          if (receiver) { acceptedEvents.push(event); continue; }
           const result = await current.ingest(event, { prepareAttachments: (accepted) => attachFiles(current, accepted) });
           if (result.status === 'failed') {
             logger?.warn?.(`ingest 失败，退避 ${backoff}ms 后重投：${String(result.error)}`);
@@ -275,11 +381,19 @@ export function createTelegramAdapter({
           }
           backoff = initialBackoffMs;
         }
+        if (receiver) {
+          receiver.accept(acceptedEvents, nextOffset, rejected);
+          receiver.pump();
+          current.reportHealth({ ok: true, pending: receiver.size(), botId });
+        }
       } catch (error) {
         if (signal.aborted) break;
         current.reportError(error);
+        const code = /** @type {any} */ (error)?.telegramCode;
+        current.reportHealth({ ok: false, state: code === 409 ? 'conflict' : code === 401 ? 'auth-error' : 'backoff', backoffMs: backoff, pending: receiver?.size() ?? 0 });
         logger?.error?.(`轮询失败：${error instanceof Error ? error.message : String(error)}`);
-        await sleep(backoff);
+        const wait = /** @type {any} */ (error)?.retryAfterMs;
+        await sleep(Number.isFinite(wait) ? Math.max(backoff, wait) : backoff);
         backoff = Math.min(backoff * 2, backoffMaxMs);
       }
     }
@@ -296,17 +410,42 @@ export function createTelegramAdapter({
     for (const attachment of event.attachments ?? []) {
       if (attachment.fileId === undefined || typeof transport.downloadFile !== 'function') continue;
       try {
+        if (attachment.size > 20 * 1024 * 1024) throw new Error('文件超过当前下载限制 20 MB，请拆分后重传');
         const file = await transport.downloadFile({ fileId: attachment.fileId });
-        attachment.path = await current.saveAttachment({ name: attachment.name ?? file.name, bytes: file.bytes });
+        try {
+          attachment.path = await current.saveAttachment({ name: attachment.name ?? file.name, bytes: file.bytes, sourcePath: file.sourcePath });
+        } finally { if (file.sourcePath) await rm(file.sourcePath, { force: true }); }
       } catch (error) {
+        attachment.downloadError = '附件未下载，请重传或拆分文件';
         current.reportError(error);
+        void send(event, '附件下载失败 · ' + (attachment.name ?? attachment.kind) + '。请重传，云 API 文件限 20 MB。').catch(() => undefined);
         logger?.warn?.(`附件下载失败（${attachment.kind}）：${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
 
-  return { id, account, transport, start, stop, send, edit, sendDocument, showProgress, typing, preview, splitFinal: splitMarkdown,
+  /** @type {import('@junjiangao/channel-core').ChannelAdapter & {account:string,transport:any,setCommandMenu:typeof setCommandMenu,topicOverview:()=>{hasTopics:boolean,botId:string,created:any[]}}} */
+  const adapter = { id, account, transport, start, stop, admit,
+    topicOverview: () => ({ hasTopics, botId, created: topics?.list() ?? [] }), command: async (event) => await topics?.command(event),
+    send: (chat, text, options) => required(budget.run(chat.chatId, 'send', () => send(chat, text, options))),
+    edit: (chat, messageId, text, options) => required(budget.run(chat.chatId, 'send', () => edit(chat, messageId, text, options))),
+    sendDocument: (chat, input) => {
+      void budget.run(chat.chatId, 'typing', () => chatAction(chat, 'upload_document')).catch(() => undefined);
+      return required(budget.run(chat.chatId, 'send', () => sendDocument(chat, input)));
+    },
+    ...(typeof transport.sendAlbum === 'function' ? {
+      sendAlbum: (/** @type {import('@junjiangao/channel-core').ChatRef} */ chat, /** @type {Array<{path:string,caption?:string}>} */ files) => required(budget.run(chat.chatId, 'send', async () => {
+        const sent = await transport.sendAlbum({ chatId: numericChatId(chat.chatId), threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0), files });
+        const ids = sent.map((/** @type {{message_id:number}} */ message) => String(message.message_id));
+        return { messageId: ids[0], messageIds: ids };
+      }))
+    } : {}),
+    showProgress,
+    typing: async (chat) => { await budget.run(chat.chatId, 'typing', () => typing(chat)); },
+    preview: async (chat, draftId, text, override) => (await budget.run(chat.chatId, 'preview', () => preview(chat, draftId, text, override))) ?? true,
+    splitFinal: splitMarkdown,
     capabilities: { streaming: streaming !== 'off' }, ackCallback, probe, setCommandMenu };
+  return adapter;
 }
 
 /**
@@ -328,4 +467,11 @@ function numericChatId(chatId) {
   const numeric = Number(chatId);
   if (!Number.isSafeInteger(numeric)) throw new Error(`channel-telegram: 非法的 chat id ${JSON.stringify(chatId)}`);
   return numeric;
+}
+
+/** @template T @param {Promise<T|undefined>} work @returns {Promise<T>} */
+async function required(work) {
+  const result = await work;
+  if (result === undefined) throw new Error("Telegram 操作未完成");
+  return result;
 }

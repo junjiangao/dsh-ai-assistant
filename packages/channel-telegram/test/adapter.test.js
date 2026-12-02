@@ -273,7 +273,7 @@ describe('适配器', () => {
   it('General 话题发送时不带 message_thread_id', async () => {
     const transport = stubTransport({ updates: [] });
     const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
-    await adapter.send({ chatId: '42', threadId: '1' }, '在往 General 发');
+    await adapter.send({ chatId: '-42', threadId: '1' }, '在往 General 发');
     assert.equal(transport.calls.at(-1).request.threadId, undefined);
   });
 

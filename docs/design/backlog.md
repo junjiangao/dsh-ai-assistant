@@ -28,6 +28,8 @@
 
 ### Telegram 真实环境验收
 
+群触发、独立 typing、持久接收、相册、私聊 Topic、引用、选择器和分段恢复见 [Telegram 完善计划](telegram-hermes-improvement-plan.md)。新增核心能力已做模拟平台和固定 Harness 回归，真实账号仍需按该文档矩阵验证。
+
 验证私聊原生草稿、群组编辑流、Markdown 终稿与原生表格降级、话题角色、命令菜单和 typing，以及 `/compact` 和 `/goal` 在真实 DSH 会话中的端到端效果。
 
 ### 受管升级验收与阶段三候选

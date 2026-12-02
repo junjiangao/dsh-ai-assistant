@@ -43,6 +43,7 @@
  * @property {boolean} [otherBotCommand] 目标是其他机器人
  * @property {{ id: string, data: string }} [callback] 按钮回传
  * @property {AttachmentRef[]} [attachments]
+ * @property {{messageId?:string, replyToBot?:string, mentions?:string[], senderBot?:boolean, quote?:string, topicName?:string, mediaGroupId?:string}} [telegram]
  * @property {string} [mediaKind] 适配器识别出的、无法转成文本或附件的消息类型（贴纸/位置/投票/服务消息…），仅用于诊断
  * @property {number | string} nextCursor 处理成功后应推进到的游标
  * @property {number} receivedAt 毫秒时间戳
@@ -57,6 +58,7 @@
 
 /**
  * @typedef {object} ChatRef
+ * @property {string|null} [replyTo]
  * @property {string} chatId
  * @property {string} [threadId]
  */
@@ -83,12 +85,15 @@
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
  * @property {(event: InboundEvent, queued:boolean, presentation?:import('./entry-settings.js').EntryView) => NativeReply | undefined} [openReply]
  * @property {(chat: ChatRef, draftId: number, text: string, streamingOverride?:boolean) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
+ * @property {(event:InboundEvent,view:import('./entry-settings.js').EntryView)=>Promise<boolean>} [admit]
+ * @property {(event:InboundEvent)=>Promise<string|undefined>} [command]
  * @property {() => import('./entry-settings.js').EntryDefaults} [entryDefaults]
  * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
  * @property {() => boolean} [showProgress] 每回合开始时读取，只控制工具进度状态行与工具结果摘要；「正在输入」由 typing 独立负责
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”（入站受理时先打一次，回合中按 typingIntervalMs 续期）；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
  * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
+ * @property {(chat:ChatRef,files:Array<{path:string,caption?:string}>)=>Promise<{messageId:string,messageIds:string[]}>} [sendAlbum]
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  */
 
@@ -108,7 +113,7 @@
  * @property {(ts: number) => void} reportPoll 记录一次成功轮询
  * @property {(error: unknown) => void} reportError 记录最近错误（心跳/诊断可见）
  * @property {(detail: Record<string, unknown>) => void} reportHealth 适配器自报状态
- * @property {(input: { name?: string, bytes: Uint8Array }) => Promise<string>} saveAttachment 落盘到 `workspace/inbox/<date>/`
+ * @property {(input: { name?: string, bytes?: Uint8Array, sourcePath?: string }) => Promise<string>} saveAttachment 落盘到 `workspace/inbox/<date>/`
  * @property {string} inboxDir
  * @property {() => { inFlight: number, queueDepth: number }} stats
  * @property {{ info: (message: string) => void, warn: (message: string) => void }} log
@@ -174,6 +179,7 @@ export function assertInboundEvent(event) {
     ...(typeof event.groupMessageId === 'string' && event.groupMessageId.length > 0 ? { groupMessageId: event.groupMessageId } : {}),
     ...(event.isForum === true ? { isForum: true } : {}),
     ...(event.topic === undefined ? {} : { topic: { ...event.topic } }),
+    ...(event.telegram === undefined ? {} : { telegram: { ...event.telegram } }),
     kind,
     text,
     ...(event.command === undefined ? {} : { command: event.command }),

@@ -35,12 +35,15 @@ export function apply(ctx, rawConfig = {}) {
   const settings = loadTelegramSettings(config.settingsPath);
   const replies = createTelegramReplySettings(join(config.dshHome, 'channels', 'telegram', 'reply-settings.json'), config.showThinking);
   const transport = config.transport === 'http'
-    ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs, ...(config.proxy === undefined ? {} : { proxy: config.proxy }) })
+    ? createHttpTransport({ token: config.token, apiBase: config.apiBase, timeoutMs: config.timeoutMs, downloadDir: join(config.dshHome, 'channels', 'telegram', 'downloads'), ...(config.proxy === undefined ? {} : { proxy: config.proxy }) })
     : createSimulatedTransport({ dir: config.simulateDir });
 
   const transportAdapter = createTelegramAdapter({
     id: 'telegram',
     account: config.account,
+    stateDir: join(config.dshHome, 'channels', 'telegram'),
+    groupTrigger: config.groupTrigger,
+    allowedChats: config.allowedChats,
     transport,
     pollIntervalMs: config.pollIntervalMs,
     streaming: config.streaming,
@@ -57,13 +60,22 @@ export function apply(ctx, rawConfig = {}) {
   const adapter = { ...transportAdapter, entryDefaults: () => {
     const current = replies.read();
     return { streaming: true, selected: { reply: config.streaming === 'off' ? 'final' : 'stream',
-      progress: current.showThinking ? 'on' : 'off' },
-      source: { reply: '部署', progress: current.override ? 'Web' : '部署' } };
+      progress: current.showThinking ? 'on' : 'off', trigger: config.groupTrigger },
+      source: { trigger: '部署', reply: '部署', progress: current.override ? 'Web' : '部署' } };
   } };
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
-  registerTelegramSettingsOverview(ctx, config, settings, replies);
+  registerTelegramSettingsOverview(ctx, config, settings, replies, {
+    read: transportAdapter.topicOverview,
+    async create({ chatId, name, requestId }) {
+      if (!(channelCore.config.owners.telegram ?? []).includes(chatId)) throw new Error('需要已授权的私聊 owner');
+      const message = await transportAdapter.command?.({ channel: 'telegram', account: config.account, chatId, userId: chatId,
+        rawId: 'web-' + requestId, kind: 'message', chatType: 'private', text: '/topic new ' + name, nextCursor: 0, receivedAt: Date.now() });
+      if (!message) throw new Error('话题服务尚未就绪');
+      return message;
+    }
+  });
   ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
   if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
 
@@ -71,8 +83,16 @@ export function apply(ctx, rawConfig = {}) {
 
   // 客户端 "/" 菜单：一次启动注册一次。失败只告警——菜单看不到不影响长轮询与命令本身。
   if (typeof channelCore.botCommands === 'function') {
-    void transportAdapter.setCommandMenu(channelCore.botCommands())
-      .then((count) => ctx.logger.info(`channel-telegram: 已注册 ${count} 条命令菜单`))
+    const commands = channelCore.botCommands();
+    void transportAdapter.setCommandMenu(commands)
+      .then(async (count) => {
+        if (typeof transport.setMyCommands === 'function') {
+          const menu = commands.map((/** @type {{name:string,description:string}} */ item) => ({ command: item.name, description: item.description }));
+          await transport.setMyCommands({ commands: menu, scope: { type: 'all_private_chats' } });
+          await transport.setMyCommands({ commands: menu.filter((/** @type {{command:string}} */ item) => item.command !== 'topic'), scope: { type: 'all_group_chats' } });
+        }
+        ctx.logger.info(`channel-telegram: 已注册 ${count} 条命令菜单`);
+      })
       .catch((error) => ctx.logger.warn(`channel-telegram: 命令菜单注册失败：${error instanceof Error ? error.message : String(error)}`));
   }
 

@@ -120,3 +120,19 @@ describe('ChannelStores', () => {
     assert.equal(parsed.entries.length, 20);
   });
 });
+it('私聊话题迁移原子保留目标历史并在重启后只有一个会话拥有者', async () => {
+  const { dir } = fixture();
+  const stores = new ChannelStores({ dir, channel: 'telegram' });
+  const from = 'telegram:default:7:9';
+  const to = 'telegram:default:7:10';
+  await stores.routes.bind(from, { sessionId: 'move-me', userId: '7', cwd: '/work' });
+  await stores.routes.bind(to, { sessionId: 'keep-history', userId: '7', cwd: '/work' });
+  const input = { from, to, userId: '7', sessionId: 'move-me', allowed: () => false };
+  assert.equal(await stores.routes.transfer(input), false);
+  assert.equal(stores.routes.get(from).sessionId, 'move-me');
+  assert.equal(await stores.routes.transfer({ ...input, allowed: () => true }), true);
+  const restored = new ChannelStores({ dir, channel: 'telegram' });
+  assert.equal(restored.routes.ownerKeyOf('move-me'), to);
+  assert.equal(restored.routes.get(from), undefined);
+  assert.deepEqual(restored.routes.knownSessions(to), ['move-me', 'keep-history']);
+});

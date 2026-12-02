@@ -167,7 +167,7 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 | 设置 | 聊天命令 | 行为 |
 | --- | --- | --- |
 | 正文投递 | `/display reply final\|stream\|status` | Telegram 支持终稿和流式草稿或编辑。企微智能机器人还支持进度与终稿模式。自建应用和桥接投递终稿 |
-| 等待与工作提示 | `/display progress on\|off` | 控制输入、分析、排队与工具进度。提问、审批、错误和附件按相应事件送达 |
+| 等待与工作提示 | `/display progress on\|off` | 控制分析、排队与工具进度。Telegram 输入指示由独立 typing 设置控制。提问、审批、错误和附件按相应事件送达 |
 | 工作步骤 | `/display steps compact\|standard\|detailed` | 分别展示阶段、工具名称、工具结算结果及有记录的耗时 |
 | 终稿范围 | `/display replies all\|final` | 全部公开阶段文本或最后回答。仅最后回答时，回合结束后才发送正文 |
 | 用量尾注 | `/display usage off\|compact\|detailed` | 关闭、显示总量或显示输入、输出和已记录的缓存用量 |
@@ -178,6 +178,20 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 群聊有多位 owner 时，可用 Profile 的 `channel-core.config.entryAdministrators` 指定聊天或 Topic 的管理者。每项填写 `channel`、`account`、`chatId`、`userId` 和可选的 `threadId`。多实例企微使用对应的适配器 ID。保留原有 `config` 中的其他字段。
 
 `/sessions` 只列出当前入口和操作者可接回的会话。将 Web 或 CLI 已创建的会话接到指定入口时，宿主所有者可在「聊天与话题设置」明确接入同工作区、空闲、尚无 IM 绑定的根会话。之后用 `/resume` 切换回该入口的历史会话。
+
+### 4.4 Telegram 群聊、话题与投递恢复
+
+现有实例沿用 `legacy` 触发。新环境模板使用 `DSH_TELEGRAM_GROUP_TRIGGER=mention`，群中通过 `@Bot` 或回复 Bot 触发。可选值为 `legacy/mention/all/off`，入口覆盖使用 `/display trigger <值>`，专属 Topic 可设为 `all`。仍按已有 owner 白名单校验。`DSH_TELEGRAM_ALLOWED_CHATS` 可用逗号分隔允许接入的聊天 ID，填写时一并包含需要使用的私聊 ID。
+
+Telegram 的 `/display typing off` 关闭当前入口的输入指示，`/display progress off` 关闭思考和工具阶段提示，`/display anchor off|first|all` 分别关闭引用、仅首段引用或每段引用。这些设置均可在「个人助手 → 消息通道 → 聊天与话题设置」修改和恢复默认。
+
+在 BotFather 启用私聊话题后，用 `/topic new 运维` 创建专席。进入该话题后可切换角色，或在 Web 的角色入口绑定中设为固定角色。Web「私聊角色话题」也可向已授权的私聊创建话题。`/topic list` 列出话题，`/topic restore <完整会话 ID>` 将同一私聊中符合 owner、角色工作区和空闲条件的会话迁移到当前话题。原目标绑定及新目标的历史在一次状态写入中调整。
+
+Telegram 更新先写入有界接收队列，再推进接收游标。相册按同一发送者与 Topic 合并提交，迟到项作为追加附件处理。语音继续使用现有 STT；静态贴纸、动画和视频便笺也可接收。交付物按类型显示为图片、视频、音频、语音或文件，纯图片组可作为相册投递。
+
+长回复和附件按分段保存送达状态。`/delivery` 查看当前会话待处理的投递，`/delivery retry` 续发可确认的待发段，发送回执为 `unknown` 的段需要核对 Telegram 聊天记录。`/retry` 会重新执行模型请求。网络不明时原始记录保持可查。
+
+详细范围和验收见 [Telegram 对标与完善计划](design/telegram-hermes-improvement-plan.md)。
 
 ---
 

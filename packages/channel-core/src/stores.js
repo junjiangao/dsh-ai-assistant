@@ -181,6 +181,22 @@ export class ChannelStores {
           return entry;
         });
       },
+      /** Move an idle, owned session between private-chat topics in one atomic state write.
+       * @param {{from:string,to:string,sessionId:string,userId:string,allowed:()=>boolean}} input */
+      async transfer(input) {
+        return await self.#routeStore.update((data) => {
+          const source = data.routes[input.from];
+          const target = data.routes[input.to];
+          if (!input.allowed() || source?.userId !== input.userId || (target && target.userId !== input.userId) ||
+              (source.sessionId !== input.sessionId && !(data.history?.[input.from] ?? []).includes(input.sessionId))) return false;
+          const history = (data.history ??= {});
+          for (const key of Object.keys(history)) history[key] = history[key].filter((/** @type {string} */ id) => id !== input.sessionId);
+          if (source.sessionId === input.sessionId) delete data.routes[input.from];
+          if (target && target.sessionId !== input.sessionId) history[input.to] = [...new Set([target.sessionId, ...(history[input.to] ?? [])])].slice(0, 50);
+          data.routes[input.to] = { ...source, sessionId: input.sessionId, updatedAt: self.#clock.now() };
+          return true;
+        });
+      },
       /** @returns {string[]} */
       keys() {
         return Object.keys(/** @type {Record<string, unknown>} */ (/** @type {any} */ (self.#routeStore.data).routes));
@@ -222,7 +238,7 @@ export class ChannelStores {
       },
       /**
        * @param {string} id
-       * @param {{ messageId?: string | null, messageIds?: string[], text?: string, finalPending?: boolean }} patch
+       * @param {{ messageId?: string | null, messageIds?: string[], text?: string, segments?:import('./final-delivery.js').Segment[], finalPending?: boolean }} patch
        * @returns {Promise<void>}
        */
       async draft(id, patch) {
@@ -232,6 +248,7 @@ export class ChannelStores {
           if (patch.messageId !== undefined) entry.messageId = patch.messageId;
           if (patch.messageIds !== undefined) entry.messageIds = patch.messageIds;
           if (patch.text !== undefined) entry.text = patch.text;
+          if (patch.segments !== undefined) entry.segments = patch.segments;
           if (patch.finalPending !== undefined) entry.finalPending = patch.finalPending;
           entry.updatedAt = self.#clock.now();
         });
@@ -399,6 +416,7 @@ function findEntry(entries, id) {
 
 /**
  * @typedef {object} LedgerEntry
+ * @property {import('./final-delivery.js').Segment[]} [segments]
  * @property {boolean} [finalPending] 原生回复终帧已开始发送，重启后不自动补发
  * @property {string} id
  * @property {string} routeKey

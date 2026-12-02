@@ -477,7 +477,7 @@ describe('出站编排', () => {
     assert.equal(h.state.inFlightCount, 0);
   });
 
-  it('终稿发送失败时也释放独占权，且该回合不会被重投（账本 aborted 挡住）', async () => {
+  it('终稿回执未知时保留分段待核对，重复回合事件不会重发', async () => {
     const h = await harness({ maxMessageChars: 260 });
     h.state.markInFlight('telegram:default:42:', 'session-1');
     const session = { id: 'session-1', events: /** @type {any[]} */ ([]), seq: 0, snapshotEvents: () => session.events };
@@ -486,7 +486,9 @@ describe('出站编排', () => {
 
     h.adapter.failNextSend(new Error('platform down'));
     await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-    assert.equal(h.stores.ledger.all().filter((entry) => entry.turn === 1)[0]?.state, 'aborted');
+    const pending = h.stores.ledger.all().find((entry) => entry.turn === 1);
+    assert.equal(pending?.state, 'open');
+    assert.equal(pending?.segments?.[0]?.status, 'unknown');
     assert.equal(h.outbound.activeFinalizations, 0, '失败路径也必须释放独占权');
 
     // 失败回合不会被自动重投（aborted 是"这一轮已经结束"的结论），也不会卡住下一轮。

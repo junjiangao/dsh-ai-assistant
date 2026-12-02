@@ -15,6 +15,9 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined,
  * track:(sessionId:string,requestId:string,reply:import('./protocol.js').NativeReply)=>void,
  * take:(sessionId:string,requestId:string)=>import('./protocol.js').NativeReply|undefined }} [deps.nativeReplies]
+ * @param {(id:string,request:string,event:import('./protocol.js').InboundEvent)=>void} [deps.rememberInput]
+ * @param {(event:import('./protocol.js').InboundEvent)=>Promise<boolean>} [deps.admitPlatform]
+ * @param {(event:import('./protocol.js').InboundEvent)=>Promise<string|undefined>} [deps.platformCommand]
  * @param {ReturnType<import('./group-routing.js').createGroupClaims>} [deps.claimGroup]
  * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} [deps.entryPolicy]
  * @param {(key:string)=>boolean} [deps.hasActiveTurn]
@@ -37,7 +40,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
+export function createInbound({ config, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -64,7 +67,7 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
    * @returns {Promise<void>}
    */
   async function pingTyping(route) {
-    if (typing === undefined || config.typingIntervalMs <= 0) return;
+    if (typing === undefined || config.typingIntervalMs <= 0 || entryPolicy?.(route).policy.typing === 'off') return;
     try {
       await typing(route);
     } catch (error) {
@@ -127,6 +130,7 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
       return await settle(event, 'denied');
     }
 
+    if (admitPlatform && !(await admitPlatform(event))) return await settle(event, 'accepted', { detail: 'platform-filtered' });
     if (event.otherBotCommand) return await settle(event, 'accepted', { detail: 'other-bot-command' });
     const command = event.command ?? commands.parse(event.text);
     if (event.callback === undefined) {
@@ -140,6 +144,12 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
     const selected = agentRouting?.current(event, stores);
     const rk = selected?.key ?? routeKey(event);
     const route = { channel: event.channel, account: event.account, chatId: event.chatId, ...(event.threadId === undefined ? {} : { threadId: event.threadId }) };
+
+    const platformText = await platformCommand?.(event);
+    if (platformText !== undefined) {
+      await notice?.(route, platformText);
+      return await settle(event, 'command', { detail: 'platform-command' });
+    }
 
     // 3. 命令拦截：不进模型上下文。
     const promptMode = /** @type {'queue'|'steer'|undefined} */ (
@@ -269,6 +279,7 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
             nativeReplies?.track(sessionId, requestId, reply);
             trackedSession = sessionId;
           }
+          rememberInput?.(sessionId, requestId, event);
           await sessionController.prompt({ sessionId, content, requestId, mode: inserting ? 'steer' : 'queue' }, new AbortController().signal);
           submitted = true;
           failure = undefined;
@@ -449,7 +460,8 @@ function composeContent(event, maxChars, topicName) {
     }
   }
   const topicNote = topicName === undefined || topicName.trim() === '' ? '' : `（当前话题：${topicName}）`;
-  const body = [topicNote, text, ...transcripts, ...notes].filter((part) => part !== '').join('\n\n');
+  const quote = event.telegram?.quote ? '[用户引用的消息]\n' + event.telegram.quote.slice(0, 2000) + '\n[引用结束]' : '';
+  const body = [topicNote, quote, text, ...transcripts, ...notes].filter((part) => part !== '').join('\n\n');
   if (body.trim() === '') return undefined;
   return [{ type: 'text', text: body }];
 }

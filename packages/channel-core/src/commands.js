@@ -3,7 +3,7 @@ import { createImControls } from './im-controls.js';
 import { describeEntry, ENTRY_FIELDS } from './entry-settings.js';
 import { describeRole } from './agent-routing.js';
 import { selectionLabel } from './session-controls.js';
-import { routeKey } from './util.js';
+import { parseRouteKey, routeKey } from './util.js';
 
 /**
  * 命令面（设计文档 §7.5/§8）。
@@ -26,6 +26,8 @@ const REGISTRY = Object.freeze([
   { name: 'sessions', input: '[条数]', description: '列出最近会话' },
   { name: 'resume', input: '<序号|session-id>', description: '把当前聊天接回已有会话' },
   { name: 'model', input: '[模型] [档位]', description: '查看或切换当前会话的模型' },
+  { name: 'delivery', input: '[status|retry]', description: '查看或续发当前会话未送达的终稿' },
+  { name: 'topic', input: '[new 名称|list|status|restore ID]', description: '管理 Telegram 私聊话题' },
   { name: 'think', input: '[档位|reset]', description: '查看或调整当前模型的推理强度' },
   { name: 'team_mode', input: '[on|off|status]', description: '切换当前会话的智能体团队' },
   { name: 'display', input: '[字段 值|status|reset]', description: '配置当前聊天的回复展示' },
@@ -91,6 +93,7 @@ export function parseCommand(text) {
  * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
  *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
  * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
+ * @param {(id:string)=>Promise<number>} [deps.retryDelivery]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
  * @param {ReturnType<import('./session-controls.js').createSessionControls>} deps.sessionControls
@@ -109,7 +112,7 @@ export function parseCommand(text) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][]}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
@@ -117,6 +120,21 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
   const recentSessionLists = new Map();
   /** @type {Map<string,{key:string,userId:string,expires:number,level:string,model:string}>} */
   const choices = new Map();
+  /** @type {Map<string,{key:string,user:string,session?:string,expires:number,command:string,items:Array<{label:string,args:string}>,page:number}>} */
+  const pickers = new Map();
+  /** @param {import('./protocol.js').InboundEvent} event @param {any} context @param {string} command @param {Array<{label:string,args:string}>} items @param {number} [page] */
+  function pickerButtons(event, context, command, items, page = 0) {
+    if (event.channel !== 'telegram' || !items.length) return undefined;
+    if (pickers.size >= 256) pickers.delete(pickers.keys().next().value ?? '');
+    const token = randomBytes(9).toString('base64url');
+    pickers.set(token, { key: context.routeKey, user: event.userId, session: context.stores.routes.get(context.routeKey)?.sessionId, expires: now() + 300000, command, items, page });
+    const buttons = items.slice(page * 8, page * 8 + 8).map((item, index) => [{ label: item.label.slice(0, 60), data: 'im-select:' + token + ':' + (page * 8 + index) }]);
+    const navigation = [];
+    if (page > 0) navigation.push({ label: '上一页', data: 'im-select:' + token + ':prev' });
+    if ((page + 1) * 8 < items.length) navigation.push({ label: '下一页', data: 'im-select:' + token + ':next' });
+    if (navigation.length) buttons.push(navigation);
+    return buttons;
+  }
   /** @type {Map<string,{key:string,userId:string,expires:number}>} */
   const upgradeConfirmations = new Map();
 
@@ -182,6 +200,18 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
 
     try {
       switch (event.command.name) {
+        case 'delivery': {
+          const binding = context.stores.routes.get(context.routeKey);
+          if (!binding || (binding.userId && binding.userId !== event.userId)) { await reply('当前没有可管理的会话投递。'); return { handled: true }; }
+          if (event.command.args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId);
+          else if (!['', 'status'].includes(event.command.args)) { await reply('用法 · /delivery [status|retry]'); return { handled: true }; }
+          const pending = context.stores.ledger.all().filter((entry) => entry.sessionId === binding.sessionId && entry.routeKey === context.routeKey && entry.segments && entry.state === 'open');
+          await reply(pending.length ? pending.map((entry) => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => (index + 1) + ' · ' + part.kind + ' · ' + part.status + (part.error ? ' · ' + part.error : '')).join('\n')).join('\n\n') + '\n/delivery retry 续发可确认的待发分段。unknown 需核对 Telegram 记录。' : '当前没有待续发的终稿。');
+          return { handled: true };
+        }
+        case 'topic':
+          await reply(await restoreTopic(event, context));
+          return { handled: true };
         case 'help':
           await reply(helpText(event.command.args, entryPolicy(context.route).supported));
           return { handled: true };
@@ -191,15 +221,22 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
         case 'whoami':
           await reply(identityText(event, context, !['group', 'supergroup'].includes(event.chatType ?? '')));
           return { handled: true };
-        case 'sessions':
-          await reply(await sessionsText(event, context));
+        case 'sessions': {
+          const text = await sessionsText(event, context);
+          const offered = recentSessionLists.get(sessionListKey(event, context.routeKey))?.shown ?? [];
+          await reply(text, pickerButtons(event, context, 'resume', offered.map((id) => ({ label: id, args: id }))));
           return { handled: true };
+        }
         case 'resume':
           await reply(await resumeSession(event, context));
           return { handled: true };
-        case 'model':
-          await reply(event.command.args === '' ? await modelStatusText(context.stores.routes.get(context.routeKey)) : await controls.model(event, context));
+        case 'model': {
+          const text = event.command.args === '' ? await modelStatusText(context.stores.routes.get(context.routeKey)) : await controls.model(event, context);
+          const catalog = event.command.args === '' ? await sessionController.modelCatalog?.() : undefined;
+          const offered = (catalog?.groups ?? []).flatMap((/** @type {any} */ group) => (group.models ?? []).map((/** @type {any} */ model) => ({ label: group.id + '/' + model.id, args: group.id + '/' + model.id })));
+          await reply(text, pickerButtons(event, context, 'model', offered));
           return { handled: true };
+        }
         case 'think': {
           /** @type {import('./protocol.js').Button[][]|undefined} */
           let buttons;
@@ -571,6 +608,25 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     return `✅ 已接回会话 ${target.sessionId}；下一条消息会进入该会话。`;
   }
 
+  /** @param {import('./protocol.js').InboundEvent} event @param {import('./session-controls.js').CommandContext} context */
+  async function restoreTopic(event, context) {
+    const id = /^restore\s+(\S+)$/u.exec(event.command?.args ?? '')?.[1];
+    if (!id || event.channel !== 'telegram' || event.chatType !== 'private' || !event.threadId) return '在 Telegram 私聊话题内用 /topic restore <完整会话 ID> 接回本人的旧会话。';
+    const from = context.stores.routes.ownerKeyOf(id);
+    if (!from || context.stores.routes.get(from)?.userId !== event.userId) return '该会话没有属于当前用户的 Telegram 入口。';
+    if (from === context.routeKey) return await resumeSession({ ...event, command: { name: 'resume', args: id } }, context);
+    const source = parseRouteKey(from);
+    if (source.channel !== event.channel || source.account !== event.account || source.chatId !== event.chatId) return '请从同一私聊的历史话题选择会话。';
+    const target = context.stores.routes.get(context.routeKey);
+    if (state.inFlight.has(from) || (target && await controls.busy(context, target.sessionId))) return '请等相关会话空闲后再迁移。';
+    const selected = (await sessionItems()).find((item) => item.sessionId === id);
+    if (!selected || selected.running || selected.parentSessionId !== undefined) return '需要可用且空闲的根会话。';
+    if (roleSessionMatches && !(await roleSessionMatches(id, context.role ?? { id: 'default' }, selected.cwd))) return '当前话题的角色工作区与该会话不符。';
+    const moved = await context.stores.routes.transfer({ from, to: context.routeKey, sessionId: id, userId: event.userId,
+      allowed: () => !state.inFlight.has(from) && !state.inFlight.has(context.routeKey) });
+    return moved ? '已迁移会话 · ' + id + '。下一条输入进入当前话题。' : '会话归属已变化，请重新查询。';
+  }
+
   /**
    * @param {import('./stores.js').RouteEntry | undefined} binding
    * @returns {Promise<string>}
@@ -930,6 +986,23 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       }
       await ackChoice(event, '正在启动升级…')?.catch(() => undefined);
       await handle({ ...event, command: { name: 'upgrade', args: 'run' } }, context);
+      return true;
+    }
+    if (token.startsWith('im-select:')) {
+      const [, id, action] = token.split(':');
+      const offered = pickers.get(id);
+      if (!offered || offered.key !== context.routeKey || offered.user !== event.userId || offered.expires <= now() || offered.session !== context.stores.routes.get(context.routeKey)?.sessionId) {
+        await ackChoice(event, '选择已失效，请重新查询。')?.catch(() => undefined); return true;
+      }
+      pickers.delete(id);
+      await ackChoice(event, '正在处理')?.catch(() => undefined);
+      if (action === 'next' || action === 'prev') {
+        const page = offered.page + (action === 'next' ? 1 : -1);
+        if (page >= 0 && page * 8 < offered.items.length) await sendDirect(context.route, '选择 ' + offered.command + ' · 第 ' + (page + 1) + ' 页', { buttons: pickerButtons(event, context, offered.command, offered.items, page) });
+      } else {
+        const item = offered.items[Number(action)];
+        if (item) await handle({ ...event, command: { name: offered.command, args: item.args } }, context);
+      }
       return true;
     }
     if (!token.startsWith('im-think:')) return false;

@@ -225,3 +225,8 @@ DSH 升级后重新核对接口契约、生成 preset 并查看差异，再运�
 来源判定在 Rust 中，systemd 门禁与快照校验仍可用 `deploy/upgrade-lib.mjs` 的 `unit-state` 和 `freshness` 子命令排查，
 诊断实例时用 `doctor.sh --home <数据根> --dsh-bin <那份 dsh>`：这两个值会被锁定，不会被 env 文件里的同名变量覆盖。
 部署路径由环境和安装器计算，凭据与运行状态不进入公开仓库。
+
+
+### Telegram 完善验证
+
+新增接收队列、相册聚合、共享预算、Topic 与分段结算有自动化回归。固定 DSH `0.2.3-alpha.3` 和实际浏览器搭配本地平台及模型端点验证了 Web 创建话题、配置继承、移动布局、群与私聊 Topic、模型与 Team 以及企微插话单流。真实 Telegram 账号、各客户端表现和 systemd 重启需要部署环境验收。本次环境提供 pnpm 11.25.0，通过直接执行 TypeScript、Node 测试和 preset 检查覆盖 `pnpm verify` 的检查内容。需要全局 DSH 安装或 pnpm 12.25.1 的既有两项环境用例由测试自行跳过。

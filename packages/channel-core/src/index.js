@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AuditLog } from './audit.js';
 import { createApprovals } from './approvals.js';
@@ -545,6 +545,7 @@ export function apply(ctx, rawConfig = {}) {
     attachWorkspace: attachWorkspaceFor,
     roleSessionMatches,
     tasks,
+    retryDelivery: outbound.retryPending,
     fallbackProviders: () => ctx.get('assistantModelFallback')?.providers() ?? [],
     observedFallback: (id, primary) => ctx.get('assistantModelFallback')?.observed?.(id, primary),
     sessionControls,
@@ -575,6 +576,9 @@ export function apply(ctx, rawConfig = {}) {
       track: outbound.trackReply,
       take: outbound.takeReply
     },
+    rememberInput: outbound.rememberInput,
+    admitPlatform: async (event) => await adapterFor(event.channel)?.admit?.(event, entryPolicy(event)) ?? true,
+    platformCommand: async (event) => await adapterFor(event.channel)?.command?.(event),
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
     entryPolicy,
     hasActiveTurn: outbound.hasActiveTurn,
@@ -852,7 +856,7 @@ export function apply(ctx, rawConfig = {}) {
           heartbeat.update({ lastGetMeOk: detail.ok });
         }
       },
-      saveAttachment: async ({ name: fileName, bytes }) => await saveAttachment(adapter.id, { name: fileName, bytes }),
+      saveAttachment: async (input) => await saveAttachment(adapter.id, input),
       inboxDir: join(config.workspaceDir, 'inbox'),
       stats: () => ({ inFlight: state.inFlightCount, queueDepth: pacer.totalDepth }),
       log: { info: (message) => logger.info(`[${adapter.id}] ${message}`), warn: (message) => logger.warn(`[${adapter.id}] ${message}`) }
@@ -874,10 +878,10 @@ export function apply(ctx, rawConfig = {}) {
 
   /**
    * @param {string} channel
-   * @param {{ name?: string, bytes: Uint8Array }} input
+   * @param {{ name?: string, bytes?: Uint8Array, sourcePath?: string }} input
    * @returns {Promise<string>}
    */
-  async function saveAttachment(channel, { name: fileName, bytes }) {
+  async function saveAttachment(channel, { name: fileName, bytes, sourcePath }) {
     const dir = inboxDirFor(join(config.workspaceDir, 'inbox'), clock.now());
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const safe = safeFileName(fileName ?? 'attachment');
@@ -886,8 +890,14 @@ export function apply(ctx, rawConfig = {}) {
     for (let index = 0; index < 1000; index += 1) {
       const candidate = join(dir, index === 0 ? safe : `${stem}-${index}${extension}`);
       try {
-        writeFileSync(candidate, bytes, { flag: 'wx', mode: 0o600 });
-        audit.record('attachment-saved', { channel, path: candidate, bytes: bytes.byteLength });
+        if (sourcePath !== undefined) {
+          copyFileSync(sourcePath, candidate, constants.COPYFILE_EXCL);
+          chmodSync(candidate, 0o600);
+        } else {
+          if (bytes === undefined) throw new TypeError('附件内容缺失');
+          writeFileSync(candidate, bytes, { flag: 'wx', mode: 0o600 });
+        }
+        audit.record('attachment-saved', { channel, path: candidate, bytes: statSync(candidate).size });
         return candidate;
       } catch (error) {
         if (/** @type {any} */ (error)?.code !== 'EEXIST') throw error;

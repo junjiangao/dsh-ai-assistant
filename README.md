@@ -98,6 +98,8 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 ### 常用聊天命令
 
 - `/help [命令]` 查看当前命令及用法。用 `/status` 查看入口、角色、当前会话和投递状态
+- `/topic [new 名称|list|status|restore ID]` 创建私聊话题、查看或迁移同一私聊内的会话
+- `/delivery [status|retry]` 查看或续发当前会话尚未送达的终稿
 - `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
 - `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
 - `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能

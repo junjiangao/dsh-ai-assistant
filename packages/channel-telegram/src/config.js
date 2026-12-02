@@ -16,6 +16,8 @@ export function isPlaceholderToken(token) {
 /**
  * @typedef {object} TelegramConfig
  * @property {string} dshHome
+ * @property {'legacy'|'mention'|'all'|'off'} groupTrigger
+ * @property {string[]} allowedChats
  * @property {string} account
  * @property {'simulated'|'http'} transport
  * @property {string} token
@@ -68,7 +70,12 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
     }
     return value;
   };
+  const groupTrigger = raw.groupTrigger ?? env.DSH_TELEGRAM_GROUP_TRIGGER ?? 'legacy';
+  if (!['legacy', 'mention', 'all', 'off'].includes(String(groupTrigger))) throw new Error('groupTrigger 只能是 legacy/mention/all/off');
+  const allowedChats = raw.allowedChats ?? (env.DSH_TELEGRAM_ALLOWED_CHATS ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+  if (!Array.isArray(allowedChats) || allowedChats.some((value) => typeof value !== 'string' || !/^-?\d+$/u.test(value))) throw new Error('allowedChats 必须是聊天 ID 列表');
   return Object.freeze({
+    groupTrigger: /** @type {'legacy'|'mention'|'all'|'off'} */ (groupTrigger), allowedChats,
     dshHome,
     account: typeof raw.account === 'string' && raw.account !== '' ? raw.account : 'default',
     transport: requested,

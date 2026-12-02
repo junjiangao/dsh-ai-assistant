@@ -25,6 +25,7 @@ describe('归一化', () => {
       chatId: '42',
       chatType: 'private',
       kind: 'message',
+      telegram: { messageId: '5', replyToBot: undefined, senderBot: false, mentions: [] },
       text: '你好',
       nextCursor: 42,
       receivedAt: event.receivedAt
@@ -91,7 +92,7 @@ describe('归一化', () => {
       message: { message_id: 7, from: { id: 1000 }, chat: { id: 42 }, sticker: { file_id: 'st', emoji: '🙂' } }
     }, { channel: 'telegram', account: 'default' });
     assert.equal(sticker.text, '');
-    assert.equal(sticker.mediaKind, 'sticker');
+    assert.equal(sticker.attachments?.[0]?.fileId, 'st');
 
     const service = normalizeUpdate({
       update_id: 52,

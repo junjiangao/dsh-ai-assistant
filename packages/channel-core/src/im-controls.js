@@ -136,7 +136,7 @@ export function createImControls({ sessionControls, entrySettings, entryPolicy, 
     entry(event, route) {
       const input = event.command.name === 'input';
       const [first = 'status', second, third] = event.command.args.split(/\s+/u).filter(Boolean);
-      const fields = /** @type {Field[]} */ (input ? ['input'] : ['reply', 'progress', 'steps', 'replies', 'usage']);
+      const fields = /** @type {Field[]} */ (input ? ['input'] : ['reply', 'progress', ...(event.channel === 'telegram' ? ['typing', 'trigger', 'anchor'] : []), 'steps', 'replies', 'usage']);
       const before = entryPolicy(route);
       if (first === 'status' && second === undefined) return describeEntry(before, fields);
       if (!canManageEntry(event)) return '当前用户无权调整此入口设置。';

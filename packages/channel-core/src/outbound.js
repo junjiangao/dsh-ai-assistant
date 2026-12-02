@@ -1,3 +1,4 @@
+import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
 import { parseReminderScheduleIds } from './schedule-routes.js';
@@ -68,6 +69,13 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
   /** @type {Map<string,{reply:NativeReply,timer:NodeJS.Timeout}>} */
   const pendingReplies = new Map();
+  /** @type {Map<string,string>} */
+  const inputAnchors = new Map();
+  /** @param {string} id @param {string} request @param {import('./protocol.js').InboundEvent} event */
+  function rememberInput(id, request, event) {
+    if (event.telegram?.messageId) inputAnchors.set(JSON.stringify([id, request]), event.telegram.messageId);
+    if (inputAnchors.size > 1024) inputAnchors.delete(inputAnchors.keys().next().value ?? '');
+  }
 
   /** @param {string} sessionId @param {string} requestId */
   function takeReply(sessionId, requestId) {
@@ -99,6 +107,13 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         typeof requestId !== 'string' || typeof turn !== 'number') return;
     const resolved = resolveRoute(sessionId);
     if (resolved === undefined) return;
+    const anchorKey = JSON.stringify([sessionId, requestId]);
+    const anchor = inputAnchors.get(anchorKey);
+    inputAnchors.delete(anchorKey);
+    if (anchor !== undefined) {
+      const target = deliveries.get(keyOf(resolved.routeKey, sessionId, turn)) ?? beginTurn(resolved, sessionId, turn, 'user');
+      if (target && target.replyTo === undefined) target.replyTo = anchor;
+    }
     const reply = takeReply(sessionId, requestId);
     if (reply === undefined) return;
     const delivery = deliveries.get(keyOf(resolved.routeKey, sessionId, turn))
@@ -591,10 +606,10 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @returns {void}
    */
   function startTyping(delivery) {
-    if (config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined) return;
+    if (config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined || delivery.presentation?.policy.typing === 'off') return;
     const adapter = adapterFor(delivery.channel);
     if (typeof adapter?.typing !== 'function') return;
-    const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
+    const chat = { chatId: delivery.chatId, ...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}), ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const ping = () => {
       void Promise.resolve(/** @type {any} */ (adapter).typing(chat)).catch((error) => {
         if (delivery.typingWarned) return;
@@ -644,7 +659,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     const adapter = adapterFor(delivery.channel);
     if (adapter === undefined || (delivery.presentation === undefined
       ? adapter.capabilities?.streaming === false : delivery.presentation.effectiveReply !== 'stream')) return;
-    const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
+    const chat = { chatId: delivery.chatId, ...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}), ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const body = clampDraft(text, config);
     const chatKey = chatKeyOf({ channel: delivery.channel, chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) });
     delivery.sending = true;
@@ -883,7 +898,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
     // 重复 turn/end（重放、恢复、上游重复发射）不能让同一回合出现第二份终稿。
     const prior = resolved.stores.ledger.findByTurn(sessionId, turn);
-    if (prior !== undefined && (prior.state === 'final' || prior.state === 'aborted')) {
+    if (prior !== undefined && (prior.state === 'final' || prior.state === 'aborted' || prior.segments !== undefined)) {
       const stale = deliveries.get(keyOf(resolved.routeKey, sessionId, turn));
       if (stale !== undefined) {
         stale.finalized = true;
@@ -905,7 +920,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     current.finalized = true;
     finalizing.add(turnKey);
 
-    const chat = { chatId: current.chatId, ...(current.threadId === undefined ? {} : { threadId: current.threadId }) };
+    const chat = { chatId: current.chatId, ...(current.replyTo ? { replyTo: current.replyTo } : {}), ...(current.threadId === undefined ? {} : { threadId: current.threadId }) };
     const adapter = adapterFor(current.channel);
     const chatKey = chatKeyOf({ channel: current.channel, ...chat });
     const nativeChannel = adapter?.openReply !== undefined;
@@ -936,6 +951,32 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       if (nativeChannel && current.kind === 'user') {
         const entry = await current.ledgerReady;
         await current.stores.ledger.draft(entry.id, { finalPending: true, text: finalText });
+      }
+      if (current.channel === 'telegram') {
+        const ledger = await current.ledgerReady;
+        /** @type {import("./final-delivery.js").Segment[]} */
+        const segments = [
+          ...chunks.map((text, index) => ({ kind: /** @type {const} */ ('text'), text: index ? `（${index + 1}/${chunks.length}）\n${text}` : text,
+            status: /** @type {const} */ ('pending'),
+            replyTo: current.presentation?.policy.anchor === 'off' || (index > 0 && current.presentation?.policy.anchor !== 'all') ? null : current.replyTo ?? null,
+            ...(index === 0 && current.messageId ? { editId: current.messageId } : {}) })),
+          ...current.deliverables.map((file) => adapter.sendDocument
+            ? { kind: /** @type {const} */ ('file'), path: file.path, caption: file.description, status: /** @type {const} */ ('pending') }
+            : { kind: /** @type {const} */ ('text'), text: '📎 交付物：\n- ' + file.path, status: /** @type {const} */ ('pending') })
+        ];
+        if (adapter.sendAlbum && current.deliverables.length > 1 && current.deliverables.every((file) => /\.(jpe?g|png|webp)$/iu.test(file.path))) {
+          segments.splice(chunks.length);
+          for (let offset = 0; offset < current.deliverables.length; offset += 10) {
+            const files = current.deliverables.slice(offset, offset + 10).map((file) => ({ path: file.path, caption: file.description }));
+            segments.push(files.length === 1 ? { kind: 'file', path: files[0].path, caption: files[0].caption, status: 'pending' } : { kind: 'album', files, status: 'pending' });
+          }
+        }
+        const save = () => current.stores.ledger.draft(ledger.id, { segments, text: finalText });
+        await deliverSegments({ segments, save, send: (part) => sendSegment(adapter, chat, pacer, chatKey, part) });
+        const ids = segments.flatMap((part) => part.messageIds ?? [part.messageId]).filter((id) => id !== undefined);
+        await current.stores.ledger.finalize(ledger.id, { messageId: ids[0] ?? '', messageIds: ids, text: finalText, finalHash: hash });
+        audit.record('outbound-final', { channel: current.channel, sessionId, turn, finalHash: hash, turnKind: current.kind, written: true });
+        return;
       }
       if (current.reply !== undefined) {
         current.messageId = (await current.reply.finish(first)).messageId;
@@ -990,8 +1031,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       state.recordError(error);
       logger.error(`channel-core: 终稿投递失败（${chatKey}）：${messageOf(error)}`);
       const unknown = /** @type {{code?:string}} */ (error)?.code === 'WECOM_ACK_UNKNOWN';
-      await current.ledgerReady.then(async (entry) => await resolved.stores.ledger.abandon(entry.id,
-        unknown ? 'final-ack-unknown' : `final-failed:${messageOf(error)}`)).catch(() => undefined);
+      await current.ledgerReady.then(async (entry) => {
+        if (current.channel === 'telegram' && resolved.stores.ledger.findByTurn(sessionId, turn)?.segments) return;
+        await resolved.stores.ledger.abandon(entry.id,
+        unknown ? 'final-ack-unknown' : `final-failed:${messageOf(error)}`);
+      }).catch(() => undefined);
     } finally {
       stopTyping(current);
       deliveries.delete(keyOf(resolved.routeKey, sessionId, turn));
@@ -1013,7 +1057,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @param {string} [onlyChannel] 只处理该通道（未注册适配器的通道留到它注册时再处理）
    * @returns {Promise<number>} 处理条数
    */
-  async function recoverInterrupted(onlyChannel) {
+  async function recoverInterrupted(onlyChannel, /** @type {string|undefined} */ onlySession = undefined) {
     let handled = 0;
     // 默认通知路由不是"会话绑定"，不在 allRoutes() 里；它的账本同样可能停在 open，
     // 漏掉就会在下次启动后留一条永远不会封口的中断记录。
@@ -1022,8 +1066,23 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     for (const candidate of candidates) {
       if (onlyChannel !== undefined && candidate.route.channel !== onlyChannel) continue;
       for (const entry of candidate.stores.ledger.all()) {
-        if (entry.state !== 'open') continue;
+        if (entry.state !== 'open' || entry.routeKey !== candidate.routeKey || (onlySession !== undefined && entry.sessionId !== onlySession)) continue;
         handled += 1;
+        if (entry.segments && candidate.route.channel === 'telegram') {
+          const owner = candidate.stores.routes.get(entry.routeKey)?.userId;
+          if (owner && !(config.owners?.telegram ?? []).includes(owner)) continue;
+          const adapter = adapterFor('telegram');
+          if (!adapter) continue;
+          const chat = { chatId: candidate.route.chatId, threadId: candidate.route.threadId };
+          try {
+            await deliverSegments({ segments: entry.segments,
+              save: () => candidate.stores.ledger.draft(entry.id, { segments: entry.segments }),
+              send: (part) => sendSegment(adapter, chat, pacer, chatKeyOf({ channel: 'telegram', ...chat }), part) });
+            const ids = entry.segments.flatMap((part) => part.messageIds ?? [part.messageId]).filter((id) => id !== undefined);
+            await candidate.stores.ledger.finalize(entry.id, { messageId: ids[0] ?? '', messageIds: ids, text: entry.text, finalHash: hashText(entry.text) });
+          } catch (error) { logger.warn('Telegram 终稿恢复待处理 · ' + messageOf(error)); }
+          continue;
+        }
         const adapter = adapterFor(candidate.route.channel);
         if (!entry.finalPending && entry.messageId !== null && adapter !== undefined) {
           const head = splitForDelivery(entry.text, config)[0] ?? '';
@@ -1065,6 +1124,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   return {
     onAssistantStream,
     onSessionEvent,
+    retryPending: (/** @type {string} */ id) => recoverInterrupted('telegram', id),
+    rememberInput,
     onInputClaim,
     onInputDiscard,
     waitForReplyInput,
@@ -1130,6 +1191,7 @@ async function draftRecord(delivery, patch) {
  * @property {Promise<void> | undefined} sendingPromise 在飞行的投递
  * @property {boolean} dirty 飞行期间又来了新文本
  * @property {boolean} finalized
+ * @property {string} [replyTo]
  * @property {boolean} typingWarned 本回合是否已经为 typing 失败记过 warn（限频用）
  */
 

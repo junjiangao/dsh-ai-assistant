@@ -199,8 +199,9 @@ async function readUpdate(request) {
  * @param {Readonly<import('./config.js').TelegramConfig>} config
  * @param {TelegramSettings} settings
  * @param {ReturnType<typeof createTelegramReplySettings>} replies
+ * @param {{read?:()=>object,create?:(input:{chatId:string,name:string,requestId:string})=>Promise<string>}} [topics]
  */
-export function registerTelegramSettingsOverview(ctx, config, settings, replies) {
+export function registerTelegramSettingsOverview(ctx, config, settings, replies, topics = {}) {
   // 没配 TELEGRAM_BOT_TOKEN 时通道跑在占位符传输上：控制台不注册这个接口（前端按 404 隐藏卡片），
   // 否则"未配置"会被渲染成"本地模拟"，看起来像已启用的通道。
   if (config.transport !== 'http') return;
@@ -215,14 +216,14 @@ export function registerTelegramSettingsOverview(ctx, config, settings, replies)
       /** @param {import('node:http').IncomingMessage} request @param {import('node:http').ServerResponse} response @param {{principal?:{kind?:string}}} [peer] */
       async handler(request, response, peer) {
         const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
-        const view = () => response.writeHead(200, headers).end(JSON.stringify({ ...overview, replyDisplay: replies.read() }));
+        const view = () => response.writeHead(200, headers).end(JSON.stringify({ ...overview, topicManager: topics.read?.(), replyDisplay: replies.read() }));
         const fail = (/** @type {number} */ status, /** @type {string} */ error) =>
           response.writeHead(status, headers).end(JSON.stringify({ error }));
         if (peer?.principal?.kind !== 'owner') {
           return fail(403, '需要宿主所有者权限');
         }
         if (request.method === 'GET') return view();
-        if (request.method !== 'PUT') {
+        if (request.method !== 'PUT' && !(request.method === 'POST' && topics.create)) {
           return response.writeHead(405, { ...headers, Allow: 'GET, PUT' }).end(JSON.stringify({ error: '此方法不可用' }));
         }
         if (request.headers.origin !== child.webServer.protocol + '//' + request.headers.host) {
@@ -235,6 +236,13 @@ export function registerTelegramSettingsOverview(ctx, config, settings, replies)
         let input;
         try { input = await readUpdate(request); }
         catch { return fail(400, '请求格式无效'); }
+        if (request.method === 'POST' && topics.create) {
+          if (typeof input?.chatId !== 'string' || !/^\d{1,20}$/u.test(input.chatId) ||
+              typeof input.name !== 'string' || input.name.length < 1 || input.name.length > 80 || /[\r\n]/u.test(input.name) ||
+              typeof input.requestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/u.test(input.requestId)) return fail(400, '话题参数无效');
+          try { return response.writeHead(200, headers).end(JSON.stringify({ message: await topics.create(input) })); }
+          catch { return fail(409, '话题创建未确认，请检查聊天权限和 BotFather 话题设置。'); }
+        }
         if (!Number.isSafeInteger(input?.revision) || input.revision < 0 ||
             (input.showThinking !== null && typeof input.showThinking !== 'boolean')) {
           return fail(400, '展示设置或版本无效');

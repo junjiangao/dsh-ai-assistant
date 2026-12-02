@@ -1,5 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { createProxyFetch } from '@junjiangao/channel-core';
 
@@ -77,10 +80,10 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
-     * @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[] }} request
+     * @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[], replyTo?:string }} request
      * @returns {Promise<{ message_id: number }>}
      */
-    async sendMessage({ chatId, threadId, text, keyboard, entities }) {
+    async sendMessage({ chatId, threadId, text, keyboard, entities, replyTo }) {
       messageCounter += 1;
       const messageId = messageCounter;
       append({
@@ -96,10 +99,10 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
-     * @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any }} request
+     * @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any, replyTo?:string }} request
      * @returns {Promise<{ message_id: number }>}
      */
-    async sendRichMessage({ chatId, threadId, markdown, keyboard }) {
+    async sendRichMessage({ chatId, threadId, markdown, keyboard, replyTo }) {
       messageCounter += 1;
       const messageId = messageCounter;
       append({
@@ -114,7 +117,7 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
-     * @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request
+     * @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[], replyTo?:string }} request
      * @returns {Promise<{ unchanged?: boolean }>}
      */
     async editMessageText({ chatId, messageId, text, keyboard, entities }) {
@@ -202,9 +205,9 @@ export function createSimulatedTransport({ dir }) {
 
 /**
  * 真实 Bot API 传输；默认使用官方地址，可由部署配置指定可信服务器或独立代理。
- * @param {{ token: string, apiBase?: string, proxy?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} options
+ * @param {{ token: string, apiBase?: string, proxy?: string, fetchImpl?: typeof fetch, timeoutMs?: number, downloadDir?:string }} options
  */
-export function createHttpTransport({ token, apiBase = 'https://api.telegram.org', proxy, fetchImpl, timeoutMs = 40000 }) {
+export function createHttpTransport({ token, apiBase = 'https://api.telegram.org', proxy, fetchImpl, timeoutMs = 40000, downloadDir }) {
   if (typeof token !== 'string' || token.trim() === '') throw new Error('createHttpTransport: 需要非空 bot token');
   const resolvedFetch = fetchImpl ?? createProxyFetch(proxy);
 
@@ -255,7 +258,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     }
     if (description.includes('message is not modified')) return { unchanged: true };
     const error = new Error(`Telegram ${method} 失败（${code}）：${description}`);
-    /** @type {any} */ (error).telegramCode = code;
+    /** @type {any} */ (error).telegramCode = payload.ok === false || (response.status >= 400 && response.status < 500) ? code : undefined;
     throw error;
   }
 
@@ -266,27 +269,29 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     async getUpdates({ offset, timeoutSeconds = 0, signal }) {
       return await call('getUpdates', { offset, timeout: timeoutSeconds, allowed_updates: ['message', 'callback_query'] }, signal);
     },
-    /** @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[] }} request */
-    async sendMessage({ chatId, threadId, text, keyboard, entities }) {
+    /** @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[], replyTo?:string }} request */
+    async sendMessage({ chatId, threadId, text, keyboard, entities, replyTo }) {
       return await call('sendMessage', {
         chat_id: chatId,
         text,
         ...(entities === undefined ? {} : { entities }),
+        ...(replyTo === undefined ? {} : { reply_parameters: { message_id: Number(replyTo), allow_sending_without_reply: true } }),
         ...(threadId === undefined ? {} : { message_thread_id: threadId }),
         ...(keyboard === undefined ? {} : { reply_markup: keyboard }),
         link_preview_options: { is_disabled: true }
       });
     },
-    /** @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any }} request */
-    async sendRichMessage({ chatId, threadId, markdown, keyboard }) {
+    /** @param {{ chatId: number, threadId?: number, markdown: string, keyboard?: any, replyTo?:string }} request */
+    async sendRichMessage({ chatId, threadId, markdown, keyboard, replyTo }) {
       return await call('sendRichMessage', {
         chat_id: chatId,
         rich_message: { markdown },
+        ...(replyTo === undefined ? {} : { reply_parameters: { message_id: Number(replyTo), allow_sending_without_reply: true } }),
         ...(threadId === undefined ? {} : { message_thread_id: threadId }),
         ...(keyboard === undefined ? {} : { reply_markup: keyboard })
       });
     },
-    /** @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[] }} request */
+    /** @param {{ chatId: number, messageId: number, text: string, keyboard?: any, entities?: any[], replyTo?:string }} request */
     async editMessageText({ chatId, messageId, text, keyboard, entities }) {
       return await call('editMessageText', {
         chat_id: chatId,
@@ -304,6 +309,15 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
         ...(threadId === undefined ? {} : { message_thread_id: threadId })
       });
     },
+    /** @param {{chatId:number,messageId:number,markdown:string,keyboard?:any}} request */
+    async editRichMessage({ chatId, messageId, markdown, keyboard }) {
+      return await call('editMessageText', { chat_id: chatId, message_id: messageId, rich_message: { markdown },
+        ...(keyboard === undefined ? {} : { reply_markup: keyboard }) });
+    },
+    /** @param {{chatId:number,name:string}} request */
+    async createForumTopic({ chatId, name }) {
+      return await call('createForumTopic', { chat_id: chatId, name });
+    },
     /** @param {{ callbackId: string, text?: string }} request */
     async answerCallbackQuery({ callbackId, text }) {
       await call('answerCallbackQuery', { callback_query_id: callbackId, ...(text === undefined ? {} : { text }) });
@@ -314,6 +328,82 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
      * @returns {Promise<{ message_id: number }>}
      */
     async sendDocument({ chatId, threadId, path, caption }) {
+      return await uploadMedia('document', { chatId, threadId, path, caption });
+    },
+    /** @param {'photo'|'video'|'audio'|'voice'|'animation'|'document'} kind @param {{chatId:number,threadId?:number,path:string,caption?:string}} input */
+    async sendMedia(kind, input) { return await uploadMedia(kind, input); },
+    /** @param {{chatId:number,threadId?:number,files:Array<{path:string,caption?:string}>}} input */
+    async sendAlbum({ chatId, threadId, files }) {
+      if (files.length < 2 || files.length > 10) throw Object.assign(new Error('相册需要 2 到 10 张图片'), { telegramCode: 400 });
+      const form = new FormData();
+      form.append('chat_id', String(chatId));
+      if (threadId !== undefined) form.append('message_thread_id', String(threadId));
+      const media = [];
+      for (const [index, file] of files.entries()) {
+        if ((await stat(file.path)).size > 10 * 1024 * 1024) throw Object.assign(new Error('相册图片超过 10 MB'), { telegramCode: 400 });
+        const field = 'photo' + index;
+        const bytes = await readFile(file.path);
+        form.append(field, new Blob([bytes]), basename(file.path));
+        media.push({ type: 'photo', media: 'attach://' + field, ...(file.caption ? { caption: file.caption.slice(0, 1024) } : {}) });
+      }
+      form.append('media', JSON.stringify(media));
+      const response = await fetchTelegram(`${apiBase}/bot${token}/sendMediaGroup`, { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
+      const payload = /** @type {any} */ (await response.json());
+      if (payload.ok === true) return payload.result;
+      if (payload.error_code === 429) throw Object.assign(new Error('Telegram 相册限流'), { retryAfterMs: Math.max(1000, Number(payload.parameters?.retry_after ?? 1) * 1000) });
+      throw Object.assign(new Error('Telegram 相册发送未确认'), { telegramCode: payload.ok === false ? payload.error_code : undefined });
+    },
+    /** @param {{fileId:string}} request */
+    async downloadFile({ fileId }) {
+      const file = await call('getFile', { file_id: fileId });
+      const response = await fetchTelegram(`${apiBase}/file/bot${token}/${file.file_path}`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!response.ok) throw new Error(`下载文件失败：HTTP ${response.status}`);
+      if (downloadDir && response.body) {
+        mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
+        const path = join(downloadDir, randomUUID() + '.part');
+        let size = 0;
+        const limit = new Transform({ transform(chunk, _encoding, done) {
+          size += chunk.length;
+          done(size > 20 * 1024 * 1024 ? new Error('附件超过 20 MB 下载限制') : null, chunk);
+        } });
+        try {
+          await pipeline(/** @type {any} */ (response.body), limit, createWriteStream(path, { flags: 'wx', mode: 0o600 }));
+          return { sourcePath: path, name: file.file_path?.split('/').pop() };
+        } catch (error) { await rm(path, { force: true }); throw error; }
+      }
+      const chunks = []; let total = 0;
+      if (!response.body) {
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (bytes.length > 20 * 1024 * 1024) throw new Error('附件超过 20 MB 下载限制');
+        return { bytes, name: file.file_path?.split('/').pop() };
+      }
+      for await (const chunk of response.body) {
+        total += chunk.byteLength;
+        if (total > 20 * 1024 * 1024) throw new Error('附件超过 20 MB 下载限制');
+        chunks.push(Buffer.from(chunk));
+      }
+      return { bytes: Buffer.concat(chunks), name: file.file_path?.split('/').pop() };
+    },
+    /** @param {{commands:any[],scope?:any,languageCode?:string}} request */
+    async setMyCommands({ commands, scope, languageCode }) {
+      return await call('setMyCommands', { commands, scope, language_code: languageCode });
+    },
+    /** @param {{scope?:any,languageCode?:string}} [request] */
+    async deleteMyCommands({ scope, languageCode } = {}) { return await call('deleteMyCommands', { scope, language_code: languageCode }); },
+    /** @param {{chatId:number,threadId?:number,action?:string}} input */
+    async sendChatAction({ chatId, threadId, action = 'typing' }) { return await call('sendChatAction', { chat_id: chatId, message_thread_id: threadId, action }); },
+    /** @param {{chatId:number}} input */
+    async getChat({ chatId }) { return await call('getChat', { chat_id: chatId }); },
+    async getMe() { return await call('getMe', {}); }
+  };
+
+  /** @param {'photo'|'video'|'audio'|'voice'|'animation'|'document'} kind @param {{chatId:number,threadId?:number,path:string,caption?:string}} input */
+  async function uploadMedia(kind, { chatId, threadId, path, caption }) {
+      if ((await stat(path)).size > 50 * 1024 * 1024) {
+        const error = new Error('文件超过 50 MB 上传限制');
+        /** @type {any} */ (error).telegramCode = 400;
+        throw error;
+      }
       const bytes = await readFile(path);
       // Node 的 FormData/Blob 类型定义在 @types/node 里与 DOM 的构造签名不完全一致，
       // 这里只依赖运行时行为（undici 实现），类型上用 any 收口。
@@ -322,8 +412,8 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
       form.append('chat_id', String(chatId));
       if (threadId !== undefined) form.append('message_thread_id', String(threadId));
       if (caption !== undefined) form.append('caption', caption);
-      form.append('document', new Blob([/** @type {any} */ (bytes)]), basename(path));
-      const response = await fetchTelegram(`${apiBase}/bot${token}/sendDocument`, {
+      form.append(kind, new Blob([/** @type {any} */ (bytes)]), basename(path));
+      const response = await fetchTelegram(`${apiBase}/bot${token}/send${kind[0].toUpperCase() + kind.slice(1)}`, {
         method: 'POST',
         body: form,
         signal: AbortSignal.timeout(timeoutMs)
@@ -338,61 +428,10 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
         /** @type {any} */ (error).retryAfterMs = Math.max(0, retryAfter * 1000);
         throw error;
       }
-      throw new Error(`Telegram sendDocument 失败（${String(payload.error_code ?? response.status)}）：${description}`);
-    },
-    /** @param {{ fileId: string }} request */
-    async downloadFile({ fileId }) {
-      const file = await call('getFile', { file_id: fileId });
-      const url = `${apiBase}/file/bot${token}/${file.file_path}`;
-      const response = await fetchTelegram(url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!response.ok) throw new Error(`下载文件失败：HTTP ${response.status}`);
-      return { bytes: Buffer.from(await response.arrayBuffer()), ...(file.file_path === undefined ? {} : { name: file.file_path.split('/').pop() }) };
-    },
-    /**
-     * 注册客户端斜杠菜单。scope 走 Bot API 原样结构（default / all_group_chats / chat）。
-     * @param {{ commands: { command: string, description: string }[], scope?: any, languageCode?: string }} request
-     * @returns {Promise<true>}
-     */
-    async setMyCommands({ commands, scope, languageCode }) {
-      return await call('setMyCommands', {
-        commands,
-        ...(scope === undefined ? {} : { scope }),
-        ...(languageCode === undefined ? {} : { language_code: languageCode })
-      });
-    },
-    /** @param {{ scope?: any, languageCode?: string }} [request] */
-    async deleteMyCommands({ scope, languageCode } = {}) {
-      return await call('deleteMyCommands', {
-        ...(scope === undefined ? {} : { scope }),
-        ...(languageCode === undefined ? {} : { language_code: languageCode })
-      });
-    },
-    /**
-     * 回合进行中的 "正在输入"。与 sendMessage 故意不对称：General 主题要求
-     * message_thread_id = 1，而 sendMessage 传 1 会被拒绝，所以 threadId 由调用方决定，
-     * 适配器这里不做 threadForSend 转换。
-     * @param {{ chatId: number, threadId?: number, action?: string }} request
-     * @returns {Promise<true>}
-     */
-    async sendChatAction({ chatId, threadId, action = 'typing' }) {
-      return await call('sendChatAction', {
-        chat_id: chatId,
-        action,
-        ...(threadId === undefined ? {} : { message_thread_id: threadId })
-      });
-    },
-    /**
-     * 群类型、是否 forum、标题。诊断与话题门控用它，而不是缓存猜测。
-     * @param {{ chatId: number }} request
-     * @returns {Promise<{ id: number, type: string, title?: string, is_forum?: boolean, username?: string }>}
-     */
-    async getChat({ chatId }) {
-      return await call('getChat', { chat_id: chatId });
-    },
-    async getMe() {
-      return await call('getMe', {});
-    }
-  };
+      const error = new Error(`Telegram 媒体发送失败（${String(payload.error_code ?? response.status)}）：${description}`);
+      /** @type {any} */ (error).telegramCode = payload.ok === false || (response.status >= 400 && response.status < 500) ? payload.error_code ?? response.status : undefined;
+      throw error;
+  }
 }
 
 /**

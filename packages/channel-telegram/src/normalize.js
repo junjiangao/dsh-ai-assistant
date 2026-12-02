@@ -20,10 +20,11 @@ export function threadIdOf(message) {
 /**
  * 发送方向：General（`'1'`）必须转成"不传 thread_id"，否则 Telegram 会把它当成另一个话题。
  * @param {string | undefined} threadId
+ * @param {boolean} [privateChat]
  * @returns {number | undefined}
  */
-export function threadForSend(threadId) {
-  if (threadId === undefined || threadId === '' || threadId === '1') return undefined;
+export function threadForSend(threadId, privateChat = false) {
+  if (threadId === undefined || threadId === '' || (threadId === '1' && !privateChat)) return undefined;
   const numeric = Number(threadId);
   return Number.isSafeInteger(numeric) ? numeric : undefined;
 }
@@ -75,6 +76,9 @@ export function attachmentsOf(message) {
       fileId: media.file_id
     });
   }
+  if (message?.animation) attachments.push({ kind: 'video', fileId: message.animation.file_id, size: message.animation.file_size, name: message.animation.file_name ?? 'animation.gif' });
+  if (message?.video_note) attachments.push({ kind: 'video', fileId: message.video_note.file_id, size: message.video_note.file_size, name: 'video-note.mp4' });
+  if (message?.sticker && !message.sticker.is_animated && !message.sticker.is_video) attachments.push({ kind: 'photo', fileId: message.sticker.file_id, size: message.sticker.file_size, name: 'sticker.webp' });
   return attachments;
 }
 
@@ -129,6 +133,14 @@ export function normalizeUpdate(update, { channel, account, receivedAt = Date.no
       ...(chatType === undefined ? {} : { chatType }),
       ...(message.chat?.is_forum === true ? { isForum: true } : {}),
       kind: 'message',
+      telegram: { messageId: String(message.message_id),
+        ...((message.forum_topic_created?.name ?? message.forum_topic_edited?.name) ? { topicName: message.forum_topic_created?.name ?? message.forum_topic_edited?.name } : {}),
+        ...(message.media_group_id ? { mediaGroupId: String(message.media_group_id) } : {}),
+        replyToBot: message.reply_to_message?.from?.id === undefined ? undefined : String(message.reply_to_message.from.id),
+        senderBot: message.from?.is_bot === true,
+        mentions: (message.entities ?? message.caption_entities ?? []).filter((/** @type {any} */ entity) => entity.type === 'mention' || entity.type === 'bot_command')
+          .map((/** @type {any} */ entity) => text.slice(entity.offset, entity.offset + entity.length)).flatMap((/** @type {string} */ value) => value.match(/@[a-zA-Z0-9_]+/gu) ?? []).map((/** @type {string} */ value) => value.slice(1).toLowerCase()),
+        ...(message.reply_to_message?.text ? { quote: message.reply_to_message.text.slice(0, 2000) } : {}) },
       text,
       ...((message.entities ?? message.caption_entities)?.some((/** @type {any} */ entity) =>
         entity?.type === 'bot_command' && entity.offset === 0) ? { unrecognizedCommand: true } : {}),

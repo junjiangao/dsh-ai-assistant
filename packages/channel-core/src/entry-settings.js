@@ -6,6 +6,9 @@ import { routeKey } from './util.js';
 export const ENTRY_FIELDS = Object.freeze({
   reply: ['final', 'stream', 'status'],
   progress: ['on', 'off'],
+  typing: ['on', 'off'],
+  anchor: ['off', 'first', 'all'],
+  trigger: ['legacy', 'mention', 'all', 'off'],
   steps: ['compact', 'standard', 'detailed'],
   replies: ['all', 'final'],
   usage: ['off', 'compact', 'detailed'],
@@ -14,12 +17,12 @@ export const ENTRY_FIELDS = Object.freeze({
 
 /** @typedef {keyof typeof ENTRY_FIELDS} EntryField */
 /** @typedef {{ channel:string, account:string, chatId:string, threadId?:string }} EntryRoute */
-/** @typedef {{ reply:'final'|'stream'|'status', progress:'on'|'off', steps:'compact'|'standard'|'detailed', replies:'all'|'final', usage:'off'|'compact'|'detailed', input:'queue'|'steer' }} EntryPolicy */
+/** @typedef {{ reply:'final'|'stream'|'status', progress:'on'|'off', typing:'on'|'off', anchor:'off'|'first'|'all', trigger:'legacy'|'mention'|'all'|'off', steps:'compact'|'standard'|'detailed', replies:'all'|'final', usage:'off'|'compact'|'detailed', input:'queue'|'steer' }} EntryPolicy */
 /** @typedef {{ streaming?:boolean, status?:boolean, selected?:Partial<EntryPolicy>, source?:Partial<Record<EntryField,string>> }} EntryDefaults */
 /** @typedef {{ policy:EntryPolicy, source:Record<EntryField,string>, effectiveReply:EntryPolicy['reply'], revision:number, supported:EntryPolicy['reply'][] }} EntryView */
 
 const BASE = Object.freeze(/** @type {EntryPolicy} */ ({
-  reply: 'final', progress: 'on', steps: 'standard', replies: 'all', usage: 'off', input: 'queue'
+  reply: 'final', progress: 'on', typing: 'on', anchor: 'first', trigger: 'legacy', steps: 'standard', replies: 'all', usage: 'off', input: 'queue'
 }));
 
 /** @param {unknown} input @returns {input is EntryRoute} */

@@ -596,3 +596,14 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 - Host 用 `webServer.register({ kind: 'exact', path, auth: 'required', handler })` 注册设置路由。处理器还要求 `peer.principal.kind === 'owner'`，写入验证同源请求。
 - `ctx.get('profileContext').dir` 是当前 Profile 的目录。角色与任务期限独立落盘，由通道层热更新。直接编辑 `channel-core` 的普通 Loader 配置会触发插件生命周期，因而备用模型继续用 `configEditor.edit`，角色策略变更走通道层的原子状态文件。
 - `agentPresets.list()` 提供预设 ID 与显示名。模型目录由 `sessionController.modelCatalog()` 提供，推理强度来自 `groups[].models[].reasoning.efforts`。
+
+
+## 22. Telegram 接收与分段结算
+
+适配器可提供 `admit(event, entryView)` 和 `command(event)`。核心在 owner 校验后、附件下载前调用准入，平台命令在同一入口的串行队列中处理。Telegram 入站元数据保存原始消息 ID、实体点名、回复对象和有限引用文本，回合通过原生 `agent/inbox/claimed` 的 `rpcId` 关联引用锚点。
+
+Telegram `receiver-<botId>.json` 负责接收游标与尚未提交的更新，core 的 `offset.json` 保留执行游标兼容性。`bot-identity.json` 记录首个迁移 Bot 和当前 Bot，轮换同一 Bot 的 Token 复用原状态，更换 Bot 时使用新的接收文件与请求命名空间。接收和回合请求的幂等键各自持久化。
+
+终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递，保持原回合语义。旧版可继续读取原账本字段。
+
+`ChannelHost.saveAttachment` 接受 `bytes` 或可信适配器的 `sourcePath`，源文件通过独占复制保存到收件箱并设为 0600。Telegram 下载在应用上限内流式写入临时文件，完成复制后清理。
