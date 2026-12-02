@@ -29,6 +29,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFi
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
+import { generatePluginBundles } from './plugin-bundles.mjs';
+import { localPackageClosure } from './local-packages.mjs';
 import { verifyInstallTree } from './upgrade-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -455,16 +457,23 @@ function collectIds(row, into) {
  * @returns {{ missingRows: string[], missingPackages: string[] }}
  */
 function validateReferences(layers) {
-  const bundleRows = readRows(bundlePatchPath);
+  const closure=localPackageClosure(join(repoRoot,'packages/assistant-bundle'));
+  const ownLayers=closure.packages.flatMap(row=>{const patch=row.manifest.dsh?.bundle?.patch;return (Array.isArray(patch) ? patch : typeof patch==='string' ? [patch]:[]).map(file=>join(row.source,file));});
+  const bundleRows=ownLayers.flatMap(readRows);
   const inserted = new Set();
+  const sourceById=new Map();
   for (const row of bundleRows) {
-    for (const child of row?.insert ?? []) if (typeof child?.id === 'string') inserted.add(child.id);
+    for (const child of row?.insert ?? []) if (typeof child?.id === 'string') {
+      if(sourceById.has(child.id))throw new Error('插件行重复插入：'+child.id);
+      if(!child.id.startsWith('assistant-') && !child.id.startsWith('channel-') && !child.id.startsWith('preset-'))throw new Error('自有插件行命名空间无效：'+child.id);
+      sourceById.set(child.id,true);inserted.add(child.id);
+    }
   }
   const overrides = bundleRows.filter((row) => row?.insert === undefined && typeof row?.id === 'string' && !inserted.has(row.id));
 
   const known = new Set();
   for (const file of layers) for (const row of readRows(file)) collectIds(row, known);
-  const missingRows = overrides.filter((row) => !known.has(row.id)).map((row) => row.id);
+  const missingRows = overrides.filter((row) => !known.has(row.id) && !inserted.has(row.id)).map((row) => row.id);
 
   /** @type {string[]} */
   const missingPackages = [];
@@ -475,9 +484,9 @@ function validateReferences(layers) {
       const [scope, packageName, ...subpath] = name.split('/');
       const packageDir = join(repoRoot, 'packages', packageName ?? '');
       const manifest = readPackageJson(join(packageDir, 'package.json'));
-      const target = subpath.length === 0 ? undefined : manifest?.exports?.['./' + subpath.join('/')];
+      const target = subpath.length === 0 ? manifest?.exports?.['.'] ?? manifest?.main : manifest?.exports?.['./' + subpath.join('/')];
       if (manifest?.name !== scope + '/' + packageName ||
-        (subpath.length > 0 && (typeof target !== 'string' || !existsSync(join(packageDir, target))))) {
+        (typeof target !== 'string' || !existsSync(join(packageDir, target)))) {
         missingPackages.push(name + '（' + packageDir + ' 未声明对应包或导出）');
       }
     }
@@ -488,6 +497,7 @@ function validateReferences(layers) {
 // 同树校验：dsh-web-app 与兄弟包 dsh-base 必须来自同一棵树（安装树或源码 worktree）。
 // 只做这一件事的 --print-web-app 分支不校验（它返回的是目录，调用方自己会再查）。
 const options = parseArgs(process.argv.slice(2));
+if(!options.printWebApp)generatePluginBundles({check:options.check});
 // --print-web-app：只解析"这一份 DSH"的安装树，供 install.sh 与校验共用同一份 DSH（reviewer #1）。
 if (options.printWebApp) {
   try {
@@ -570,6 +580,8 @@ if (options.check) {
     process.stderr.write('缺少生成文件：' + outputPath + '；先跑 node deploy/gen-preset.mjs\n');
     process.exit(1);
   }
+  const coreOutput=join(repoRoot,'packages/assistant-core-bundle/generated/preset-standard.patch.yml');
+  if(!existsSync(coreOutput) || readFileSync(coreOutput,'utf8')!==generated)throw new Error('基础组合 preset 快照过期：'+coreOutput);
   const current = readFileSync(outputPath, 'utf8');
   if (current !== generated) {
     const currentLines = current.split('\n');
@@ -591,4 +603,6 @@ if (options.check) {
 
 mkdirSync(dirname(outputPath), { recursive: true });
 writeFileSync(outputPath, generated, 'utf8');
+const coreOutput=join(repoRoot,'packages/assistant-core-bundle/generated/preset-standard.patch.yml');
+mkdirSync(dirname(coreOutput),{recursive:true});writeFileSync(coreOutput,generated,'utf8');
 process.stdout.write('已写入 ' + outputPath + '（dsh-web-app@' + version + '：' + webApp + '）\n');

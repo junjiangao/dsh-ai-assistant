@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1–M3 已落地，后续按 M4a → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1–M4a 已落地，后续推进 M4b**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -293,7 +293,8 @@ flowchart TB
 | M2b | 已完成 | 独立 STT 转换、无核心依赖的诊断与可选状态提供者 |
 | M3a | 已完成 | 运行时统一守护与并发停服屏障；纯 Web 角色、工作区、人格及中性记忆作用域 |
 | M3b | 已完成 | 独立后台委派、调度捕获/对账/归档迁移与三态出站解析；支持纯 Web |
-| M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
+| M4a | 已完成 | 单包激活补丁、双组合、唯一可选槽位与递归依赖闭包 |
+| M4b | 下一阶段 | 带 lease/epoch 的通道热卸载与重装 |
 
 M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理函数、原子 JSON 写入与只读 PID/心跳读取到 `assistant-runtime`。`channel-core` 保留原导出兼容层；角色会话业务、`JsonStore` 类、锁与心跳写入、看门狗及审计生命周期仍留待 M3a，既有业务文件路径与 schema 不变。默认全功能 bundle 显式依赖 runtime，兼容现有安装器的同级依赖扫描；递归闭包和独立包自动激活仍属 M4a。
 
@@ -353,6 +354,10 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 - **验收**：`channel-core` 回归纯消息收发治理；`schedule-routes` 全部既有单测（含分页截断、`adoptRoute`、空白名单拒绝与 `denied` 终止 fallback、`(routeKey, sessionId, turn)` 投递隔离）迁移通过；新增「纯 Web + 单独安装 `assistant-tasks`（无 `channel-core`）」及「resolver 停用后调度 `unattended` 分类不变」验收。
 
 ### M4a：单包即插件 + 双组合 Bundle + 递归依赖闭包
+
+**状态：已完成。** M3b 见 [PR #11](https://github.com/junjiangao/dsh-ai-assistant/pull/11)。
+
+**按宿主源码落实的装配方式**：DSH 只选择显式 bundle 层，不递归激活 npm 依赖。因此基础组合从唯一的生成目录插入稳定可选槽位，未安装包永远 disabled；独立能力包交付最小启用补丁，通道同时启用既有的唯一核心槽位。基础组合没有任何通道包依赖。全功能组合依赖基础组合并启用全部能力，安装器显式把基础层排在全功能层之前。这样独立包与完整组合可同时选择而不重复 insert，旧实例按 ID 覆盖仍生效。新第三方插件使用自己的唯一 ID 并复用基础核心槽位。手工安装能力前先选中基础组合，详见安装指南。
 - **范围**：
   1. 为所有独立能力/通道包补充最小 `cordis.patch.yml`、`dsh.bundle.patch` 元数据、稳定 row id（唯一插入源，去重与冲突报错）与完整 `files`/`exports`，并补齐旧实例 row 覆盖兼容/迁移预检。
   2. 拆分 `packages/assistant-core-bundle/`（纯 Web 极简组合）；保留 `packages/assistant-bundle/` 为默认向后兼容全功能组合。

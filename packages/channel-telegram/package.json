@@ -11,7 +11,8 @@
     "./doctor": "./src/doctor.js"
   },
   "files": [
-    "src/"
+    "src/",
+    "cordis.patch.yml"
   ],
   "engines": {
     "node": ">=22.18.0"
@@ -22,5 +23,10 @@
   "dependencies": {
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
     "@junjiangao/channel-core": "file:../channel-core"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

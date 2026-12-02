@@ -235,13 +235,13 @@ describe('baseline / profile / 快照 / 心跳 / 单元 / shim', () => {
     try {
       const source = join(root, 'packages', 'assistant-bundle');
       mkdirSync(join(source, 'generated'), { recursive: true });
-      writeFileSync(join(source, 'package.json'), '{}\n');
+      writeFileSync(join(source, 'package.json'), '{"name":"@junjiangao/assistant-bundle"}\n');
       writeFileSync(join(source, 'generated', 'preset.yml'), 'x\n');
       const home = join(root, 'home');
       const installed = join(home, 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
       assert.equal(bundleFreshness({ home, repoRoot: root }).state, 'missing');
       mkdirSync(installed, { recursive: true });
-      writeFileSync(join(installed, 'package.json'), '{}\n');
+      writeFileSync(join(installed, 'package.json'), '{"name":"@junjiangao/assistant-bundle"}\n');
       const stale = bundleFreshness({ home, repoRoot: root });
       assert.equal(stale.state, 'stale');
       assert.deepEqual(stale.missing, ['@junjiangao/assistant-bundle/generated/preset.yml']);
@@ -423,9 +423,9 @@ describe('compareTrees / bundleFreshness：三种"看起来装好了其实没刷
       const target = join(root, 'target');
       mkdirSync(join(source, 'generated'), { recursive: true });
       mkdirSync(join(target, 'generated'), { recursive: true });
-      writeFileSync(join(source, 'package.json'), '{}\n');
+      writeFileSync(join(source, 'package.json'), '{"name":"@junjiangao/assistant-bundle"}\n');
       writeFileSync(join(source, 'generated', 'preset.yml'), 'new\n');
-      writeFileSync(join(target, 'package.json'), '{}\n');
+      writeFileSync(join(target, 'package.json'), '{"name":"@junjiangao/assistant-bundle"}\n');
       writeFileSync(join(target, 'generated', 'preset.yml'), 'old\n');
       writeFileSync(join(target, 'obsolete.js'), 'stale\n');
       writeFileSync(join(target, 'extra.js'), 'leftover\n');
@@ -534,7 +534,7 @@ describe('来源识别与生效单元：拒绝含糊的输入', () => {
       mkdirSync(binDir, { recursive: true });
       writeFileSync(join(binDir, 'git'),
         '#!/bin/sh\ncase "$*" in\n  *" status "*) [ -f "' + root + '/dirty" ] && echo " M x" ;;\n'
-        + '  *" ls-files "*) [ -f "' + root + '/untracked" ] || echo "x" ;;\n'
+        + '  *" ls-files "*) [ -f "' + root + '/untracked" ] || echo "packages/assistant-bundle/generated/preset-standard.patch.yml" ;;\n'
         + 'esac\nexit 0\n');
       chmodSync(join(binDir, 'git'), 0o755);
       const savedPath = process.env.PATH;

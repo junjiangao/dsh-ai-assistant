@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
     } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const endpoint = '/assistant-settings/model-fallback';
     const agentEndpoint = '/assistant-settings/agent';
-    const tabs = ['Agent 角色', '后台任务', '备用模型', '消息通道'];
+    const allTabs = ['Agent 角色', '后台任务', '备用模型', '消息通道'];
     const durationUnits = [['分钟', 60000], ['秒', 1000], ['毫秒', 1]];
 
     function routeId({ provider, model }) {
@@ -956,6 +956,10 @@ window.__ModuleLoader__.load({
         h(ChannelSettingsPanel, { data, onSaved: setData, placeholder })
       ];
 
+      const visible=panels.map((content,index)=>({content,label:allTabs[index],index})).filter(({index})=>
+        (index!==1 || data?.capabilities?.tasks!==false) && (index!==3 || data?.capabilities?.channels!==false));
+      const tabs=visible.map(({label})=>label);
+      const selected=Math.min(active,tabs.length-1);
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },
         h('header', { className: 'assistant-settings-heading' },
           h('h2', { id: prefix + '-title' }, '个人助手'),
@@ -964,12 +968,12 @@ window.__ModuleLoader__.load({
         h('div', { className: 'assistant-settings-tabs', role: 'tablist', 'aria-label': '个人助手设置' },
           tabs.map((label, index) => h('button', { key: label, type: 'button', role: 'tab',
             id: prefix + '-tab-' + index, 'aria-controls': prefix + '-panel-' + index,
-            'aria-selected': active === index, tabIndex: active === index ? 0 : -1,
+            'aria-selected': selected === index, tabIndex: selected === index ? 0 : -1,
             ref: (element) => { buttons.current[index] = element; },
             onClick: () => setActive(index), onKeyDown: (event) => navigate(event, index) }, label))),
-        panels.map((content, index) => h('section', { key: tabs[index], role: 'tabpanel',
+        visible.map(({content}, index) => h('section', { key: tabs[index], role: 'tabpanel',
           id: prefix + '-panel-' + index, 'aria-labelledby': prefix + '-tab-' + index,
-          hidden: active !== index, tabIndex: 0 }, content))
+          hidden: selected !== index, tabIndex: 0 }, content))
       );
     }
 

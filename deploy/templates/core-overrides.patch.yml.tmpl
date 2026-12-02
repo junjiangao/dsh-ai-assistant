@@ -1,0 +1,137 @@
+# @junjiangao/assistant-bundle —— 个人 AI 助理的组合补丁
+#
+# 这一层在 dsh-base 与 dsh-web-app 之后应用（profile 的 bundles 顺序决定），做四件事：
+#   1. 保留 dsh-web-app 的 Web 控制台，但把监听钉在 127.0.0.1（默认端口 18080）且不自动开浏览器，
+#      远程访问走 SSH 端口转发；不再自己维护一份"禁用表现层"的 row 名单；
+#   2. 把身份装配交给我们自己的 assistant-startup（system-prompt 的 persona 置空）；
+#   3. 让 connection 在 --once / --doctor 这类没有 webStartup 的模式下仍然可用；
+#   4. 插入通道层（channel-core / channel-telegram）与启动器。
+#
+# 依据：docs/design/v4-定稿与实施计划.md §4（bundle 与 profile）、§9.2（网络）。
+# 修改本文件后请跑 `node deploy/gen-preset.mjs --check`：它核对本补丁引用的每个 row id
+# 是否仍存在于当前 DSH 安装里（DSH 升级后 id 可能改名；未命中在运行时只会告警并跳过覆盖）。
+#
+# 注意：补丁是**按 id 覆盖**，`config` 是整段替换而不是深合并；下面重新声明的行都写全了
+# 自己拥有的 config 键。覆盖行不写 `name`：name 不一致时 Loader 会告警并跳过整行覆盖，
+# 不写才能保证"改的确实生效"，包名漂移由 gen-preset.mjs 的 row id 核对负责暴露。
+
+# ── 身份：persona 槽位留空，身份由 assistant-startup 在运行期从文件注册 ──────────
+#
+# dsh-web-app 把 personaPrefix 设成「You are a coding agent…」。v4 要求身份由
+# $DSH_HOME/identity/{SOUL,SYSTEM}.md 决定，因此这里清空，并让 assistant-startup
+# 以独立 section（deployment:* 之外的 assistant:identity-*）注册，避免同一全局层重名。
+- id: system-prompt
+  config:
+    personaPrefix: ''
+
+# 权限继承 dsh-base：默认 workspace-write + ask。
+# 部署者可用 DSH_PERMISSION_MODE 显式选择；审批应答由 channel-core 与 Web 控制台分工，见下。
+#
+# ── 模型：本机配置，放在 profile 层（不入库）──────────────────────────────────
+#
+# provider id、apiKeyEnv、网关地址与默认模型都是环境相关，不写进仓库。
+# 现有部署在 $DSH_HOME/profiles/assistant/cordis.patch.yml 里配置
+# llm-pi-ai / agent-default-model / subagent-model-selection-settings；
+# 新环境按 README「模型」一节填写。
+# base 的 llm-deepseek（DEEPSEEK_API_KEY）保留，未配置 profile 时直连官方 API。
+
+# ── 会话全文检索：web-app 默认只开一个内存索引，常驻助理需要跨重启可检索 ─────────
+#
+# `openAt: first-search` 让 sqlite 在第一次搜索时才打开，启动依旧安静。
+- id: session-query-sqlite
+  config:
+    path: !!js "(process.env.DSH_HOME ?? ((process.env.HOME ?? '.') + '/.dsh-assistant')) + '/storages/session-query.sqlite'"
+    openAt: first-search
+
+# ── 会话日志：默认关闭官方 API 的 Session Log 上传 ──────────────────────────────
+#
+# dsh-base 里 session-log-deepseek 默认 enabled: true，会把会话内容作为请求字段
+# 随模型调用发给官方 API。个人助理的会话里有身份、记忆与工作区内容，默认不上传；
+# 需要排查官方 API 问题时可在 Web「设置 → 通用 → 在使用官方模型 API 时上传 Session Log」
+# 临时开启：该开关写入 profile 层，加载顺序在本补丁层之后，因此能覆盖这里的默认值。
+- id: session-log-deepseek
+  config:
+    enabled: false
+
+# ── Web 控制台：保留 dsh-web-app 的表现层，只把监听钉在 loopback ─────────────────
+#
+# 为什么要覆盖 webserver / web-runtime：
+#   * host 固定 127.0.0.1，助理默认端口 18080，避开 DSH Web Profile 的默认端口 3080。
+#   * openBrowser 固定 false：常驻进程在 SSH 会话里没人看浏览器，跳转只会制造失败噪音。
+#   * printUrl 保留 true：systemd 日志里能看到控制台地址，方便排障。
+#   * `--host` 因此不再生效（拒绝把监听从 loopback 上挪走）；`--port` 仍作为兜底：
+#     DSH_ASSISTANT_WEB_PORT > --port > 18080。
+#
+# 为什么 --once / --doctor / --help 下要关掉 web-startup、webserver、web-runtime：
+#   * web-startup 用 commander 解析**同一份** argv，遇到 --once / --doctor 会按"未知选项"
+#     直接退出，抢在 assistant-startup 之前把进程结束掉（--help 也会打印 web 版帮助）。
+#   * 一旦没有 webStartup，webserver / web-runtime 会停在 pending，而 dsh-app-boot 的
+#     必需行清单（webserver、web-runtime、modules、connection）会把 pending 判成启动失败。
+#   * 被 disabled 的行不参与启动审计（app-boot 先 `if (entry.disabled) continue`），所以三行
+#     在同一表达式下一起关是自洽的。
+#
+# 门控表达式只能读**全局对象**：`disabled` 在 Loader 的启动审计阶段求值，那时行的 `inject`
+# 还没生效，任何 `ctx.<service>` / `ctx.get('<service>')` 都会让该行被判为 "failed to import"。
+- id: web-startup
+  disabled: !!js "@@DAEMON_DISABLED@@"
+
+- id: webserver
+  inject: [webStartup]
+  disabled: !!js "@@DAEMON_DISABLED@@"
+  config:
+    host: 127.0.0.1
+    port: !!js "Number(process.env.DSH_ASSISTANT_WEB_PORT?.trim() || (ctx.webStartup?.port ?? 18080))"
+    tls: !!js "ctx.webStartup?.tls"
+    compression: gzip
+    compressionLevel: 1
+    compressionThresholdBytes: 1024
+
+- id: web-runtime
+  inject: [webStartup]
+  disabled: !!js "@@DAEMON_DISABLED@@"
+  config:
+    publicUrl: !!js "ctx.webStartup?.publicUrl"
+    surfaceContext: true
+    openBrowser: false
+    printUrl: true
+
+# ── 依赖 webServer 的表现层行：同样按启动模式门控 ─────────────────────────────
+#
+# 这些行（原生目录选择器、桌面「在应用中打开」、检查 DSH 自身用的上下文、远端连接）本身可选，
+# 失去 webServer/webApp 时只会停在 pending 并每条打印一行告警。--once / --doctor 下把它们一并关掉，
+# 让一次性输出只剩真正需要看的内容；daemon 下它们照常启用。
+- id: open-in-app
+  disabled: !!js "@@DAEMON_DISABLED@@"
+
+- id: directory-picker
+  disabled: !!js "@@DAEMON_DISABLED@@"
+
+- id: harness-dev-context
+  disabled: !!js "@@DAEMON_DISABLED@@"
+
+- id: remote-connection
+  disabled: !!js "@@DAEMON_DISABLED@@"
+
+# ── connection：不再从 webStartup 取 trustedHosts ────────────────────────────────
+#
+# web-app 给 connection 行声明了 `inject: [webStartup]` 并读 `ctx.webStartup.trustedHosts`。
+# --once / --doctor 下没有 webStartup，而 connection 是 app-boot 的必需行；因此这里清空 inject、
+# trustedHosts 取空：loopback 与监听地址本身由 connection 的 Host 围栏独立接受，
+# 而"仅监听 127.0.0.1"意味着不存在需要额外信任的远端 authority。
+# daemon 模式下 web 控制台照常注册 /api 路由——connection 自己用 `ctx.inject(['webServer'])`
+# 挂路由，并在 webServer 缺位时照样提供 `connection` 服务，session-controller → file-upload
+# → connection 这条链在三种启动模式下都不断。
+- id: connection
+  inject: []
+  config:
+    trustedHosts: []
+
+# ── 调度：--once / --doctor 下不挂 ─────────────────────────────────────────────
+#
+# 设计文档 §9.6：一次性模式不挂 Telegram、不挂 schedule、不取 pid 锁。
+# 网关之外唯一会自己「到点做事」的行就是 schedule，因此按模式门控。
+# 表达式与上面同样的限制：只读全局对象。
+- id: schedule
+  inject: [assistantStartup]
+  disabled: !!js "@@DAEMON_DISABLED@@"
+

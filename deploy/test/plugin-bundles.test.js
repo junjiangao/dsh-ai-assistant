@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { cpSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join,resolve } from 'node:path';
+import { test } from 'node:test';
+import yaml from 'js-yaml';
+import { localPackageClosure } from '../local-packages.mjs';
+import { normalizeProfileBundles } from '../profile-bundles.mjs';
+import { EXPRESSION_SCHEMA,generatePluginBundles } from '../plugin-bundles.mjs';
+import {checkProfileRows} from '../profile-preflight.mjs';
+import { bundleFreshness,profileBundleProtocol } from '../upgrade-lib.mjs';
+const repo=resolve(import.meta.dirname,'../..');
+const read=path=>JSON.parse(readFileSync(path,'utf8'));
+const manifest=(dir,name,dependencies={})=>{mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'package.json'),JSON.stringify({name,dependencies}));};
+
+test('递归本地依赖按拓扑排序、去重，并在坏源或循环时拒绝继续',t=>{
+ const root=mkdtempSync(join(tmpdir(),'dsh-closure-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ manifest(join(root,'a'),'a',{b:'file:../b',c:'link:../c'});manifest(join(root,'b'),'b',{c:'file:../c'});manifest(join(root,'c'),'c');
+ assert.deepEqual(localPackageClosure(join(root,'a')).packages.map(row=>row.name),['c','b','a']);
+ manifest(join(root,'c'),'c',{a:'file:../a'});assert.throws(()=>localPackageClosure(join(root,'a')),/循环/u);
+ manifest(join(root,'c'),'wrong');assert.throws(()=>localPackageClosure(join(root,'a')),/包名不匹配/u);
+ writeFileSync(join(root,'c/package.json'),'{');assert.throws(()=>localPackageClosure(join(root,'a')),/不存在|package\.json|合法 JSON/u);
+ rmSync(join(root,'c'),{recursive:true});assert.throws(()=>localPackageClosure(join(root,'a')),/不存在|package\.json|合法 JSON/u);
+});
+
+test('多层安装解析从每个父包所在作用域查找，离线恢复副本同样完整',t=>{
+ const root=mkdtempSync(join(tmpdir(),'dsh-nested-snapshot-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const source=join(root,'repo/packages'),bundle=join(source,'assistant-bundle');
+ manifest(bundle,'@junjiangao/assistant-bundle',{'@junjiangao/assistant-core-bundle':'file:../assistant-core-bundle'});
+ manifest(join(source,'assistant-core-bundle'),'@junjiangao/assistant-core-bundle',{'@junjiangao/assistant-runtime':'file:../assistant-runtime'});
+ manifest(join(source,'assistant-runtime'),'@junjiangao/assistant-runtime');writeFileSync(join(source,'assistant-runtime/index.js'),'export const version=1;');
+ const home=join(root,'home'),installed=join(home,'profiles/assistant/node_modules/@junjiangao/assistant-bundle');
+ cpSync(bundle,installed,{recursive:true});
+ const core=join(installed,'node_modules/@junjiangao/assistant-core-bundle');cpSync(join(source,'assistant-core-bundle'),core,{recursive:true});
+ const runtime=join(core,'node_modules/@junjiangao/assistant-runtime');cpSync(join(source,'assistant-runtime'),runtime,{recursive:true});
+ assert.equal(bundleFreshness({home,repoRoot:join(root,'repo')}).state,'fresh');
+ const backup=join(root,'offline-backup');cpSync(join(home,'profiles'),backup,{recursive:true});
+ writeFileSync(join(runtime,'index.js'),'export const version=0;');
+ assert.ok(bundleFreshness({home,repoRoot:join(root,'repo')}).changed.includes('@junjiangao/assistant-runtime/index.js'));
+ rmSync(join(home,'profiles'),{recursive:true});cpSync(backup,join(home,'profiles'),{recursive:true});
+ assert.equal(bundleFreshness({home,repoRoot:join(root,'repo')}).state,'fresh');
+ const profile=join(home,'profiles/assistant');
+ writeFileSync(join(profile,'package.json'),JSON.stringify({dependencies:{'@junjiangao/assistant-core-bundle':'file:'+join(source,'assistant-core-bundle')}}));
+ cpSync(core,join(profile,'node_modules/@junjiangao/assistant-core-bundle'),{recursive:true});
+ assert.equal(profileBundleProtocol({home}).bundle,'assistant-core-bundle');
+ assert.equal(bundleFreshness({home,repoRoot:join(root,'repo')}).state,'fresh');
+});
+
+test('基础组合只有中性依赖，所有可选槽位唯一插入，单包和全功能组合不会重复行',()=>{
+ generatePluginBundles({check:true});
+ const core=localPackageClosure(join(repo,'packages/assistant-core-bundle'));
+ assert.equal(core.packages.some(row=>row.name.includes('/channel-') || row.name.endsWith('/assistant-tasks')),false);
+ const full=localPackageClosure(join(repo,'packages/assistant-bundle'));
+ const inserts=new Map(),ids=new Set();
+ for(const row of full.packages) {
+   const declared=row.manifest.dsh?.bundle?.patch;if(!declared)continue;
+   for(const file of Array.isArray(declared)?declared:[declared]) {
+     const patches=yaml.load(readFileSync(join(row.source,file),'utf8'),{schema:EXPRESSION_SCHEMA});
+     for(const patch of patches ?? [])for(const insert of patch.insert ?? []) {
+       assert.equal(inserts.has(insert.id),false,insert.id);inserts.set(insert.id,row.name);ids.add(insert.id);
+     }
+   }
+ }
+ for(const row of full.packages) {
+   const declared=row.manifest.dsh?.bundle?.patch;if(!declared)continue;
+   for(const file of Array.isArray(declared)?declared:[declared])for(const patch of yaml.load(readFileSync(join(row.source,file),'utf8'),{schema:EXPRESSION_SCHEMA}) ?? []) {
+     if(patch.id && patch.id.startsWith('channel-'))assert.ok(ids.has(patch.id));
+   }
+ }
+ assert.equal(inserts.get('channel-core'),'@junjiangao/assistant-core-bundle');
+ const legacy={dependencies:{'@junjiangao/assistant-bundle':'file:old'},dsh:{profile:{bundles:['@junjiangao/channel-telegram','@junjiangao/assistant-bundle','custom','custom']}}};
+ const normalized=normalizeProfileBundles(legacy,{flavor:'full',protocol:'file',repo});
+ assert.deepEqual(normalized.dsh.profile.bundles,['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@junjiangao/assistant-core-bundle','@junjiangao/assistant-bundle','custom']);
+ assert.deepEqual(normalizeProfileBundles(normalized,{flavor:'full',protocol:'file',repo}),normalized);
+ const minimal=normalizeProfileBundles(normalized,{flavor:'core',protocol:'file',repo});
+ assert.equal(minimal.dependencies['@junjiangao/assistant-bundle'],undefined);
+});
+
+test('旧实例配置覆盖保持原文，重复插入保留行会在迁移前报错',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'dsh-legacy-rows-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const file=join(dir,'cordis.patch.yml'),legacy="- id: channel-core\n  config: {owners: {telegram: ['7']}, agents: {ops: {persona: '先核对'}}}\n";
+ writeFileSync(file,legacy);checkProfileRows(dir);assert.equal(readFileSync(file,'utf8'),legacy);
+ writeFileSync(file,"- insert:\n    - id: channel-core\n      name: '@junjiangao/channel-core'\n");
+ assert.throws(()=>checkProfileRows(dir),/重复插入保留行 channel-core/u);
+});
+
+test('工作区锁文件覆盖拆包后的每个内部依赖声明',()=>{
+ const lock=yaml.load(readFileSync(join(repo,'pnpm-lock.yaml'),'utf8'));
+ for(const row of localPackageClosure(join(repo,'packages/assistant-bundle')).packages) {
+   const key='packages/'+row.name.split('/')[1],entry=lock.importers[key];assert.ok(entry,key);
+   for(const [name,spec] of Object.entries(row.manifest.dependencies ?? {})) {
+     assert.equal(entry.dependencies[name].specifier,spec,key+' → '+name);
+     if(/^(file|link):/u.test(spec))assert.equal(entry.dependencies[name].version,'link:'+spec.replace(/^(file|link):/u,''));
+   }
+ }
+});

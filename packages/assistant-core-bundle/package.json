@@ -1,0 +1,27 @@
+{
+  "name": "@junjiangao/assistant-core-bundle",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "纯 Web 助理基础组合：身份、记忆、角色与运行时守护",
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml",
+        "./generated/preset-standard.patch.yml"
+      ]
+    }
+  },
+  "files": [
+    "cordis.patch.yml",
+    "generated/",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime",
+    "@junjiangao/assistant-startup": "file:../assistant-startup",
+    "@junjiangao/assistant-roles": "file:../assistant-roles",
+    "@junjiangao/assistant-memory": "file:../assistant-memory"
+  }
+}

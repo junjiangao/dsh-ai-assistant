@@ -1,0 +1,8 @@
+# 由 deploy/plugin-bundles.mjs 根据唯一槽位目录生成；修改 deploy/plugin-catalog.json 后重新生成。
+# 在 assistant-core-bundle 之后启用，用户 Profile 覆盖最后应用。
+- id: channel-telegram-doctor
+  disabled: !!js '!(process.argv.some((arg) => arg === ''--doctor'') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === ''-o'' || arg === ''-h'') && process.env.DSH_ASSISTANT_MODE?.trim() === ''doctor'')'
+- id: channel-core
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: channel-telegram
+  disabled: !!js ((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))

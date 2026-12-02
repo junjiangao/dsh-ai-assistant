@@ -3,7 +3,7 @@
 #
 # 幂等：重复执行只补齐缺失项，不覆盖已有的身份文件与 env。
 # 用法：
-#   deploy/install.sh [--dry-run] [--start] [--no-systemd] [--link] [--home <dir>]
+#   deploy/install.sh [--dry-run] [--start] [--no-systemd] [--link] [--bundle core|full] [--home <dir>]
 #                     [--local] [--offline] [--repo-url <url>] [--ref <ref>]
 #
 # 代码来源（默认从 GitHub 同步到数据根内的本地缓存）：
@@ -55,6 +55,7 @@ DRY_RUN=0
 START=0
 USE_SYSTEMD=1
 BUNDLE_PROTOCOL="file"
+BUNDLE_FLAVOR=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -62,6 +63,10 @@ while [ "$#" -gt 0 ]; do
     --start) START=1 ;;
     --no-systemd) USE_SYSTEMD=0 ;;
     --link) BUNDLE_PROTOCOL="link" ;;
+    --bundle)
+      [ "$#" -ge 2 ] || { echo "install: --bundle 需要 core 或 full" >&2; exit 2; }
+      BUNDLE_FLAVOR="$2"; shift ;;
+    --bundle=*) BUNDLE_FLAVOR="${1#--bundle=}" ;;
     --local) LOCAL=1 ;;
     --offline) OFFLINE=1 ;;
     --repo-url)
@@ -325,7 +330,20 @@ else
 fi
 
 # ── 4. profile ────────────────────────────────────────────────────────────────
-BUNDLE_SPEC="$BUNDLE_PROTOCOL:$REPO_ROOT/packages/assistant-bundle"
+if [ -z "$BUNDLE_FLAVOR" ]; then
+  BUNDLE_FLAVOR="$(node -e 'const fs=require("node:fs");try{const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(p.dependencies?.["@junjiangao/assistant-core-bundle"] && !p.dependencies?.["@junjiangao/assistant-bundle"] ? "core":"full");}catch{console.log("full");}' "$PROFILE_DIR/package.json")"
+fi
+case "$BUNDLE_FLAVOR" in
+  core) BUNDLE_PACKAGE="assistant-core-bundle" ;;
+  full) BUNDLE_PACKAGE="assistant-bundle" ;;
+  *) echo "install: --bundle 仅支持 core 或 full" >&2; exit 2 ;;
+esac
+BUNDLE_DIR="$REPO_ROOT/packages/$BUNDLE_PACKAGE"
+BUNDLE_NAME="@junjiangao/$BUNDLE_PACKAGE"
+# Source closure must be complete before package-manager or Profile mutations.
+LOCAL_PACKAGES="$(node "$REPO_ROOT/deploy/local-packages.mjs" "$BUNDLE_DIR")"
+BUNDLE_SPEC="$BUNDLE_PROTOCOL:$BUNDLE_DIR"
+node "$REPO_ROOT/deploy/profile-preflight.mjs" "$PROFILE_DIR"
 if [ ! -f "$PROFILE_DIR/package.json" ]; then
   say "install: 初始化 profile assistant（首次会创建 package.json 与 pnpm 工作区设置）"
   run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"
@@ -340,7 +358,7 @@ const manifestPath = process.argv[1];
 const protocol = process.argv[2];
 const wanted = process.argv[3];
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-const spec = manifest.dependencies?.["@junjiangao/assistant-bundle"];
+const spec = manifest.dependencies?.[process.argv[4]];
 if (typeof spec !== "string" || !spec.startsWith(protocol + ":")) process.exit(1);
 const real = (target) => {
   try { return fs.realpathSync.native(target); } catch { return undefined; }
@@ -349,13 +367,13 @@ const expected = real(wanted);
 if (expected === undefined) process.exit(1);
 const declared = real(path.resolve(path.dirname(manifestPath), spec.slice(protocol.length + 1)));
 if (declared !== expected) process.exit(1);
-const installed = path.join(path.dirname(manifestPath), "node_modules", "@junjiangao", "assistant-bundle");
+const installed = path.join(path.dirname(manifestPath), "node_modules", process.argv[4]);
 // 恢复备份会保留 profile 清单，但需要重新安装被排除的依赖。
 if (!fs.existsSync(path.join(installed, "package.json"))) process.exit(1);
 if (protocol === "link") {
   if (real(installed) !== expected) process.exit(1);
 }
-' "$PROFILE_DIR/package.json" "$BUNDLE_PROTOCOL" "$REPO_ROOT/packages/assistant-bundle" 2>/dev/null; then
+' "$PROFILE_DIR/package.json" "$BUNDLE_PROTOCOL" "$BUNDLE_DIR" "$BUNDLE_NAME" 2>/dev/null; then
     say "install: assistant-bundle 缺失或与当前仓库不一致，重新安装（$BUNDLE_PROTOCOL:$REPO_ROOT/packages/assistant-bundle）"
     run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"
   fi
@@ -365,19 +383,6 @@ fi
 # **bundle 声明为本地依赖的全部同级包**显式 link 进 profile。
 # 清单从 assistant-bundle/package.json 的 file:/link: 依赖推导：新增通道/工具包不会再漏（reviewer #1）。
 if [ "$BUNDLE_PROTOCOL" = "link" ]; then
-  LOCAL_PACKAGES="$(node -e '
-const fs = require("node:fs");
-const path = require("node:path");
-const manifestPath = process.argv[1];
-const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-const deps = manifest.dependencies ?? {};
-for (const [name, spec] of Object.entries(deps)) {
-  const text = String(spec);
-  if (!/^(file|link):/.test(text)) continue;
-  const dir = path.resolve(path.dirname(manifestPath), text.replace(/^(file|link):/, ""));
-  process.stdout.write(name + "\t" + dir + "\n");
-}
-' "$REPO_ROOT/packages/assistant-bundle/package.json")"
   [ -n "$LOCAL_PACKAGES" ] || { echo "install: assistant-bundle 没有声明任何本地依赖，link 模式无事可做" >&2; exit 1; }
   while IFS=$'\t' read -r package_name package_dir; do
     [ -n "$package_name" ] || continue
@@ -410,22 +415,11 @@ if (real(path.join(path.dirname(manifestPath), "node_modules", name)) !== expect
   done <<< "$LOCAL_PACKAGES"
 fi
 
-say "install: 对齐 bundles 顺序为 [dsh-base, dsh-web-app, assistant-bundle]"
+say "install: 对齐 $BUNDLE_FLAVOR 组合，基础层唯一插入、能力层按需启用"
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "  + node (重写 $PROFILE_DIR/package.json 的 dsh.profile.bundles)"
+  say "  + node deploy/profile-bundles.mjs --bundle $BUNDLE_FLAVOR"
 else
-  node -e '
-const fs = require("node:fs");
-const path = process.argv[1];
-const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
-manifest.dsh = manifest.dsh ?? {};
-manifest.dsh.profile = manifest.dsh.profile ?? {};
-const core = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@junjiangao/assistant-bundle"];
-// 保留用户额外启用的 bundle，只对齐基础组合的加载顺序。
-const extra = (manifest.dsh.profile.bundles ?? []).filter((name) => !core.includes(name));
-manifest.dsh.profile.bundles = [...core, ...extra];
-fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
-' "$PROFILE_DIR/package.json"
+  node "$REPO_ROOT/deploy/profile-bundles.mjs" --manifest "$PROFILE_DIR/package.json" --repo "$REPO_ROOT" --protocol "$BUNDLE_PROTOCOL" --bundle "$BUNDLE_FLAVOR"
 fi
 run "$DSH_BIN" plugin --profile assistant install
 

@@ -15,9 +15,9 @@ describe('运行时模式与加载前门控', () => {
   });
 
   it('补丁只读全局 argv/env，守护与探针行和运行时模式一致', () => {
-    const patch = readFileSync(new URL('../../assistant-bundle/cordis.patch.yml', import.meta.url), 'utf8');
+    const patches=['assistant-core-bundle','assistant-bundle'].map(name=>readFileSync(new URL('../../'+name+'/cordis.patch.yml',import.meta.url),'utf8'));
     const schema = yaml.DEFAULT_SCHEMA.extend([new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: value => value })]);
-    const rows = yaml.load(patch, { schema }).flatMap(row => row.insert ?? [row]);
+    const rows = patches.flatMap(patch=>yaml.load(patch, { schema }).flatMap(row => row.insert ?? [row]));
     const disabled = Object.fromEntries(rows.filter(row => row.disabled !== undefined).map(row => [row.id, row.disabled]));
     for (const envMode of ['', 'daemon', 'once', 'doctor']) {
       for (const args of [[], ['--help'], ['-h'], ['--doctor'], ['--once=报时'], ['-o', '报时']]) {

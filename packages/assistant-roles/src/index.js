@@ -70,7 +70,7 @@ export function apply(ctx,rawConfig={}) {
     }}),'assistant-roles: persona');
   if(typeof ctx.inject==='function')ctx.inject(['systemPrompt'],persona);else if(ctx.get('systemPrompt'))persona(ctx);
 
-  registerAgentSettings(ctx,settings,()=>({workspaceStatus:workspaces.status(settings.read().workspaces),
+  registerAgentSettings(ctx,settings,()=>({capabilities:{tasks:Boolean(ctx.get('assistantTasks')),channels:Boolean(ctx.get('channelCore'))},workspaceStatus:workspaces.status(settings.read().workspaces),
     taskRuns:ctx.get('assistantTasks')?.recentRuns?.() ?? []}));
   ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
     child.effect(()=>child.webServer.register({kind:'exact',path:'/assistant-settings/agent/session',auth:'required',

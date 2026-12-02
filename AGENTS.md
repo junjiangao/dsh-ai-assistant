@@ -8,7 +8,7 @@
 
 | 模块 | 职责及入口 |
 | --- | --- |
-| `assistant-bundle` | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)组合插件、配置 Web 回环监听和模式门控，随包交付生成的 [standard preset](packages/assistant-bundle/generated/preset-standard.patch.yml)。 |
+| `assistant-core-bundle` / `assistant-bundle` | 基础组合插入唯一可选槽位并配置 Web/模式门控，全功能组合启用能力；[补丁生成器](deploy/plugin-bundles.mjs)与[目录](deploy/plugin-catalog.json)是生成补丁的修改入口。基础组合携带 standard preset，旧路径保留兼容镜像。 |
 | `assistant-runtime` | [中立运行时](packages/assistant-runtime/src/index.js)唯一解析模式并提供诊断注册表及进程守护、有序停服；共享工作区、代理与状态文件辅助函数，无通道包依赖。 |
 | `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)消费运行时模式并注册身份、执行一次性任务和聚合诊断，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
 | `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批，扩展注册表与通用会话策略。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
