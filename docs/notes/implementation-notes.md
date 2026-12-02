@@ -7,6 +7,15 @@
 `0.2.3-alpha.3` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
 bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁引用的 row id 与插入包名是否仍存在。
 
+### 插件化重构 M1a（2026-12-02）
+
+- 新增 `assistantRuntime` 服务，唯一解析启动模式。`argv` 显式模式优先于 `DSH_ASSISTANT_MODE`（`daemon` / `once` / `doctor`），未配置时为 daemon。加载前的静态门控仍只读全局 argv/env，按同一规则关闭 Web、调度与守护通道。
+- 启动器仅依赖 runtime；两个通道各提供只注入 runtime 的 `./doctor` 子导出。启动器等 Loader 收敛后统一执行探针，不动态导入具体通道。卸载探针时注销幂等，旧注销函数不能删除同 ID 的后继注册。
+- 探针逐一限时、并行执行并保持注册顺序输出；默认上限 10 秒，Telegram 默认 5 秒。超时、异常和无效结果归为 error，warn / info 不使诊断失败，未配置显式标记跳过。探针可使用取消信号协作释放网络资源；忽略取消的第三方探针不会拖住报告，但其副作用不能由超时强制撤销。
+- 通道 doctor row 的 `config.timeoutMs` 可覆盖默认值；既有 `assistant-startup.config.probeTimeoutMs` 显式设置继续覆盖 Telegram 探针，未设置时不覆盖 doctor row 配置。
+- 中性工作区、代理与原子 JSON 写函数提前迁入 runtime，核心原路径继续转发，业务 JSON 路径、格式和锁语义不变。完整守护生命周期与有序停服仍属 M3a，本次没有实现热卸载。
+- 验证：类型检查与 preset 快照通过；153 项定向测试中 151 项通过、2 项因缺少全局 DSH / 指定 pnpm 版本跳过。覆盖新增 runtime / 启动器、锁、代理、工作区、两个通道配置/传输/探针与安装诊断/依赖刷新等定向回归。真实 DSH `0.2.3-alpha.3` 以本机回环模型验证 help、doctor、环境模式 doctor、once、daemon；不代替真实 Telegram / 企微网络与 systemd 验收。
+
 ## 2. 实现取舍
 
 - 身份 section 由启动器运行期注册且关闭插值，避免 patch 求值时读取尚未注入的服务。
@@ -19,7 +28,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   不建数据目录、控制台不出现卡片，而不是挂一个占位符适配器空转。
   Telegram 的判据必须与 `channel-telegram/src/config.js` 的 `PLACEHOLDER` 保持一致：
   `!!js` 里不能 require，所以正则抄在 patch 里，改一处就要改另一处。
-- 企业微信多实例共用一个 daemon，每个实例有单独的适配器 ID、收件箱和路由。控制台聚合已挂载实例的状态。`--doctor` 读取无实例前缀的企业微信设置。`bot` 的配置检查与实际 WebSocket 订阅状态分别由诊断和运行中的服务提供。
+- 企业微信多实例共用一个 daemon，每个实例有单独的适配器 ID、收件箱和路由。控制台聚合已挂载实例的状态。`--doctor` 由企微独立探针枚举实例，遵循实例级模式优先规则。`bot` 的配置检查与实际 WebSocket 订阅状态分别由诊断和运行中的服务提供。
 - 新会话**优先用宿主的 `workspaceId`** 建：先 `ensureWorkspace` 登记目录拿到 `workspace.id`，
   再 `sessionController.create({workspaceId})`。DSH 中 `workspaceId` 与 `cwd` 互斥，同传会被拒；
   拿不到工作区条目时才退回 `create({cwd})` 再补挂。宿主不会因为"有会话用过这个目录"就自动建条目，

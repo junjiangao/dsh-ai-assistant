@@ -4,7 +4,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { readFile, rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { createProxyFetch } from '@junjiangao/channel-core';
+import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
 
 /**
  * 传输层：把"Telegram Bot API 的形状"和"本地占位符"放在同一组方法后面。
@@ -394,7 +394,8 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     async sendChatAction({ chatId, threadId, action = 'typing' }) { return await call('sendChatAction', { chat_id: chatId, message_thread_id: threadId, action }); },
     /** @param {{chatId:number}} input */
     async getChat({ chatId }) { return await call('getChat', { chat_id: chatId }); },
-    async getMe() { return await call('getMe', {}); }
+    /** @param {{signal?:AbortSignal}} [options] */
+    async getMe({ signal } = {}) { return await call('getMe', {}, signal); }
   };
 
   /** @param {'photo'|'video'|'audio'|'voice'|'animation'|'document'} kind @param {{chatId:number,threadId?:number,path:string,caption?:string}} input */

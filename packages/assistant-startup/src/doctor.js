@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isAlive, PidLock, readHeartbeat } from '@junjiangao/channel-core';
+import { isAlive, readPidLock, readHeartbeat } from '@junjiangao/assistant-runtime/state-files';
 import { identityProblems, loadIdentity } from './identity.js';
 
 /**
@@ -30,10 +30,11 @@ import { identityProblems, loadIdentity } from './identity.js';
  * @param {NodeJS.ProcessEnv} [deps.env]
  * @param {number} [deps.now]
  * @param {ChannelProbe[]} [deps.channels] 通道探活清单（只含实际启用的通道 + 未启用说明）
+ * @param {import('@junjiangao/assistant-runtime').DoctorReport[]} [deps.diagnostics] 已收敛的探针报告
  * @param {number} [deps.heartbeatStaleMs] 心跳超过这个年龄记 warn（默认 90s）
  * @returns {Promise<{ checks: Check[], ok: boolean, text: string }>}
  */
-export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), channels = [], heartbeatStaleMs = 90000 }) {
+export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), channels = [], diagnostics = [], heartbeatStaleMs = 90000 }) {
   /** @type {Check[]} */
   const checks = [];
   /** @param {string} name @param {'ok'|'warn'|'fail'} status @param {string} detail */
@@ -75,14 +76,13 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   }
 
   // 4. 单实例
-  const lock = new PidLock({ path: join(config.dshHome, 'run', 'host.pid') });
-  const holder = lock.holder();
+  const holder = readPidLock(join(config.dshHome, 'run', 'host.pid'));
   if (holder === undefined) add('单实例', 'ok', '没有 pid 锁；当前没有常驻进程');
   else if (isAlive(holder.pid)) add('单实例', 'ok', `pid ${holder.pid} 存活并持锁`);
   else add('单实例', 'warn', `pid ${holder.pid} 的锁是陈旧的（进程已不存在），下次启动会自动接管`);
 
   // 5. 通道连通性：按实际启用的通道分条报告。
-  if (channels.length === 0) {
+  if (channels.length === 0 && diagnostics.length === 0) {
     add('通道', 'warn', '没有可用的探活实现');
   } else {
     for (const channel of channels) {
@@ -99,6 +99,11 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
         add(name, 'fail', `探活失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+  }
+
+  for (const check of diagnostics) {
+    const status = check.skipped || check.ok ? 'ok' : (check.severity ?? 'error') === 'error' ? 'fail' : 'warn';
+    add(check.label, status, (check.skipped ? '跳过：' : '') + check.detail);
   }
 
   // 6. 调度存储与任务数

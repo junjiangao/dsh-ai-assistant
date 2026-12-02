@@ -73,11 +73,11 @@
 # 门控表达式只能读**全局对象**：`disabled` 在 Loader 的启动审计阶段求值，那时行的 `inject`
 # 还没生效，任何 `ctx.<service>` / `ctx.get('<service>')` 都会让该行被判为 "failed to import"。
 - id: web-startup
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 - id: webserver
   inject: [webStartup]
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
   config:
     host: 127.0.0.1
     port: !!js "Number(process.env.DSH_ASSISTANT_WEB_PORT?.trim() || (ctx.webStartup?.port ?? 18080))"
@@ -88,7 +88,7 @@
 
 - id: web-runtime
   inject: [webStartup]
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
   config:
     publicUrl: !!js "ctx.webStartup?.publicUrl"
     surfaceContext: true
@@ -101,16 +101,16 @@
 # 失去 webServer/webApp 时只会停在 pending 并每条打印一行告警。--once / --doctor 下把它们一并关掉，
 # 让一次性输出只剩真正需要看的内容；daemon 下它们照常启用。
 - id: open-in-app
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 - id: directory-picker
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 - id: harness-dev-context
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 - id: remote-connection
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 # ── connection：不再从 webStartup 取 trustedHosts ────────────────────────────────
 #
@@ -133,12 +133,23 @@
 # 表达式与上面同样的限制：只读全局对象。
 - id: schedule
   inject: [assistantStartup]
-  disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+  disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 # ── 通道层与启动器 ─────────────────────────────────────────────────────────────
 #
-# 顺序即依赖顺序：startup 先提供 assistantStartup，通道行再据此判断要不要挂。
+# runtime 提供模式与注册表；doctor row 注册后，startup 等 loader 收敛再汇总。
 - insert:
+    - id: assistant-runtime
+      name: '@junjiangao/assistant-runtime'
+
+    - id: channel-telegram-doctor
+      name: '@junjiangao/channel-telegram/doctor'
+      disabled: !!js "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
+
+    - id: channel-wecom-doctor
+      name: '@junjiangao/channel-wecom/doctor'
+      disabled: !!js "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
+
     # 启动器三模式：daemon / --once / --doctor。身份装配也在这里。
     - id: assistant-startup
       name: '@junjiangao/assistant-startup'
@@ -158,7 +169,7 @@
     - id: channel-core
       name: '@junjiangao/channel-core'
       inject: [assistantStartup]
-      disabled: !!js "process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h')"
+      disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
       config:
         owners:
           telegram: !!js "(process.env.TELEGRAM_OWNER_ID ?? '0').split(',').map((value) => value.trim()).filter((value) => value !== '')"
@@ -174,7 +185,7 @@
     - id: channel-telegram
       name: '@junjiangao/channel-telegram'
       inject: [assistantStartup, channelCore]
-      disabled: !!js "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"
+      disabled: !!js "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
 
     # 企业微信 / 微信通道（simulated / wecom / bot / bridge 四种传输）。
     # 常驻模式由插件枚举实例，未启用时不注册适配器或监听。
@@ -187,4 +198,4 @@
     - id: channel-wecom
       name: '@junjiangao/channel-wecom'
       inject: [assistantStartup, channelCore]
-      disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h'))"
+      disabled: !!js "((process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"

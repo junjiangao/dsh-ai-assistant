@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** @typedef {{ now: () => number }} Clock */
@@ -117,22 +116,7 @@ export function parseRouteKey(key) {
   return { channel, account, chatId, ...(threadId === undefined || threadId === '' ? {} : { threadId }) };
 }
 
-/**
- * 尽力把目录项落盘：打开目录 fsync，失败不致命（部分文件系统不支持）。
- * @param {string} dir
- * @returns {void}
- */
-export function fsyncDir(dir) {
-  let fd;
-  try {
-    fd = openSync(dir, 'r');
-    fsyncSync(fd);
-  } catch {
-    /* 目录 fsync 是加固项，不是正确性前提 */
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
+export { fsyncDir } from '@junjiangao/assistant-runtime/state-files';
 
 /**
  * 日期目录（附件落盘）。 @param {string} root @param {number} ts @returns {string} */

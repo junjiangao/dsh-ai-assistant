@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { apply, internals } from '../src/index.js';
 import { SOUL_SECTION } from '../src/identity.js';
 import { capture, createStartupHost } from './support/fake.js';
@@ -31,6 +32,7 @@ function start(args, { home, services = {} } = {}) {
   /** @type {any[]} */
   const sections = [];
   host.services.set('systemPrompt', { section: (/** @type {any} */ section) => sections.push(section) });
+  host.services.set('assistantRuntime', createAssistantRuntime({ args, home: host.home, env: {} }));
   apply(host.ctx, { home: host.home });
   return { host, stdout, stderr, sections };
 }
@@ -83,5 +85,34 @@ describe('assistant-startup 插件', () => {
     assert.deepEqual(host.exits, [0]);
     assert.match(stdout.text(), /助理诊断/u);
     assert.match(stdout.text(), /结论：可运行/u);
+  });
+
+  it('--doctor 等 loader 收敛后执行新注册的探针，error 失败返回 1', async () => {
+    let ready;
+    const loaded = new Promise(resolve => { ready = resolve; });
+    const { host, stdout } = start(['--doctor'], { services: { loader: { await: () => loaded } } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(host.exits, []);
+    const runtime = host.services.get('assistantRuntime');
+    runtime.registerDoctorCheck({ id: 'late', label: '延迟通道', run: () => ({ ok: false, detail: '连接失败' }) });
+    ready();
+    await eventually(() => host.exits.length > 0, { label: 'doctor registry exit' });
+    assert.deepEqual(host.exits, [1]);
+    assert.match(stdout.text(), /延迟通道：连接失败/u);
+  });
+
+  it('--doctor 的跳过和 warn 不阻塞退出，探针超时返回 1', async () => {
+    for (const [id, run, exitCode] of [
+      ['skipped', () => ({ ok: true, skipped: true, detail: '未启用' }), 0],
+      ['warn', () => ({ ok: false, severity: 'warn', detail: '可选能力不可用' }), 0],
+      ['timeout', () => new Promise(() => {}), 1]
+    ]) {
+      const { host, stdout } = start(['--doctor']);
+      host.services.get('assistantRuntime').registerDoctorCheck({ id, label: id, timeoutMs: 10, run });
+      await eventually(() => host.exits.length > 0, { label: id });
+      assert.deepEqual(host.exits, [exitCode]);
+      if (id === 'skipped') assert.match(stdout.text(), /跳过：未启用/u);
+      if (id === 'timeout') assert.match(stdout.text(), /超时/u);
+    }
   });
 });

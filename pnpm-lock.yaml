@@ -26,6 +26,9 @@ importers:
       '@junjiangao/assistant-memory':
         specifier: file:../assistant-memory
         version: link:../assistant-memory
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
       '@junjiangao/assistant-startup':
         specifier: file:../assistant-startup
         version: link:../assistant-startup
@@ -41,28 +44,34 @@ importers:
 
   packages/assistant-memory: {}
 
+  packages/assistant-runtime: {}
+
   packages/assistant-startup:
     dependencies:
-      '@junjiangao/channel-core':
-        specifier: file:../channel-core
-        version: link:../channel-core
-      '@junjiangao/channel-telegram':
-        specifier: file:../channel-telegram
-        version: link:../channel-telegram
-      '@junjiangao/channel-wecom':
-        specifier: file:../channel-wecom
-        version: link:../channel-wecom
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
 
-  packages/channel-core: {}
+  packages/channel-core:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
 
   packages/channel-telegram:
     dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core
 
   packages/channel-wecom:
     dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core

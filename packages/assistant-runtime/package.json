@@ -1,0 +1,25 @@
+{
+  "name": "@junjiangao/assistant-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "助理中立运行时：模式、诊断注册表与共享宿主辅助函数",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./mode": "./src/mode.js",
+    "./proxy": "./src/proxy.js",
+    "./workspace": "./src/workspace.js",
+    "./state-files": "./src/state-files.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  }
+}

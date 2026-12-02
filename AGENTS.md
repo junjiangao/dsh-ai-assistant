@@ -9,7 +9,8 @@
 | 模块 | 职责及入口 |
 | --- | --- |
 | `assistant-bundle` | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)组合插件、配置 Web 回环监听和模式门控，随包交付生成的 [standard preset](packages/assistant-bundle/generated/preset-standard.patch.yml)。 |
-| `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)解析 daemon、`--once`、`--doctor` 模式并注册身份，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
+| `assistant-runtime` | [中立运行时](packages/assistant-runtime/src/index.js)唯一解析模式并提供诊断注册表；共享工作区、代理与状态文件辅助函数，无通道包依赖。 |
+| `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)消费运行时模式并注册身份、执行一次性任务和聚合诊断，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
 | `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批、角色与后台任务，以及锁、心跳和看门狗。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
 | `channel-telegram` / `channel-wecom` | 分别实现 [Telegram](packages/channel-telegram/src/index.js) 和[企业微信](packages/channel-wecom/src/index.js)的传输、归一化、渲染和平台交互，通过 `channelCore.registerAdapter` 接入核心。 |
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从通道服务获取角色或任务的可选记忆作用域。 |

@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**候选主线（设计修订版，待批准后分阶段实施）**｜基线：`HEAD e23407d`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1a 已落地，后续按 M1b → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -153,23 +153,24 @@ flowchart TB
  * @property {string} label
  * @property {number} [timeoutMs]         // 单探针超时上限，默认 10000ms
  * @property {boolean} [network]          // 是否访问外部网络（便于区分非守护诊断与纯离线检查）
- * @property {() => Promise<DoctorCheckResult> | DoctorCheckResult} run
+ * @property {(signal: AbortSignal, timeoutMs: number) => Promise<DoctorCheckResult> | DoctorCheckResult} run // 可忽略参数；超时后取消信号供合作式清理
  */
 
 /**
  * @typedef {object} AssistantRuntimeService
- * @property {'daemon'|'once'|'doctor'} mode
+ * @property {'daemon'|'once'|'doctor'|'help'} mode // help 为启动即退出的控制路径
+ * @property {{mode: string, task?: string, errors: string[]}} selection
  * @property {string} dshHome
  * @property {string} runDir
  * @property {string} auditDir
  * @property {(spec: DoctorCheckSpec) => () => void} registerDoctorCheck
- * @property {(options?: { offlineOnly?: boolean }) => Promise<Array<{ id: string, label: string } & DoctorCheckResult>>} runDoctorChecks
+ * @property {(options?: { offlineOnly?: boolean, timeouts?: Record<string, number> }) => Promise<Array<{ id: string, label: string } & DoctorCheckResult>>} runDoctorChecks
  */
 ```
 
 - **解决 `--doctor` 禁用行不可达问题（关键）**：
   - 在 `--doctor` 模式下，`channel-core` 与各通道的守护态 adapter row 依然保持 `disabled`（不建长连接、不占端口、不抢 PID 锁）。
-  - 每个通道包额外导出**不依赖 `channel-core`** 的轻量 `./doctor` 插件（在包内 `cordis.patch.yml` 注册为独立 doctor row，仅在 `--doctor` 模式启用，只注入 `assistantRuntime`）。
+  - 每个通道包额外导出**不依赖 `channel-core`** 的轻量 `./doctor` 插件（M1a 在全功能 bundle 注册为独立 doctor row，M4a 迁入包内 `cordis.patch.yml`；仅在 doctor 模式启用，只注入 `assistantRuntime`）。
   - 引导顺序严格固定：**`assistantRuntime` 提供服务 → 各独立 doctor row 向 `assistantRuntime` 注册探针 → Cordis loader 收敛 → `assistant-startup` 的 `--doctor` 入口调用 `runDoctorChecks()` 聚合输出并决定退出码**（任何 `severity === 'error' && !ok` 返回非零；超时按单探针失败处理，不拖死其余探针；未安装/未启用与探测失败清晰区分）。
   - 彻底消除 `assistant-startup` 对具体通道包的依赖和硬编码动态 `import`，也避免 `assistant-startup` 与 `assistant-runtime` 互相等服务。
 
@@ -266,7 +267,7 @@ flowchart TB
 
 - `cordis.patch.yml` 中的 `disabled: !!js` 求值时机早于服务注入，**只能读取全局对象（`process.argv` / `process.env`）**，不得访问 `assistantRuntime` 等 DI 服务。
 - 必须继续兼容直接命令行调用 `dsh --profile assistant --once` / `--doctor` / `-o` / `-h`，并保持一次性模式下 Web 启动行与依赖行成组门控。
-- 演进方向：引入统一环境变量 `DSH_ASSISTANT_MODE=daemon|once|doctor`（明确优先级：`argv` 显式标志 > `DSH_ASSISTANT_MODE` > 默认 `daemon`）；通过 `deploy/gen-preset.mjs` 或构建期模板复用减少手工重复的 `!!js` 表达式，而不是在运行时绕过静态门控。
+- M1a 已引入统一环境变量 `DSH_ASSISTANT_MODE=daemon|once|doctor`（明确优先级：`argv` 显式标志 > `DSH_ASSISTANT_MODE` > 默认 `daemon`）；M4a 再通过 `deploy/gen-preset.mjs` 或构建期模板复用减少手工重复的 `!!js` 表达式，而不是在运行时绕过静态门控。
 
 ### 5.3 状态与升级兼容门禁
 
@@ -280,7 +281,23 @@ flowchart TB
 
 每个子阶段独立可评审、独立可回退；验证默认按影响范围运行定向测试与类型/语法检查，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围时执行。
 
+### 实施进度（2026-12-02）
+
+| 阶段 | 状态 | 结果或后续工作 |
+| --- | --- | --- |
+| M1a | 已完成 | 中立运行时、模式解析、诊断注册表和独立通道探针；启动器零通道包依赖 |
+| M1b | 下一阶段 | 命令、回调、入站转换、出站解析扩展点，以及 owner 与适配器注销契约 |
+| M2a / M2b | 待实施 | 基于扩展点抽离运维桥和 STT |
+| M3a / M3b | 待实施 | 完整迁移守护底座、角色、任务与调度路由 |
+| M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
+
+M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理函数、原子 JSON 写入与只读 PID/心跳读取到 `assistant-runtime`。`channel-core` 保留原导出兼容层；角色会话业务、`JsonStore` 类、锁与心跳写入、看门狗及审计生命周期仍留待 M3a，既有业务文件路径与 schema 不变。默认全功能 bundle 显式依赖 runtime，兼容现有安装器的同级依赖扫描；递归闭包和独立包自动激活仍属 M4a。
+
+验证记录见 [实现说明](../notes/implementation-notes.md)。
+
 ### M1a：建立最小 `assistant-runtime` + 解除 `doctor` 硬依赖
+
+**状态：已完成。**
 - **范围**：
   1. 新增 `packages/assistant-runtime/`（唯一 mode 解析、`registerDoctorCheck` / `runDoctorChecks` 注册表、带所有权 token 的基础清理工具）。
   2. `channel-telegram`、`channel-wecom` 导出不依赖 `channel-core` 的 `./doctor` 轻量探针，在 `assistant-bundle/cordis.patch.yml` 注册独立 doctor row（仅 `--doctor` 启用）。

@@ -1244,16 +1244,8 @@ function describeNotify(effective) {
   return route.channel + '/' + route.account + '/' + route.chatId + (route.threadId === undefined ? '' : '/' + route.threadId) + '（' + source + '）';
 }
 
-/**
- * 只读读取心跳（doctor 用；不启动插件）。
- * @param {string} path
- * @returns {{ ts?: number, pid?: number, lastPoll?: number | null, lastGetMeOk?: boolean | null, inFlight?: number, queueDepth?: number, lastError?: string | null } | undefined}
- */
-export function readHeartbeat(path) {
-  const value = readJsonIfExists(path);
-  if (typeof value !== 'object' || value === null) return undefined;
-  return /** @type {any} */ (value);
-}
+export { readHeartbeat } from '@junjiangao/assistant-runtime/state-files';
+
 
 /**
  * 身份变更快照目录（doctor 用）。

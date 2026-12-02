@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { createProxyFetch } from '@junjiangao/channel-core';
+import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
 
 /**
  * 三种传输（设计文档 §8.1）。形状对齐 channel-telegram 的 transport：

@@ -22,7 +22,7 @@
 
 - `ctx.get(name)`：读服务，未就绪返回 `undefined`；`ctx.inject([...], cb)`：服务就绪时回调。
 - `ctx.provide(name, value)`：提供服务；`ctx.set(name, value)` 不可用于跨 fiber 注入。
-- `ctx.effect(fn, label)`：`fn` 返回 disposer（或 generator），卸载时逆序释放。
+- `ctx.effect(fn, label)`：`fn` 返回 disposer（或 generator）。基线 Cordis 的 `_unload()` 用 `Promise.all` 执行清理，不能依赖多个 effect 的逆序串行完成；有顺序要求时必须由单个 disposer 显式协调。
 - `ctx.on(event, listener, { global: true })`：**必须**带 `global: true`，否则带 carrier 的 agent/session 事件会被 scope 过滤掉（`cordis/lib/index.js:829-835`：`hook.global || !filter || filter(...)`）。
 - `ctx.logger.{debug,info,warn,error}`。
 - `ctx.interval(fn, ms)`：**不要用**。本项目用 `setInterval` + `ctx.effect` 自管，避免依赖 `cordis-plugin-timer` 是否挂载。

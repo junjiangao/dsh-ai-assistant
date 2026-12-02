@@ -1,5 +1,5 @@
 import { resolveStartupConfig } from './config.js';
-import { helpText, parseArgs } from './argv.js';
+import { helpText } from './argv.js';
 import { runDoctor } from './doctor.js';
 import { identityProblems, loadIdentity, registerIdentitySections } from './identity.js';
 import { runOnce } from './once.js';
@@ -8,8 +8,8 @@ import { registerFallbackSettings } from './fallback-settings.js';
 /** 稳定插件名。 */
 export const name = 'assistant-startup';
 
-/** 只依赖启动器交给被启动树的参数快照。 */
-export const inject = ['cmdlineArgs'];
+/** 模式和探针只依赖中立运行时。 */
+export const inject = ['assistantRuntime'];
 
 /**
  * 进程级可替换项（测试用）；与 DSH 自己的 `internals` 约定一致，
@@ -29,7 +29,7 @@ export const internals = {
 /**
  * 启动器（设计文档 §9.6）。
  *
- * 三种模式由参数决定，通道/调度的行在 patch 层用 `!!js ctx.assistantStartup.mode` 门控：
+ * 模式由 assistant-runtime 唯一解析；patch 层仅按 argv/env 做静态门控：
  * - `daemon`（默认）：什么都不做，把常驻交给 channel-core 与启动器；
  * - `--once <任务>`：跑一个回合打印结果退出（不挂通道、不挂调度、**不取 pid 锁**）；
  * - `--doctor`：打印一页诊断退出。
@@ -41,9 +41,9 @@ export const internals = {
  * @returns {void}
  */
 export function apply(ctx, rawConfig = {}) {
-  const config = resolveStartupConfig(rawConfig);
-  const args = /** @type {string[]} */ (ctx.get('cmdlineArgs')?.get?.() ?? []);
-  const parsed = parseArgs(args);
+  const runtime = /** @type {ReturnType<import('@junjiangao/assistant-runtime').createAssistantRuntime>} */ (ctx.get('assistantRuntime'));
+  const config = resolveStartupConfig({ home: runtime.dshHome, ...rawConfig });
+  const parsed = runtime.selection;
   const exit = /** @type {((code: number) => void) | undefined} */ (ctx.get('appExit')) ?? (() => {});
 
   if (parsed.errors.length > 0) {
@@ -102,7 +102,7 @@ export function apply(ctx, rawConfig = {}) {
         config,
         env: internals.env,
         now: internals.now(),
-        channels: await channelProbes(config)
+        diagnostics: await runtime.runDoctorChecks(rawConfig.probeTimeoutMs === undefined ? {} : { timeouts: { 'channel.telegram': config.probeTimeoutMs } })
       });
     })();
     runDoctored
@@ -119,40 +119,4 @@ export function apply(ctx, rawConfig = {}) {
 
   registerFallbackSettings(ctx);
   ctx.logger.info(`assistant-startup: daemon 模式（DSH_HOME=${config.dshHome}）`);
-}
-
-/**
- * `--doctor` 的通道探活清单（reviewer #5）。
- *
- * - Telegram 只有真实 token 才调用 Bot API，其他情况记录跳过。
- * - 企业微信使用无实例前缀的 `DSH_WECOM_MODE` 和相关凭据，未配置时记录未启用。
- * - 通道包没装（或只是占位符）都不该让诊断崩掉。
- * @param {{ probeTimeoutMs: number }} config
- * @returns {Promise<import('./doctor.js').ChannelProbe[]>}
- */
-async function channelProbes(config) {
-  /** @type {import('./doctor.js').ChannelProbe[]} */
-  const channels = [{
-    id: 'telegram',
-    probe: async () => {
-      const module = await import('@junjiangao/channel-telegram').catch(() => undefined);
-      if (module?.probeFromEnv === undefined) return { ok: false, detail: '未安装 @junjiangao/channel-telegram' };
-      return await module.probeFromEnv({ env: internals.env, timeoutMs: config.probeTimeoutMs });
-    }
-  }];
-  const wecomMode = (internals.env.DSH_WECOM_MODE ?? '').trim();
-  const namedPrefix = 'DSH_WECOM_' + (internals.env.DSH_WECOM_INSTANCE ?? '').trim().toUpperCase().replaceAll('-', '_') + '_MODE';
-  if (!wecomMode && !(internals.env.DSH_WECOM_INSTANCES ?? '').trim() && !(internals.env[namedPrefix] ?? '').trim()) {
-    channels.push({ id: 'wecom', detail: '未启用（未设置 DSH_WECOM_MODE）' });
-    return channels;
-  }
-  channels.push({
-    id: 'wecom',
-    probe: async () => {
-      const module = await import('@junjiangao/channel-wecom').catch(() => undefined);
-      if (module?.probeFromEnv === undefined) return { ok: false, detail: '未安装 @junjiangao/channel-wecom' };
-      return await module.probeFromEnv({ env: internals.env });
-    }
-  });
-  return channels;
 }

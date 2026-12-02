@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { parseProxyUrl } from '@junjiangao/channel-core';
+import { parseProxyUrl } from '@junjiangao/assistant-runtime/proxy';
 
 /** 占位符 token 的判定：空、显式占位、或文档里的示例值。 */
 const PLACEHOLDER = /^(|placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu;

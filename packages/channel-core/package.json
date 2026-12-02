@@ -17,5 +17,8 @@
   },
   "scripts": {
     "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
   }
 }

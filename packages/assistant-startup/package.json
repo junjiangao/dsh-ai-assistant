@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "助手启动器：--mode daemon/--once/--doctor、身份装配与校验",
+  "description": "助手启动器：身份装配、一次性执行、诊断聚合与模型回退",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
@@ -12,7 +12,14 @@
     "./client": "./client.js",
     "./package.json": "./package.json"
   },
-  "dsh": { "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-settings-general"] } },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
   "files": [
     "src/",
     "client.js"
@@ -24,8 +31,6 @@
     "test": "node --test 'test/*.test.js'"
   },
   "dependencies": {
-    "@junjiangao/channel-core": "file:../channel-core",
-    "@junjiangao/channel-telegram": "file:../channel-telegram",
-    "@junjiangao/channel-wecom": "file:../channel-wecom"
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
   }
 }

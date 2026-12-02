@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync, existsSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { fsyncDir } from './util.js';
+import { readFileSync, renameSync } from 'node:fs';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
+export { writeJsonAtomicSync, readJsonIfExists } from '@junjiangao/assistant-runtime/state-files';
 
 /**
  * @typedef {object} LoggerLike
@@ -112,40 +112,5 @@ export class JsonStore {
   /** @returns {void} */
   #writeSync() {
     writeJsonAtomicSync(this.path, this.#data);
-  }
-}
-
-/**
- * 原子写一个 JSON 文件：同目录临时文件 → fsync → rename → fsync 目录。
- * @param {string} path
- * @param {unknown} value
- * @returns {void}
- */
-export function writeJsonAtomicSync(path, value) {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
-  const payload = `${JSON.stringify(value, null, 2)}\n`;
-  const fd = openSync(tmp, 'w', 0o600);
-  try {
-    writeFileSync(fd, payload);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, path);
-  fsyncDir(dirname(path));
-}
-
-/**
- * 读取一个可能不存在的 JSON 文件（只读快照，不参与写入）。
- * @param {string} path
- * @returns {unknown | undefined}
- */
-export function readJsonIfExists(path) {
-  if (!existsSync(path)) return undefined;
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    return undefined;
   }
 }

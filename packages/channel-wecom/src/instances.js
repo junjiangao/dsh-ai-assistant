@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { writeJsonAtomicSync } from '@junjiangao/channel-core';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 import { DEFAULT_INSTANCE, INSTANCES_ENV, WECOM_MODES, envForInstance, instanceEnvPrefix, resolveInstanceNames, resolveWecomConfig } from './config.js';
 
 /** @typedef {ReturnType<typeof resolveWecomConfig>} Config */

@@ -1,4 +1,4 @@
-import { ASSISTANT_WORKSPACE_TITLE, createSessionInWorkspace } from '@junjiangao/channel-core';
+import { ASSISTANT_WORKSPACE_TITLE, createSessionInWorkspace } from '@junjiangao/assistant-runtime/workspace';
 import { systemClock } from './clock.js';
 
 /**

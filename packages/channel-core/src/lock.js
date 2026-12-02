@@ -1,4 +1,5 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { isAlive, readPidLock } from '@junjiangao/assistant-runtime/state-files';
+import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 /** 锁被另一个存活进程持有；这是**预期**的拒绝，不是故障。 */
@@ -39,14 +40,7 @@ export class PidLock {
    * @returns {{ pid: number } | undefined} 当前持锁者（不判活）
    */
   holder() {
-    try {
-      const text = readFileSync(this.path, 'utf8').trim();
-      const pid = Number.parseInt(text, 10);
-      return Number.isSafeInteger(pid) && pid > 0 ? { pid } : undefined;
-    } catch (error) {
-      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return undefined;
-      throw error;
-    }
+    return readPidLock(this.path);
   }
 
   /**
@@ -108,18 +102,4 @@ export class PidLock {
   }
 }
 
-/**
- * 探活：只有 ESRCH 才判定"不存在"。
- * @param {number} pid
- * @returns {boolean}
- */
-export function isAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH') return false;
-    // EPERM：存在但属于别的用户 —— 对"是否存活"而言仍是存在。
-    return true;
-  }
-}
+export { isAlive };

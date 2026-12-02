@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { parseProxyUrl } from '@junjiangao/channel-core';
+import { parseProxyUrl } from '@junjiangao/assistant-runtime/proxy';
 
 /** 支持的传输模式。空串表示"未配置"（插件整行 disabled，不会占端口）。 */
 export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bot', 'bridge']);

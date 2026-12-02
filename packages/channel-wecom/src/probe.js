@@ -3,7 +3,7 @@ import { createBridgeTransport, createWecomTransport } from './transport.js';
 
 /**
  * @param {{ env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch }} [options]
- * @returns {Promise<{ ok: boolean, detail?: string }>}
+ * @returns {Promise<{ ok: boolean, detail: string, skipped?: boolean }>}
  */
 export async function probeFromEnv({ env = process.env, fetchImpl } = {}) {
   try {
@@ -23,7 +23,7 @@ export async function probeFromEnv({ env = process.env, fetchImpl } = {}) {
       try { return report(await transport.probe()); }
       catch { return report({ ok: false, detail: '探测失败' }); }
     }));
-    return { ok: results.every((item) => item.ok), detail: results.map((item) => item.detail).join('；') };
+    return { ok: results.every((item) => item.ok), skipped: instances.every((item) => item.config === undefined && item.issue === undefined), detail: results.map((item) => item.detail).join('；') };
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
