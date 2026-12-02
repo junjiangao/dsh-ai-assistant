@@ -52,6 +52,12 @@ const evaluate = new Function("ctx", "expr", "with (ctx) { return eval(expr) }")
 
 错误：`RemoteError`，`error.code` 形如 `session/not-found`、`session/agent-busy`、`agent-preset/locked`、`agent-preset/not-found`。
 
+- `create` 的 `workspaceId` 经 `workspaceRegistry.get` 解析，未知时抛 `workspace/not-found`。
+- **挂接是非原子的**：会话已经建好、`attachSession` 才失败时抛 `session/workspace-attach-failed`，
+  结构化负载在 `error.details`（`{ sessionId, workspaceId }`），**不是** `error.data`。`RemoteError`
+  跨进程还原后不再是原类的实例，判据一律用 `error.code`。调用方应保留 `details.sessionId` 后再补挂，
+  不要回退成 `create({cwd})` 重建会话。
+
 ## 4. Agent 注册表（`ctx.agents`）
 
 - `agents.get(sessionId) => Agent | undefined`：**只对已挂载（live）会话**有值。
@@ -104,6 +110,11 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 ## 7. 调度（`ctx.schedule`）
 
 - 任务 target：`session` / `new_once` / `new`，`create: {cwd?, agentPreset?}`。
+- 读写面：`list({active?}) => {items, shown, total, limit, offset}`、`view({id}) => entry`、
+  `catalog() => ScheduleCatalogEntry[]`；`ScheduleCatalogEntry` = 记录 + `{target, involvedSessionIds, status, createdAt?, updatedAt?, executionActive?, deliveryFloorEndsAt?, lastDelivery?}`。
+- `edit(request, actorSessionId?, signal?)` 的请求形状是 `{id, action:'update'|'delete', patch, expectedUpdatedAt}`——
+  **目标要包在 `patch.target` 里**，不是写在顶层。`update` 返回更新后的 entry 或 `{code:'schedule_conflict'|'schedule_not_found'}`，
+  `delete` 返回 `{id, deleted:true}`。`schedule/changed` 在持久写完成后同步 emit。
 - 激活路径：`schedule/resolve-agent` waterfall（`dsh-schedule/lib/index.js:1495-1497`），**web-app 已自带兜底**：
   `ctx.inject(['sessionController']) → sessionController.resolveAgent(sessionId)`（`:2117-2129`）。
   ⇒ 本版本无需由通道层额外注册调度激活兜底。
@@ -197,8 +208,23 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
   `dsh-schedule/lib/index.js:885`、`…:1387`、`…:2561`。
 - 三种目标：`session` 复用已有会话（天然带着既有聊天绑定）；`new_once` 预留一个会话 id、首次投递创建后复用；
   `new` 每次投递新建。后两种由宿主创建会话，**不携带任何 channel/chat 信息**——`schedule` 只认识会话，不认识聊天。
-- 推论：把定时产出送到某个聊天，必须由 channel 层自己建立「会话 → 聊天」的映射；`channel-core` 目前不做这件事，
-  所以只有 `session` 目标能把输出送进聊天（实现限制见 `implementation-notes.md` §4）。
+- 推论：把定时产出送到某个聊天，必须由 channel 层自己建立「会话 → 聊天」的映射。
+  `channel-core` 用 `$DSH_HOME/channels/schedule-routes.json` 保存 `scheduleId → 物理入口`
+  （建任务时实时捕获 + 启动与 `schedule/changed` 对账按 `involvedSessionIds` 唯一映射），
+  投递时再按「记录 → 会话来源回溯（含 routes history）→ 默认通知路由」解析，
+  因此 `new_once`/`new` 目标也能送回发起的聊天。没有 IM 来源（Web 创建）或多入口歧义时不猜聊天。
+- 并发与归档：`new_once` 用 `target.sessionId` 预留会话 id，投递前若该会话已归档会抛 `schedule/target-archived`；
+  `new` 每次投递生成随机会话 id 并写进 `lastDelivery.targetSessionId`。两者创建会话后都走
+  `registry.resolveByPath(cwd)?.attachSession(sessionId)` 挂工作区，失败只记日志、不阻断投递。
+  归档顺序（`dsh-workspace/src/index.ts` `archiveSession`）决定了迁移的介入点：
+  `stopActivity !== true` 时**先**跑 `workspace/session-activity` waterfall（`(payload, next) => Promise<Activity[]>`），
+  `dsh-schedule` 的监听器把仍指向该会话的活跃任务报成 activity，**有 activity 就直接拒绝归档**；
+  `stopActivity: true` 时不问 activity，写入归档集合后跑 `workspace/session-stop` 由 `dsh-schedule` 删掉这些任务；
+  最后才发 `workspace/session-archived`（parallel，载荷 `{sessionId}`）。所以迁移必须在
+  `session-activity` 里、`next()` 之前完成——`session-archived` 时任务往往已被删光。
+  `workspaceRegistry.archivedSessionIds` 是只读 getter，可用于启动时的兜底对账。
+- 会话 header 里的 `cwd` 与 `agentPreset` 是**事实来源**（`dsh-session/src/types.ts` `SessionWireHeader`、
+  `ctx.get('sessions').get(id).header`）：迁移 `new_once` 目标时优先继承它们，会话记录读不到才回退角色配置。
 
 ## 14. 权限审批
 

@@ -89,13 +89,26 @@ export function createStartupHost({ dshHome } = {}) {
     }
   };
 
+  /** @type {Array<{ id: string, path: string, title?: string }>} */
+  const workspaces = [];
+  /** @type {Array<{ path: string, title?: string }>} */
+  const workspaceCreates = [];
+
   const sessionController = {
-    /** @param {{ agentPreset?: string }} [request] */
+    /** @param {{ agentPreset?: string, cwd?: string, workspaceId?: string }} [request] */
     async create(request = {}) {
-      creates.push({ ...request });
+      // 与真实宿主一致：workspaceId 决定 cwd（两者互斥）。
+      const workspace = request.workspaceId === undefined
+        ? undefined : workspaces.find((row) => row.id === request.workspaceId);
+      if (request.workspaceId !== undefined && workspace === undefined) {
+        const error = new Error('workspace "' + request.workspaceId + '" not found');
+        /** @type {any} */ (error).code = 'workspace/not-found';
+        throw error;
+      }
+      creates.push({ ...request, ...(workspace === undefined ? {} : { cwd: workspace.path }) });
       counter += 1;
       const sessionId = `session-${counter}`;
-      makeSession(sessionId);
+      makeSession(sessionId, workspace?.path);
       return { sessionId };
     },
     /** @param {{ sessionId: string }} request */
@@ -125,6 +138,21 @@ export function createStartupHost({ dshHome } = {}) {
   };
 
   services.set('sessionController', sessionController);
+  // 工作区注册表：只实现 ensureWorkspace 用到的 list/create 两面。
+  services.set('workspaceRegistry', {
+    list: () => workspaces.map((row) => ({ ...row })),
+    /** @param {string} id */
+    get: (id) => workspaces.find((row) => row.id === id),
+    /** @param {string} path @param {string} [title] */
+    async create(path, title) {
+      workspaceCreates.push({ path, ...(title === undefined ? {} : { title }) });
+      const existing = workspaces.find((row) => row.path === path);
+      if (existing !== undefined) return { ...existing };
+      const workspace = { id: `workspace-${workspaces.length + 1}`, path, ...(title === undefined ? {} : { title }) };
+      workspaces.push(workspace);
+      return { ...workspace };
+    }
+  });
   services.set('sessions', { get: (/** @type {string} */ id) => sessions.get(id) });
   services.set('subagents', { waitForTreeWork: async () => false });
   services.set('appExit', (/** @type {number} */ code) => exits.push(code));
@@ -134,6 +162,8 @@ export function createStartupHost({ dshHome } = {}) {
     ctx,
     services,
     sessions,
+    workspaces,
+    workspaceCreates,
     prompts,
     creates,
     cancels,

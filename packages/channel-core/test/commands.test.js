@@ -362,17 +362,21 @@ describe('用量 / 重试 / 通知命令', () => {
         type: 'user/message',
         data: { role: 'user', content: [{ type: 'text', text: '帮我总结一下' }], source: { kind: 'user' } }
       });
-      // 调度注入的消息不是"用户说的话"，不该被重放。
+      // 调度注入的消息不是"用户说的话"，不该被重放。它是完整的一轮（宿主的调度投递总会跑一个回合），
+      // 所以这里连 turn 一起收尾，否则残留的调度标记会被后一个回合的 turn/end 读到。
       core.fake.appendSessionEvent(sessionId, {
         type: 'user/message',
         data: { role: 'user', content: [{ type: 'text', text: '[SCHEDULE REMINDER] 喝水' }], source: { kind: 'schedule' } }
       });
+      core.fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 1 } });
+      core.fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      await new Promise((resolve) => setTimeout(resolve, 0));
 
       await core.host.ingest(inboundEvent({ rawId: 'r-0', text: '这一轮还在跑' }));
       await core.host.ingest(inboundEvent({ rawId: 'r-1', text: '/retry' }));
       assert.match(core.adapter.lastText(), /当前回合仍在运行/u);
       // 用新的回合号收尾：同一 (session, turn) 的第二份终稿会被账本判成重复，不会清在途标记。
-      core.fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      core.fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
       await eventually(() => core.core.inFlightCount() === 0);
 
       const before = core.fake.prompts.length;
@@ -485,7 +489,10 @@ describe('话题角色', () => {
         isForum: true,
         topic: { name: 'ops', preset: 'minimal', cwd: '/tmp/ops' }
       }));
-      assert.deepEqual(core.fake.creates.at(-1), { agentPreset: 'minimal', cwd: '/tmp/ops' });
+      const topicCreate = core.fake.creates.at(-1);
+      assert.equal(topicCreate.agentPreset, 'minimal');
+      assert.equal(topicCreate.cwd, '/tmp/ops');
+      assert.equal(typeof topicCreate.workspaceId, 'string', '优先用宿主的 workspaceId 绑定工作区');
       const first = /** @type {any} */ (core.fake.prompts.at(-1));
       assert.match(first.content[0].text, /^（当前话题：ops）/u);
 
@@ -540,7 +547,8 @@ describe('话题角色', () => {
         threadId: '2',
         topic: { name: 'ops', preset: 'minimal', cwd: '/tmp/ops' }
       }));
-      assert.deepEqual(core.fake.creates.at(-1), { agentPreset: 'minimal', cwd: '/tmp/ops' });
+      assert.equal(core.fake.creates.at(-1).agentPreset, 'minimal');
+      assert.equal(core.fake.creates.at(-1).cwd, '/tmp/ops');
       const routes = JSON.parse(readFileSync(join(core.fake.home, 'channels', 'telegram', 'routes.json'), 'utf8'));
       assert.equal(routes.routes['telegram:default:-100:2'].cwd, '/tmp/ops');
       assert.equal(routes.routes['telegram:default:-100:2'].topic, 'ops');
@@ -576,7 +584,8 @@ describe('话题角色', () => {
       }));
       await finishTurn(core);
       await core.host.ingest(inboundEvent({ rawId: 'tr-5', text: '/new', chatId: '-100', threadId: '2' }));
-      assert.deepEqual(core.fake.creates.at(-1), { agentPreset: 'minimal', cwd: '/tmp/ops' });
+      assert.equal(core.fake.creates.at(-1).agentPreset, 'minimal');
+      assert.equal(core.fake.creates.at(-1).cwd, '/tmp/ops');
       await core.host.ingest(inboundEvent({ rawId: 'tr-6', text: '/whoami', chatId: '-100', threadId: '2' }));
       assert.match(core.adapter.lastText(), /话题：2（ops）/u);
       assert.match(core.adapter.lastText(), /目录：\/tmp\/ops/u);

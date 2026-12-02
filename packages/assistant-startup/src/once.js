@@ -1,3 +1,4 @@
+import { ASSISTANT_WORKSPACE_TITLE, createSessionInWorkspace } from '@junjiangao/channel-core';
 import { systemClock } from './clock.js';
 
 /**
@@ -22,8 +23,16 @@ export async function runOnce({ ctx, task, timeoutMs, workspaceDir, stdout, stde
   const sessionController = ctx.get('sessionController');
   if (sessionController === undefined) throw new Error('assistant-startup: --once 需要 sessionController 服务；当前组合没有它');
   // 与常驻模式的入站/命令同一条口径：一次性回合也用默认工作区，不落到家目录。
-  const created = await sessionController.create({ ...(workspaceDir === undefined ? {} : { cwd: workspaceDir }) });
-  const sessionId = /** @type {string} */ (created.sessionId);
+  // 有工作区注册表时走宿主的 workspaceId（建会话与挂接一步完成，Web 侧才有归组）；
+  // 没有时回退 cwd。挂接失败会保留已建会话，不回退重建第二个。
+  const bound = await createSessionInWorkspace({
+    controller: sessionController,
+    registry: ctx.get('workspaceRegistry'),
+    cwd: workspaceDir,
+    title: ASSISTANT_WORKSPACE_TITLE,
+    warn: (message) => stderr.write('dsh: ' + message + '\n')
+  });
+  const sessionId = /** @type {string} */ (bound.created.sessionId);
   stderr.write(`dsh: 一次性回合（session ${sessionId}）\n`);
 
   /** @type {{ reason?: any }} */

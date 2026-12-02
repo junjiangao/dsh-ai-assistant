@@ -27,6 +27,7 @@ import { createTasks } from './tasks.js';
 import { createUpgradeManager } from './upgrade.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
+import { createScheduleRoutes, listAllSchedules } from './schedule-routes.js';
 import { canonicalWorkspacePath, createRoleWorkspaces, ensureWorkspace } from './workspace.js';
 
 /**
@@ -55,6 +56,8 @@ export const VERSION = '0.1.0';
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
 export { isAlive, LockHeldError, PidLock, writeJsonAtomicSync };
+// 工作区绑定是跨包共用的原语（`--once` 也要按宿主的 workspaceId 建会话），只实现一份。
+export { ASSISTANT_WORKSPACE_TITLE, attachFailedSessionId, createSessionInWorkspace, ensureWorkspace } from './workspace.js';
 export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, maskProxyUrl, parseProxyUrl } from './proxy.js';
 
 /**
@@ -93,21 +96,8 @@ export function apply(ctx, rawConfig = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
-  // 默认工作区：把 $DSH_HOME/workspace 登记成「Assistant」，Web 控制台才能按工作区归组。
-  // 幂等（已有同路径条目就不动），且不阻塞通道接线：workspaceRegistry 要等 Loader 收敛才挂上。
-  void (async () => {
-    await /** @type {any} */ (ctx.get('loader'))?.await?.();
-    try {
-      const result = await ensureWorkspace({
-        registry: ctx.get('workspaceRegistry'),
-        workspaceDir: config.workspaceDir
-      });
-      if (result.created) logger.info('channel-core: 已登记默认工作区 ' + config.workspaceDir + '（Assistant）');
-    } catch (error) {
-      // 登记失败不影响会话：没有工作区条目时宿主仍按目录建会话，只是 Web 侧看不到归组。
-      logger.warn('channel-core: 登记默认工作区失败：' + (error instanceof Error ? error.message : String(error)));
-    }
-  })();
+  // 启动对账（登记默认工作区、补挂会话、收敛定时任务路由）在下面服务接线完成后统一发起：
+  // 它需要 roleWorkspaces、schedule 与 outbound，且 workspaceRegistry 要等 Loader 收敛才挂上。
 
   // ── 单实例锁 ────────────────────────────────────────────────────────────────
   const lock = new PidLock({ path: join(config.runDir, 'host.pid') });
@@ -251,7 +241,22 @@ export function apply(ctx, rawConfig = {}) {
     return resolveRoute(sessionId) ?? allRoutes().find(({ stores, routeKey }) => stores.routes.knownSessions(routeKey).includes(sessionId));
   }
 
-  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, resolveNotify, entryPolicy });
+  /**
+   * 定时任务 → 物理聊天入口的映射。先声明后赋值：它需要 outbound（发通知）与 roleWorkspaces（角色目录/preset），
+   * 而 outbound 又要按它解析调度投递目标。两边都只通过这层薄门面互相引用，避免真实循环依赖。
+   * @type {ReturnType<typeof createScheduleRoutes> | undefined}
+   */
+  let scheduleRoutes;
+  /** @type {Pick<ReturnType<typeof createScheduleRoutes>, 'routeOf' | 'noteDelivery'>} */
+  const scheduleRouteLookup = {
+    /** @param {string} scheduleId */
+    routeOf: (scheduleId) => scheduleRoutes?.routeOf(scheduleId),
+    /** @param {string} sessionId @param {readonly string[]} scheduleIds */
+    noteDelivery: (sessionId, scheduleIds) => { scheduleRoutes?.noteDelivery(sessionId, scheduleIds); }
+  };
+
+  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
+    resolveNotify, entryPolicy, resolveOrigin, storeFor, scheduleRoutes: scheduleRouteLookup });
   const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
   const agentSettings = createAgentSettings({
     path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
@@ -260,7 +265,8 @@ export function apply(ctx, rawConfig = {}) {
   const agentRouting = createAgentRouting({ policy: agentSettings.routing, dir: config.channelsDir,
     workspaceDir: config.workspaceDir, owners: config.owners, logger });
   const roleWorkspaces = createRoleWorkspaces({ dshHome: config.dshHome, dir: config.channelsDir,
-    registry: () => ctx.get('workspaceRegistry'), roles: () => agentRouting.roles, warn: logger.warn });
+    registry: () => ctx.get('workspaceRegistry'), roles: () => agentRouting.roles, warn: logger.warn,
+    workspaceDir: config.workspaceDir });
   const entrySettings = createEntrySettings(join(config.channelsDir, 'entry-settings.json'), logger.warn);
   const sessionControls = createSessionControls(ctx);
   /** @param {import('./entry-settings.js').EntryRoute} route */
@@ -280,6 +286,81 @@ export function apply(ctx, rawConfig = {}) {
     prepareWorkspace: (role) => roleWorkspaces.prepare(role, config.workspaceDir),
     attachWorkspace: (id, role, cwd) => roleWorkspaces.record(id, role, cwd)
   });
+  /**
+   * 会话自身的元数据：header 里的 `cwd` 与 `agentPreset`（`dsh-session/src/types.ts` 的 SessionWireHeader）。
+   * 归档迁移靠它保留原会话的实际目录与 preset，而不是回退到角色配置的默认值。
+   * @param {string} sessionId
+   * @returns {{ cwd?: string, agentPreset?: string }}
+   */
+  function sessionMetaOf(sessionId) {
+    const session = /** @type {any} */ (ctx.get('sessions'))?.get?.(sessionId);
+    const header = session?.header;
+    if (header === undefined || header === null) return {};
+    return {
+      ...(typeof header.cwd === 'string' && header.cwd !== '' ? { cwd: header.cwd } : {}),
+      ...(typeof header.agentPreset === 'string' && header.agentPreset !== '' ? { agentPreset: header.agentPreset } : {})
+    };
+  }
+
+  // 定时任务 → 物理聊天入口。宿主的 schedule 只认识会话，不认识聊天；这张表补上那一层。
+  scheduleRoutes = createScheduleRoutes({
+    dir: config.channelsDir,
+    clock,
+    logger: { warn: logger.warn, info: logger.info },
+    resolveOrigin,
+    owners: config.owners,
+    schedule: () => /** @type {any} */ (ctx.get('schedule')),
+    archivedSessionIds: () => /** @type {any} */ (ctx.get('workspaceRegistry'))?.archivedSessionIds ?? [],
+    cwdOf: (sessionId) => roleWorkspaces.get(sessionId)?.cwd,
+    sessionMeta: sessionMetaOf,
+    roleOf: (roleId) => agentRouting.roles.get(roleId),
+    send: (chat, text) => outbound.sendDirect(/** @type {any} */ (chat), text)
+  });
+
+  /**
+   * 建任务时实时捕获物理入口。
+   *
+   * 为什么不能只靠对账：involvedSessionIds 只保证"建账时的入口是唯一的"，
+   * 用户之后可能在别的聊天里编辑同一个任务；实时捕获才能钉住**创建那一刻**的用户入口。
+   * @param {string} sessionId
+   * @param {any} event tool/result 事件
+   * @param {string | undefined} toolName
+   * @returns {Promise<void>}
+   */
+  async function captureScheduleCreate(sessionId, event, toolName) {
+    if (toolName !== 'schedule_create' || event?.data?.message?.isError === true) return;
+    const origin = resolveOrigin(sessionId);
+    if (origin === undefined) return;
+    const text = (event.data?.message?.content ?? [])
+      .filter((/** @type {any} */ block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((/** @type {any} */ block) => block.text).join('');
+    /** @type {any} */
+    let task;
+    try {
+      task = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (typeof task?.id !== 'string' || task.id === '' || typeof task?.target?.kind !== 'string') return;
+    const target = task.target;
+    const targetSessionId = target.kind === 'session' || target.kind === 'new_once' ? target.sessionId : undefined;
+    const roleId = roleWorkspaces.get(sessionId)?.roleId;
+    const meta = sessionMetaOf(sessionId);
+    await scheduleRoutes?.bind(task.id, {
+      channel: origin.route.channel,
+      account: origin.route.account,
+      chatId: origin.route.chatId,
+      ...(origin.route.threadId === undefined ? {} : { threadId: origin.route.threadId }),
+      ...(origin.entry.userId === undefined ? {} : { owner: origin.entry.userId }),
+      ...(roleId === undefined ? {} : { roleId }),
+      ...(meta.agentPreset === undefined ? {} : { preset: meta.agentPreset }),
+      ...(meta.cwd === undefined ? {} : { cwd: meta.cwd }),
+      targetKind: target.kind,
+      ...(typeof targetSessionId === 'string' ? { targetSessionId } : {})
+    }, { source: 'created' });
+    audit.record('schedule-route-captured', { channel: origin.route.channel, scheduleId: task.id, targetKind: target.kind });
+  }
+
   /** @param {string} sessionId */
   const resolveInteractionRoute = (sessionId) => {
     const task = tasks.runningChild(sessionId);
@@ -311,15 +392,34 @@ export function apply(ctx, rawConfig = {}) {
     outbound.waitForReplyInput(request?.agent?.id);
     return approvals.request(request, next);
   }, { global: true, prepend: true });
-  /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */
+  /**
+   * 建角色会话，并把工作区绑定拆成两步看清楚：
+   * 1. 优先让宿主按 `workspaceId` 建会话（建与挂接由宿主做，失败也不回退重建）；
+   * 2. 记录角色快照——宿主已挂接时就记 pending=false，否则交给 retry() 补挂。
+   * @param {any} request @param {import('./agent-routing.js').AgentRole} [role]
+   */
   const createForRole = async (request, role) => {
     const snapshot = role ?? { id: 'default' };
     const fallback = request.cwd ?? config.workspaceDir;
     const cwd = role?.cwd === undefined ? canonicalWorkspacePath(fallback) : roleWorkspaces.prepare(role, fallback);
-    const created = await createRoleSession(ctx, { ...request, cwd }, role === undefined ? undefined : { ...role, cwd });
-    await roleWorkspaces.record(created.sessionId, snapshot, cwd);
+    const created = await createRoleSession(ctx, { ...request, cwd }, role === undefined ? undefined : { ...role, cwd },
+      { defaultWorkspaceDir: config.workspaceDir, warn: logger.warn });
+    await roleWorkspaces.record(created.sessionId, snapshot, cwd, { linked: created.linked === true,
+      ...(created.agentPreset === undefined ? {} : { preset: created.agentPreset }) });
     return created;
   };
+
+  /**
+   * 把会话幂等登记到它**实际**的 cwd 对应工作区（启动对账与 /resume 共用）。
+   * 角色取已有快照，没有就按 default——绝不拿"当前角色配置目录"覆盖会话历史的实际目录。
+   * @param {string} sessionId @param {string} cwd
+   * @returns {Promise<void>}
+   */
+  async function attachWorkspaceFor(sessionId, cwd) {
+    const roleId = roleWorkspaces.get(sessionId)?.roleId ?? 'default';
+    const role = agentRouting.roles.get(roleId) ?? { id: roleId };
+    await roleWorkspaces.record(sessionId, role, canonicalWorkspacePath(cwd));
+  }
   /** @param {string} sessionId @param {import('./agent-routing.js').AgentRole} role @param {string} [actualCwd] */
   async function roleSessionMatches(sessionId, role, actualCwd) {
     const cwd = roleWorkspaces.prepare(role, config.workspaceDir);
@@ -334,6 +434,18 @@ export function apply(ctx, rawConfig = {}) {
     await roleWorkspaces.record(sessionId, historical, cwd);
     return true;
   }
+  /**
+   * 独立调度会话（new / new_once）的角色：按 schedule-routes 记下的 roleId 显式恢复，
+   * 不用 cwd 猜——多个角色可以合法共享同一个工作区。
+   * @param {string} sessionId
+   * @returns {import('./agent-routing.js').AgentRole | undefined}
+   */
+  function scheduledRole(sessionId) {
+    const record = scheduleRoutes?.forSession(sessionId);
+    if (record?.roleId === undefined) return undefined;
+    return agentRouting.roles.get(record.roleId);
+  }
+
   /** @param {any} target */
   const registerPersona = (target) => target.effect(() => {
     const service = target.get('systemPrompt');
@@ -341,13 +453,42 @@ export function apply(ctx, rawConfig = {}) {
       text: (/** @type {any} */ context) => {
         const sessionId = context?.session?.id;
         if (typeof sessionId !== 'string') return '';
-        const role = tasks.findChild(sessionId)?.role ?? roleWorkspaces.get(sessionId);
+        const role = tasks.findChild(sessionId)?.role ?? roleWorkspaces.get(sessionId) ?? scheduledRole(sessionId);
         return role?.persona === undefined ? '' : '## 当前角色人格\n\n' + role.persona;
       }
     });
   });
   if (ctx.get('systemPrompt')?.section) registerPersona(ctx);
   else ctx.inject?.(['systemPrompt'], registerPersona);
+
+  /**
+   * 面向消息通道的定时任务目标引导。
+   *
+   * 只有在 IM 会话里才注入：Web 控制台的会话没有聊天入口，调度产出本来就该留在 Web，
+   * 对它们说"别用 this_session"是噪音。文本用函数式 text，每次组装都按当前会话判定。
+   * @param {any} target
+   */
+  const registerScheduleGuidance = (target) => target.effect(() => {
+    const service = target.get('systemPrompt');
+    return service.section({ name: 'assistant-schedule-targets', order: 200, interpolate: false,
+      text: (/** @type {any} */ context) => {
+        const sessionId = context?.session?.id;
+        if (typeof sessionId !== 'string' || resolveOrigin(sessionId) === undefined) return '';
+        return [
+          '## 定时任务的目标选择',
+          '',
+          '你在消息通道里对话，日常会话会被 /new、归档或重置替换。因此在消息通道里调用 schedule_create 时：',
+          '- 周期提醒与固定提醒用 target: "new_once"（专用调度会话，首次投递时创建并长期复用，推荐）；',
+          '- 每次都要独立上下文的周期工作用 target: "new"；',
+          '- 不要用 target: "this_session"：任务会绑死当前日常会话，一旦 /new 或归档就断掉，产出也会与日常对话混在一起。',
+          '',
+          '调度产出会由通道层投回发起任务的聊天，不需要在提示词里写聊天地址。'
+        ].join('\n');
+      }
+    });
+  });
+  if (ctx.get('systemPrompt')?.section) registerScheduleGuidance(ctx);
+  else ctx.inject?.(['systemPrompt'], registerScheduleGuidance);
   /** @type {Map<string,Promise<unknown>>} */
   const inputQueue = new Map();
   /**
@@ -401,6 +542,7 @@ export function apply(ctx, rawConfig = {}) {
     agentPresets: () => /** @type {any} */ (ctx.get('agentPresets')),
     agentRouting,
     createRoleSession: createForRole,
+    attachWorkspace: attachWorkspaceFor,
     roleSessionMatches,
     tasks,
     fallbackProviders: () => ctx.get('assistantModelFallback')?.providers() ?? [],
@@ -462,10 +604,95 @@ export function apply(ctx, rawConfig = {}) {
   });
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
+  /**
+   * callId → 工具名。schedule_create 的物理入口必须在工具结果落地的那一刻捕获：
+   * 之后任务可能在别的聊天里被编辑，那时就再也还原不出"创建它的用户入口"了。
+   * @type {Map<string, string>}
+   */
+  const toolCallNames = new Map();
+
+  /** @param {string} callId @param {string} name @returns {void} */
+  function rememberToolCall(callId, name) {
+    if (toolCallNames.size >= 500) toolCallNames.clear();
+    toolCallNames.set(callId, name);
+  }
+
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
-    if (tasks.findChild(session?.id) !== undefined) return;
+    const sessionId = session?.id;
+    if (typeof sessionId !== 'string') return;
+    if (event.type === 'tool/call' && typeof event.data?.callId === 'string' && typeof event.data?.name === 'string') {
+      rememberToolCall(event.data.callId, event.data.name);
+    } else if (event.type === 'assistant/message') {
+      for (const block of event.data?.message?.content ?? []) {
+        if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+          rememberToolCall(block.id, block.name);
+        }
+      }
+    } else if (event.type === 'tool/result') {
+      const callId = event.data?.message?.source?.callId;
+      const name = typeof callId === 'string' ? toolCallNames.get(callId) : undefined;
+      if (typeof callId === 'string') toolCallNames.delete(callId);
+      if (name === 'schedule_create') {
+        void captureScheduleCreate(sessionId, event, name)
+          .catch((error) => logger.warn('定时任务入口捕获失败：' + String(error)));
+      }
+    }
+    if (tasks.findChild(sessionId) !== undefined) return;
     void outbound.onSessionEvent(session, event).catch((error) => logger.warn(`session/event 处理失败：${String(error)}`));
   }, { global: true });
+
+  /**
+   * 定时任务路由对账：任务增删改后重新收敛 schedule-routes.json。
+   *
+   * 单飞 + dirty 重跑：一次对账是"读全量 → 删陈旧 → 建缺失"的多步写，两个 `schedule/changed`
+   * 并发进来会拿着交叉的快照互相覆盖（删掉对方刚建的记录）。所以同一时刻只跑一轮，
+   * 期间再来的触发只置一个 dirty 标记，本轮结束后补跑一次。
+   * @returns {Promise<unknown>}
+   */
+  /** @type {Promise<unknown> | undefined} */
+  let reconcileTask;
+  let reconcileDirty = false;
+  function reconcileScheduleRoutes() {
+    const service = /** @type {any} */ (ctx.get('schedule'));
+    if (typeof service?.list !== 'function' || scheduleRoutes === undefined) return Promise.resolve(undefined);
+    if (reconcileTask !== undefined) {
+      reconcileDirty = true;
+      return reconcileTask;
+    }
+    reconcileTask = (async () => {
+      try {
+        do {
+          reconcileDirty = false;
+          // 分页拉全量：只读第一页会把页外任务当成已删除，进而清掉它们的路由记录。
+          const page = await listAllSchedules(service);
+          await scheduleRoutes.reconcile(async () => ({ items: page.tasks, complete: page.complete }));
+        } while (reconcileDirty);
+      } catch (error) {
+        logger.warn('定时任务路由对账失败：' + String(error));
+      } finally {
+        reconcileTask = undefined;
+      }
+    })();
+    return reconcileTask;
+  }
+
+  ctx.on('schedule/changed', () => { void reconcileScheduleRoutes(); }, { global: true });
+  // 兜底：stopActivity:true 的强制归档由宿主先删任务再发本事件，此时通常已无任务可迁。
+  ctx.on('workspace/session-archived', (/** @type {any} */ request) => {
+    void scheduleRoutes?.migrateArchived({ sessionId: request?.sessionId })
+      .catch((error) => logger.warn('归档定时任务迁移失败：' + String(error)));
+  }, { global: true });
+  // 主动介入点：普通归档（stopActivity 未开）先跑 workspace/session-activity waterfall，
+  // 宿主 schedule 会把仍指向该会话的活跃任务报成 activity，从而**直接拒绝归档**。
+  // 在交给下游之前把任务迁成 new_once，归档才走得下去，提醒也不会断。
+  ctx.on('workspace/session-activity', async (/** @type {any} */ request, /** @type {any} */ next) => {
+    try {
+      await scheduleRoutes?.migrateArchived({ sessionId: request?.sessionId });
+    } catch (error) {
+      logger.warn('归档前迁移定时任务失败：' + String(error));
+    }
+    return await next();
+  }, { global: true, prepend: true });
 
   ctx.on('agent/assistant-stream', (/** @type {any} */ payload) => {
     if (tasks.findChild(payload?.agent?.id ?? payload?.agent?.session?.id) !== undefined) return;
@@ -728,7 +955,8 @@ export function apply(ctx, rawConfig = {}) {
     if (schedule !== undefined) {
       try {
         const tasks = await schedule.list({});
-        scheduleCount = String((tasks?.items ?? tasks ?? []).length ?? '—');
+        // 分页：用宿主给的 total，别把一页当全部。
+        scheduleCount = String(tasks?.total ?? (tasks?.items ?? tasks ?? []).length ?? '—');
       } catch (error) {
         scheduleCount = `读取失败：${error instanceof Error ? error.message : String(error)}`;
       }
@@ -773,6 +1001,14 @@ export function apply(ctx, rawConfig = {}) {
         const key = store.routes.ownerKeyOf(sessionId);
         const parts = key?.split(':');
         if (parts?.length === 6) return JSON.stringify([parts[0], parts[1], parts[4], parts[5]]);
+      }
+      // 独立调度会话（new / new_once）不在路由表里：按 schedule-routes 记下的入口 + 角色还原同一份作用域，
+      // 这样定时任务读写的是该聊天该角色的记忆，而不是进程全局记忆。
+      const scheduled = scheduleRoutes?.forSession(sessionId);
+      if (scheduled !== undefined && typeof scheduled.owner === 'string' &&
+          scheduled.channel !== undefined && scheduled.account !== undefined) {
+        return JSON.stringify([scheduled.channel, scheduled.account,
+          Buffer.from(scheduled.owner).toString('base64url'), scheduled.roleId ?? 'default']);
       }
       return undefined;
     },
@@ -895,6 +1131,73 @@ export function apply(ctx, rawConfig = {}) {
       id, role: role.id, cwd: role.cwd, route: routeKeyOf(route), state, delivery, dependsOn
     }))
   }));
+
+  /**
+   * 按会话**实际** cwd 幂等补挂工作区（启动对账用）。
+   *
+   * 覆盖活跃路由与 routes.json 的 history：/new 之后旧会话仍在 history 里，
+   * 它的 cwd 是历史事实，不能拿"当前角色配置目录"覆盖。
+   * @returns {Promise<number>} 本次新挂接的会话数
+   */
+  async function reconcileWorkspaceBindings() {
+    const controller = /** @type {any} */ (ctx.get('sessionController'));
+    if (typeof controller?.list !== 'function' || ctx.get('workspaceRegistry') === undefined) return 0;
+    const list = await controller.list({}, AbortSignal.timeout(8000));
+    const items = new Map((list?.items ?? []).map((/** @type {any} */ item) => [item.sessionId, item]));
+    let linked = 0;
+    for (const { entry, stores: storage, routeKey } of allRoutes()) {
+      for (const sessionId of storage.routes.knownSessions(routeKey)) {
+        const cwd = items.get(sessionId)?.cwd ?? entry.cwd;
+        if (typeof cwd !== 'string' || cwd === '') continue;
+        const snapshot = roleWorkspaces.get(sessionId);
+        if (snapshot !== undefined && snapshot.pending !== true) continue;
+        try {
+          await attachWorkspaceFor(sessionId, cwd);
+          linked += 1;
+        } catch (error) {
+          logger.warn('channel-core: 会话 ' + sessionId + ' 的工作区补挂失败：' +
+            (error instanceof Error ? error.message : String(error)));
+        }
+      }
+    }
+    return linked;
+  }
+
+  /**
+   * 启动对账（不阻塞通道接线）：
+   * 登记默认工作区 → 补挂待关联会话 → 按实际 cwd 扫描路由表 → 收敛定时任务路由 → 迁移归档任务。
+   *
+   * 顺序不能乱：`roleWorkspaces.retry()` 依赖注册表已就绪；定时任务对账要用到路由表，
+   * 而归档迁移的前提是路由与任务都能解析出物理聊天入口。
+   */
+  void (async () => {
+    await /** @type {any} */ (ctx.get('loader'))?.await?.();
+    try {
+      const result = await ensureWorkspace({ registry: ctx.get('workspaceRegistry'), workspaceDir: config.workspaceDir });
+      if (result.created) logger.info('channel-core: 已登记默认工作区 ' + config.workspaceDir + '（Assistant）');
+    } catch (error) {
+      // 登记失败不影响会话：没有工作区条目时宿主仍按目录建会话，只是 Web 侧看不到归组。
+      logger.warn('channel-core: 登记默认工作区失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+    try {
+      await roleWorkspaces.retry();
+    } catch (error) {
+      logger.warn('channel-core: 会话工作区补挂失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+    try {
+      const linked = await reconcileWorkspaceBindings();
+      if (linked > 0) logger.info('channel-core: 启动对账补挂了 ' + String(linked) + ' 个会话的工作区');
+    } catch (error) {
+      logger.warn('channel-core: 启动时扫描会话工作区失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+    await reconcileScheduleRoutes();
+    try {
+      const migrated = await scheduleRoutes?.migrateArchived();
+      if (migrated !== undefined && migrated > 0) logger.info('channel-core: 归档迁移了 ' + String(migrated) + ' 个定时任务');
+    } catch (error) {
+      logger.warn('channel-core: 启动时迁移归档定时任务失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+  })();
 
   // ── 心跳（看门狗已在取锁后启动，这里才第一次同步写盘）────────────────────────
   stopHeartbeat = heartbeat.start();

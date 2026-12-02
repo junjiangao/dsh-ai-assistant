@@ -53,6 +53,12 @@ export function createFakeDsh({ dshHome } = {}) {
   const workspaceCreates = [];
   /** @type {{ path: string, sessionId: string }[]} */
   const workspaceAttaches = [];
+  /** 已归档会话（与真实注册表的 archivedSessionIds 同义）。 @type {string[]} */
+  const archivedSessionIds = [];
+  /** 定时任务目录（ScheduleCatalogEntry 的最小子集）。 @type {any[]} */
+  const scheduleItems = [];
+  /** @type {any[]} */
+  const scheduleEdits = [];
   /** @type {Array<Record<string, unknown>>} */
   const cancels = [];
   /** @type {Array<{ sessionId: string, callId: string, batch: any }>} */
@@ -71,6 +77,8 @@ export function createFakeDsh({ dshHome } = {}) {
   let nextPromptError = null;
   /** @type {Error | null} */
   let nextCreateError = null;
+  /** 模拟挂接失败的会话 id：建会话与后续 attachSession 都会失败，直到显式解除。 @type {Set<string>} */
+  const attachFailures = new Set();
 
   let sessionCounter = 0;
 
@@ -154,28 +162,42 @@ export function createFakeDsh({ dshHome } = {}) {
   }
 
   /**
+   * Cordis waterfall：每个监听器拿到 `(payload, next)`，返回数组（下游结果会拼进来）。
+   * 没有监听器时的默认值由调用方给（真实宿主都有）。
    * @param {string} name
-   * @param {any} first
-   * @param {any[]} rest
+   * @param {any} payload
+   * @param {() => Promise<any>} [fallback]
    */
-  async function dispatchWaterfall(name, first, ...rest) {
-    const list = listeners.get(name) ?? [];
+  async function dispatchWaterfall(name, payload, fallback = async () => []) {
+    const list = [...(listeners.get(name) ?? [])];
     let index = 0;
     const next = async () => {
       const entry = list[index];
       index += 1;
-      if (entry === undefined) throw new Error(`no answerer for ${name}`);
-      return await entry.callback(first, next);
+      if (entry === undefined) return await fallback();
+      return await entry.callback(payload, next);
     };
     return await next();
   }
 
-  /** @param {string} sessionId */
-  function makeSession(sessionId, cwd = home) {
+  /**
+   * Cordis parallel：并发通知，异常向上抛（调用方自己决定是否吞）。
+   * @param {string} name @param {any} payload
+   */
+  async function dispatchParallel(name, payload) {
+    await Promise.all([...(listeners.get(name) ?? [])].map(async (entry) => await entry.callback(payload)));
+  }
+
+  /**
+   * @param {string} sessionId
+   * @param {string} [cwd]
+   * @param {{ agentPreset?: string }} [meta]
+   */
+  function makeSession(sessionId, cwd = home, meta = {}) {
     /** @type {FakeSession} */
     const session = {
       id: sessionId,
-      header: { id: sessionId, cwd },
+      header: { id: sessionId, cwd, ...(meta.agentPreset === undefined ? {} : { agentPreset: meta.agentPreset }) },
       events: [],
       seq: 0,
       updatedAt: Date.now(),
@@ -196,17 +218,40 @@ export function createFakeDsh({ dshHome } = {}) {
   }
 
   const sessionController = {
-    /** @param {{ agentPreset?: string, cwd?: string, sessionId?: string }} [request] */
+    /** @param {{ agentPreset?: string, cwd?: string, sessionId?: string, workspaceId?: string }} [request] */
     async create(request = {}) {
-      creates.push({ ...request });
       if (nextCreateError !== null) {
+        creates.push({ ...request });
         const error = nextCreateError;
         nextCreateError = null;
         throw error;
       }
+      // 与真实宿主一致：workspaceId 决定 cwd，且会在建会话后把它挂进该工作区。
+      const workspace = request.workspaceId === undefined
+        ? undefined : workspaces.find((row) => row.id === request.workspaceId);
+      if (request.workspaceId !== undefined && workspace === undefined) {
+        creates.push({ ...request });
+        const error = new Error('workspace "' + request.workspaceId + '" not found');
+        /** @type {any} */ (error).code = 'workspace/not-found';
+        throw error;
+      }
+      const cwd = workspace?.path ?? request.cwd ?? home;
+      creates.push({ ...request, cwd });
       sessionCounter += 1;
       const sessionId = request.sessionId ?? `session-${sessionCounter}`;
-      makeSession(sessionId, request.cwd ?? home);
+      // 真实宿主把 preset 写进 Session header，归档迁移靠它保留工具面。
+      makeSession(sessionId, cwd, { ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }) });
+      if (workspace !== undefined) {
+        if (attachFailures.has(sessionId)) {
+          // 与真实宿主的非原子失败一致：会话已建好，挂接抛错且不回滚。
+          const error = new Error('session "' + sessionId + '" was created but could not attach to workspace "' + workspace.id + '"');
+          /** @type {any} */ (error).code = 'session/workspace-attach-failed';
+          /** @type {any} */ (error).details = { sessionId, workspaceId: workspace.id };
+          throw error;
+        }
+        workspaceAttaches.push({ path: workspace.path, sessionId });
+        workspace.sessionIds = [...(workspace.sessionIds ?? []), sessionId];
+      }
       return { sessionId, ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }) };
     },
     /**
@@ -322,6 +367,14 @@ export function createFakeDsh({ dshHome } = {}) {
     list() {
       return workspaces.map((workspace) => ({ ...workspace }));
     },
+    /** @param {string} id */
+    get(id) {
+      return workspaces.find((workspace) => workspace.id === id) ?? undefined;
+    },
+    /** 已归档会话 id（真实注册表同名字段）。 */
+    get archivedSessionIds() {
+      return archivedSessionIds;
+    },
     /**
      * 与真实宿主一致：按路径找条目并带上 attachSession。
      * 找不到（或目录根本没登记）时返回 undefined，调用方据此决定是否挂接。
@@ -334,6 +387,7 @@ export function createFakeDsh({ dshHome } = {}) {
         ...existing,
         /** @param {string} sessionId */
         async attachSession(sessionId) {
+          if (attachFailures.has(sessionId)) throw new Error('session "' + sessionId + '" could not attach to workspace "' + existing.id + '"');
           workspaceAttaches.push({ path, sessionId });
           existing.sessionIds = [...(existing.sessionIds ?? []), sessionId];
         }
@@ -356,6 +410,65 @@ export function createFakeDsh({ dshHome } = {}) {
       return { ...workspace };
     }
   });
+  // 定时任务服务（契约 §7 / §13 的最小子集）：list/edit 两面 + 目录供测试预置。
+  const scheduleService = {
+    /** 与真实宿主一致：分页返回（默认每页 100 条）并给出 total。 @param {{ active?: boolean, limit?: number, offset?: number }} [request] */
+    async list(request = {}) {
+      const matching = scheduleItems.filter((item) => request.active === undefined || (item.status === 'active') === request.active);
+      const limit = typeof request.limit === 'number' && request.limit > 0 ? request.limit : 100;
+      const offset = typeof request.offset === 'number' && request.offset > 0 ? request.offset : 0;
+      const items = matching.slice(offset, offset + limit).map((item) => structuredClone(item));
+      return { items, shown: items.length, total: matching.length, limit, offset };
+    },
+    /** @param {any} request */
+    async edit(request) {
+      scheduleEdits.push(structuredClone(request));
+      const item = scheduleItems.find((row) => row.id === request.id);
+      if (item === undefined) return { id: request.id, code: 'schedule_not_found' };
+      if (request.expectedUpdatedAt !== undefined && request.expectedUpdatedAt !== (item.updatedAt ?? null)) {
+        return { id: request.id, code: 'schedule_conflict' };
+      }
+      if (request.action === 'delete') {
+        scheduleItems.splice(scheduleItems.indexOf(item), 1);
+        dispatch('schedule/changed');
+        return { id: request.id, deleted: true };
+      }
+      const patch = request.patch ?? {};
+      if (patch.target !== undefined) {
+        const target = patch.target;
+        if (target.kind === 'session') {
+          item.target = { kind: 'session', sessionId: target.sessionId };
+        } else if (target.kind === 'new_once') {
+          sessionCounter += 1;
+          item.target = { kind: 'new_once', sessionId: `schedule-session-${sessionCounter}`, create: { ...(target.create ?? {}) } };
+        } else {
+          item.target = { kind: 'new', create: { ...(target.create ?? {}) } };
+        }
+      }
+      if (patch.active !== undefined) item.status = patch.active ? 'active' : 'paused';
+      item.updatedAt = new Date(Date.now() + scheduleEdits.length).toISOString();
+      dispatch('schedule/changed');
+      return structuredClone(item);
+    }
+  };
+  // 与 dsh-schedule 一致的两个归档钩子：
+  // - session-activity waterfall：仍指向该会话的活跃任务会被报成 activity，归档据此拒绝；
+  // - session-stop：stopActivity 归档时删掉这些任务。
+  ctx.on('workspace/session-activity', async (/** @type {any} */ request, /** @type {any} */ next) => {
+    const active = scheduleItems.filter((item) => item.status === 'active' && item.target?.kind === 'session' &&
+      item.target.sessionId === request?.sessionId);
+    const rest = await next();
+    if (active.length === 0) return rest;
+    return [{ kind: 'schedule', items: active.map((item) => ({ id: item.id, label: item.title })) }, ...rest];
+  });
+  ctx.on('workspace/session-stop', async (/** @type {any} */ request) => {
+    for (const item of [...scheduleItems]) {
+      if (item.target?.kind === 'session' && item.target.sessionId === request?.sessionId) {
+        scheduleItems.splice(scheduleItems.indexOf(item), 1);
+      }
+    }
+  });
+  services.set('schedule', scheduleService);
   services.set('appExit', (/** @type {number} */ code) => exits.push(code));
   services.set('agentPresets', {
     /** @returns {Promise<Array<{ id: string, name?: string, isDefault?: boolean }>>} */
@@ -396,6 +509,50 @@ export function createFakeDsh({ dshHome } = {}) {
   return {
     home,
     ctx,
+    scheduleItems,
+    scheduleEdits,
+    archivedSessionIds,
+    /**
+     * 与真实 `workspaceRegistry.archiveSession` 同一套顺序：
+     * 1) 未开 `stopActivity` 时先跑 `workspace/session-activity` waterfall，有 activity 直接拒绝归档；
+     * 2) 写入归档集合；
+     * 3) `stopActivity: true` 时再跑 `workspace/session-stop` 删掉该会话的任务；
+     * 4) 最后派发 `workspace/session-archived`。
+     * @param {string} sessionId
+     * @param {{ stopActivity?: boolean }} [options]
+     * @returns {Promise<void>}
+     */
+    async archiveSession(sessionId, options = {}) {
+      if (archivedSessionIds.includes(sessionId)) return;
+      if (options.stopActivity !== true) {
+        const activity = await dispatchWaterfall('workspace/session-activity', { sessionId });
+        if (activity.length > 0) {
+          const error = new Error('session "' + sessionId + '" still has active work');
+          /** @type {any} */ (error).code = 'workspace/active-session';
+          /** @type {any} */ (error).details = { sessionId, activity };
+          throw error;
+        }
+      }
+      archivedSessionIds.push(sessionId);
+      if (options.stopActivity === true) await dispatchParallel('workspace/session-stop', { sessionId });
+      await dispatchParallel('workspace/session-archived', { sessionId });
+    },
+    /**
+     * 让该会话的挂接持续失败（建会话时的自动挂接与后续 attachSession 都会抛错），
+     * 直到 healWorkspaceAttach。
+     * @param {string} sessionId
+     */
+    failWorkspaceAttach(sessionId) {
+      attachFailures.add(sessionId);
+    },
+    /** @param {string} sessionId 解除挂接失败。 */
+    healWorkspaceAttach(sessionId) {
+      attachFailures.delete(sessionId);
+    },
+    /** @param {any} item 预置一个定时任务目录项。 */
+    seedSchedule(item) {
+      scheduleItems.push(structuredClone(item));
+    },
     logs,
     exits,
     prompts,

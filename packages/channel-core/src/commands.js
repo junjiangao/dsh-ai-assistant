@@ -88,6 +88,8 @@ export function parseCommand(text) {
  * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
  * @param {(id:string, role:import('./agent-routing.js').AgentRole, actualCwd?:string) => Promise<boolean>} [deps.roleSessionMatches]
  * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
+ * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
+ *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
  * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
@@ -107,7 +109,7 @@ export function parseCommand(text) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][]}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
@@ -335,8 +337,8 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       if (role === undefined || !text?.trim() || text.length > 12000 || createRoleSession === undefined) return '用法：/task start <角色> <任务说明>。';
       /** @type {string | undefined} */
       let parentId = context.stores.routes.get(context.routeKey)?.sessionId;
-      if (parentId !== undefined && context.role?.cwd !== undefined && roleSessionMatches !== undefined &&
-          !(await roleSessionMatches(parentId, context.role))) {
+      if (parentId !== undefined && context.role !== undefined && roleWorkspaceDir(context.role) !== undefined &&
+          roleSessionMatches !== undefined && !(await roleSessionMatches(parentId, context.role))) {
         if (state.inFlight.has(context.routeKey)) return '旧会话仍在运行，请在回合结束后重试。';
         parentId = undefined;
       }
@@ -386,7 +388,10 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     // 改了 settings.json 之后，正是靠这一条让老话题的 /new 采纳新 preset/cwd。
     const preset = args === '' ? (event.topic?.preset ?? binding?.agentPreset) : args.split(/\s+/u)[0];
     // 与入站建会话同一条口径：话题/绑定都没指定 cwd 时，落在默认工作区。
-    const cwd = event.topic?.cwd ?? binding?.cwd ?? workspaceDir;
+    // 具名角色以**当前角色**的有效目录为准：清空显式 cwd 之后不能再被旧 binding.cwd 拉回旧项目目录。
+    // `default` 角色没有角色目录语义，保持话题/绑定/默认工作区的顺序。
+    const roleCwd = context.role !== undefined && context.role.id !== 'default' ? roleWorkspaceDir(context.role) : undefined;
+    const cwd = roleCwd ?? event.topic?.cwd ?? binding?.cwd ?? workspaceDir;
     const topicName = event.topic?.name ?? binding?.topic;
     try {
       const request = {
@@ -545,7 +550,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     }
     if (target === undefined) return `没有找到会话 ${reference}；发 /sessions 看可用列表。`;
     const current = context.stores.routes.get(context.routeKey);
-    if (context.role?.cwd !== undefined && roleSessionMatches !== undefined &&
+    if (context.role !== undefined && roleWorkspaceDir(context.role) !== undefined && roleSessionMatches !== undefined &&
         !(await roleSessionMatches(target.sessionId, context.role, target.cwd))) return '该会话不属于当前角色工作区。';
     if (target.userId !== undefined && target.userId !== event.userId) return '目标会话不属于当前用户。';
     const cwd = target.cwd ?? context.role?.cwd ?? event.topic?.cwd ?? current?.cwd;
@@ -556,6 +561,13 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       ...(cwd === undefined ? {} : { cwd }),
       ...(topicName === undefined ? {} : { topic: topicName })
     });
+    // 按会话**实际** cwd 幂等补挂工作区：历史会话可能是在别的目录里建的，
+    // 不能拿当前角色/话题配置去覆盖它。
+    if (typeof cwd === 'string' && cwd !== '') {
+      await attachWorkspace?.(target.sessionId, cwd).catch((error) => {
+        logger.warn('channel-core: 接回会话的工作区未能登记：' + (error instanceof Error ? error.message : String(error)));
+      });
+    }
     return `✅ 已接回会话 ${target.sessionId}；下一条消息会进入该会话。`;
   }
 
@@ -746,6 +758,21 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string }} context
    * @returns {Promise<string>}
    */
+  /**
+   * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
+   *
+   * 与 inbound 同一口径：策略 A 之后"清空显式 cwd"意味着回到默认工作区，
+   * 只按 `role.cwd !== undefined` 判定会漏掉这种角色，继续沿用旧项目目录的会话。
+   * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录）。
+   * @param {import('./agent-routing.js').AgentRole} role
+   * @returns {string | undefined}
+   */
+  function roleWorkspaceDir(role) {
+    if (role.cwd !== undefined) return role.cwd;
+    return role.id === 'default' ? undefined : workspaceDir;
+  }
+
+  /** @param {any} event @param {any} context */
   async function notifyCommand(event, context) {
     const arg = (event.command?.args ?? '').trim().toLowerCase();
     if (arg === '' || arg === 'status') return notifyStatusText();

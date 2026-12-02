@@ -1,6 +1,7 @@
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
-import { hashText } from './util.js';
+import { parseReminderScheduleIds } from './schedule-routes.js';
+import { hashText, routeKey } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
 /** @typedef {import('./stores.js').RouteEntry} RouteEntry */
@@ -36,12 +37,20 @@ import { hashText } from './util.js';
  * @param {() => Array<{ routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores }>} deps.allRoutes
  * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} [deps.entryPolicy]
  * @param {() => (DeliveryRoute | undefined)} [deps.resolveNotify] 默认通知路由（未配置时返回 undefined）
+ * @param {(sessionId: string) => { routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores } | undefined} [deps.resolveOrigin]
+ *   会话来源回溯：活跃路由之外还覆盖 routes.json 的 history（`/new` 之后的旧会话）
+ * @param {(channel: string) => import('./stores.js').ChannelStores} [deps.storeFor] 按通道取状态库（定时任务路由用）
+ * @param {Pick<import('./schedule-routes.js').ScheduleRoutes, 'routeOf' | 'noteDelivery'>} [deps.scheduleRoutes] 定时任务 → 物理聊天入口
  */
-export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined }) {
+export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, scheduleRoutes }) {
   /**
-   * 以 `(routeKey, turn)` 为键。同一路由可以同时有多个已受理的回合在投递：
-   * 排队时后一条消息的 `turn/start` 会早于前一条的 `turn/end` 到达。每路由一个槽位会被后到的回合覆盖，
-   * 前一个回合的账本条目就永远停在 open，重启时被误判成"中断"。
+   * 以 `(routeKey, sessionId, turn)` 为键。
+   *
+   * 三部分都必要：
+   * - 同一路由可以同时有多个已受理的回合在投递（排队时后一条的 `turn/start` 早于前一条的 `turn/end`），
+   *   只按路由一个槽位会让前一个回合的账本永远停在 open，重启时被误判成"中断"；
+   * - 同一个聊天里的**不同会话**也各自从 turn 0 开始：日常会话与独立调度会话同时投到同一聊天时，
+   *   只按 `(routeKey, turn)` 归位会把两条投递并成一条，终稿互相覆盖，还会把日常会话的在途标记扣掉。
    * @type {Map<string, Delivery>}
    */
   const deliveries = new Map();
@@ -81,7 +90,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (resolved === undefined) return;
     const reply = takeReply(sessionId, requestId);
     if (reply === undefined) return;
-    const delivery = deliveries.get(keyOf(resolved.routeKey, turn)) ?? beginTurn(resolved, sessionId, turn, 'user', reply.presentation);
+    const delivery = deliveries.get(keyOf(resolved.routeKey, sessionId, turn))
+      ?? beginTurn(resolved, sessionId, turn, 'user', reply.presentation);
     if (delivery === undefined || delivery.sessionId !== sessionId || delivery.finalized || delivery.reply !== undefined) {
       void reply.cancel('此回复入口已结束。').catch(() => undefined);
       return;
@@ -107,8 +117,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (sessionId === undefined) return;
     const resolved = resolveRoute(sessionId);
     if (resolved === undefined) return;
-    const delivery = latestOf(resolved.routeKey);
-    if (delivery?.sessionId === sessionId && delivery.reply !== undefined && !delivery.finalized) {
+    const delivery = latestOf(resolved.routeKey, sessionId);
+    if (delivery !== undefined && delivery.reply !== undefined && !delivery.finalized) {
       delivery.reply.update(delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false), '等待确认…');
     }
   }
@@ -133,23 +143,24 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     return sessionId + '\u0000' + String(turn);
   }
 
-  /** @param {string} routeKeyValue @param {number} turn @returns {string} */
-  function keyOf(routeKeyValue, turn) {
-    return `${routeKeyValue}\u0000${turn}`;
+  /** @param {string} routeKeyValue @param {string} sessionId @param {number} turn @returns {string} */
+  function keyOf(routeKeyValue, sessionId, turn) {
+    return `${routeKeyValue}\u0000${sessionId}\u0000${turn}`;
   }
 
   /**
-   * 事件对应的投递：事件里带 turn 就精确归位，否则退回最近一个未终稿的回合。
+   * 事件对应的投递：事件里带 turn 就精确归位，否则退回**本会话**最近一个未终稿的回合。
+   * @param {string} sessionId
    * @param {string} routeKeyValue
    * @param {unknown} turn
    * @returns {Delivery | undefined}
    */
-  function deliveryFor(routeKeyValue, turn) {
+  function deliveryFor(sessionId, routeKeyValue, turn) {
     if (typeof turn === 'number') {
-      const exact = deliveries.get(keyOf(routeKeyValue, turn));
+      const exact = deliveries.get(keyOf(routeKeyValue, sessionId, turn));
       if (exact !== undefined) return exact;
     }
-    return latestOf(routeKeyValue);
+    return latestOf(routeKeyValue, sessionId);
   }
 
   /**
@@ -169,15 +180,18 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   const pendingDrops = new Map();
 
   /**
-   * 最近的用户输入来自调度器的会话（设计文档 §7.6）。
+   * 最近的用户输入来自调度器的会话（设计文档 §7.6），带这一轮的 schedule id。
    *
-   * 判据只能是**这一轮的用户消息**来源：`user/message` 的 `data.source.kind === 'schedule'`。
-   * 不能用 session header 的 `origin`（它只有 subagent/side），也不能用"会话是新建的"——
+   * 判据只能是**这一轮的用户消息**来源：user/message 的 data.source.kind === 'schedule'。
+   * 不能用 session header 的 origin（它只有 subagent/side），也不能用"会话是新建的"——
    * Web 控制台里用户自己开的会话同样没有聊天绑定，把它们推到 IM 就是骚扰。
-   * 人类输入（`source.kind === 'user'`）会把标记清掉，因此同一个会话后来在 Web 里继续聊不会继续推送。
-   * @type {Map<string, number>}
+   * 人类输入（source.kind === 'user'）会把标记清掉，因此同一个会话后来在 Web 里继续聊不会继续推送。
+   * @type {Map<string, { at: number, scheduleIds: string[] }>}
    */
   const scheduledSessions = new Map();
+
+  /** 已经报过"调度来源但 owner 已撤销"的 (session, scheduleId)：一轮只留一条痕迹。 @type {Set<string>} */
+  const deniedSchedules = new Set();
 
   /** @param {string} sessionId @returns {boolean} */
   function isScheduled(sessionId) {
@@ -185,15 +199,92 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * 这一轮该投到哪：已绑定的聊天优先；否则只在"本轮由调度器发起"时用默认通知路由。
+   * 调度回合的投递目标，按优先级：
+   *
+   * 1. schedule-routes.json 里该任务绑定的物理聊天入口（owner 仍需在白名单内；撤销即拒绝，不回落）；
+   * 2. 会话来源回溯 resolveOrigin（活跃路由 + routes.json 的 history，覆盖未建档的 this_session 任务）；
+   * 3. 全局默认通知路由（无 IM 来源或 ambiguous 的任务）。
+   *
    * @param {string} sessionId
    * @returns {DeliveryRoute | undefined}
    */
   function resolveDelivery(sessionId) {
-    const bound = resolveRoute(sessionId);
-    if (bound !== undefined) return bound;
-    if (!isScheduled(sessionId)) return undefined;
+    const scheduled = scheduledSessions.get(sessionId);
+    if (scheduled === undefined) return resolveRoute(sessionId);
+    for (const scheduleId of scheduled.scheduleIds) {
+      const record = scheduleRoutes?.routeOf(scheduleId);
+      if (record === undefined || typeof record.channel !== 'string' ||
+          typeof record.account !== 'string' || typeof record.chatId !== 'string') continue;
+      if (!authorizedOwner(record.channel, record.owner)) {
+        noteOwnerDenied(sessionId, scheduleId, record.channel, record.owner);
+        return undefined;
+      }
+      const chat = { channel: record.channel, account: record.account, chatId: record.chatId,
+        ...(record.threadId === undefined ? {} : { threadId: record.threadId }) };
+      const stores = storeFor?.(record.channel);
+      if (stores === undefined) continue;
+      return { routeKey: routeKey(chat), route: chat, stores };
+    }
+    // 没有来源回溯依赖时退回当前绑定：行为与加入 history 回溯之前一致。
+    const origin = resolveOrigin === undefined ? resolveRoute(sessionId) : resolveOrigin(sessionId);
+    if (origin !== undefined) {
+      const owner = origin.entry?.userId;
+      if (owner !== undefined && !authorizedOwner(origin.route.channel, owner)) {
+        noteOwnerDenied(sessionId, scheduled.scheduleIds[0], origin.route.channel, owner);
+        return undefined;
+      }
+      return origin;
+    }
     return resolveNotify();
+  }
+
+  /**
+   * 入口所有者是否仍被授权。
+   *
+   * 与入站白名单（`inbound.js`：`owners.includes(userId)`）同一口径：**空列表拒绝所有人**。
+   * 移除最后一个 owner 之后，旧任务不能再往那个聊天投递——否则"删除唯一 owner"看起来生效了
+   * （新消息进不来），实际定时产出还在往那个聊天发。没有记录 owner 的历史记录按放行处理：
+   * 它来自本进程的路由表，入站时已经校验过一次。
+   * @param {string} channel
+   * @param {string | undefined} owner
+   * @returns {boolean}
+   */
+  function authorizedOwner(channel, owner) {
+    if (typeof owner !== 'string' || owner === '') return true;
+    return (config.owners[channel] ?? []).includes(owner);
+  }
+
+  /**
+   * 调度来源的聊天入口已不在白名单：拒绝投递并留审计（**不**回落到别的聊天，
+   * 否则提醒会漂到一个没人认领的地方）。
+   * @param {string} sessionId
+   * @param {string | undefined} scheduleId
+   * @param {string} channel
+   * @param {string | undefined} owner
+   * @returns {void}
+   */
+  function noteOwnerDenied(sessionId, scheduleId, channel, owner) {
+    const key = sessionId + ':' + (scheduleId ?? '');
+    if (deniedSchedules.has(key)) return;
+    if (deniedSchedules.size >= 500) deniedSchedules.clear();
+    deniedSchedules.add(key);
+    audit.record('schedule-owner-denied', {
+      sessionId, channel, ...(scheduleId === undefined ? {} : { scheduleId }), ...(owner === undefined ? {} : { owner })
+    });
+    logger.warn('channel-core: 定时任务的聊天入口已不在 owner 白名单，本轮输出不投递（' +
+      channel + (scheduleId === undefined ? '' : '，任务 ' + scheduleId) + '）');
+  }
+
+  /**
+   * 一条消息的可见正文（调度提醒的 framing 就在文本块里）。
+   * @param {any} message
+   * @returns {string}
+   */
+  function textOf(message) {
+    return (message?.content ?? [])
+      .filter((/** @type {any} */ block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((/** @type {any} */ block) => block.text)
+      .join('\n');
   }
 
   /**
@@ -204,6 +295,88 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   function canEdit(channel) {
     return adapterFor(channel)?.capabilities?.edit !== false;
+  }
+
+  /**
+   * 调度来源**晚于** `turn/start` 到达时，把已经开出的投递改判为无人值守。
+   *
+   * 真机上 `turn/start` 可以早于带 `source.kind` 的用户消息（订阅/重放顺序），那时 `kind` 已按
+   * "有没有在途标记"定成 `user`；不在这里改判，`turn/end` 就会扣掉日常会话的在途名额，
+   * 群里还会留下"正在输入"。
+   *
+   * 两条保护：
+   * - 已有原生回复入口的投递（IM 用户回合）不改判——那是真正的用户回合；
+   * - 解析出的投递目标变了（具名角色的路由键带 owner/角色段，调度记录里是物理入口键），
+   *   把这条投递**搬到新目标**上继续用同一份账本：这一回合并没有中止，只是改投了地方。
+   *   账本按 `(sessionId, turn)` 查重，绝不能在这里标 `aborted`——那会让新目标上的 `turn/end`
+   *   命中"已终结"直接返回，终稿永远发不出去。
+   * @param {string} sessionId
+   * @returns {void}
+   */
+  function adoptScheduleSource(sessionId) {
+    const resolved = resolveDelivery(sessionId);
+    for (const delivery of [...deliveries.values()]) {
+      if (delivery.sessionId !== sessionId || delivery.finalized) continue;
+      if (delivery.reply !== undefined) continue;
+      if (resolved !== undefined && resolved.routeKey !== delivery.routeKey) {
+        adoptRoute(delivery, resolved);
+        continue;
+      }
+      delivery.kind = 'unattended';
+      stopTyping(delivery);
+    }
+  }
+
+  /**
+   * 把一条尚未产出任何消息的投递改挂到新的投递目标上。
+   *
+   * 同一份账本（同一个通道的状态库）时原地搬迁：换键、换 route/channel/chatId、保持账本条目不变；
+   * 跨状态库或已经发过草稿时不搬——旧目标的草稿不能丢，**但也不终结账本**，
+   * 只把这条投递从内存里摘掉（账本条目留给重启恢复时的无提示封口，不会发出任何消息）。
+   * @param {Delivery} delivery
+   * @param {DeliveryRoute} resolved
+   * @returns {void}
+   */
+  function adoptRoute(delivery, resolved) {
+    const sameStore = resolved.stores === delivery.stores;
+    const clean = delivery.messageId === null && !delivery.sending && delivery.timer === undefined;
+    if (sameStore && clean) {
+      deliveries.delete(keyOf(delivery.routeKey, delivery.sessionId, delivery.turn));
+      delivery.routeKey = resolved.routeKey;
+      delivery.channel = resolved.route.channel;
+      delivery.chatId = resolved.route.chatId;
+      if (resolved.route.threadId === undefined) delete delivery.threadId;
+      else delivery.threadId = resolved.route.threadId;
+      delivery.kind = 'unattended';
+      const presentation = entryPolicy?.(resolved.route);
+      delivery.presentation = presentation;
+      delivery.showProgress = presentation === undefined
+        ? (adapterFor(resolved.route.channel)?.showProgress?.() ?? true)
+        : presentation.policy.progress === 'on';
+      stopTyping(delivery);
+      deliveries.set(keyOf(resolved.routeKey, delivery.sessionId, delivery.turn), delivery);
+      return;
+    }
+    delivery.finalized = true;
+    stopTyping(delivery);
+    deliveries.delete(keyOf(delivery.routeKey, delivery.sessionId, delivery.turn));
+  }
+
+  /**
+   * 这一回合是不是「用户回合」。
+   *
+   * 判据是**这条路由的在途标记是否属于本会话**：调度回合落在一个聊天上时，同一路由可能正有
+   * 用户的日常回合在飞；用「路由是否在途」判断会把调度回合误判成用户回合，
+   * 于是在它结束时消耗掉日常回合的名额。
+   * @param {string} sessionId
+   * @param {string} routeKeyValue
+   * @returns {'user'|'unattended'}
+   */
+  function turnKind(sessionId, routeKeyValue) {
+    // 调度来源优先：this_session 任务落在日常会话上时，该会话可能恰好有用户的在途回合，
+    // 按"有没有在途标记"判会把这个调度回合记成用户回合并扣掉在途名额。
+    if (isScheduled(sessionId)) return 'unattended';
+    return state.routeOfSession(sessionId) === routeKeyValue ? 'user' : 'unattended';
   }
 
   /**
@@ -289,15 +462,17 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * 最近一个未终稿的投递：流式帧没带 `turn` 时按它归位。
+   * 本会话在该路由上最近一个未终稿的投递：流式帧没带 `turn` 时按它归位。
+   * 必须带 sessionId：同一聊天里可能同时有日常会话与调度会话，退回"全局最近"会串会话。
    * @param {string} routeKeyValue
+   * @param {string} sessionId
    * @returns {Delivery | undefined}
    */
-  function latestOf(routeKeyValue) {
+  function latestOf(routeKeyValue, sessionId) {
     /** @type {Delivery | undefined} */
     let best;
     for (const delivery of deliveries.values()) {
-      if (delivery.routeKey !== routeKeyValue || delivery.finalized) continue;
+      if (delivery.routeKey !== routeKeyValue || delivery.sessionId !== sessionId || delivery.finalized) continue;
       if (best === undefined || delivery.turn > best.turn) best = delivery;
     }
     return best;
@@ -345,7 +520,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   function beginTurn(resolved, sessionId, turn, kind, /** @type {import('./entry-settings.js').EntryView|undefined} */ presentation = entryPolicy?.(resolved.route)) {
     const routeKey = resolved.routeKey;
-    const existing = deliveries.get(keyOf(routeKey, turn));
+    const existing = deliveries.get(keyOf(routeKey, sessionId, turn));
     if (existing !== undefined && !existing.finalized) return existing;
     /** @type {Delivery} */
     const delivery = {
@@ -381,7 +556,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     };
     // 先把投递放进内存，再异步落账本：否则 turn/start 与第一个 text-delta 之间的
     // 异步间隙会把流式首个文本块丢掉。
-    deliveries.set(keyOf(routeKey, turn), delivery);
+    deliveries.set(keyOf(routeKey, sessionId, turn), delivery);
     delivery.ledgerReady = resolved.stores.ledger.open({ routeKey, sessionId, turn, kind }).then((entry) => {
       delivery.ledgerId = entry.id;
       return entry;
@@ -526,7 +701,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     }
     clearPendingDrop(sessionId);
     const delivery = typeof frame?.turn === 'number' && adapterFor(resolved.route.channel)?.openReply !== undefined
-      ? deliveries.get(keyOf(resolved.routeKey, frame.turn)) : deliveryFor(resolved.routeKey, frame?.turn);
+      ? deliveries.get(keyOf(resolved.routeKey, sessionId, frame.turn)) : deliveryFor(sessionId, resolved.routeKey, frame?.turn);
     if (delivery === undefined || delivery.finalized) return;
 
     if (frame?.type === 'start') {
@@ -568,7 +743,12 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (event.type === 'user/message') {
       const source = typeof event.data?.source?.kind === 'string' ? event.data.source.kind : undefined;
       if (source === 'schedule') {
-        scheduledSessions.set(sessionId, clock.now());
+        const scheduleIds = parseReminderScheduleIds(textOf(event.data));
+        scheduledSessions.set(sessionId, { at: clock.now(), scheduleIds });
+        // new 目标的会话 id 只在投递时才由宿主分配：记下来，角色人格与记忆作用域才找得到它。
+        scheduleRoutes?.noteDelivery(sessionId, scheduleIds);
+        // turn/start 可能已经先到：把这一轮的投递改判为无人值守。
+        adoptScheduleSource(sessionId);
       } else if (source === 'user') {
         scheduledSessions.delete(sessionId);
       }
@@ -588,7 +768,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
     if (event.type === 'turn/start') {
       const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0;
-      const kind = state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended';
+      const kind = turnKind(sessionId, resolved.routeKey);
       const started = beginTurn(resolved, sessionId, turn, kind);
       started?.tools.clear();
       state.setTurn(resolved.routeKey, turn);
@@ -599,7 +779,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     // 工具状态行：assistant/message 里的 tool-call 块带名字，tool/result 按 callId 清掉。
     // 草稿里显示“正在执行 X”，让长工具调用期间不是一片空白。
     if (event.type === 'assistant/message') {
-      const current = deliveryFor(resolved.routeKey, event.data?.turn);
+      const current = deliveryFor(sessionId, resolved.routeKey, event.data?.turn);
       if (current === undefined || current.finalized || !current.showProgress) return;
       let added = false;
       for (const block of event.data?.message?.content ?? []) {
@@ -614,7 +794,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     }
 
     if (event.type === 'tool/result') {
-      const current = deliveryFor(resolved.routeKey, event.data?.turn);
+      const current = deliveryFor(sessionId, resolved.routeKey, event.data?.turn);
       if (current === undefined || current.finalized) return;
       const callId = event.data?.message?.source?.callId;
       if (typeof callId === 'string') {
@@ -635,7 +815,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     }
 
     if (event.type === 'deliverables/presented') {
-      const current = deliveryFor(resolved.routeKey, event.data?.turn);
+      const current = deliveryFor(sessionId, resolved.routeKey, event.data?.turn);
       if (current === undefined || current.finalized) return;
       for (const file of event.data?.files ?? []) {
         if (typeof file?.path !== 'string' || file.path === '') continue;
@@ -651,7 +831,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (event.type !== 'turn/end') return;
     const turn = typeof event.data?.turn === 'number'
       ? event.data.turn
-      : latestOf(resolved.routeKey)?.turn ?? 0;
+      : latestOf(resolved.routeKey, sessionId)?.turn ?? 0;
     const turnKey = finalKey(sessionId, turn);
 
     // 这一回合的终稿已经在处理：并发/重放的第二个 turn/end 直接短路。
@@ -660,18 +840,18 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     // 重复 turn/end（重放、恢复、上游重复发射）不能让同一回合出现第二份终稿。
     const prior = resolved.stores.ledger.findByTurn(sessionId, turn);
     if (prior !== undefined && (prior.state === 'final' || prior.state === 'aborted')) {
-      const stale = deliveries.get(keyOf(resolved.routeKey, turn));
+      const stale = deliveries.get(keyOf(resolved.routeKey, sessionId, turn));
       if (stale !== undefined) {
         stale.finalized = true;
         stopTyping(stale);
-        deliveries.delete(keyOf(resolved.routeKey, turn));
+        deliveries.delete(keyOf(resolved.routeKey, sessionId, turn));
       }
       return;
     }
     // 没有看到 turn/start（例如订阅晚于回合开始）：仍要尽力给出终稿。
     // 这条路由上还有已受理未结束的提交，就说明这一轮是用户回合，别判成无人值守。
-    const current = deliveries.get(keyOf(resolved.routeKey, turn))
-      ?? beginTurn(resolved, sessionId, turn, state.inFlight.has(resolved.routeKey) ? 'user' : 'unattended');
+    const current = deliveries.get(keyOf(resolved.routeKey, sessionId, turn))
+      ?? beginTurn(resolved, sessionId, turn, turnKind(sessionId, resolved.routeKey));
     if (current === undefined || current.finalized) return;
 
     // ── 独占终稿处理权（reviewer #4：并发 turn/end 的终稿竞态）──────────────────
@@ -770,7 +950,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         unknown ? 'final-ack-unknown' : `final-failed:${messageOf(error)}`)).catch(() => undefined);
     } finally {
       stopTyping(current);
-      deliveries.delete(keyOf(resolved.routeKey, turn));
+      deliveries.delete(keyOf(resolved.routeKey, sessionId, turn));
       // 无论成功、失败还是抛错都要释放终稿处理权，否则这一回合以后再也进不来。
       finalizing.delete(turnKey);
       // 只有用户回合消耗一次在途标记：无人值守回合本来就没有标记，
@@ -844,8 +1024,13 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     onInputClaim,
     onInputDiscard,
     waitForReplyInput,
-    /** @param {string} route */
-    hasActiveTurn: (route) => latestOf(route) !== undefined,
+    /** 该路由上任意会话是否还有未终稿的回合。 @param {string} route */
+    hasActiveTurn: (route) => {
+      for (const delivery of deliveries.values()) {
+        if (delivery.routeKey === route && !delivery.finalized) return true;
+      }
+      return false;
+    },
     trackReply,
     takeReply,
     recoverInterrupted,

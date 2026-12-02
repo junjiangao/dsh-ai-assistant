@@ -40,7 +40,7 @@ describe('一次性回合', () => {
     assert.match(host.prompts[0].requestId, /^once-/u);
   });
 
-  it('新会话落在默认工作区（workspaceDir）', async () => {
+  it('新会话落在默认工作区（workspaceDir），走宿主的 workspaceId', async () => {
     const workspaceDir = join(mkdtempSync(join(tmpdir(), 'once-ws-')), 'workspace');
     const { host } = await runScripted({
       workspaceDir,
@@ -49,7 +49,31 @@ describe('一次性回合', () => {
         fake.append(sessionId, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
       }
     });
+    assert.equal(host.creates[0]?.workspaceId, 'workspace-1', '优先用 workspaceId，而不是裸 cwd');
     assert.equal(host.creates[0]?.cwd, workspaceDir);
+    assert.deepEqual(host.workspaceCreates, [{ path: workspaceDir, title: 'Assistant' }]);
+  });
+
+  it('宿主挂接工作区失败时保留已建会话继续跑，不重复建会话', async () => {
+    const host = createStartupHost({ dshHome: mkdtempSync(join(tmpdir(), 'once-attach-')) });
+    const controller = host.ctx.get('sessionController');
+    controller.create = async () => {
+      host.makeSession('session-1');
+      const error = new Error('session "session-1" could not attach');
+      /** @type {any} */ (error).code = 'session/workspace-attach-failed';
+      /** @type {any} */ (error).details = { sessionId: 'session-1', workspaceId: 'workspace-1' };
+      throw error;
+    };
+    const stderr = capture();
+    const promise = runOnce({ ctx: host.ctx, task: 'x', timeoutMs: 5000, workspaceDir: join(host.home, 'workspace'),
+      stdout: capture(), stderr });
+    const sessionId = await eventually(() => host.prompts.at(0)?.sessionId, { label: 'prompt submitted' });
+    assert.equal(sessionId, 'session-1', '保留宿主已经建好的会话，不回退重建');
+    host.append('session-1', { type: 'turn/start', data: { turn: 0 } });
+    host.append('session-1', { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+    const outcome = await promise;
+    assert.equal(outcome.exitCode, 0);
+    assert.match(stderr.text(), /工作区/u);
   });
 
   it('多步文本按步拼接，重试只覆盖同一步', async () => {

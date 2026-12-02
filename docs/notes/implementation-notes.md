@@ -20,10 +20,14 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
   Telegram 的判据必须与 `channel-telegram/src/config.js` 的 `PLACEHOLDER` 保持一致：
   `!!js` 里不能 require，所以正则抄在 patch 里，改一处就要改另一处。
 - 企业微信多实例共用一个 daemon，每个实例有单独的适配器 ID、收件箱和路由。控制台聚合已挂载实例的状态。`--doctor` 读取无实例前缀的企业微信设置。`bot` 的配置检查与实际 WebSocket 订阅状态分别由诊断和运行中的服务提供。
-- 新会话建好后由 `channel-core` 调 `workspaceRegistry.resolveByPath(cwd).attachSession(sessionId)`
-  挂到 `Assistant` 工作区。宿主不会因为"有会话用过这个目录"就自动建条目或挂接，
-  只 `ensureWorkspace` 登记目录的话，Web 侧归组里只有 `schedule` 走 `joinWorkspace` 建的会话。
-  挂接失败只记 warn，不影响收消息。
+- 新会话**优先用宿主的 `workspaceId`** 建：先 `ensureWorkspace` 登记目录拿到 `workspace.id`，
+  再 `sessionController.create({workspaceId})`。DSH 中 `workspaceId` 与 `cwd` 互斥，同传会被拒；
+  拿不到工作区条目时才退回 `create({cwd})` 再补挂。宿主不会因为"有会话用过这个目录"就自动建条目，
+  只登记目录的话 Web 侧归组里只剩 `schedule` 走 `joinWorkspace` 建的会话。
+- 挂接是**非原子**的：`create` 已经建好会话、`attachSession` 才失败（`session/workspace-attach-failed`）。
+  此时必须保留宿主返回的 `sessionId`（错误负载在 `error.details`，`RemoteError` 不是 `instanceof` 判据，按 `code` 判）
+  并标 `pending` 交给重试，**不能**回退成 `create({cwd})`——那会留下两个会话，其中一个没有任何入口记得。
+  启动后先 `retry()` 再按路由表的活跃与历史会话核对实际 `cwd` 补登，`/resume` 也按目标会话的 `cwd` 补挂。
 - `--once` 不启用调度，避免一次性进程成为第二个定时投递者。
 - 工具状态来自持久会话事件；终稿按回合结算，崩溃后不重放副作用。
 - 入站附件延后到白名单检查之后准备；收据和请求 id 保持各自的幂等职责。
@@ -45,6 +49,51 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 - `outbound-dropped` 的记账下沉到**回合产出内容或结束**时结算：真机上 `turn/start` 早于带 `source.kind` 的用户消息，
   按事件即时记账会把调度回合标成 `no-route`，并用去重键吞掉随后唯一能指出 `/notify here` 的 `schedule-no-notify`，
   推送成功也照样把 `dropped` 计数加 2。没有投递目标的观察先只留在内存里，路由解析成功即丢弃。
+- 定时任务投不回去，多半是"入口靠猜"：`$DSH_HOME/channels/schedule-routes.json` 显式记录
+  `scheduleId → {channel, account, chatId, threadId?, owner, roleId?, targetKind, targetSessionId?}`。
+  两个来源：本进程里 `schedule_create` 成功（`tool/result` 首个 text 块可 `JSON.parse`）时实时捕获，
+  记 `source: created`；启动对账扫 `ctx.schedule.list()` 时按 `involvedSessionIds` 经路由表唯一映射，记 `source: migrated`。
+  命中 0 个入口（Web 创建）不绑定，命中 ≥2 个标 `ambiguous` 并告警——宁可走默认通知路由，也不猜一个聊天。
+  `created` 记录的物理入口不随后续编辑漂移，只同步 `targetKind`/`targetSessionId`；任务删除即清理记录。
+  对账按 `limit/offset` **翻页拉全量**（宿主默认每页 100 条），否则页外任务会被当成"已删除"清掉路由记录；
+  翻页触及安全上限时 `listAllSchedules` 返回 `complete: false`，此时**跳过陈旧清理**只做补建，绝不误删页外记录。
+  对账本身用单飞队列 + dirty 重跑串行化，避免并发 `schedule/changed` 拿着交叉快照互相覆盖。
+- 调度回合的投递优先级：绑定记录 → 会话来源回溯（活跃 + `history`，覆盖 `/new` 之后退入历史的 `this_session` 任务）
+  → `resolveNotify()`。记录里的 owner 不在 `config.owners[channel]` 白名单时记 `schedule-owner-denied` 并拒绝，
+  不回落其他聊天。**空白名单与入站同一口径：拒绝所有人**——移除最后一个 owner 之后旧任务不能再往回投，
+  否则"删掉唯一 owner"看起来生效了，实际定时产出还在发。
+- 调度提醒的正文由宿主 `renderReminderFraming` 写死：单次是 `schedule_id_json: "<id>"`，
+  同目标会话的周期任务合成 `reminders_json: [{schedule_id, ...}]`。出站按行解析（坏 JSON 降级为空集合，不影响投递），
+  `new` 目标每次新建的会话因此能认回原任务，从而恢复 roleId、人格与记忆作用域。
+  投递状态按 `(routeKey, sessionId, turn)` 归位：日常会话与独立调度会话可能同时落在同一个聊天、
+  都从 turn 0 开始，只按 `(routeKey, turn)` 会把两条投递并成一条（终稿互相覆盖、在途名额被扣）。
+  `turn/start` 早于调度消息（真机顺序）时，识别到 `source.kind === 'schedule'` 会把**已开出**的那条投递
+  改判为 `unattended`（已有原生回复入口的 IM 用户回合除外）。若因此换了投递目标（具名角色的路由键带
+  owner/角色段，调度记录解析出的是物理入口键），把这条投递**原地改挂**到新目标并沿用同一份账本——
+  这一回合并没有中止，只是改投了地方。账本按 `(sessionId, turn)` 查重，这里绝不能标 `aborted`：
+  那会让新目标上的 `turn/end` 命中"已终结"直接返回，终稿永远发不出去。跨状态库或已经发过草稿时
+  不搬动投递（旧目标的草稿不能丢），但也只从内存里摘掉，不终结账本。
+- 调度回合的 `kind` **先看这一轮的用户消息是否来自调度器**（`source.kind === 'schedule'` → `unattended`），
+  否则再看 `state.routeOfSession(sessionId)` 是否等于当前路由。两条都必须：旧会话上的调度回合与日常会话
+  共用同一个路由键，只按 `inFlight` 判会把它算成用户回合并消耗日常在途名额；反过来只按来源判，
+  日常回合在调度标记残留时会被漏扣。
+- `/new` 对具名角色同样按**有效目录**建会话：清空显式 `cwd` 后不会再被旧 `binding.cwd` 拉回旧项目目录；
+  `default` 角色保持 `event.topic?.cwd ?? binding?.cwd ?? workspaceDir` 的原语义。
+- 角色工作区匹配按**有效目录**（显式 `cwd`，否则具名角色用默认工作区），不再只看 `role.cwd !== undefined`：
+  策略 A 之后清空显式 `cwd` 意味着回到默认工作区，只按"有没有配 cwd"跳过校验会继续发往旧项目目录的会话。
+  `default` 角色没配 `cwd` 时不校验（沿用话题/历史目录，不改旧行为）。
+- 会话归档时自动迁移绑定它的 `this_session` 任务：`target.kind === 'session'` 且会话在
+  `workspaceRegistry.archivedSessionIds` 内时，用 `ctx.schedule.edit`
+  （`{id, action:'update', patch:{target}, expectedUpdatedAt}`）改成 `new_once`，`cwd`/`agentPreset`
+  优先取原会话 header 的实际值（再退到角色配置），成功后向原聊天发一条通知；owner 已撤销或解析不到入口时放弃并记日志。
+  `new` 目标与 Web 创建的任务不动。
+- **迁移的介入点是 `workspace/session-activity`，不是 `workspace/session-archived`**：普通归档在
+  `stopActivity !== true` 时先跑这个 waterfall，宿主 `schedule` 会把仍指向该会话的活跃任务报成 activity，
+  从而**直接拒绝归档**。所以要在 `next()` 之前把任务迁走；`session-archived` 只作兜底。
+  `stopActivity: true` 的强制归档由宿主先跑 `session-stop` 删掉这些任务，再发 `session-archived`——
+  那条路径没有可迁移对象，通道层不介入也不报错。
+- IM 会话额外注入一段引导：`schedule_create` 默认用 `new_once`（周期/固定提醒）或 `new`（每次独立上下文），
+  别用 `this_session`——任务会被 `/new` 或归档断掉，产出也会混进日常对话。
 - 语音转写是**同步阻塞**入站的一步（默认 60s 超时）：宁可慢一条语音，也不要"提交了却没听懂"。
   失败只降级为"附件 + 说明"，不重投——重投会把同一条语音反复送去转写。
 - `/usage` 直接汇总持久事件里的 `assistant/message.usage`，不读 `sessionStats` 投影：
@@ -122,7 +171,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | 聊天审批 | 普通生命周期回归；真实 DSH 工具请求与 Telegram 按钮交互需要环境验收 |
 | DSH 沙箱 | 依赖宿主执行后端及系统支持，工作区写入模式不隔离整机读权限或网络 |
 | 既有会话 | 会话保留原权限策略，新默认值不自动修改既有记录 |
-| 定时任务聊天目标 | 已绑定的 session 可投递；new/new_once 不自动建立聊天绑定，无路由输出只留未投递记录 |
+| 定时任务聊天目标 | IM 里建的任务按 `schedule-routes.json` 投回原聊天（覆盖 `new_once`/`new` 与 `/new` 后的旧会话）；Web 创建或多入口歧义的只走默认通知路由，没有通知路由时只留未投递记录。迁移、撤销 owner 与 ambiguous 分支有单测，真实宿主的编辑时序需部署环境验收。 |
 | 无路由审批及 --once | 无可用应答方时拒绝，不将请求转发给其他聊天 |
 | 真实 429 与断连恢复 | 常规错误语义有单测，线上限速和恢复需业务环境验证 |
 | 多 owner、多话题并发 | 需要相应真实使用场景验收 |
@@ -134,7 +183,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | 记忆沉淀质量 | 机制（文件、注入、工具、上限、原子写）有单测与抓包实测；"值得记什么"靠模型判断，真实会话里的事实准确性、去重效果与长期漂移需要运行一段时间后回看 `MEMORY.md`。 |
 | 记忆并发写入 | 同一进程内是同步原子写；两个进程（daemon 与 `--once`）同时写同一文件时是"最后写入者胜"，不提供跨进程锁。 |
 | 记忆容量 | 单文件 16384 字节上限按 UTF-8 计；达到上限后模型需要 `memory_read` + `replace` 重写，实际是否会做这一步需要真实会话观察。 |
-| 调度推送真机 | 单测覆盖判据、幂等与降级；真实 `schedule` 的 `new`/`new_once` 触发、跨重启恢复与"推送到话题"需要部署环境验收。截至 `0.2.3-alpha.3` 真机验证：`new_once` + 通知路由可按回合推到企业应用（`wecom`）与智能机器人（`bot-chat`）私聊，审计记为 `outbound-final`；`turn/start` 先于调度消息到达的时序已按上条说明处理。 |
+| 调度推送真机 | 单测覆盖判据、幂等与降级；`schedule-routes.json` 的捕获与对账、归档自动迁移与 topic 投递需要真实 `schedule` 触发验收，跨重启恢复亦然。截至 `0.2.3-alpha.3` 真机验证：`new_once` + 通知路由可按回合推到企业应用（`wecom`）与智能机器人（`bot-chat`）私聊，审计记为 `outbound-final`；`turn/start` 先于调度消息到达的时序已按上条说明处理。 |
 | 语音转写真机 | HTTP 与命令两条路径都有桩测试；真实 Telegram 语音格式（ogg/opus）、真实 whisper 服务与本地命令的超时/大文件行为需要环境验收。 |
 | /usage 的 provider 差异 | 汇总的是 provider 报的 usage；不报 cache 字段的 provider 会显示 0，需按真实模型核对口径。 |
 | /retry 的副作用 | 重放是一个新回合：上一条消息里的工具调用会再执行一次（对写文件、发消息这类操作不是幂等的）。命令只在运行中拒绝，不提供"仅重放最后一步"的细粒度控制。 |

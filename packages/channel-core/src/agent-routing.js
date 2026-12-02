@@ -1,8 +1,8 @@
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { JsonStore } from './json-store.js';
 import { routeKey } from './util.js';
 import { matchRoleBinding } from './role-bindings.js';
-import { canonicalWorkspacePath } from './workspace.js';
+import { createSessionInWorkspace, defaultWorkspaceTitle } from './workspace.js';
 
 /** @typedef {{id: string, name?: string, description?: string, persona?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
 
@@ -42,9 +42,9 @@ export function configuredRoles(raw, workspaceDir) {
         (model.reasoningEffort !== undefined && typeof model.reasoningEffort !== 'string')))) {
       throw new Error('角色 ' + id + ' 的预设、目录或模型无效');
     }
-    const directory = workspaceDir === undefined ? cwd
-      : cwd === undefined ? (id === 'default' ? undefined : join(dirname(workspaceDir), 'role-workspaces', id))
-        : resolve(workspaceDir, cwd);
+    // 策略 A：具名角色没写 cwd 时**与 default 共享默认工作区**（不再自动分配 role-workspaces/<id>）。
+    // 需要独立目录的角色显式配置 cwd——这也是唯一会建独立工作区的情形。
+    const directory = workspaceDir === undefined ? cwd : cwd === undefined ? undefined : resolve(workspaceDir, cwd);
     roles.set(id, {
       id,
       ...(name === undefined ? {} : { name: name.trim() }),
@@ -58,14 +58,7 @@ export function configuredRoles(raw, workspaceDir) {
       } })
     });
   }
-  if (workspaceDir !== undefined) {
-    const paths = new Map();
-    for (const role of roles.values()) {
-      const path = canonicalWorkspacePath(role.cwd ?? workspaceDir);
-      if (paths.has(path)) throw new TypeError('角色 ' + role.id + ' 与 ' + paths.get(path) + ' 使用了同一工作区');
-      paths.set(path, role.id);
-    }
-  }
+  // 多个角色共享同一工作区是受支持的配置（策略 A），这里不做目录唯一性校验。
   return roles;
 }
 
@@ -100,7 +93,9 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
     const invalid = binding !== undefined && bound === undefined;
     let role = (binding?.mode === 'fixed' ? bound : roles.get(id) ?? bound) ??
       (event.topic?.role === undefined ? undefined : roles.get(event.topic.role)) ?? defaultRole;
-    if (binding !== undefined && role.id === 'default' && role.cwd === undefined && workspaceDir !== undefined) {
+    // 绑定入口的会话一律能报出实际工作目录：具名角色没写 cwd 时与 default 共享默认工作区，
+    // 这样 /whoami、角色会话校验和工作区补挂都有同一个口径。
+    if (binding !== undefined && role.cwd === undefined && workspaceDir !== undefined) {
       role = { ...role, cwd: workspaceDir };
     }
     const existing = stores.routes.get(base);
@@ -135,22 +130,37 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
 
 /**
  * 角色只在创建时给新会话建立起始选型，手动 /model 仍走宿主的原有入口。
- * @param {any} ctx @param {any} request @param {AgentRole | undefined} role
+ *
+ * 工作区优先走宿主的原生 `workspaceId`（挂接与建会话由宿主一步完成，失败时保留已建会话），
+ * 没有 `workspaceId` 才回退 `cwd`。
+ *
+ * @param {any} ctx
+ * @param {any} request
+ * @param {AgentRole | undefined} role
+ * @param {{ defaultWorkspaceDir?: string, warn?: (message: string) => void }} [options]
+ * @returns {Promise<{ sessionId: string, agentPreset?: string, cwd?: string, linked?: boolean }>}
  */
-export async function createRoleSession(ctx, request, role) {
+export async function createRoleSession(ctx, request, role, options = {}) {
   const controller = ctx.get('sessionController');
   const selection = role?.model;
   if (selection !== undefined) await ctx.get('llm').resolveCallConfig(selection);
   // cwd 的优先级：角色配置 > 请求（入站/命令已把"话题显式 cwd 或默认工作区"写进 request）。
   const cwd = role?.cwd ?? request.cwd;
-  const created = await controller.create({
-    ...request, ...(cwd === undefined ? {} : { cwd }),
-    ...(role?.preset === undefined ? {} : { agentPreset: role.preset })
+  const { cwd: _ignored, workspaceId: _ignoredWorkspace, ...rest } = request ?? {};
+  const bound = await createSessionInWorkspace({
+    controller,
+    registry: ctx.get('workspaceRegistry'),
+    cwd,
+    title: cwd === undefined ? undefined : defaultWorkspaceTitle({ role, cwd,
+      ...(options.defaultWorkspaceDir === undefined ? {} : { defaultWorkspaceDir: options.defaultWorkspaceDir }) }),
+    request: { ...rest, ...(role?.preset === undefined ? {} : { agentPreset: role.preset }) },
+    ...(options.warn === undefined ? {} : { warn: options.warn })
   });
+  const created = bound.created;
   if (selection !== undefined) {
     const resolved = await controller.resolveAgent(created.sessionId);
     if (resolved.agent === undefined) throw new Error('无法为新会话设置角色模型');
     resolved.agent.model.select(selection);
   }
-  return { ...created, ...(cwd === undefined ? {} : { cwd }) };
+  return { ...created, ...(bound.cwd === undefined ? {} : { cwd: bound.cwd }), ...(bound.linked ? { linked: true } : {}) };
 }

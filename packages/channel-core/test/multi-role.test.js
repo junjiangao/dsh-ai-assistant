@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { apply } from '../src/index.js';
 import { configuredGroupRouting, createGroupClaims } from '../src/group-routing.js';
-import { createRoleWorkspaces } from '../src/workspace.js';
+import { canonicalWorkspacePath, createRoleWorkspaces } from '../src/workspace.js';
 import { inboundEvent } from './support/core.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { eventually } from './support/wait.js';
@@ -20,11 +20,12 @@ async function attach(fake, id) {
   return { adapter, host };
 }
 
-test('Telegram Topic 和企微实例分别建会话，共用原生角色工作区和人格配置', async (t) => {
+test('Telegram Topic 和企微实例分别建会话，具名角色默认共享默认工作区并保留人格', async (t) => {
   const fake = createFakeDsh();
   t.after(() => fake.dispose());
-  let section;
-  fake.ctx.provide('systemPrompt', { section(spec) { section = spec; return () => {}; } });
+  /** @type {Map<string, any>} */
+  const sections = new Map();
+  fake.ctx.provide('systemPrompt', { section(spec) { sections.set(spec.name, spec); return () => {}; } });
   apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'], 'wecom-ops': ['7'] },
     agents: { ops: { name: '运维', persona: '先核对症状。\n再给结论，保留 {{literal}}。' } },
     roleBindings: [
@@ -32,17 +33,20 @@ test('Telegram Topic 和企微实例分别建会话，共用原生角色工作�
       { channel: 'wecom-ops', account: 'default', roleId: 'ops', mode: 'fixed' }
     ]
   });
+  const section = /** @type {any} */ (sections.get('assistant-role-persona'));
   const tg = await attach(fake, 'telegram');
   const wecom = await attach(fake, 'wecom-ops');
   const first = await tg.host.ingest(inboundEvent({ ...topic, topic: { cwd: '/ignored-legacy-topic' } }));
   const second = await wecom.host.ingest(inboundEvent({ channel: 'wecom-ops', chatId: '7' }));
   assert.notEqual(first.sessionId, second.sessionId);
   assert.ok(first.sessionId && second.sessionId);
-  const cwd = join(fake.home, 'role-workspaces', 'ops');
+  // 策略 A：具名角色没配 cwd 时与 default 共享默认工作区（不再自动分配 role-workspaces/<id>）。
+  const cwd = join(fake.home, 'workspace');
   assert.deepEqual(fake.creates.map((row) => row.cwd), [cwd, cwd]);
   const workspace = fake.workspaces.find((row) => row.path === cwd);
   assert.deepEqual(workspace.sessionIds, [first.sessionId, second.sessionId]);
-  assert.equal(workspace.title, '运维');
+  assert.equal(workspace.title, 'Assistant');
+  assert.equal(fake.workspaceCreates.length, 1, '共享默认工作区：不会为角色另建工作区条目');
   assert.equal(section.interpolate, false);
   assert.equal(section.text({ session: { id: second.sessionId } }), '## 当前角色人格\n\n先核对症状。\n再给结论，保留 {{literal}}。');
   assert.equal(section.text({ session: { id: 'web-session' } }), '');
@@ -76,7 +80,7 @@ test('同入口跨角色切换后，审批按原始 owner 处理，复制按钮�
   assert.equal((await host.ingest(inboundEvent(topic))).sessionId, first.sessionId);
 });
 
-test('注册表恢复后补挂旧记录，重复符号链接路径被拒绝', async (t) => {
+test('注册表恢复后补挂旧记录，多角色共享同一目录不再被拒', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-role-workspace-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'workspace'));
@@ -104,7 +108,78 @@ test('注册表恢复后补挂旧记录，重复符号链接路径被拒绝', as
   assert.equal(JSON.parse(readFileSync(join(dir, 'role-sessions.json'), 'utf8'))['session-1'].cwd, cwd);
   symlinkSync(cwd, join(dir, 'alias'));
   roles.set('review', { id: 'review', cwd: join(dir, 'alias') });
-  assert.throws(() => recovered.prepare(role, dir), /目录已被角色 review 使用/u);
+  // 多角色共享同一目录是受支持的配置（策略 A）：prepare 只校验路径，不做唯一性拒绝。
+  assert.equal(recovered.prepare(role, dir), cwd);
+  assert.equal(recovered.prepare(roles.get('review'), dir), cwd);
+});
+
+test('角色显式配置 cwd 时用独立目录，并按角色名建工作区', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  const opsDir = join(fake.home, 'workspace', 'ops');
+  mkdirSync(opsDir, { recursive: true });
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] },
+    agents: { ops: { name: '运维', cwd: 'ops' } },
+    roleBindings: [{ channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'ops', mode: 'fixed' }]
+  });
+  const { host } = await attach(fake, 'telegram');
+  const created = await host.ingest(inboundEvent({ ...topic }));
+  const cwd = canonicalWorkspacePath(opsDir);
+  assert.equal(fake.creates.at(-1).cwd, cwd);
+  assert.equal(fake.workspaceCreates.at(-1).title, '运维', '显式 cwd 的非默认目录按角色名建工作区');
+  const workspace = fake.workspaces.find((row) => row.path === cwd);
+  assert.deepEqual(workspace.sessionIds, [created.sessionId]);
+});
+
+test('清空角色的显式 cwd 后回到默认工作区，不再沿用旧项目目录的会话', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'assistant-cwd-reset-'));
+  const opsDir = join(home, 'workspace', 'ops');
+  mkdirSync(opsDir, { recursive: true });
+  const bindings = [{ channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'ops', mode: 'fixed' }];
+
+  // 阶段一：角色显式 cwd，会话落在 ops 目录。
+  const before = createFakeDsh({ dshHome: home });
+  apply(before.ctx, { home, owners: { telegram: ['7'] }, agents: { ops: { name: '运维', cwd: 'ops' } }, roleBindings: bindings });
+  const first = await attach(before, 'telegram');
+  await first.host.ingest(inboundEvent({ ...topic, rawId: 'cwd-1', nextCursor: 2 }));
+  assert.equal(before.creates.at(-1).cwd, canonicalWorkspacePath(opsDir));
+  await before.dispose();
+
+  // 阶段二：清空显式 cwd（策略 A 下即回到默认工作区）。旧会话在 ops 目录，
+  // 必须新建到默认工作区，而不是继续发往旧项目目录。
+  const fake = createFakeDsh({ dshHome: home });
+  t.after(() => fake.dispose());
+  apply(fake.ctx, { home, owners: { telegram: ['7'] }, agents: { ops: { name: '运维' } }, roleBindings: bindings });
+  const { host } = await attach(fake, 'telegram');
+  await host.ingest(inboundEvent({ ...topic, rawId: 'cwd-2', nextCursor: 3 }));
+  assert.equal(fake.creates.length, 1, '旧项目目录的会话不能复用，必须新建');
+  assert.equal(canonicalWorkspacePath(String(fake.creates[0]?.cwd)), canonicalWorkspacePath(join(home, 'workspace')));
+});
+
+test('/new 对具名角色使用有效工作目录，不被旧 binding.cwd 拉回旧项目目录', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'assistant-new-cwd-'));
+  const opsDir = join(home, 'workspace', 'ops');
+  mkdirSync(opsDir, { recursive: true });
+  const bindings = [{ channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'ops', mode: 'fixed' }];
+
+  // 阶段一：显式 cwd，先建一个落在 ops 目录的会话（binding 里因此记着 ops 的 cwd）。
+  const before = createFakeDsh({ dshHome: home });
+  apply(before.ctx, { home, owners: { telegram: ['7'] }, agents: { ops: { name: '运维', cwd: 'ops' } }, roleBindings: bindings });
+  const first = await attach(before, 'telegram');
+  const created = await first.host.ingest(inboundEvent({ ...topic, rawId: 'new-1', nextCursor: 2 }));
+  assert.equal(before.creates.at(-1).cwd, canonicalWorkspacePath(opsDir));
+  before.appendSessionEvent?.(created.sessionId, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+  await before.dispose();
+
+  // 阶段二：清空显式 cwd。旧 binding.cwd 还指着 ops 目录，但 /new 必须落在默认工作区。
+  const fake = createFakeDsh({ dshHome: home });
+  t.after(() => fake.dispose());
+  apply(fake.ctx, { home, owners: { telegram: ['7'] }, agents: { ops: { name: '运维' } }, roleBindings: bindings });
+  const { host } = await attach(fake, 'telegram');
+  await host.ingest(inboundEvent({ ...topic, rawId: 'new-2', text: '/new', nextCursor: 3 }));
+  assert.equal(fake.creates.length, 1, '/new 应新建会话');
+  assert.equal(canonicalWorkspacePath(String(fake.creates[0]?.cwd)), canonicalWorkspacePath(join(home, 'workspace')),
+    '/new 落在角色的有效工作目录（默认工作区），而不是旧 binding.cwd');
 });
 
 test('群首响、点名额度和持久化轮询对多个机器人得出一致认领', (t) => {

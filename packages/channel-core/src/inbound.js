@@ -34,11 +34,24 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
- * @param {(input: { sessionId: string, cwd: string }) => Promise<boolean>} [deps.attachWorkspace]
- *   新会话建好后挂到 cwd 对应的工作区（Web 侧才有归组）；失败不影响收消息
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
+  /**
+   * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
+   *
+   * 必须按有效目录判定，而不是只看 `role.cwd !== undefined`：策略 A 之后"清空显式 cwd"意味着
+   * 角色回到默认工作区，若还按"有 cwd 才校验"跳过，就会继续发往旧项目目录的会话。
+   * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录，不改旧行为）。
+   * @param {import('./agent-routing.js').AgentRole | undefined} role
+   * @returns {string | undefined}
+   */
+  function roleWorkspaceDir(role) {
+    if (role === undefined) return undefined;
+    if (role.cwd !== undefined) return role.cwd;
+    return role.id === 'default' ? undefined : config.workspaceDir;
+  }
+
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
@@ -158,7 +171,8 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
       const binding = stores.routes.get(rk);
       /** @type {string | undefined} */
       let sessionId = binding?.sessionId;
-      if (sessionId !== undefined && selected?.role.cwd !== undefined && roleSessionMatches !== undefined) {
+      const roleCwd = roleWorkspaceDir(selected?.role);
+      if (sessionId !== undefined && selected?.role !== undefined && roleCwd !== undefined && roleSessionMatches !== undefined) {
         try {
           if (!(await roleSessionMatches(sessionId, selected.role))) {
             if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
@@ -166,7 +180,7 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
             for (const prior of stores.routes.knownSessions(rk)) {
               if (prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
               sessionId = prior;
-              await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(selected.role.cwd) });
+              await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(roleCwd) });
               break;
             }
           }
@@ -189,7 +203,6 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
         createdNow = true;
         await bindRoute(stores, rk, event, created);
         logger.info(`channel-core: 为 ${rk} 新建会话 ${sessionId}${event.topic?.name === undefined ? '' : `（话题 ${event.topic.name}）`}`);
-        await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
       }
 
       // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
@@ -241,7 +254,6 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
             state.markInFlight(rk, sessionId);
             heartbeat.update({ inFlight: state.inFlightCount });
             logger.warn(`channel-core: 路由 ${rk} 的会话已不存在，已改为新会话 ${sessionId}`);
-            await attachWorkspace?.({ sessionId, cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir });
             continue;
           }
           break;

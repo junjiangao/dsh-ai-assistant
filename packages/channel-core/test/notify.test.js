@@ -75,14 +75,15 @@ describe('通知路由：解析与持久化', () => {
  * 出站 harness：一条真实路由 + 一个可选的默认通知路由。
  * @param {{ notify?: string }} [options]
  */
-async function harness({ notify } = {}) {
+async function harness({ notify, owners = { telegram: ['7'] }, scheduleRoute } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'outbound-notify-'));
   const channelDir = join(dir, 'channels', 'telegram');
   const clock = { now: () => now };
   let now = 1000;
   const stores = new ChannelStores({ dir: channelDir, channel: 'telegram', clock });
   await stores.routes.bind('telegram:default:42:', { sessionId: 'session-im', userId: '7' });
-  const config = { ...resolveCoreConfig({ home: dir }), editIntervalMs: 5 };
+  // 空白名单与入站同一口径（拒绝所有人）；需要放行的用例显式配置 owner。
+  const config = { ...resolveCoreConfig({ home: dir, owners }), editIntervalMs: 5 };
   const adapter = createFakeAdapter();
   const state = new RuntimeState({ clock });
   const heartbeat = new Heartbeat({ path: join(dir, 'run', 'heartbeat.json'), clock });
@@ -97,6 +98,7 @@ async function harness({ notify } = {}) {
     ? undefined
     : { routeKey: notifyRoute.channel + ':' + notifyRoute.account + ':' + notifyRoute.chatId + ':' + (notifyRoute.threadId ?? ''), route: notifyRoute, stores });
 
+  const routeOfCalls = [];
   const outbound = createOutbound({
     config,
     clock,
@@ -108,7 +110,14 @@ async function harness({ notify } = {}) {
     resolveRoute,
     adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined),
     allRoutes: () => stores.routes.keys().map((key) => ({ routeKey: key, route: parseRouteKey(key), entry: /** @type {any} */ (stores.routes.get(key)), stores })),
-    resolveNotify
+    resolveNotify,
+    storeFor: (channel) => (channel === 'telegram' ? stores : undefined),
+    ...(scheduleRoute === undefined ? {} : {
+      scheduleRoutes: {
+        routeOf: (ids) => { routeOfCalls.push(ids); return scheduleRoute; },
+        noteDelivery: () => {}
+      }
+    })
   });
 
   /** @param {string} sessionId @param {any[]} events */
@@ -116,11 +125,16 @@ async function harness({ notify } = {}) {
     return { id: sessionId, events, seq: events.length, snapshotEvents: () => events };
   }
 
-  return { dir, stores, adapter, outbound, state, audit, session };
+  return { dir, stores, adapter, outbound, state, audit, session, routeOfCalls };
 }
 
 /** 调度注入的用户消息（与 dsh-schedule 的 createUserMessage 形状一致）。 */
 const scheduleMessage = { type: 'user/message', seq: 0, data: { role: 'user', content: [{ type: 'text', text: '[SCHEDULE REMINDER] 该喝水了' }], source: { kind: 'schedule' } } };
+/** 普通助手消息（不带调度来源）。 */
+function scheduleless(text) {
+  return { type: 'assistant/message', seq: 1, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text }] } } };
+}
+
 /** 人类消息（Web 控制台里直接发的那种）。 */
 const humanMessage = { type: 'user/message', seq: 0, data: { role: 'user', content: [{ type: 'text', text: '在 Web 里问一句' }], source: { kind: 'user' } } };
 
@@ -199,6 +213,116 @@ describe('通知路由：调度输出主动推送', () => {
     // 审计按天分文件：把整个目录读成一段文本，确认记下了具体原因。
     const auditText = readdirSync(join(h.dir, 'audit')).map((name) => readFileSync(join(h.dir, 'audit', name), 'utf8')).join('');
     assert.match(auditText, /schedule-no-notify/u);
+  });
+
+  it('不同会话在同一聊天同时 turn=0：投递互不覆盖，调度回合不扣日常在途名额', async () => {
+    const h = await harness({ notify: 'telegram:42' });
+    const daily = [scheduleless('日常输出')];
+    const scheduled = [scheduleMessage, { type: 'assistant/message', seq: 2, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: '调度输出' }] } } }];
+    const dailySession = h.session('session-im', daily);
+    const scheduledSession = h.session('session-other', scheduled);
+    // 日常会话正在跑 turn=0（用户回合记在途）。
+    h.state.markInFlight('telegram:default:42:', 'session-im');
+    await h.outbound.onSessionEvent(dailySession, { type: 'turn/start', data: { turn: 0 } });
+    await h.outbound.onSessionEvent(dailySession, daily[0]);
+
+    // 同一聊天里的另一个会话（独立调度会话）也跑 turn=0。
+    await h.outbound.onSessionEvent(scheduledSession, scheduleMessage);
+    await h.outbound.onSessionEvent(scheduledSession, { type: 'turn/start', data: { turn: 0 } });
+    await h.outbound.onSessionEvent(scheduledSession, scheduled[1]);
+    await h.outbound.onSessionEvent(scheduledSession, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+    await eventually(() => h.adapter.outbox.some((entry) => entry.text.includes('调度输出')), { label: 'scheduled final' });
+
+    assert.equal(h.state.inFlightCount, 1, '调度回合结束时不能把日常会话的在途标记扣掉');
+    assert.equal(h.adapter.outbox.filter((entry) => entry.text.includes('调度输出')).length, 1);
+    assert.equal(h.adapter.outbox.filter((entry) => entry.text.includes('日常输出')).length, 0,
+      '日常会话还没结束，不该出现它的终稿（说明两条投递被并成一条）');
+
+    await h.outbound.onSessionEvent(dailySession, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+    await eventually(() => h.adapter.outbox.some((entry) => entry.text.includes('日常输出')), { label: 'daily final' });
+    assert.equal(h.state.inFlightCount, 0);
+    assert.equal(h.adapter.outbox.filter((entry) => entry.text.includes('调度输出')).length, 1, '日常终稿不覆盖调度终稿');
+  });
+
+  it('同一会话上的调度回合不消耗日常在途名额', async () => {
+    const h = await harness();
+    const events = [
+      scheduleMessage,
+      { type: 'assistant/message', seq: 2, data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '这一轮的提醒' }] } } }
+    ];
+    const s = h.session('session-im', events);
+    h.state.markInFlight('telegram:default:42:', 'session-im');
+    await h.outbound.onSessionEvent(s, scheduleMessage);
+    await h.outbound.onSessionEvent(s, { type: 'turn/start', data: { turn: 1 } });
+    await h.outbound.onSessionEvent(s, events[1]);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await eventually(() => h.adapter.outbox.some((entry) => entry.text.includes('这一轮的提醒')), { label: 'scheduled final' });
+    assert.equal(h.state.inFlightCount, 1, 'this_session 调度回合不能消耗日常在途标记');
+  });
+
+  it('turn/start 早于调度消息到达：把已开的投递改判为无人值守，日常在途不丢', async () => {
+    const h = await harness();
+    const events = [
+      scheduleMessage,
+      { type: 'assistant/message', seq: 2, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: '晚到的调度回合' }] } } }
+    ];
+    const s = h.session('session-im', events);
+    h.state.markInFlight('telegram:default:42:', 'session-im');
+    // 真机顺序：turn/start 先到（此时还没有调度标记），随后才收到带 source.kind 的用户消息。
+    await h.outbound.onSessionEvent(s, { type: 'turn/start', data: { turn: 0 } });
+    await h.outbound.onSessionEvent(s, scheduleMessage);
+    await h.outbound.onSessionEvent(s, events[1]);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+    await eventually(() => h.adapter.outbox.some((entry) => entry.text.includes('晚到的调度回合')), { label: 'scheduled final' });
+    assert.equal(h.state.inFlightCount, 1, '调度来源晚到也必须按无人值守结算，不能扣日常在途');
+  });
+
+  it('具名角色路由键改投物理入口：账本不终结，终稿照常发出', async () => {
+    const roleKey = 'telegram:default:42::' + Buffer.from('7').toString('base64url') + ':ops';
+    // 调度记录解析出的是物理入口键（不带 owner/角色段），与具名角色的路由键不同。
+    const h = await harness({ scheduleRoute: { channel: 'telegram', account: 'default', chatId: '42', owner: '7' } });
+    await h.stores.routes.bind(roleKey, { sessionId: 'session-role', userId: '7' });
+    const scheduled = {
+      type: 'user/message',
+      seq: 0,
+      data: {
+        role: 'user',
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: "sched-ops-1"\n巡检完成' }],
+        source: { kind: 'schedule' }
+      }
+    };
+    const events = [
+      scheduled,
+      { type: 'assistant/message', seq: 2, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: '改投后的终稿' }] } } }
+    ];
+    const s = h.session('session-role', events);
+    h.state.markInFlight(roleKey, 'session-role');
+    await h.outbound.onSessionEvent(s, { type: 'turn/start', data: { turn: 0 } });
+    await h.outbound.onSessionEvent(s, scheduled);
+    await h.outbound.onSessionEvent(s, events[1]);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+
+    const sent = await eventually(() => {
+      const hits = h.adapter.outbox.filter((entry) => entry.text.includes('改投后的终稿'));
+      return hits.length > 0 ? hits : undefined;
+    }, { label: 'rerouted final' });
+    assert.ok(h.routeOfCalls.includes('sched-ops-1'), '必须通过 schedule_id_json 命中调度路由改投');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].chatId, '42', '投到物理入口聊天');
+    assert.equal(h.state.inFlightCount, 1, '调度回合不扣日常在途名额');
+    assert.equal(h.stores.ledger.findByTurn('session-role', 0)?.state, 'final', '账本在改投后仍能正常结算');
+  });
+
+  it('白名单被清空后拒绝投递并留审计（与入站同一口径）', async () => {
+    const h = await harness({ notify: 'telegram:42', owners: {} });
+    const events = [scheduleMessage, scheduleless('没人认领的输出')];
+    const s = h.session('session-im', events);
+    await h.outbound.onSessionEvent(s, scheduleMessage);
+    await h.outbound.onSessionEvent(s, events[1]);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+    await settle();
+    assert.equal(h.adapter.outbox.filter((entry) => entry.text.includes('没人认领的输出')).length, 0);
+    assert.match(auditTextOf(h.dir), /schedule-owner-denied/u);
   });
 
   it('已绑定聊天的调度回合仍走原路由（不重复推给通知路由）', async () => {
