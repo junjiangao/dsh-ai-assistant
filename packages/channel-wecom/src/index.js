@@ -144,7 +144,7 @@ function mountInstance(ctx, config, streaming, msgFormat) {
   });
 
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
-  const adapter = { ...transportAdapter, entryDefaults: () => {
+  const adapter = { ...transportAdapter, owners:config.allowedUsers, entryDefaults: () => {
     const current = streaming();
     return { streaming: bot !== undefined, status: bot !== undefined,
       selected: { reply: current.mode === 'off' ? 'final' : current.mode, progress: current.showThinking ? 'on' : 'off' },
@@ -189,6 +189,7 @@ function mountInstance(ctx, config, streaming, msgFormat) {
     } catch (error) {
       ctx.logger.error('channel-wecom: 通道启动失败（未开放入站回调）：' + (error instanceof Error ? error.message : String(error)));
       setHealth({ ok: false, state: 'error', detail: '通道启动失败' + wecomErrorDetail(error) });
+      await host.unregister?.().catch((/** @type {unknown} */ failure)=>logger.warn('注销失败：'+String(failure)));
       return;
     }
     if (bot !== undefined) {
@@ -222,14 +223,14 @@ function mountInstance(ctx, config, streaming, msgFormat) {
     + (config.mode === 'simulated' ? '（占位符，' + config.simulateDir + '）' : '')
     + '；owner 白名单 ' + String(config.allowedUsers.length) + ' 人'
     + '；收件箱 ' + inbox.dir);
-  // 多实例最容易踩的坑：core 的 owner 白名单按**适配器 id**索引，非默认实例若没在
-  // channel-core 的 owners 里登记同名键，这里会静默拒收所有人的消息。
+  // 核心缺少实例键时采纳适配器的 allowedUsers；显式 [] 仍然拒绝所有人。
   if (config.allowedUsers.length === 0) {
     logger.warn('owner 白名单为空（owners[' + config.instance + ']），该实例会拒绝所有入站消息');
   }
 
   ctx.effect(() => async () => {
-    await adapter.stop();
+    if (typeof host.unregister === 'function') await host.unregister();
+    else await adapter.stop();
   }, 'channel-wecom: adapter');
 
   // 交给 apply 聚合到控制台状态接口：每个实例把自己的配置与实时健康状态报上去。

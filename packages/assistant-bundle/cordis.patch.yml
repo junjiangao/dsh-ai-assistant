@@ -193,8 +193,8 @@
     #
     # 多实例：**不要复制本行**——applyPatches 只按已存在的行 id 覆盖，新增 id 会被跳过。
     # 用 DSH_WECOM_INSTANCES 列出全部实例（默认 wecom 也要写上），非默认实例的凭据读
-    # DSH_WECOM_<实例名大写>_<KEY> 前缀。另需在 channel-core 的 owners 里补同名键，
-    # 否则该实例的白名单为空、拒收所有人。详见 dsh-api-contract.md §18.3a。
+    # DSH_WECOM_<实例名大写>_<KEY> 前缀。核心没有同名 owners 键时采纳该实例的 allowedUsers；
+    # 核心显式配置（含 []）始终优先，不与实例白名单做并集。详见 dsh-api-contract.md §18.3a。
     - id: channel-wecom
       name: '@junjiangao/channel-wecom'
       inject: [assistantStartup, channelCore]

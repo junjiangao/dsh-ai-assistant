@@ -204,6 +204,10 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 - `sendMessage` 拒绝 `message_thread_id = 1`（General），而 `sendChatAction` **需要** 1 才能显示在 General：两条路径故意不对称。
 - 群里的命令形如 `/new@BotName`，目标与 `getMe` 返回的机器人用户名比较。Telegram 标记为 `bot_command` 的未知命令返回帮助，普通斜杠路径仍可作为文本提交。
 
+### 12.4 本项目消息通道扩展
+
+M1b 已提供动态命令、受控回调票据、入站转换、三态出站解析、只读绑定查询以及适配器注销原语。具体签名、权限与 owners 优先级见 [消息通道扩展契约](channel-extension-contract.md)。它们属于本项目 `channelCore` 服务，不是 DSH 原生命令注册接口。
+
 ## 13. 调度投递与会话目标
 
 - 到点后 `schedule` 把指令作为 **user 角色消息**追加进目标会话：`session/event` 的 `type` 是 `user/message`，
@@ -433,7 +437,7 @@ DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
 - `wecom`/`bridge` 模式各占一个监听端口，多实例要各自分配（例如 28790 / 28791）。
 
 还有一处不在插件里、但漏了就"静默失败"：**`channel-core` 的 `owners` 按适配器 id 索引**。
-非默认实例需要在 `owners` 中配置同名键，缺失时核心按空白名单拒绝入站。传输配置本身要求非空白名单。配置示例见[安装指南](../install.md#42-企业微信多实例)。
+M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allowedUsers`；有同名键时以核心配置为准，显式 `[]` 仍拒绝全部用户，两者不做并集。传输层白名单继续独立校验。配置示例见[安装指南](../install.md#42-企业微信多实例)。
 
 ### 18.3b 智能机器人原生回复流
 

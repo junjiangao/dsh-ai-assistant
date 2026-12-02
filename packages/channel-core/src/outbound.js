@@ -1,3 +1,5 @@
+import { authorizedAdapter } from './authorized-adapter.js';
+import { parseRouteKey } from './util.js';
 import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
@@ -25,6 +27,8 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * @property {string} routeKey
  * @property {{ channel: string, account: string, chatId: string, threadId?: string }} route
  * @property {import('./stores.js').ChannelStores} stores
+ * @property {string} [owner]
+ * @property {RouteEntry} [entry]
  */
 
 /**
@@ -37,6 +41,8 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * 重复的 `turn/end`（重投、恢复）不会产生第二条终稿。
  *
  * @param {object} deps
+ * @param {(context:import('./extensions.js').ResolverContext)=>import('./extensions.js').RouteResolution} [deps.resolveExtensionRoute]
+ * @param {(route:import('./entry-settings.js').EntryRoute,owner?:string)=>boolean} [deps.authorize]
  * @param {import('./config.js').CoreConfig} deps.config
  * @param {Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
@@ -54,7 +60,7 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * @param {(channel: string) => import('./stores.js').ChannelStores} [deps.storeFor] 按通道取状态库（定时任务路由用）
  * @param {Pick<import('./schedule-routes.js').ScheduleRoutes, 'routeOf' | 'noteDelivery'>} [deps.scheduleRoutes] 定时任务 → 物理聊天入口
  */
-export function createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, scheduleRoutes }) {
+export function createOutbound({ config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, scheduleRoutes }) {
   /**
    * 以 `(routeKey, sessionId, turn)` 为键。
    *
@@ -236,8 +242,22 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   function resolveDelivery(sessionId) {
     const scheduled = scheduledSessions.get(sessionId);
-    if (scheduled === undefined) return resolveRoute(sessionId);
-    for (const scheduleId of scheduled.scheduleIds) {
+    const extended = resolveExtensionRoute?.({sessionId,source:scheduled ? 'schedule':'user',scheduleIds:scheduled?.scheduleIds ?? []});
+    if (extended?.status === 'denied') {
+      audit.record('route-resolver-denied',{sessionId,reason:extended.reason});
+      return undefined;
+    }
+    if (extended?.status === 'resolved') {
+      const target = extended.route;
+      if (authorize && !authorize(target,target.owner)) { audit.record('route-resolver-denied',{sessionId,reason:'owner-denied'}); return undefined; }
+      const stores = storeFor?.(target.channel);
+      if (!stores) return undefined;
+      const {owner,...route} = target;
+      return {routeKey:routeKey(route),route,stores,owner};
+    }
+    if (scheduled === undefined) return permitted(resolveRoute(sessionId));
+    // 直接装配出站模块的旧调用方仍可使用 scheduleRoutes；插件组合走扩展注册表。
+    for (const scheduleId of resolveExtensionRoute ? [] : scheduled.scheduleIds) {
       const record = scheduleRoutes?.routeOf(scheduleId);
       if (record === undefined || typeof record.channel !== 'string' ||
           typeof record.account !== 'string' || typeof record.chatId !== 'string') continue;
@@ -249,7 +269,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         ...(record.threadId === undefined ? {} : { threadId: record.threadId }) };
       const stores = storeFor?.(record.channel);
       if (stores === undefined) continue;
-      return { routeKey: routeKey(chat), route: chat, stores };
+      return { routeKey:routeKey(chat), route:chat, stores, owner:record.owner };
     }
     // 没有来源回溯依赖时退回当前绑定：行为与加入 history 回溯之前一致。
     const origin = resolveOrigin === undefined ? resolveRoute(sessionId) : resolveOrigin(sessionId);
@@ -259,9 +279,29 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         noteOwnerDenied(sessionId, scheduled.scheduleIds[0], origin.route.channel, owner);
         return undefined;
       }
-      return origin;
+      return permitted(origin);
     }
-    return resolveNotify();
+    return permitted(resolveNotify());
+  }
+
+  /** @param {DeliveryRoute|undefined} resolved */
+  function permitted(resolved) {
+    return resolved && (!authorize || authorize(resolved.route,resolved.owner ?? resolved.entry?.userId)) ? resolved : undefined;
+  }
+  /** @param {Delivery} delivery */
+  function canDeliver(delivery) {
+    if (!authorize) return true;
+    const current = resolveDelivery(delivery.sessionId);
+    const owner = current?.owner ?? current?.entry?.userId;
+    return current !== undefined && current.routeKey === delivery.routeKey &&
+      (owner === undefined || delivery.owner === undefined || owner === delivery.owner) &&
+      authorize(parseRouteKey(delivery.routeKey),delivery.owner);
+  }
+  /** @param {Delivery} delivery */
+  function deliveryAdapter(delivery) {
+    const adapter = adapterFor(delivery.channel);
+    if (!authorize) return adapter;
+    return authorizedAdapter(adapter,()=>adapterFor(delivery.channel) === adapter && canDeliver(delivery));
   }
 
   /**
@@ -369,6 +409,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (sameStore && clean) {
       deliveries.delete(keyOf(delivery.routeKey, delivery.sessionId, delivery.turn));
       delivery.routeKey = resolved.routeKey;
+      delivery.owner = resolved.owner ?? resolved.entry?.userId;
       delivery.channel = resolved.route.channel;
       delivery.chatId = resolved.route.chatId;
       if (resolved.route.threadId === undefined) delete delivery.threadId;
@@ -505,13 +546,16 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * @param {import('./protocol.js').ChatRef & { channel: string }} chat
+   * @param {import('./protocol.js').ChatRef & { channel: string, account?:string }} chat
    * @param {string} text
-   * @param {{ buttons?: import('./protocol.js').Button[][], throws?: boolean }} [options]
+   * @param {{ buttons?: import('./protocol.js').Button[][], throws?: boolean, owner?:string }} [options]
    * @returns {Promise<{ messageId?: string }>}
    */
   async function sendDirect(chat, text, options = {}) {
-    const adapter = adapterFor(chat.channel);
+    const rawAdapter = adapterFor(chat.channel);
+    const route = { ...chat, account:chat.account ?? rawAdapter?.account ?? 'default' };
+    const owner = options.owner ?? allRoutes().find(item=>routeKey(item.route)===routeKey(route))?.entry.userId;
+    const adapter = !authorize ? rawAdapter : authorizedAdapter(rawAdapter,()=>adapterFor(chat.channel)===rawAdapter && authorize(route,owner));
     if (adapter === undefined) {
       logger.warn(`channel-core: 通道 ${chat.channel} 未注册，出站被丢弃`);
       return {};
@@ -551,6 +595,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     /** @type {Delivery} */
     const delivery = {
       routeKey,
+      owner:resolved.owner ?? resolved.entry?.userId,
       sessionId,
       channel: resolved.route.channel,
       chatId: resolved.route.chatId,
@@ -607,7 +652,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    */
   function startTyping(delivery) {
     if (config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined || delivery.presentation?.policy.typing === 'off') return;
-    const adapter = adapterFor(delivery.channel);
+    const adapter = deliveryAdapter(delivery);
     if (typeof adapter?.typing !== 'function') return;
     const chat = { chatId: delivery.chatId, ...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}), ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const ping = () => {
@@ -640,7 +685,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * @returns {Promise<void>}
    */
   async function flushDraft(delivery) {
-    if (delivery.finalized) return;
+    if (delivery.finalized || !canDeliver(delivery)) return;
     if (delivery.reply !== undefined) {
       const body = delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false);
       const stage = progressLine(delivery) || (body ? '' : '正在处理…');
@@ -656,7 +701,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (delivery.kind === 'user') startTyping(delivery);
     const text = draftText(delivery, delivery.showProgress);
     if (text.trim() === '') return;
-    const adapter = adapterFor(delivery.channel);
+    const adapter = deliveryAdapter(delivery);
     if (adapter === undefined || (delivery.presentation === undefined
       ? adapter.capabilities?.streaming === false : delivery.presentation.effectiveReply !== 'stream')) return;
     const chat = { chatId: delivery.chatId, ...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}), ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
@@ -921,7 +966,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     finalizing.add(turnKey);
 
     const chat = { chatId: current.chatId, ...(current.replyTo ? { replyTo: current.replyTo } : {}), ...(current.threadId === undefined ? {} : { threadId: current.threadId }) };
-    const adapter = adapterFor(current.channel);
+    const adapter = deliveryAdapter(current);
     const chatKey = chatKeyOf({ channel: current.channel, ...chat });
     const nativeChannel = adapter?.openReply !== undefined;
 
@@ -979,6 +1024,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         return;
       }
       if (current.reply !== undefined) {
+        if (!canDeliver(current)) throw new Error('投递目标已撤销');
         current.messageId = (await current.reply.finish(first)).messageId;
       } else if (current.messageId === null || !canEdit(current.channel)) {
         const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, options));
@@ -1071,7 +1117,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
         if (entry.segments && candidate.route.channel === 'telegram') {
           const owner = candidate.stores.routes.get(entry.routeKey)?.userId;
           if (owner && !(config.owners?.telegram ?? []).includes(owner)) continue;
-          const adapter = adapterFor('telegram');
+          const rawAdapter = adapterFor('telegram');
+          const adapter = !authorize ? rawAdapter : authorizedAdapter(rawAdapter,()=>adapterFor('telegram')===rawAdapter && authorize(candidate.route,owner));
           if (!adapter) continue;
           const chat = { chatId: candidate.route.chatId, threadId: candidate.route.threadId };
           try {
@@ -1083,7 +1130,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
           } catch (error) { logger.warn('Telegram 终稿恢复待处理 · ' + messageOf(error)); }
           continue;
         }
-        const adapter = adapterFor(candidate.route.channel);
+        const rawAdapter = adapterFor(candidate.route.channel);
+        const adapter = !authorize ? rawAdapter : authorizedAdapter(rawAdapter,()=>adapterFor(candidate.route.channel)===rawAdapter && authorize(candidate.route,candidate.entry?.userId ?? ('owner' in candidate ? candidate.owner : undefined)));
         if (!entry.finalPending && entry.messageId !== null && adapter !== undefined) {
           const head = splitForDelivery(entry.text, config)[0] ?? '';
           const notice = entry.text.trim() === ''
@@ -1121,7 +1169,23 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     pendingReplies.clear();
   }
 
+  async function revokeUnauthorized(reason = 'owner-revoked') {
+    if (!authorize) return;
+    for (const [key,delivery] of deliveries) {
+      if (delivery.finalized || authorize(parseRouteKey(delivery.routeKey),delivery.owner)) continue;
+      delivery.finalized = true;
+      if (delivery.timer) clearTimeout(delivery.timer);
+      stopTyping(delivery);
+      deliveries.delete(key);
+      if (delivery.kind === 'user') state.consumeInFlight(delivery.routeKey);
+      const entry = await delivery.ledgerReady;
+      await delivery.stores.ledger.abandon(entry.id,reason);
+    }
+    heartbeat.update({inFlight:state.inFlightCount});
+  }
+
   return {
+    revokeUnauthorized,
     onAssistantStream,
     onSessionEvent,
     retryPending: (/** @type {string} */ id) => recoverInterrupted('telegram', id),
@@ -1162,6 +1226,7 @@ async function draftRecord(delivery, patch) {
  * @typedef {object} Delivery
  * @property {string} routeKey
  * @property {string} sessionId
+ * @property {string} [owner]
  * @property {string} channel
  * @property {string} chatId
  * @property {string} [threadId]
@@ -1340,7 +1405,7 @@ function isHighSurrogate(code) {
 }
 
 /**
- * @param {{ channel: string, chatId: string, threadId?: string }} chat
+ * @param {{ channel: string, account?:string, chatId: string, threadId?: string }} chat
  * @returns {string}
  */
 function chatKeyOf(chat) {

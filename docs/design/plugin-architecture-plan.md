@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1a 已落地，后续按 M1b → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1a、M1b 已落地，后续按 M2a → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -286,8 +286,8 @@ flowchart TB
 | 阶段 | 状态 | 结果或后续工作 |
 | --- | --- | --- |
 | M1a | 已完成 | 中立运行时、模式解析、诊断注册表和独立通道探针；启动器零通道包依赖 |
-| M1b | 下一阶段 | 命令、回调、入站转换、出站解析扩展点，以及 owner 与适配器注销契约 |
-| M2a / M2b | 待实施 | 基于扩展点抽离运维桥和 STT |
+| M1b | 已完成 | 命令、回调票据、入站转换、三态出站解析及只读绑定查询；统一 owner 策略与适配器注销原语 |
+| M2a / M2b | 下一阶段 | 基于扩展点抽离运维桥和 STT |
 | M3a / M3b | 待实施 | 完整迁移守护底座、角色、任务与调度路由 |
 | M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
 
@@ -306,6 +306,8 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 - **验收**：`assistant-startup` 零通道包依赖；单测覆盖 doctor id 冲突、超时、跳过/失败退出码、卸载清理；`pnpm check:preset` 与相关包测试通过。
 
 ### M1b：开放 `channel-core` 扩展点与不可绕过的安全契约
+
+**状态：已完成。** 接口、权限口径与生命周期边界见 [消息通道扩展契约](../notes/channel-extension-contract.md)。
 - **范围**：
   1. 在 `channel-core` 新增 `registerCommand`、`registerCallback`、`registerInboundTransform`、`registerOutboundRouteResolver`，均返回带所有权 token 的幂等注销函数。
   2. `registerAdapter` 保留返回 `ChannelHost` 兼容层，补充 `host.unregister()`；支持适配器声明 `owners`（严格区分键缺失与显式 `[]`，不做并集扩权）。

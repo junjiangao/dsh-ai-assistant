@@ -155,7 +155,7 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 
 - 非空 `DSH_WECOM_INSTANCES` 以清单为准。每个实例的模式只读对应的 `DSH_WECOM_<实例名大写>_MODE`，包括 `wecom`。模式缺失时诊断指出缺少的变量，空值表示停用。旧多实例配置升级前补齐实例级模式，可运行 `dsh-assistant doctor` 查看迁移提示。全局 `DSH_WECOM_MODE` 用于兼容无清单的单实例。
 - 实例名中的连字符转为下划线。各实例显式填写当前模式所需的凭据和白名单。自建应用与桥接实例使用不同的回调端口。若更换机器人 ID、应用身份或传输模式，使用新实例名并核对需要迁移的角色绑定，保留既有收件箱和投递记录。
-- 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单可从 `DSH_WECOM_WECOM_ALLOWED_USERS` 读取。
+- 核心未配置该实例的 `owners` 键时，自动采用实例的 `allowedUsers`，无需重复填写白名单。若需要额外收紧，可在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 添加同名键，如 `work: ['work-owner-id']`；显式 `[]` 拒绝全部用户。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单仍从实例或兼容环境变量读取。
 - 智能机器人展示可用 `off`（仅终稿，默认）、`status`（进度与终稿）或 `stream`（原位流式正文）。优先级为实例 Web 覆盖、实例环境变量、全局 `DSH_WECOM_STREAMING`、默认值。通过「设置 → 个人助手 → 消息通道」修改展示或恢复部署默认。传输配置仍通过环境文件重启生效。自建应用与桥接提供终稿投递。
 - 每个智能机器人可在同一页面关闭「显示思考与进度提示」，从下一条消息起生效。部署默认由实例的 `DSH_WECOM_<实例名大写>_SHOW_THINKING`、全局 `DSH_WECOM_SHOW_THINKING` 依次决定，缺省为 `true`。关闭后，`status` 等待终稿，`stream` 等首段正文再开流。若正文超过企微 5 秒的流式首帧窗口才出现，改为投递终稿。
 - 企业微信自建应用可在同一页面选择出站消息格式：`text`（默认，微信插件也能看）或 `markdown`（只支持企业微信的标题、加粗、链接、列表等子集，微信插件里看不到）。优先级为实例 Web 覆盖、实例环境变量 `DSH_WECOM_<实例名大写>_MSG_FORMAT`、全局 `DSH_WECOM_MSG_FORMAT`、默认 `text`；切换后下一条消息生效，选择「恢复部署默认」删除覆盖。智能机器人、桥接与占位符模式不使用该设置。
@@ -251,4 +251,4 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
 - **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
 - **Telegram 卡片缺失**：确认受管服务已读取真实的 `TELEGRAM_BOT_TOKEN`，修改后重启服务。使用占位值的默认 Profile 不会启动 Telegram。
-- **企业微信实例已连接但收不到消息**：在 `channel-core.config.owners` 中检查实例同名白名单。连接状态只反映传输，授权由通道核心判断。
+- **企业微信实例已连接但收不到消息**：先检查实例 `allowedUsers`，再检查 `channel-core.config.owners` 是否有同名覆盖；显式空覆盖仍会拒收。连接状态只反映传输。

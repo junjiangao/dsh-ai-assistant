@@ -26,7 +26,7 @@
  * 收据去重与 `requestId` 幂等都靠它。
  * @typedef {object} InboundEvent
  * @property {string} channel 适配器 id，例如 `telegram`
- * @property {string} account 平台账号标识（同一通道多账号时区分；单账号写 `default`）
+ * @property {string} account 平台账号标识（每个适配器 ID 绑定一个账号；多账号使用不同 ID，单账号默认 `default`）
  * @property {string} rawId 平台事件唯一标识
  * @property {string} userId 发送者 id（用于白名单）
  * @property {string} chatId 会话位置
@@ -76,6 +76,9 @@
 /**
  * @typedef {object} ChannelAdapter
  * @property {string} id
+ * @property {string} [account] 默认 default；host 只接受该账号的事件
+ * @property {readonly string[]} [owners] 仅核心 owners 缺少该通道键时采纳
+ * @property {(commands:Array<{name:string,description:string}>)=>Promise<number|void>} [setCommandMenu]
  * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean, streaming?: boolean }} [capabilities]
  *   平台能力声明；缺省视为全支持。`edit: false` 的通道（企业微信/微信）不会收到流式草稿编辑，
  *   core 只在回合结束时发一条终稿。
@@ -107,6 +110,8 @@
 /**
  * core 交给适配器的宿主面。
  * @typedef {object} ChannelHost
+ * @property {()=>Promise<void>} unregister 停收并停止适配器；幂等且不会注销同 ID 的后继注册
+ * @property {(owners:readonly string[])=>Promise<void>} updateOwners 更新适配器自己的白名单；核心显式配置仍优先
  * @property {(event: InboundEvent, options?: { prepareAttachments?: (event: InboundEvent) => Promise<void> }) => Promise<IngestResult>} ingest
  * @property {{ get: () => number | string | null }} cursor 只读游标（core 负责推进）
  * @property {(next: number | string) => Promise<{ advanced: boolean }>} advanceCursor 仅用于"确定丢弃"的事件（未识别的 update 类型），不写收据

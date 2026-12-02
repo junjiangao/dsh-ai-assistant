@@ -57,7 +57,17 @@ export function apply(ctx, rawConfig = {}) {
   });
 
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
-  const adapter = { ...transportAdapter, entryDefaults: () => {
+  const adapter = { ...transportAdapter,
+    owners:(process.env.TELEGRAM_OWNER_ID ?? '').split(',').map(value=>value.trim()).filter(Boolean),
+    async setCommandMenu(commands) {
+      const count = await transportAdapter.setCommandMenu(commands);
+      if (typeof transport.setMyCommands === 'function') {
+        const menu = commands.map(item=>({command:item.name,description:item.description}));
+        await transport.setMyCommands({commands:menu,scope:{type:'all_private_chats'}});
+        await transport.setMyCommands({commands:menu.filter(item=>item.command !== 'topic'),scope:{type:'all_group_chats'}});
+      }
+      return count;
+    }, entryDefaults: () => {
     const current = replies.read();
     return { streaming: true, selected: { reply: config.streaming === 'off' ? 'final' : 'stream',
       progress: current.showThinking ? 'on' : 'off', trigger: config.groupTrigger },
@@ -79,24 +89,14 @@ export function apply(ctx, rawConfig = {}) {
   ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
   if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
 
-  adapter.start(host).catch((error) => ctx.logger.error(`channel-telegram: 轮询启动失败：${error instanceof Error ? error.message : String(error)}`));
+  adapter.start(host).catch(async error=>{
+    ctx.logger.error('channel-telegram: 轮询启动失败：'+String(error));
+    await host.unregister?.().catch((/** @type {unknown} */ failure)=>ctx.logger.warn('channel-telegram: 注销失败：'+String(failure)));
+  });
 
-  // 客户端 "/" 菜单：一次启动注册一次。失败只告警——菜单看不到不影响长轮询与命令本身。
-  if (typeof channelCore.botCommands === 'function') {
-    const commands = channelCore.botCommands();
-    void transportAdapter.setCommandMenu(commands)
-      .then(async (count) => {
-        if (typeof transport.setMyCommands === 'function') {
-          const menu = commands.map((/** @type {{name:string,description:string}} */ item) => ({ command: item.name, description: item.description }));
-          await transport.setMyCommands({ commands: menu, scope: { type: 'all_private_chats' } });
-          await transport.setMyCommands({ commands: menu.filter((/** @type {{command:string}} */ item) => item.command !== 'topic'), scope: { type: 'all_group_chats' } });
-        }
-        ctx.logger.info(`channel-telegram: 已注册 ${count} 条命令菜单`);
-      })
-      .catch((error) => ctx.logger.warn(`channel-telegram: 命令菜单注册失败：${error instanceof Error ? error.message : String(error)}`));
-  }
-
+  // 菜单由核心在注册 / 注销命令时串行同步，保留 Telegram 的各 scope。
   ctx.effect(() => async () => {
-    await transportAdapter.stop();
+    if (typeof host.unregister === 'function') await host.unregister();
+    else await transportAdapter.stop();
   }, 'channel-telegram: poll loop');
 }
