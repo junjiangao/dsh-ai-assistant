@@ -9,9 +9,13 @@
 #   @NODE_BIN_DIR@ Node 的绝对目录（fnm 默认别名）—— 必须给绝对路径：
 #                  systemd 用户单元拿不到版本管理器的 shell 初始化 PATH，裸 node 会找不到。
 #   @PNPM_BIN_DIR@ pnpm 的 bin 目录
+#   @SERVICE_PATH_ENV@ 渲染后的 PATH 赋值（PATH=... 或含空格时的 "PATH=..."），
+#                      由 deploy/install.sh 合并 NODE_BIN_DIR、PNPM_BIN_DIR、~/.local/bin、
+#                      净化后的当前用户 PATH 与系统基础路径生成。
 #
 # 单元的运行约定：
-#  1. PATH 里放绝对路径；用 fnm 的 aliases/default 跟随默认版本，升级 node 后无需重跑 install.sh；
+#  1. PATH 里放绝对路径并过滤会话临时目录（如 fnm_multishells）；用 fnm 的 aliases/default
+#     跟随默认版本，升级 node 后无需重跑 install.sh；
 #  2. 不写 network-online.target：它不属于用户管理器，写了是无效依赖。
 #
 # Web 控制台由本单元内的 dsh 进程提供，默认监听 127.0.0.1:18080（DSH_ASSISTANT_WEB_PORT 可改，
@@ -40,7 +44,7 @@ ExecStart=@DSH_BIN@ --profile assistant
 Environment=DSH_HOME=@ASSISTANT_HOME@
 Environment=ASSISTANT_HOME=@ASSISTANT_HOME@
 Environment=HOME=%h
-Environment=PATH=@NODE_BIN_DIR@:@PNPM_BIN_DIR@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=@SERVICE_PATH_ENV@
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
 Environment=DSH_ASSISTANT_WATCHDOG=1
 EnvironmentFile=@CONFIG_DIR@/env

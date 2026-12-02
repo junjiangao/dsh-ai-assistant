@@ -187,6 +187,43 @@ else
 fi
 PNPM_BIN_DIR="$(dirname "$(readlink -f "$PNPM_BIN")")"
 
+# 合并并净化服务 PATH：
+#   1. 置顶 NODE_BIN_DIR、PNPM_BIN_DIR、~/.local/bin（保证运行时与标准 CLI 分发目录优先且稳定）；
+#   2. 继承安装时当前用户的 $PATH，过滤空项、相对路径及会话临时目录（/run/user/*、/tmp/*、fnm_multishells）；
+#   3. 末尾兜底 /usr/local/bin、/usr/bin、/bin，按出现顺序去重；
+#   4. 按 systemd Environment= 语法转义 % 与含空白/引号的路径。
+SERVICE_PATH="$(node -e '
+const [nodeDir, pnpmDir, localBin, userPath] = process.argv.slice(1);
+const seen = new Set();
+const out = [];
+const push = (entry, filterVolatile) => {
+  if (!entry || !entry.startsWith("/")) return;
+  const normalized = entry.length > 1 ? entry.replace(/\/+$/u, "") : entry;
+  if (filterVolatile) {
+    if (/^\/run\/user(?:\/|$)/u.test(normalized)) return;
+    if (/^\/tmp(?:\/|$)/u.test(normalized)) return;
+    if (/(?:^|\/)fnm_multishells(?:\/|$)/u.test(normalized)) return;
+  }
+  if (seen.has(normalized)) return;
+  seen.add(normalized);
+  out.push(normalized);
+};
+for (const entry of [nodeDir, pnpmDir, localBin]) push(entry, false);
+for (const entry of String(userPath || "").split(":")) push(entry, true);
+for (const entry of ["/usr/local/bin", "/usr/bin", "/bin"]) push(entry, false);
+process.stdout.write(out.join(":"));
+' "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$HOME/.local/bin" "${PATH:-}")"
+
+SERVICE_PATH_ENV="$(node -e '
+const value = process.argv[1].replaceAll("%", "%%");
+const assignment = "PATH=" + value;
+if (/[\s"\x27\\]/u.test(value)) {
+  process.stdout.write("\"" + assignment.replace(/\\/gu, "\\\\").replace(/"/gu, "\\\"") + "\"");
+} else {
+  process.stdout.write(assignment);
+}
+' "$SERVICE_PATH")"
+
 # gen-preset.mjs 依赖 js-yaml；首次从 GitHub 克隆的缓存没有 node_modules，按需补齐。
 if [ "$DRY_RUN" -eq 0 ] && [ ! -d "$REPO_ROOT/node_modules/js-yaml" ]; then
   say "install: 准备 $REPO_ROOT 的部署脚本依赖"
@@ -393,14 +430,26 @@ render() {
   fi
   local temporary
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
-  if ! sed -e "s#@REPO_ROOT@#$REPO_ROOT#g" \
-      -e "s#@DSH_BIN@#$DSH_BIN#g" \
-      -e "s#@ASSISTANT_HOME@#$ASSISTANT_HOME#g" \
-      -e "s#@DSH_HOME@#$DSH_HOME#g" \
-      -e "s#@CONFIG_DIR@#$CONFIG_DIR#g" \
-      -e "s#@NODE_BIN_DIR@#$NODE_BIN_DIR#g" \
-      -e "s#@PNPM_BIN_DIR@#$PNPM_BIN_DIR#g" \
-      "$template" > "$temporary" || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
+  if ! node -e '
+const fs = require("node:fs");
+const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv] = process.argv.slice(1);
+let content = fs.readFileSync(templatePath, "utf8");
+const replacements = [
+  ["@REPO_ROOT@", repoRoot],
+  ["@DSH_BIN@", dshBin],
+  ["@ASSISTANT_HOME@", assistantHome],
+  ["@DSH_HOME@", dshHome],
+  ["@CONFIG_DIR@", configDir],
+  ["@NODE_BIN_DIR@", nodeBinDir],
+  ["@PNPM_BIN_DIR@", pnpmBinDir],
+  ["@SERVICE_PATH_ENV@", servicePathEnv],
+];
+for (const [token, value] of replacements) {
+  content = content.replaceAll(token, value);
+}
+fs.writeFileSync(outPath, content, "utf8");
+' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" \
+      || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1
   fi
