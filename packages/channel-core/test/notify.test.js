@@ -13,7 +13,7 @@ import { RuntimeState } from '../src/runtime.js';
 import { ChannelStores } from '../src/stores.js';
 import { parseRouteKey } from '../src/util.js';
 import { createFakeAdapter } from './support/fake-dsh.js';
-import { eventually } from './support/wait.js';
+import { eventually, settle } from './support/wait.js';
 
 describe('通知路由：解析与持久化', () => {
   it('接受 channel:chat、channel:chat:thread 与显式账号写法', () => {
@@ -124,6 +124,16 @@ const scheduleMessage = { type: 'user/message', seq: 0, data: { role: 'user', co
 /** 人类消息（Web 控制台里直接发的那种）。 */
 const humanMessage = { type: 'user/message', seq: 0, data: { role: 'user', content: [{ type: 'text', text: '在 Web 里问一句' }], source: { kind: 'user' } } };
 
+/** @param {string} dir @returns {string} 整个审计目录拼成一段文本 */
+function auditTextOf(dir) {
+  return readdirSync(join(dir, 'audit')).map((name) => readFileSync(join(dir, 'audit', name), 'utf8')).join('');
+}
+
+/** @param {string} dir @returns {any[]} */
+function auditRecordsOf(dir) {
+  return auditTextOf(dir).trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line));
+}
+
 describe('通知路由：调度输出主动推送', () => {
   it('没有聊天绑定的调度回合，终稿推到默认通知路由', async () => {
     const h = await harness({ notify: 'telegram:99' });
@@ -199,5 +209,40 @@ describe('通知路由：调度输出主动推送', () => {
     await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
     await eventually(() => h.adapter.outbox.length > 0);
     assert.equal(h.adapter.outbox.every((entry) => entry.chatId === '42'), true, '不应推到 99');
+  });
+
+  // 真机顺序：dsh-schedule 先发 turn/start，带 source.kind 的用户消息晚一步到。
+  // 早先把这两条事件按 no-route 记账的后果是：真的推成功也照样显示"丢了 2 条"，
+  // 而没配通知路由时又会被去重键吞掉唯一能指出 /notify here 的那条原因。
+  it('turn/start 早于调度消息到达：投递成功时不留 outbound-dropped', async () => {
+    const h = await harness({ notify: 'telegram:99' });
+    const start = { type: 'turn/start', data: { turn: 3 } };
+    const answer = { type: 'assistant/message', seq: 2, data: { turn: 3, step: 0, message: { content: [{ type: 'text', text: '真实的调度输出' }] } } };
+    const s = h.session('session-late', [start, scheduleMessage, answer]);
+    await h.outbound.onSessionEvent(s, start);
+    await h.outbound.onSessionEvent(s, scheduleMessage);
+    await h.outbound.onSessionEvent(s, answer);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } });
+    await eventually(() => h.adapter.outbox.some((entry) => entry.text.includes('真实的调度输出')), { label: 'notify push' });
+    assert.equal(h.state.droppedCount, 0, '推送成功就不该记为未投递');
+    assert.doesNotMatch(auditTextOf(h.dir), /outbound-dropped/u);
+  });
+
+  it('turn/start 早于调度消息且没有通知路由：只记一条 schedule-no-notify', async () => {
+    const h = await harness();
+    const start = { type: 'turn/start', data: { turn: 4 } };
+    const answer = { type: 'assistant/message', seq: 2, data: { turn: 4, step: 0, message: { content: [{ type: 'text', text: '没人接的调度输出' }] } } };
+    const s = h.session('session-late-drop', [start, scheduleMessage, answer]);
+    await h.outbound.onSessionEvent(s, start);
+    await h.outbound.onSessionEvent(s, scheduleMessage);
+    await h.outbound.onSessionEvent(s, answer);
+    await h.outbound.onSessionEvent(s, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } });
+    await settle();
+    assert.equal(h.adapter.outbox.length, 0);
+    assert.equal(h.state.droppedCount, 1, '同一回合只记一次，不按事件数膨胀');
+    const drops = auditRecordsOf(h.dir).filter((record) => record.kind === 'outbound-dropped');
+    assert.equal(drops.length, 1);
+    assert.equal(drops[0].reason, 'schedule-no-notify', '调度来源要能指出 /notify here');
+    assert.equal(drops[0].turn, 4);
   });
 });

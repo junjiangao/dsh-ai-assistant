@@ -159,6 +159,16 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   const droppedTurns = new Set();
 
   /**
+   * 已经观察到"这一回合暂时没有可投递目标"的会话（sessionId → { turn? }）。
+   *
+   * 只记内存、不落审计：调度来源的 `user/message` 可能晚于 `turn/start` 到达，
+   * 判定原因必须等到回合真正产出内容或结束时再定，否则会把整轮误标成 `no-route`，
+   * 并用去重键把随后正确的 `schedule-no-notify` 一起吞掉。
+   * @type {Map<string, { turn?: number }>}
+   */
+  const pendingDrops = new Map();
+
+  /**
    * 最近的用户输入来自调度器的会话（设计文档 §7.6）。
    *
    * 判据只能是**这一轮的用户消息**来源：`user/message` 的 `data.source.kind === 'schedule'`。
@@ -197,7 +207,33 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * 会话没有可投递目标时的处置：**不投递**，但必须留痕。
+   * 这一回合此刻该记成哪种未投递原因：调度发起且没配默认通知路由时，要指出可修的动作。
+   * @param {string} sessionId
+   * @returns {'no-route'|'schedule-no-notify'}
+   */
+  function dropReason(sessionId) {
+    return isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route';
+  }
+
+  /**
+   * 先记下"这一回合没有可投递目标"，**不**落审计、不计数。
+   * @param {string} sessionId
+   * @param {unknown} turn
+   * @returns {void}
+   */
+  function notePendingDrop(sessionId, turn) {
+    if (!pendingDrops.has(sessionId) && pendingDrops.size >= 500) pendingDrops.clear();
+    const seen = typeof turn === 'number' ? turn : pendingDrops.get(sessionId)?.turn;
+    pendingDrops.set(sessionId, seen === undefined ? {} : { turn: seen });
+  }
+
+  /** @param {string} sessionId @returns {void} */
+  function clearPendingDrop(sessionId) {
+    pendingDrops.delete(sessionId);
+  }
+
+  /**
+   * 会话确认没有可投递目标：**不投递**，但必须留痕。
    *
    * 这类会话通常来自 `schedule` 的 `new`/`new_once` 目标：宿主侧创建、路由表里没有它。
    * 早先这里直接 `return`，于是"消息蒸发"在审计、心跳、日志里都看不到。
@@ -205,10 +241,10 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
    * 以及本轮是调度发起但没配置默认通知路由（`schedule-no-notify`，用户可 /notify here 修）。
    * @param {string} sessionId
    * @param {unknown} turn
-   * @param {'no-route'|'schedule-no-notify'} [reason]
    * @returns {void}
    */
-  function noteDrop(sessionId, turn, reason = 'no-route') {
+  function recordDrop(sessionId, turn) {
+    const reason = dropReason(sessionId);
     const key = `${sessionId}\u0000${typeof turn === 'number' ? turn : 'unknown'}`;
     if (droppedTurns.has(key)) return;
     // 无路由的会话可能是长期的定时会话，别让集合无界增长。
@@ -225,6 +261,31 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       : '会话没有聊天绑定，也没有默认通知路由';
     logger.warn(`channel-core: 会话 ${sessionId} 第 ${typeof turn === 'number' ? turn : '?'} 回合的输出没有投递：${hint}`);
     heartbeat.update({ dropped: state.droppedCount });
+  }
+
+  /**
+   * 结算这一回合的未投递记录：优先用事件自带的回合号，其次用之前观察到的。
+   * 只有在已经产出内容或回合结束时才调用——那时"谁发起的这一轮"才说得清。
+   * @param {string} sessionId
+   * @param {unknown} turn
+   * @returns {void}
+   */
+  function flushDrop(sessionId, turn) {
+    const pending = pendingDrops.get(sessionId);
+    pendingDrops.delete(sessionId);
+    recordDrop(sessionId, typeof turn === 'number' ? turn : pending?.turn);
+  }
+
+  /**
+   * 这条 assistant 消息里有没有真正的正文（只有工具调用的消息不算"输出"）。
+   * @param {any} message
+   * @returns {boolean}
+   */
+  function hasText(message) {
+    for (const block of message?.content ?? []) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') return true;
+    }
+    return false;
   }
 
   /**
@@ -460,9 +521,10 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
     if (typeof sessionId !== 'string') return;
     const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
-      noteDrop(sessionId, frame?.turn, isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route');
+      notePendingDrop(sessionId, frame?.turn);
       return;
     }
+    clearPendingDrop(sessionId);
     const delivery = typeof frame?.turn === 'number' && adapterFor(resolved.route.channel)?.openReply !== undefined
       ? deliveries.get(keyOf(resolved.routeKey, frame.turn)) : deliveryFor(resolved.routeKey, frame?.turn);
     if (delivery === undefined || delivery.finalized) return;
@@ -514,9 +576,15 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
     const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
-      noteDrop(sessionId, event.data?.turn, isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route');
+      // 调度回合的 turn/start 常常早于带 source.kind 的用户消息：真正有输出或回合结束时才算账。
+      if (event.type === 'turn/end' || (event.type === 'assistant/message' && hasText(event.data?.message))) {
+        flushDrop(sessionId, event.data?.turn);
+      } else {
+        notePendingDrop(sessionId, event.data?.turn);
+      }
       return;
     }
+    clearPendingDrop(sessionId);
 
     if (event.type === 'turn/start') {
       const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0;
