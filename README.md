@@ -31,9 +31,11 @@
 
 ```sh
 pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
-cargo install --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
+cargo install --root ~/.local --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
 dsh-assistant install
 ```
+
+预编译二进制分发与上述 `--root ~/.local` 安装均将 `dsh-assistant` 放到 `~/.local/bin`（请确保 `~/.local/bin` 在 shell 的 `PATH` 中）；若使用默认 `cargo install` 本地编译安装到 `~/.cargo/bin`，请确保 `~/.cargo/bin` 在用户 `PATH` 中。
 
 安装默认从 GitHub 拉取代码：把 `--repo-url`（默认 `https://github.com/junjiangao/dsh-ai-assistant.git`）的
 `--ref`（默认 `main`）同步到数据根内的本地缓存 `~/.dsh-assistant/repo`（首次 `git clone --depth 1`，
@@ -107,6 +109,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 - `/usage [turn|session]` 查看最近已完成回合或当前会话的用量
 - `/retry`：重试最近一次失败或中断的请求
 - `/notify [here|off|auto|status]` 管理定时任务结果的默认 IM 推送目标
+- `/upgrade [check|run|status]`：两阶段升级（仅限私聊 owner 或单 owner / 群管理员）。默认 `/upgrade` 或 `/upgrade check` 只读检查 DSH 版本与 `upgrade --dry-run` 预检；确认后（Telegram 内联按钮或 `/upgrade run`）通过独立 `systemd-run --user` 单元脱离服务 cgroup 执行维护升级，服务重启后自动向原聊天回报结果，期间可用 `/upgrade status` 查看进度与日志尾部
 
 完整命令、作用范围与 Telegram／企微兼容规则见[消息通道命令与设置](docs/design/im-command-and-settings-plan.md)。
 
@@ -166,27 +169,33 @@ daemon 启动时会把该目录幂等登记为名为 **Assistant** 的工作区�
 ### 运维与诊断
 
 ```sh
-dsh-assistant service status
+dsh-assistant service status          # 支持 status / start / stop / restart / enable / disable
+dsh-assistant health                  # 聚合检查 systemd 状态、心跳新鲜度、回环监听与单元 PATH（支持 --json）
+dsh-assistant logs -f                 # 包装 journalctl 查看服务日志（支持 -n / --since / --priority）
+dsh-assistant doctor                  # 检查实例配置、心跳新鲜度、单元 PATH 与通道状态
 dsh-assistant web
 dsh-assistant upgrade --dry-run
-dsh-assistant upgrade --maintenance
+dsh-assistant upgrade --maintenance --sync
+dsh-assistant self-update             # 更新 dsh-assistant CLI（支持 --from-release / --from-source）
 ```
 
 在 checkout 外执行安装、升级或诊断时，CLI 可查找数据根下的 `repo` 缓存。也可用 `dsh-assistant --repo <checkout> <命令>` 或 `DSH_ASSISTANT_REPO` 显式指定。
-安装和诊断沿用部署脚本。Rust 管理升级切换与回滚，底层 Profile 安装沿用部署脚本。源码版升级加 `--dsh-source <官方仓库目录>`。运行中的实例在升级前完成可预备的运行时准备，切换后用新 PID 心跳和 doctor 验收。升级失败会恢复旧 Profile 和用户单元，并重新拉起原本运行的实例。进程异常中断后可执行 `dsh-assistant upgrade --recover`。单实例切换期间，通道连接会重新建立。
+安装和诊断沿用部署脚本。Rust 管理升级切换与回滚，底层 Profile 安装沿用部署脚本；传入 `--sync` 时仅同步 `$DSH_HOME/repo` 缓存（保护本地开发 checkout 不被覆盖），升级结束原子写入 `$DSH_HOME/run/upgrade-result.json` 供状态查询与 IM 重启后自动回报。源码版升级加 `--dsh-source <官方仓库目录>`。运行中的实例在升级前完成可预备的运行时准备，切换后用新 PID 心跳和 doctor 验收。升级失败会恢复旧 Profile 和用户单元，并重新拉起原本运行的实例。进程异常中断后可执行 `dsh-assistant upgrade --recover`。单实例切换期间，通道连接会重新建立。
 `dsh-assistant upgrade --dry-run` 从磁盘读取当前 DSH 的安装来源和版本，运行本地 Git、systemd 与 preset 校验。
-日志可用 `journalctl --user -u dsh-assistant.service` 查看。
+日志可用 `dsh-assistant logs` 或 `journalctl --user -u dsh-assistant.service` 查看。
 
 先停止目标实例及同一数据根的一次性任务，再使用 GNU tar 备份。示例使用默认数据根，备份目标目录须已存在。
 
 ```sh
 dsh-assistant service stop
 dsh-assistant backup --output ./assistant-backup.tar.gz
+dsh-assistant restore --input ./assistant-backup.tar.gz
+dsh-assistant uninstall               # 停用并移除用户单元，默认保留数据；加 --purge --yes 一并删除
 ```
 
 备份包含会话、调度状态、工作区和 Profile 清单，跳过运行锁、仓库缓存、发布构建和已安装依赖。
 设置 `--include-env` 才归档外部环境文件。数据根本身也可能包含凭据，应按敏感文件保存归档。
-自定义实例可传 `--home`，外部环境文件从 `ASSISTANT_CONFIG_DIR` 读取。恢复演练步骤见 [运维 CLI 设计](docs/design/rust-operations-cli.md)。
+自定义实例可传 `--home`，外部环境文件从 `ASSISTANT_CONFIG_DIR` 读取。`restore` 会校验归档无路径穿越、持有 `host.pid` 锁、按 `0600` 可选恢复 `config/env`（加 `--include-env`）并重建 Profile 依赖。详细说明见 [运维 CLI 设计](docs/design/rust-operations-cli.md)。
 
 ## 仓库结构
 

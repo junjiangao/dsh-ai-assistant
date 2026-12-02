@@ -94,9 +94,12 @@ echo "  Web 控制台：http://127.0.0.1:${WEB_PORT}（远程访问：ssh -N -L 
 
 # 监听检查：只允许 loopback（127.0.0.1 / [::1]），其它地址一律报错。
 PID_FILE="$DSH_HOME/run/host.pid"
+pid=""
+pid_alive=0
 if [ -f "$PID_FILE" ]; then
   pid="$(tr -dc '0-9' < "$PID_FILE")"
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    pid_alive=1
     listeners="$(ss -lntpH 2>/dev/null | grep "pid=$pid," || true)"
     if [ -z "$listeners" ]; then
       echo "⚠️ 监听：进程 $pid 没有任何监听端口（Web 控制台没起来？IM 通道不受影响）"
@@ -116,6 +119,140 @@ if [ -f "$PID_FILE" ]; then
   fi
 else
   echo "⚠️ 监听：没有 pid 锁，进程未运行；跳过端口检查"
+fi
+
+# 心跳新鲜度检查：heartbeat.json 时间戳距今不超过 90s，且运行中时 PID 与 host.pid 一致。
+HEARTBEAT_FILE="$DSH_HOME/run/heartbeat.json"
+if [ -f "$HEARTBEAT_FILE" ]; then
+  if command -v node >/dev/null 2>&1; then
+    hb_info="$(node -e '
+      const fs = require("node:fs");
+      try {
+        const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        if (typeof data.ts !== "number" || !Number.isFinite(data.ts)) {
+          process.stdout.write("INVALID\n");
+        } else {
+          const ageSec = Math.max(0, Math.floor((Date.now() - data.ts) / 1000));
+          const hbPid = typeof data.pid === "number" ? String(data.pid) : "";
+          process.stdout.write(`OK\t${ageSec}\t${hbPid}\n`);
+        }
+      } catch {
+        process.stdout.write("INVALID\n");
+      }
+    ' "$HEARTBEAT_FILE" 2>/dev/null || echo "INVALID")"
+    hb_state="$(printf '%s' "$hb_info" | cut -f1)"
+    hb_age="$(printf '%s' "$hb_info" | cut -f2)"
+    hb_pid="$(printf '%s' "$hb_info" | cut -f3)"
+    if [ "$hb_state" != "OK" ]; then
+      echo "❌ 心跳：heartbeat.json 格式无效" >&2
+      status=1
+    elif [ "$pid_alive" -eq 1 ]; then
+      if [ -n "$hb_pid" ] && [ "$hb_pid" != "$pid" ]; then
+        echo "❌ 心跳：PID 不匹配（heartbeat=${hb_pid}，host.pid=${pid}）" >&2
+        status=1
+      elif [ "$hb_age" -gt 90 ]; then
+        echo "❌ 心跳：已过期（${hb_age}s 前，超过 90s）" >&2
+        status=1
+      else
+        echo "✅ 心跳：新鲜（${hb_age}s 前，pid=${hb_pid:-$pid}）"
+      fi
+    else
+      if [ "$hb_age" -gt 90 ]; then
+        echo "⚠️ 心跳：已过期（${hb_age}s 前，进程未运行）"
+      else
+        echo "✅ 心跳：新鲜（${hb_age}s 前，pid=${hb_pid:-未知}）"
+      fi
+    fi
+  else
+    echo "⚠️ 心跳：node 不可用，跳过 heartbeat.json 解析"
+  fi
+else
+  if [ "$pid_alive" -eq 1 ]; then
+    echo "❌ 心跳：缺少 heartbeat.json（进程 $pid 运行中）" >&2
+    status=1
+  else
+    echo "⚠️ 心跳：缺少 heartbeat.json（进程未运行）"
+  fi
+fi
+
+# systemd 单元有效 PATH 检查：确认包含可执行 node、pnpm 及 ~/.local/bin。
+if command -v systemctl >/dev/null 2>&1; then
+  unit_load="$(systemctl --user show dsh-assistant.service -p LoadState --value 2>/dev/null || true)"
+  if [ "$unit_load" = "loaded" ]; then
+    unit_env="$(systemctl --user show dsh-assistant.service -p Environment --value 2>/dev/null || true)"
+    if command -v node >/dev/null 2>&1; then
+      path_check="$(node -e '
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const raw = process.argv[1] || "";
+        const targetHome = process.argv[2] || "";
+        const fallbackUserHome = process.argv[3] || "";
+        const envMap = {};
+        let i = 0;
+        while (i < raw.length) {
+          while (i < raw.length && /\s/.test(raw[i])) i++;
+          if (i >= raw.length) break;
+          let token = "";
+          let inQuotes = false;
+          while (i < raw.length) {
+            const ch = raw[i++];
+            if (ch === "\"") { inQuotes = !inQuotes; continue; }
+            if (ch === "\\" && inQuotes && i < raw.length) { token += raw[i++]; continue; }
+            if (/\s/.test(ch) && !inQuotes) break;
+            token += ch;
+          }
+          const eq = token.indexOf("=");
+          if (eq > 0) envMap[token.slice(0, eq)] = token.slice(eq + 1);
+        }
+        if (envMap.DSH_HOME && targetHome && path.resolve(envMap.DSH_HOME) !== path.resolve(targetHome)) {
+          process.stdout.write("OTHER_INSTANCE\n");
+          process.exit(0);
+        }
+        const pathVal = envMap.PATH || "";
+        const dirs = pathVal.split(":").filter(Boolean);
+        const isExec = (p) => {
+          try {
+            const st = fs.statSync(p);
+            return st.isFile() && (st.mode & 0o111) !== 0;
+          } catch { return false; }
+        };
+        const hasNode = dirs.some((d) => isExec(path.join(d, "node")));
+        const hasPnpm = dirs.some((d) => isExec(path.join(d, "pnpm")));
+        const userHome = envMap.HOME || fallbackUserHome;
+        const expectedLocalBin = userHome ? path.resolve(path.join(userHome, ".local", "bin")) : "";
+        const hasLocalBin = dirs.some((d) => {
+          if (expectedLocalBin && path.resolve(d) === expectedLocalBin) return true;
+          try {
+            return expectedLocalBin && fs.realpathSync(d) === fs.realpathSync(expectedLocalBin);
+          } catch { return false; }
+        });
+        const missing = [];
+        if (!hasNode) missing.push("node");
+        if (!hasPnpm) missing.push("pnpm");
+        if (!hasLocalBin) missing.push("~/.local/bin");
+        if (missing.length === 0) process.stdout.write("OK\n");
+        else process.stdout.write(`MISSING\t${missing.join(", ")}\n`);
+      ' "$unit_env" "$DSH_HOME" "$HOME" 2>/dev/null || echo "SKIP")"
+      case "$path_check" in
+        OK)
+          echo "✅ 单元 PATH：包含 node、pnpm 与 ~/.local/bin" ;;
+        OTHER_INSTANCE)
+          echo "⚠️ 单元 PATH：已加载的 dsh-assistant.service 指向其他数据根，跳过检查" ;;
+        MISSING*)
+          missing_items="${path_check#MISSING	}"
+          echo "❌ 单元 PATH：缺少 ${missing_items}" >&2
+          status=1 ;;
+        *)
+          echo "⚠️ 单元 PATH：无法解析单元环境，跳过检查" ;;
+      esac
+    else
+      echo "⚠️ 单元 PATH：node 不可用，跳过检查"
+    fi
+  else
+    echo "⚠️ 单元 PATH：未检测到已加载的 dsh-assistant.service，跳过检查"
+  fi
+else
+  echo "⚠️ 单元 PATH：systemctl 不可用，跳过检查"
 fi
 
 exit "$status"

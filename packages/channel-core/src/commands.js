@@ -43,7 +43,8 @@ const REGISTRY = Object.freeze([
   { name: 'skip', input: '[编号|all]', description: '跳过当前待答提问或拒绝审批' },
   { name: 'usage', input: '[turn|session]', description: '当前会话的模型、轮次与 token 用量' },
   { name: 'retry', description: '重放上一条消息并重新生成' },
-  { name: 'notify', input: '[here|off|status|auto]', description: '定时任务的默认推送目标' }
+  { name: 'notify', input: '[here|off|status|auto]', description: '定时任务的默认推送目标' },
+  { name: 'upgrade', input: '[check|run|status]', description: '检查 DSH 版本并执行服务升级' }
 ]);
 
 const KNOWN = new Set(REGISTRY.map((command) => command.name));
@@ -95,6 +96,9 @@ export function parseCommand(text) {
  * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} deps.entryPolicy
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} deps.canManageEntry
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} deps.canManageNotify
+ * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.canManageUpgrade]
+ * @param {ReturnType<import('./upgrade.js').createUpgradeManager>} [deps.upgrade]
+ * @param {import('./util.js').Clock} [deps.clock]
  * @param {() => any} deps.commandsService DSH 的 `commands` 服务（未挂载时返回 undefined）
  * @param {{ skip: (routeKey: string, stores: import('./stores.js').ChannelStores, userId?:string, reference?:string) => Promise<number>, pendingRefs?:(key:string, stores:import('./stores.js').ChannelStores, owner:string)=>string[], tryAnswer?: (event: import('./protocol.js').InboundEvent, route: any) => Promise<{handled: boolean}> }} deps.questions
  * @param {{ skip: (routeKey: string, userId?:string, reference?:string) => number, pendingRefs?:(key:string,owner:string)=>string[] }} deps.approvals
@@ -103,13 +107,34 @@ export function parseCommand(text) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][]}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, roleSessionMatches, tasks, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
+  const now = () => clock?.now() ?? Date.now();
   /** @type {Map<string,{shown:string[],expires:number}>} */
   const recentSessionLists = new Map();
   /** @type {Map<string,{key:string,userId:string,expires:number,level:string,model:string}>} */
   const choices = new Map();
+  /** @type {Map<string,{key:string,userId:string,expires:number}>} */
+  const upgradeConfirmations = new Map();
+
+  /**
+   * @param {import('./protocol.js').InboundEvent} event @param {string} key
+   * @returns {import('./protocol.js').Button[][] | undefined}
+   */
+  function upgradeButtons(event, key) {
+    if (event.channel !== 'telegram') return undefined;
+    if (upgradeConfirmations.size >= 256) {
+      const oldest = upgradeConfirmations.keys().next().value;
+      if (oldest !== undefined) upgradeConfirmations.delete(oldest);
+    }
+    const nonce = randomBytes(9).toString('base64url');
+    upgradeConfirmations.set(nonce, { key, userId: event.userId, expires: now() + 300000 });
+    return [[
+      { label: '确认升级', data: 'im-upgrade:run:' + nonce },
+      { label: '取消', data: 'im-upgrade:cancel:' + nonce }
+    ]];
+  }
 
   /**
    * @param {import('./protocol.js').InboundEvent} event @param {string} key
@@ -268,6 +293,9 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
           return { handled: true };
         case 'notify':
           await reply(await notifyCommand(event, context));
+          return { handled: true };
+        case 'upgrade':
+          await upgradeCommand(event, context, chat, reply);
           return { handled: true };
         case 'stop': {
           const binding = context.stores.routes.get(context.routeKey);
@@ -762,14 +790,124 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
   }
 
   /**
+   * /upgrade：两阶段升级（check 只读预检、run 脱离 cgroup 执行、status 查看进度/结果）。
+   * @param {import('./protocol.js').InboundEvent} event
+   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string }} context
+   * @param {{ channel: string, chatId: string, threadId?: string }} chat
+   * @param {(text: string, buttons?: import('./protocol.js').Button[][]) => Promise<void>} reply
+   * @returns {Promise<void>}
+   */
+  async function upgradeCommand(event, context, chat, reply) {
+    const action = (event.command?.args ?? '').trim().toLowerCase();
+    const canUpgrade = (canManageUpgrade ?? canManageNotify)(event);
+    audit.record('command-upgrade', {
+      channel: context.route.channel,
+      chatId: context.route.chatId,
+      userId: event.userId,
+      action: action === '' ? 'check' : action,
+      allowed: canUpgrade
+    });
+    if (!canUpgrade) {
+      await reply('无权执行 /upgrade：仅助理 owner（私聊或单 owner / 群管理员）可执行升级操作。');
+      return;
+    }
+    if (upgrade === undefined) {
+      await reply('当前运行环境未启用升级管理。');
+      return;
+    }
+    if (action === '' || action === 'check') {
+      const checked = await upgrade.check({ channel: context.route.channel });
+      const buttons = checked.canRun ? upgradeButtons(event, context.routeKey) : undefined;
+      await reply(checked.text, buttons);
+      return;
+    }
+    if (action === 'run') {
+      const result = await upgrade.run({
+        chat,
+        requestedBy: event.userId,
+        onStarted: async (text) => {
+          await reply(text);
+        }
+      });
+      if (!result.started && result.text !== undefined) {
+        await reply(result.text);
+      }
+      return;
+    }
+    if (action === 'status') {
+      await reply(await upgrade.status());
+      return;
+    }
+    await reply('用法：/upgrade [check|run|status]');
+  }
+
+  /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {Parameters<typeof handle>[1]} context
    */
   async function handleChoice(event, context) {
     const token = event.callback?.data;
-    if (typeof token !== 'string' || !token.startsWith('im-think:')) return false;
+    if (typeof token !== 'string') return false;
+    if (token.startsWith('im-upgrade:')) {
+      const match = /^im-upgrade:(run|cancel):([A-Za-z0-9_-]+)$/u.exec(token);
+      if (match === null) {
+        await ackChoice(event, '该升级确认已失效，请重新发送 /upgrade。')?.catch(() => undefined);
+        return true;
+      }
+      const action = match[1];
+      const nonce = match[2];
+      const pending = upgradeConfirmations.get(nonce);
+      if (!pending || pending.key !== context.routeKey || pending.expires <= now()) {
+        if (pending && pending.expires <= now()) upgradeConfirmations.delete(nonce);
+        await ackChoice(event, '该升级确认已失效，请重新发送 /upgrade。')?.catch(() => undefined);
+        return true;
+      }
+      if (pending.userId !== event.userId) {
+        audit.record('command-upgrade', {
+          channel: context.route.channel,
+          chatId: context.route.chatId,
+          userId: event.userId,
+          action: 'callback-denied',
+          reason: 'user-mismatch',
+          allowed: false
+        });
+        await ackChoice(event, '仅发起升级的用户可操作该按钮。')?.catch(() => undefined);
+        return true;
+      }
+      const canUpgrade = (canManageUpgrade ?? canManageNotify)(event);
+      upgradeConfirmations.delete(nonce);
+      if (!canUpgrade) {
+        audit.record('command-upgrade', {
+          channel: context.route.channel,
+          chatId: context.route.chatId,
+          userId: event.userId,
+          action: 'callback-denied',
+          reason: 'unauthorized',
+          allowed: false
+        });
+        await ackChoice(event, '无权执行升级操作。')?.catch(() => undefined);
+        return true;
+      }
+      if (action === 'cancel') {
+        audit.record('command-upgrade', {
+          channel: context.route.channel,
+          chatId: context.route.chatId,
+          userId: event.userId,
+          action: 'cancel',
+          allowed: true
+        });
+        await ackChoice(event, '已取消升级')?.catch(() => undefined);
+        const chat = { channel: context.route.channel, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
+        await sendDirect(chat, '已取消升级。');
+        return true;
+      }
+      await ackChoice(event, '正在启动升级…')?.catch(() => undefined);
+      await handle({ ...event, command: { name: 'upgrade', args: 'run' } }, context);
+      return true;
+    }
+    if (!token.startsWith('im-think:')) return false;
     const choice = choices.get(token);
-    if (!choice || choice.key !== context.routeKey || choice.userId !== event.userId || choice.expires <= Date.now()) {
+    if (!choice || choice.key !== context.routeKey || choice.userId !== event.userId || choice.expires <= now()) {
       await ackChoice(event, '该选择已失效，请重新发送 /think。')?.catch(() => undefined);
       return true;
     }

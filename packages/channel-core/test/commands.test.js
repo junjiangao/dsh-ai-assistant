@@ -453,11 +453,11 @@ describe('用量 / 重试 / 通知命令', () => {
       await core.host.ingest(inboundEvent({ rawId: 'nf-9', text: '/notify bogus' }));
       assert.match(core.adapter.lastText(), /\/notify here/u);
       await core.host.ingest(inboundEvent({ rawId: 'nf-10', text: '/help' }));
-      for (const command of ['/usage', '/retry', '/notify']) {
+      for (const command of ['/usage', '/retry', '/notify', '/upgrade']) {
         assert.ok(core.adapter.lastText().includes(command), `help 缺少 ${command}`);
       }
       const menu = core.core.botCommands().map((/** @type {any} */ entry) => entry.name);
-      for (const name of ['usage', 'retry', 'notify']) assert.ok(menu.includes(name), `菜单缺少 ${name}`);
+      for (const name of ['usage', 'retry', 'notify', 'upgrade']) assert.ok(menu.includes(name), `菜单缺少 ${name}`);
     });
   });
 });

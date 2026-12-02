@@ -108,3 +108,97 @@ describe('doctor.sh：显式参数锁定"检查哪个实例"', () => {
     }
   });
 });
+
+describe('doctor.sh：heartbeat.json 新鲜度与 systemd 单元 PATH 检查', () => {
+  it('运行中实例心跳新鲜时通过，超过 90s 时报错', () => {
+    const box = fixture();
+    try {
+      mkdirSync(join(box.home, 'run'), { recursive: true });
+      writeFileSync(join(box.home, 'run', 'host.pid'), `${process.pid}\n`);
+      writeFileSync(
+        join(box.home, 'run', 'heartbeat.json'),
+        JSON.stringify({ ts: Date.now() - 5000, pid: process.pid })
+      );
+      const okOut = runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh]);
+      assert.match(okOut, /✅ 心跳：新鲜/u);
+
+      writeFileSync(
+        join(box.home, 'run', 'heartbeat.json'),
+        JSON.stringify({ ts: Date.now() - 120000, pid: process.pid })
+      );
+      let failed = false;
+      let stderr = '';
+      try {
+        runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh]);
+      } catch (error) {
+        failed = true;
+        stderr = String(error.stderr ?? '');
+      }
+      assert.ok(failed, '运行中实例心跳超过 90s 必须失败');
+      assert.match(stderr, /❌ 心跳：已过期/u);
+    } finally {
+      rmSync(box.root, { recursive: true, force: true });
+    }
+  });
+
+  it('检测已加载单元的 PATH 是否包含 node、pnpm 与 ~/.local/bin', () => {
+    const box = fixture();
+    try {
+      const fakeTools = join(box.root, 'tools');
+      const fakeLocalBin = join(box.root, 'fake-home', '.local', 'bin');
+      const fakeSysBin = join(box.root, 'sys-bin');
+      mkdirSync(fakeTools, { recursive: true });
+      mkdirSync(fakeLocalBin, { recursive: true });
+      mkdirSync(fakeSysBin, { recursive: true });
+      writeFileSync(join(fakeTools, 'node'), '#!/bin/sh\nexit 0\n');
+      writeFileSync(join(fakeTools, 'pnpm'), '#!/bin/sh\nexit 0\n');
+      chmodSync(join(fakeTools, 'node'), 0o755);
+      chmodSync(join(fakeTools, 'pnpm'), 0o755);
+
+      const unitEnvFile = join(box.root, 'unit-env.txt');
+      const fakeSystemctl = join(fakeSysBin, 'systemctl');
+      writeFileSync(
+        fakeSystemctl,
+        `#!/usr/bin/env bash
+if [ "$3" = "dsh-assistant.service" ] && [ "$5" = "LoadState" ]; then
+  echo "loaded"
+  exit 0
+fi
+if [ "$3" = "dsh-assistant.service" ] && [ "$5" = "Environment" ]; then
+  cat "${unitEnvFile}"
+  exit 0
+fi
+exit 0
+`
+      );
+      chmodSync(fakeSystemctl, 0o755);
+
+      const pathWithFakeSystemctl = `${fakeSysBin}:${process.env.PATH ?? ''}`;
+      writeFileSync(
+        unitEnvFile,
+        `DSH_HOME=${box.home} HOME=${join(box.root, 'fake-home')} PATH=${fakeTools}:${fakeLocalBin}\n`
+      );
+      const okOut = runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
+        PATH: pathWithFakeSystemctl
+      });
+      assert.match(okOut, /✅ 单元 PATH：包含 node、pnpm 与 ~\/\.local\/bin/u);
+
+      // 去掉 pnpm 后应失败并报缺少 pnpm
+      rmSync(join(fakeTools, 'pnpm'));
+      let failed = false;
+      let stderr = '';
+      try {
+        runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
+          PATH: pathWithFakeSystemctl
+        });
+      } catch (error) {
+        failed = true;
+        stderr = String(error.stderr ?? '');
+      }
+      assert.ok(failed, '单元 PATH 缺少 pnpm 时必须失败');
+      assert.match(stderr, /❌ 单元 PATH：缺少 pnpm/u);
+    } finally {
+      rmSync(box.root, { recursive: true, force: true });
+    }
+  });
+});

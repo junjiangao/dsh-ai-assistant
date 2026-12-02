@@ -1,0 +1,605 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { parseCommand } from '../src/commands.js';
+import { apply } from '../src/index.js';
+import { writeJsonAtomicSync } from '../src/json-store.js';
+import { UPGRADE_NOTICE_TTL_MS } from '../src/upgrade.js';
+import { inboundEvent, startCore } from './support/core.js';
+import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
+import { eventually } from './support/wait.js';
+
+/**
+ * 构造可记录调用的假命令执行器。
+ * @param {(command: string, args: string[]) => { code: number | null, stdout?: string, stderr?: string, error?: string }} handler
+ */
+function makeRunner(handler) {
+  /** @type {Array<{ command: string, args: string[] }>} */
+  const calls = [];
+  /** @type {import('../src/upgrade.js').CommandRunner} */
+  const runner = async (command, args) => {
+    calls.push({ command, args: [...args] });
+    const res = handler(command, args);
+    return {
+      code: res.code,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+      ...(res.error === undefined ? {} : { error: res.error })
+    };
+  };
+  return { calls, runner };
+}
+
+/** 典型的 dry-run 成功输出（需要更新 DSH）。 */
+const DRY_RUN_NEEDS_UPDATE = [
+  'upgrade: 数据根      /tmp/dsh-home',
+  'upgrade: 项目基线    0.2.3-alpha.3',
+  'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
+  'upgrade: 当前版本    0.2.3-alpha.2（需要安装 0.2.3-alpha.3）',
+  'upgrade: 服务状态    运行中',
+  'upgrade: preset 校验 通过（Git 校验）',
+  'upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor'
+].join('\n');
+
+/** 典型的 dry-run 成功输出（已匹配基线）。 */
+const DRY_RUN_MATCHED = [
+  'upgrade: 数据根      /tmp/dsh-home',
+  'upgrade: 项目基线    0.2.3-alpha.3',
+  'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
+  'upgrade: 当前版本    0.2.3-alpha.3（已匹配，跳过 DSH 包安装）',
+  'upgrade: 服务状态    运行中',
+  'upgrade: preset 校验 通过（Git + 生成器校验）',
+  'upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor'
+].join('\n');
+
+describe('/upgrade 命令与权限门控', () => {
+  it('parseCommand 识别 /upgrade 及子命令', () => {
+    assert.deepEqual(parseCommand('/upgrade'), { name: 'upgrade', args: '' });
+    assert.deepEqual(parseCommand('/upgrade check'), { name: 'upgrade', args: 'check' });
+    assert.deepEqual(parseCommand('/upgrade run'), { name: 'upgrade', args: 'run' });
+    assert.deepEqual(parseCommand('/upgrade status'), { name: 'upgrade', args: 'status' });
+    assert.deepEqual(parseCommand('/upgrade@my_bot status'), { name: 'upgrade', args: 'status' });
+  });
+
+  it('多 owner 群聊中非管理员被拒绝且不触发任何升级命令，并写入审计', async () => {
+    const { calls, runner } = makeRunner(() => ({ code: 0, stdout: '0.2.3-alpha.2\n' }));
+    const core = await startCore({
+      owners: { telegram: ['7', '8'] },
+      config: {
+        entryAdministrators: [{ channel: 'telegram', account: 'default', chatId: '-1001', userId: '7' }],
+        upgrade: { runner }
+      }
+    });
+    try {
+      // 用户 8 在多 owner 群聊中不是管理员：应被拒绝。
+      await core.host.ingest(inboundEvent({
+        rawId: 'up-perm-1',
+        userId: '8',
+        chatId: '-1001',
+        chatType: 'supergroup',
+        text: '/upgrade check'
+      }));
+      assert.match(core.adapter.lastText(), /无权执行 \/upgrade/u);
+      assert.equal(calls.length, 0);
+
+      // 审计中记录了被拒绝的调用。
+      const auditText = readFileSync(join(core.fake.home, 'audit', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
+      assert.match(auditText, /"kind":"command-upgrade".*"userId":"8".*"allowed":false/u);
+
+      // 用户 8 在私聊中仍是 owner：允许执行。
+      await core.host.ingest(inboundEvent({
+        rawId: 'up-perm-2',
+        userId: '8',
+        chatId: '800',
+        chatType: 'private',
+        text: '/upgrade check'
+      }));
+      assert.match(core.adapter.lastText(), /升级预检（只读）/u);
+      assert.ok(calls.length > 0);
+
+      // 用户 7 是群管理员：在群聊中也允许执行。
+      await core.host.ingest(inboundEvent({
+        rawId: 'up-perm-3',
+        userId: '7',
+        chatId: '-1001',
+        chatType: 'supergroup',
+        text: '/upgrade status'
+      }));
+      assert.match(core.adapter.lastText(), /当前没有进行中的升级/u);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+});
+
+describe('/upgrade 阶段一：只读预检与平台按钮', () => {
+  it('Telegram 上 /upgrade 输出结构化摘要并附带确认/取消按钮', async () => {
+    const { calls, runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
+      return { code: 1, stderr: 'unexpected' };
+    });
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'chk-1', text: '/upgrade' }));
+      const sent = core.adapter.outbox.at(-1);
+      assert.ok(sent);
+      assert.match(sent.text, /当前 DSH 版本：0\.2\.3-alpha\.2/u);
+      assert.match(sent.text, /目标基线版本：0\.2\.3-alpha\.3/u);
+      assert.match(sent.text, /需要更新/u);
+      assert.match(sent.text, /预检结论：通过/u);
+      assert.ok(Array.isArray(sent.buttons) && sent.buttons.length === 1);
+      assert.equal(sent.buttons[0].length, 2);
+      assert.equal(sent.buttons[0][0].label, '确认升级');
+      assert.match(sent.buttons[0][0].data, /^im-upgrade:run:/u);
+      assert.equal(sent.buttons[0][1].label, '取消');
+      assert.match(sent.buttons[0][1].data, /^im-upgrade:cancel:/u);
+      assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run')));
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('企微通道不附带按钮，提示用户发送 /upgrade run', async () => {
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.3\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_MATCHED };
+      return { code: 1 };
+    });
+    const fake = createFakeDsh();
+    apply(fake.ctx, {
+      home: fake.home,
+      owners: { wecom: ['alice'] },
+      upgrade: { runner }
+    });
+    const core = /** @type {any} */ (fake.ctx.get('channelCore'));
+    const wecom = createFakeAdapter({ id: 'wecom' });
+    const host = core.registerAdapter(wecom.adapter);
+    await wecom.adapter.start(host);
+    try {
+      await host.ingest(inboundEvent({
+        channel: 'wecom',
+        userId: 'alice',
+        chatId: 'dm-alice',
+        rawId: 'wc-1',
+        text: '/upgrade check'
+      }));
+      const sent = wecom.outbox.at(-1);
+      assert.ok(sent);
+      assert.match(sent.text, /已匹配目标基线/u);
+      assert.match(sent.text, /\/upgrade run/u);
+      assert.equal(sent.buttons, undefined);
+    } finally {
+      await fake.dispose();
+    }
+  });
+
+  it('dry-run 失败时报告原因且不附带确认按钮', async () => {
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) {
+        return { code: 1, stderr: 'upgrade: 生成的 preset 快照被本地改过' };
+      }
+      return { code: 1 };
+    });
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'chk-fail', text: '/upgrade check' }));
+      const sent = core.adapter.outbox.at(-1);
+      assert.ok(sent);
+      assert.match(sent.text, /预检结论：未通过/u);
+      assert.match(sent.text, /preset 快照被本地改过/u);
+      assert.equal(sent.buttons, undefined);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+});
+
+describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
+  it('非发起用户点击按钮被拒且不消耗按钮；取消后按钮失效（一次性）', async () => {
+    let now = 1_700_000_000_000;
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
+      return { code: 0 };
+    });
+    const core = await startCore({
+      owners: { telegram: ['7', '8'] },
+      config: {
+        entryAdministrators: [
+          { channel: 'telegram', account: 'default', chatId: '-1002', userId: '7' },
+          { channel: 'telegram', account: 'default', chatId: '-1002', userId: '8' }
+        ],
+        upgrade: { runner, clock: { now: () => now } }
+      }
+    });
+    try {
+      await core.host.ingest(inboundEvent({
+        rawId: 'cb-1',
+        userId: '7',
+        chatId: '-1002',
+        chatType: 'supergroup',
+        text: '/upgrade'
+      }));
+      const buttons = core.adapter.outbox.at(-1)?.buttons?.[0];
+      assert.ok(buttons);
+      const runToken = buttons[0].data;
+      const cancelToken = buttons[1].data;
+
+      // 用户 8 点击用户 7 发起的按钮：被拒，按钮未被消耗。
+      await core.host.ingest(inboundEvent({
+        rawId: 'cb-2',
+        userId: '8',
+        chatId: '-1002',
+        chatType: 'supergroup',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-other', data: runToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /仅发起升级的用户可操作/u);
+
+      // 用户 7 点击取消：成功取消并消耗 nonce。
+      await core.host.ingest(inboundEvent({
+        rawId: 'cb-3',
+        userId: '7',
+        chatId: '-1002',
+        chatType: 'supergroup',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-cancel', data: cancelToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /已取消升级/u);
+      assert.match(core.adapter.lastText(), /已取消升级/u);
+
+      // 再次点击确认按钮：应已失效。
+      await core.host.ingest(inboundEvent({
+        rawId: 'cb-4',
+        userId: '7',
+        chatId: '-1002',
+        chatType: 'supergroup',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-replay', data: runToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /已失效/u);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('Telegram 点击「确认升级」按钮触发升级且按钮一次性失效', async () => {
+    const now = 1_700_000_000_000;
+    const { calls, runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
+      if (command === 'systemctl' && args.includes('list-units')) return { code: 0, stdout: '' };
+      if (command === 'systemd-run' && args[0] === '--version') return { code: 0, stdout: 'systemd 255\n' };
+      if (command === 'systemd-run' && args.includes('--collect')) return { code: 0, stdout: '' };
+      return { code: 0 };
+    });
+    const core = await startCore({
+      config: { upgrade: { runner, clock: { now: () => now } } }
+    });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'confirm-1', text: '/upgrade' }));
+      const runToken = core.adapter.outbox.at(-1)?.buttons?.[0]?.[0]?.data;
+      assert.ok(runToken);
+
+      await core.host.ingest(inboundEvent({
+        rawId: 'confirm-2',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-run', data: runToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /正在启动升级/u);
+      assert.match(core.adapter.lastText(), /已开始维护升级/u);
+      assert.equal(calls.filter((call) => call.command === 'systemd-run' && call.args.includes('--collect')).length, 1);
+
+      // 重复点击同一确认按钮应被拒绝（一次性语义）。
+      await core.host.ingest(inboundEvent({
+        rawId: 'confirm-3',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-run-2', data: runToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /已失效/u);
+      assert.equal(calls.filter((call) => call.command === 'systemd-run' && call.args.includes('--collect')).length, 1);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('超过 5 分钟 TTL 的确认按钮被拒绝', async () => {
+    let now = 1_700_000_000_000;
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
+      return { code: 0 };
+    });
+    const core = await startCore({
+      config: { upgrade: { runner, clock: { now: () => now } } }
+    });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'ttl-1', text: '/upgrade' }));
+      const runToken = core.adapter.outbox.at(-1)?.buttons?.[0]?.[0]?.data;
+      assert.ok(runToken);
+
+      now += 300_001;
+      await core.host.ingest(inboundEvent({
+        rawId: 'ttl-2',
+        kind: 'callback',
+        text: '',
+        callback: { id: 'q-exp', data: runToken }
+      }));
+      assert.match(core.adapter.acks.at(-1) ?? '', /已失效/u);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+});
+
+describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
+  it('/upgrade run 写 notice、立刻回复、并通过 systemd-run 脱离 cgroup 启动', async () => {
+    const now = 1_700_000_000_000;
+    /** @type {string[]} */
+    const timeline = [];
+    const { calls, runner } = makeRunner((command, args) => {
+      if (command === 'systemctl' && args.includes('list-units')) return { code: 0, stdout: '' };
+      if (command === 'systemd-run' && args[0] === '--version') return { code: 0, stdout: 'systemd 255\n' };
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
+      if (command === 'systemd-run' && args.includes('--collect')) {
+        timeline.push('systemd-run');
+        return { code: 0, stdout: 'Running as unit: dsh-assistant-upgrade-xxx.service\n' };
+      }
+      return { code: 1, stderr: `unexpected: ${command} ${args.join(' ')}` };
+    });
+
+    const core = await startCore({
+      config: { upgrade: { runner, clock: { now: () => now } } }
+    });
+    // 观察发送消息与 systemd-run 的先后顺序。
+    const origSend = core.adapter.adapter.send;
+    core.adapter.adapter.send = async (chat, text, opts) => {
+      timeline.push('chat-reply');
+      return await origSend(chat, text, opts);
+    };
+
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'run-1', text: '/upgrade run', threadId: '99' }));
+
+      // 应先回复聊天，再触发 systemd-run。
+      assert.deepEqual(timeline, ['chat-reply', 'systemd-run']);
+      assert.match(core.adapter.lastText(), /已开始维护升级/u);
+      assert.match(core.adapter.lastText(), /检查并按需更新 DSH 版本/u);
+
+      // 核对原子落盘的 upgrade-notice.json。
+      const noticePath = join(core.fake.home, 'run', 'upgrade-notice.json');
+      assert.ok(existsSync(noticePath));
+      const notice = JSON.parse(readFileSync(noticePath, 'utf8'));
+      assert.deepEqual(notice.chat, { channel: 'telegram', chatId: '42', threadId: '99' });
+      assert.equal(notice.requestedBy, '7');
+      assert.equal(notice.startedAt, now);
+      assert.equal(notice.fromDshVersion, '0.2.3-alpha.2');
+      assert.match(notice.unitName, /^dsh-assistant-upgrade-/u);
+      assert.match(notice.logPath, /\/logs\/upgrade-.*\.log$/u);
+
+      // 核对 systemd-run 调用参数。
+      const spawnCall = calls.find((call) => call.command === 'systemd-run' && call.args.includes('--collect'));
+      assert.ok(spawnCall);
+      assert.ok(spawnCall.args.includes('--user'));
+      assert.ok(spawnCall.args.includes(`--unit=${notice.unitName}`));
+      assert.ok(spawnCall.args.includes(`--setenv=DSH_ASSISTANT_UPGRADE_LOG=${notice.logPath}`));
+      assert.ok(spawnCall.args.includes(`--property=StandardOutput=append:${notice.logPath}`));
+      assert.ok(spawnCall.args.includes(`--property=StandardError=append:${notice.logPath}`));
+      assert.ok(spawnCall.args.includes('--maintenance'));
+      assert.ok(spawnCall.args.includes('--sync'));
+      assert.ok(spawnCall.args.includes('--home'));
+      assert.ok(spawnCall.args.includes(core.fake.home));
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('已有活跃升级单元时拒绝重入并指引 /upgrade status', async () => {
+    const { calls, runner } = makeRunner((command, args) => {
+      if (command === 'systemctl' && args.includes('list-units')) {
+        return { code: 0, stdout: 'dsh-assistant-upgrade-20261202.service loaded active running upgrade\n' };
+      }
+      return { code: 0 };
+    });
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 're-1', text: '/upgrade run' }));
+      assert.match(core.adapter.lastText(), /已有升级任务正在运行/u);
+      assert.match(core.adapter.lastText(), /\/upgrade status/u);
+      assert.equal(calls.some((call) => call.command === 'systemd-run'), false);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('缺少 systemd-run 时拒绝聊天内升级并提示终端命令', async () => {
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'systemctl' && args.includes('list-units')) return { code: 0, stdout: '' };
+      if (command === 'systemd-run' && args[0] === '--version') return { code: null, error: 'spawn systemd-run ENOENT' };
+      return { code: 0 };
+    });
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'no-sr-1', text: '/upgrade run' }));
+      assert.match(core.adapter.lastText(), /缺少可用的 systemd-run/u);
+      assert.match(core.adapter.lastText(), /dsh-assistant upgrade/u);
+      assert.equal(existsSync(join(core.fake.home, 'run', 'upgrade-notice.json')), false);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
+  it('/upgrade status 报告活跃进度与日志尾部，以及完成后的结果摘要', async () => {
+    const now = 1_700_000_000_000;
+    let unitActive = 'active';
+    const { runner } = makeRunner((command, args) => {
+      if (command === 'systemctl' && args[1] === 'is-active') return { code: unitActive === 'active' ? 0 : 3, stdout: `${unitActive}\n` };
+      return { code: 0 };
+    });
+    const core = await startCore({ config: { upgrade: { runner, clock: { now: () => now } } } });
+    try {
+      const logPath = join(core.fake.home, 'logs', 'upgrade-test.log');
+      mkdirSync(join(core.fake.home, 'logs'), { recursive: true });
+      writeFileSync(logPath, 'line 1\nupgrade: 正在安装新版本\n', 'utf8');
+      writeJsonAtomicSync(join(core.fake.home, 'run', 'upgrade-notice.json'), {
+        chat: { channel: 'telegram', chatId: '42' },
+        requestedBy: '7',
+        startedAt: now,
+        fromDshVersion: '0.2.3-alpha.2',
+        targetBaseline: '0.2.3-alpha.3',
+        unitName: 'dsh-assistant-upgrade-test',
+        logPath
+      });
+
+      await core.host.ingest(inboundEvent({ rawId: 'st-1', text: '/upgrade status' }));
+      assert.match(core.adapter.lastText(), /升级正在进行中/u);
+      assert.match(core.adapter.lastText(), /正在安装新版本/u);
+
+      // 升级完成后写入 upgrade-result.json，单元变为 inactive。
+      unitActive = 'inactive';
+      writeJsonAtomicSync(join(core.fake.home, 'run', 'upgrade-result.json'), {
+        status: 'committed',
+        finishedAt: 1_700_000_030_000,
+        fromDshVersion: '0.2.3-alpha.2',
+        toDshVersion: '0.2.3-alpha.3',
+        summary: '升级提交并通过自检',
+        logPath
+      });
+      await core.host.ingest(inboundEvent({ rawId: 'st-2', text: '/upgrade status' }));
+      assert.match(core.adapter.lastText(), /✅ 升级完成/u);
+      assert.match(core.adapter.lastText(), /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.3/u);
+      assert.match(core.adapter.lastText(), /升级提交并通过自检/u);
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+});
+
+describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () => {
+  it('启动后发现未过期 notice 与匹配的 result，自动回推原聊天并删除 notice', async () => {
+    const now = 1_700_000_060_000;
+    const fake = createFakeDsh();
+    mkdirSync(join(fake.home, 'run'), { recursive: true });
+    const noticePath = join(fake.home, 'run', 'upgrade-notice.json');
+    const resultPath = join(fake.home, 'run', 'upgrade-result.json');
+    writeJsonAtomicSync(noticePath, {
+      chat: { channel: 'telegram', chatId: '42', threadId: '7' },
+      requestedBy: '7',
+      startedAt: now - 30_000,
+      fromDshVersion: '0.2.3-alpha.2',
+      targetBaseline: '0.2.3-alpha.3',
+      unitName: 'dsh-assistant-upgrade-post',
+      logPath: join(fake.home, 'logs', 'upgrade-post.log')
+    });
+    writeJsonAtomicSync(resultPath, {
+      status: 'committed',
+      finishedAt: now - 5_000,
+      fromDshVersion: '0.2.3-alpha.2',
+      toDshVersion: '0.2.3-alpha.3',
+      summary: '已切换到 0.2.3-alpha.3 并通过 doctor 自检',
+      logPath: join(fake.home, 'logs', 'upgrade-post.log')
+    });
+
+    const { runner } = makeRunner(() => ({ code: 3, stdout: 'inactive\n' }));
+    apply(fake.ctx, {
+      home: fake.home,
+      owners: { telegram: ['7'] },
+      upgrade: { runner, clock: { now: () => now }, retryDelayMs: 10, pollIntervalMs: 10 }
+    });
+    const core = /** @type {any} */ (fake.ctx.get('channelCore'));
+    const adapter = createFakeAdapter();
+    const host = core.registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+    try {
+      await eventually(() => adapter.outbox.length > 0, { label: 'post-restart upgrade notice' });
+      const msg = adapter.outbox[0];
+      assert.equal(msg.chatId, '42');
+      assert.equal(msg.threadId, '7');
+      assert.match(msg.text, /✅ 升级完成/u);
+      assert.match(msg.text, /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.3/u);
+      assert.match(msg.text, /已切换到 0\.2\.3-alpha\.3/u);
+      await eventually(() => !existsSync(noticePath), { label: 'notice removed' });
+    } finally {
+      await fake.dispose();
+    }
+  });
+
+  it('过期通知（> 10 分钟）直接清理而不发送陈旧消息', async () => {
+    const now = 1_700_001_000_000;
+    const fake = createFakeDsh();
+    mkdirSync(join(fake.home, 'run'), { recursive: true });
+    const noticePath = join(fake.home, 'run', 'upgrade-notice.json');
+    writeJsonAtomicSync(noticePath, {
+      chat: { channel: 'telegram', chatId: '42' },
+      requestedBy: '7',
+      startedAt: now - UPGRADE_NOTICE_TTL_MS - 1000,
+      unitName: 'dsh-assistant-upgrade-stale',
+      logPath: join(fake.home, 'logs', 'upgrade-stale.log')
+    });
+    const { runner } = makeRunner(() => ({ code: 3, stdout: 'inactive\n' }));
+    apply(fake.ctx, {
+      home: fake.home,
+      owners: { telegram: ['7'] },
+      upgrade: { runner, clock: { now: () => now }, retryDelayMs: 10, pollIntervalMs: 10 }
+    });
+    const core = /** @type {any} */ (fake.ctx.get('channelCore'));
+    const adapter = createFakeAdapter();
+    const host = core.registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+    try {
+      await eventually(() => !existsSync(noticePath), { label: 'stale notice cleaned' });
+      assert.equal(adapter.outbox.length, 0);
+    } finally {
+      await fake.dispose();
+    }
+  });
+
+  it('回推遇到瞬时发送失败时重试一次并成功，不拖垮启动', async () => {
+    const now = 1_700_000_060_000;
+    const fake = createFakeDsh();
+    mkdirSync(join(fake.home, 'run'), { recursive: true });
+    const noticePath = join(fake.home, 'run', 'upgrade-notice.json');
+    writeJsonAtomicSync(noticePath, {
+      chat: { channel: 'telegram', chatId: '42' },
+      requestedBy: '7',
+      startedAt: now - 20_000,
+      unitName: 'dsh-assistant-upgrade-retry',
+      logPath: join(fake.home, 'logs', 'upgrade-retry.log')
+    });
+    writeJsonAtomicSync(join(fake.home, 'run', 'upgrade-result.json'), {
+      status: 'rolled_back',
+      finishedAt: now - 2_000,
+      fromDshVersion: '0.2.3-alpha.2',
+      toDshVersion: '0.2.3-alpha.2',
+      summary: 'doctor 自检未通过，已回滚',
+      logPath: join(fake.home, 'logs', 'upgrade-retry.log')
+    });
+
+    const { runner } = makeRunner(() => ({ code: 3, stdout: 'inactive\n' }));
+    apply(fake.ctx, {
+      home: fake.home,
+      owners: { telegram: ['7'] },
+      upgrade: { runner, clock: { now: () => now }, retryDelayMs: 10, pollIntervalMs: 10 }
+    });
+    const core = /** @type {any} */ (fake.ctx.get('channelCore'));
+    const adapter = createFakeAdapter();
+    adapter.failNextSend(new Error('transient network error'));
+    const host = core.registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+    try {
+      await eventually(() => adapter.outbox.length > 0, { label: 'retried notification sent' });
+      assert.match(adapter.outbox[0].text, /已自动回滚/u);
+      await eventually(() => !existsSync(noticePath), { label: 'notice cleaned after retry' });
+    } finally {
+      await fake.dispose();
+    }
+  });
+});

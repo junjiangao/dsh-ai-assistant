@@ -1,4 +1,9 @@
 mod backup;
+mod health;
+mod logs;
+mod restore;
+mod self_update;
+mod uninstall;
 mod upgrade;
 mod upgrade_transaction;
 mod web;
@@ -9,18 +14,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-const UNIT: &str = "dsh-assistant.service";
+pub(crate) const UNIT: &str = "dsh-assistant.service";
 const HELP: &str = "\
 用法：dsh-assistant [--repo <仓库目录>] <命令> [参数]
 
   install [参数]        安装助手和用户服务
-  upgrade [参数]        检查或升级 DSH 和助手
+  upgrade [参数]        检查或升级 DSH 和助手（支持 --sync [--repo-url] [--ref]）
+  self-update [参数]    更新 dsh-assistant CLI（--from-release / --from-source）
   backup [参数]         备份已停止的助手实例
+  restore [参数]        从备份归档恢复助手实例并重建 Profile
+  uninstall [参数]      卸载用户服务（默认保留数据，--purge --yes 一并删除）
   doctor [参数]         检查实例与通道
+  health [参数]         聚合检查服务、心跳、监听与单元 PATH（支持 --json）
+  logs [参数]           查看 dsh-assistant.service 日志（包装 journalctl）
   web                   启动用户服务并在浏览器打开控制台
-  service <状态操作>    status / start / stop / restart
+  service <状态操作>    status / start / stop / restart / enable / disable
 
-install、upgrade、backup、doctor 支持 --help。
+各子命令均支持 --help。
 部署命令依次从 --repo、DSH_ASSISTANT_REPO、当前目录、数据根下的 repo 缓存定位项目 checkout；
 install 找不到本地 checkout 时，按 --repo-url（默认 GitHub）与 --ref（默认 main）同步到
 数据根下的 repo（数据根由 --home / ASSISTANT_HOME 决定，默认 ~/.dsh-assistant）。
@@ -61,6 +71,11 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
+        Some("restore") => restore::run(repo.as_deref(), &args[1..]).map(|()| 0),
+        Some("uninstall") => uninstall::run(&args[1..]).map(|()| 0),
+        Some("self-update") => self_update::run(repo.as_deref(), &args[1..]).map(|()| 0),
+        Some("logs") => logs::run(&args[1..]),
+        Some("health") => health::run(&args[1..]),
         Some("web") => web::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
@@ -69,29 +84,28 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("__upgrade-stage-runtime") => {
             upgrade_transaction::stage_runtime(&args[1..]).map(|()| 0)
         }
-        Some("upgrade") => {
-            let home = home_dir(&args[1..])?;
-            let root = repo_root(repo.as_deref(), &home)?.ok_or_else(|| {
-                "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned()
-            })?;
-            upgrade_transaction::run(&root, &args[1..])
-        }
+        Some("upgrade") => run_upgrade(repo.as_deref(), &args[1..]),
         Some("service") => {
             if args
                 .get(1)
                 .is_some_and(|arg| arg == "--help" || arg == "-h")
             {
-                println!("用法：dsh-assistant service <status|start|stop|restart>");
+                println!("用法：dsh-assistant service <status|start|stop|restart|enable|disable>");
                 return Ok(0);
             }
             match (args.len(), args.get(1).and_then(|arg| arg.to_str())) {
-                (2, Some(action @ ("status" | "start" | "stop" | "restart"))) => exit_status(
+                (
+                    2,
+                    Some(action @ ("status" | "start" | "stop" | "restart" | "enable" | "disable")),
+                ) => exit_status(
                     Command::new("systemctl")
                         .args(["--user", action, UNIT])
                         .status(),
                     "systemctl",
                 ),
-                _ => Err("用法：dsh-assistant service <status|start|stop|restart>".into()),
+                _ => {
+                    Err("用法：dsh-assistant service <status|start|stop|restart|enable|disable>".into())
+                }
             }
         }
         Some(command @ ("install" | "doctor")) => {
@@ -124,11 +138,139 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
     }
 }
 
-/// 默认的安装来源：dsh-assistant 的 GitHub 仓库与分支。
-const DEFAULT_REPO_URL: &str = "https://github.com/junjiangao/dsh-ai-assistant.git";
-const DEFAULT_REPO_REF: &str = "main";
+fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8, String> {
+    let (sync, repo_url, repo_ref, forwarded) = parse_upgrade_sync_args(raw_args)?;
+    let home = home_dir(&forwarded)?;
+    let is_dry_or_help = forwarded
+        .iter()
+        .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
 
-fn is_checkout(dir: &Path) -> bool {
+    let root = if sync {
+        let effective_url = repo_url
+            .or_else(|| {
+                env::var("DSH_ASSISTANT_REPO_URL")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_REPO_URL.to_owned());
+        let effective_ref = repo_ref
+            .or_else(|| {
+                env::var("DSH_ASSISTANT_REPO_REF")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
+
+        let cache = home.join("repo");
+        let resolved = repo_root(explicit_repo, &home)?;
+        let sync_result = match resolved {
+            None => sync_repo_cache(&home, &effective_url, &effective_ref),
+            Some(root) => {
+                let is_cache = cache.canonicalize().ok().is_some_and(|c| c == root);
+                if is_cache {
+                    sync_repo_cache(&home, &effective_url, &effective_ref)
+                } else if is_git_dirty(&root) {
+                    Err(format!(
+                        "本地开发仓库 {} 存在未提交改动，拒绝 --sync 覆盖（请先提交/清理，或去掉 --sync）",
+                        root.display()
+                    ))
+                } else {
+                    eprintln!(
+                        "dsh-assistant: 当前使用本地开发仓库 {}（非缓存目录 {}），跳过 --sync 远端同步",
+                        root.display(),
+                        cache.display()
+                    );
+                    Ok(root)
+                }
+            }
+        };
+        match sync_result {
+            Ok(root) => root,
+            Err(error) => {
+                if !is_dry_or_help && home.exists() {
+                    let from_ver = upgrade_transaction::probe_dsh_version(None);
+                    let _ = upgrade_transaction::write_upgrade_result(
+                        &home,
+                        "failed",
+                        &from_ver,
+                        &from_ver,
+                        &error,
+                    );
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        repo_root(explicit_repo, &home)?
+            .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?
+    };
+
+    upgrade_transaction::run(&root, &forwarded)
+}
+
+fn parse_upgrade_sync_args(
+    args: &[OsString],
+) -> Result<(bool, Option<String>, Option<String>, Vec<OsString>), String> {
+    let mut sync = false;
+    let mut repo_url: Option<String> = None;
+    let mut repo_ref: Option<String> = None;
+    let mut forwarded = Vec::with_capacity(args.len());
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--sync") => sync = true,
+            Some("--repo-url") => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--repo-url 需要仓库地址")?;
+                repo_url = Some(value.to_string_lossy().into_owned());
+            }
+            Some(text) if text.starts_with("--repo-url=") => {
+                let value = text.strip_prefix("--repo-url=").unwrap_or("");
+                if value.is_empty() {
+                    return Err("--repo-url 需要仓库地址".into());
+                }
+                repo_url = Some(value.to_owned());
+            }
+            Some("--ref") => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--ref 需要分支或标签名")?;
+                repo_ref = Some(value.to_string_lossy().into_owned());
+            }
+            Some(text) if text.starts_with("--ref=") => {
+                let value = text.strip_prefix("--ref=").unwrap_or("");
+                if value.is_empty() {
+                    return Err("--ref 需要分支或标签名".into());
+                }
+                repo_ref = Some(value.to_owned());
+            }
+            _ => forwarded.push(arg.clone()),
+        }
+    }
+    Ok((sync, repo_url, repo_ref, forwarded))
+}
+
+fn is_git_dirty(dir: &Path) -> bool {
+    let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && !output.stdout.is_empty()
+}
+
+/// 默认的安装来源：dsh-assistant 的 GitHub 仓库与分支。
+pub(crate) const DEFAULT_REPO_URL: &str = "https://github.com/junjiangao/dsh-ai-assistant.git";
+pub(crate) const DEFAULT_REPO_REF: &str = "main";
+
+pub(crate) fn is_checkout(dir: &Path) -> bool {
     dir.join("deploy/install.sh").is_file()
         && dir.join("deploy/upgrade.sh").is_file()
         && dir.join("deploy/bin/doctor.sh").is_file()
@@ -137,7 +279,7 @@ fn is_checkout(dir: &Path) -> bool {
 /// 定位仓库目录：--repo → DSH_ASSISTANT_REPO → 当前目录 → 数据根下的 repo 缓存。
 ///
 /// 返回 `Ok(None)` 表示四处都没有 checkout；调用方决定是自举（install）还是报错。
-fn repo_root(explicit: Option<&Path>, home: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn repo_root(explicit: Option<&Path>, home: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(dir) = explicit {
         let root = dir
             .canonicalize()
@@ -187,7 +329,7 @@ fn has_flag(args: &[OsString], flag: &str) -> bool {
 }
 
 /// 数据根：--home → ASSISTANT_HOME → ~/.dsh-assistant（与 deploy/install.sh 同源）。
-fn home_dir(args: &[OsString]) -> Result<PathBuf, String> {
+pub(crate) fn home_dir(args: &[OsString]) -> Result<PathBuf, String> {
     if let Some(value) = flag_value(args, "--home") {
         return Ok(PathBuf::from(value));
     }
@@ -225,12 +367,18 @@ fn install_from_remote(args: &[OsString], home: &Path) -> Result<PathBuf, String
         .map_or_else(|| OsString::from(DEFAULT_REPO_REF), OsString::from);
     let url = url.to_string_lossy().into_owned();
     let reference = reference.to_string_lossy().into_owned();
+    sync_repo_cache(home, &url, &reference)
+}
+
+/// 将远端仓库同步到 `$DSH_HOME/repo` 缓存目录，返回规范化后的路径。
+pub(crate) fn sync_repo_cache(home: &Path, url: &str, reference: &str) -> Result<PathBuf, String> {
+    let target = home.join("repo");
     let dir = target.to_string_lossy().into_owned();
     if target.join(".git").is_dir() {
         eprintln!("dsh-assistant: 更新本地缓存 {dir}");
         // 按目标 URL 拉取而不是 fetch origin：缓存里的 origin 可能是上一次的仓库，
         // 换 --repo-url 时必须从新地址取代码。
-        git(&["-C", &dir, "fetch", "--depth", "1", &url, &reference])?;
+        git(&["-C", &dir, "fetch", "--depth", "1", url, reference])?;
         git(&["-C", &dir, "checkout", "--force", "--detach", "FETCH_HEAD"])?;
     } else if target.exists() {
         return Err(format!(
@@ -241,7 +389,7 @@ fn install_from_remote(args: &[OsString], home: &Path) -> Result<PathBuf, String
         eprintln!("dsh-assistant: 克隆 {url}（{reference}）到 {dir}");
         fs::create_dir_all(home)
             .map_err(|error| format!("无法准备数据根 {}：{error}", home.display()))?;
-        git(&["clone", "--depth", "1", "--branch", &reference, &url, &dir])?;
+        git(&["clone", "--depth", "1", "--branch", reference, url, &dir])?;
     }
     if !is_checkout(&target) {
         return Err(format!(
@@ -266,7 +414,7 @@ fn git(args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn exit_status(result: std::io::Result<ExitStatus>, program: &str) -> Result<u8, String> {
+pub(crate) fn exit_status(result: std::io::Result<ExitStatus>, program: &str) -> Result<u8, String> {
     let status = result.map_err(|error| format!("无法启动 {program}：{error}"))?;
     use std::os::unix::process::ExitStatusExt;
     Ok(status

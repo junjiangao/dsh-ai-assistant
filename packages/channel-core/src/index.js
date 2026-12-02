@@ -24,6 +24,7 @@ import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
 import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
+import { createUpgradeManager } from './upgrade.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
 import { canonicalWorkspacePath, createRoleWorkspaces, ensureWorkspace } from './workspace.js';
@@ -362,6 +363,35 @@ export function apply(ctx, rawConfig = {}) {
     finally { if (inputQueue.get(key) === work) inputQueue.delete(key); }
   }
 
+  const upgradeOptions = typeof rawConfig.upgrade === 'object' && rawConfig.upgrade !== null && !Array.isArray(rawConfig.upgrade)
+    ? /** @type {Partial<import('./upgrade.js').UpgradeManagerOptions>} */ (rawConfig.upgrade)
+    : {};
+  const upgradeClock = upgradeOptions.clock ?? clock;
+  const upgrade = createUpgradeManager({
+    dshHome: config.dshHome,
+    runDir: config.runDir,
+    clock: upgradeClock,
+    logger,
+    audit,
+    sendDirect: outbound.sendDirect,
+    ...(upgradeOptions.runner === undefined ? {} : { runner: upgradeOptions.runner }),
+    ...(upgradeOptions.env === undefined ? {} : { env: upgradeOptions.env }),
+    ...(upgradeOptions.dshBin === undefined ? {} : { dshBin: upgradeOptions.dshBin }),
+    ...(upgradeOptions.dshAssistantBin === undefined ? {} : { dshAssistantBin: upgradeOptions.dshAssistantBin }),
+    ...(upgradeOptions.retryDelayMs === undefined ? {} : { retryDelayMs: upgradeOptions.retryDelayMs }),
+    ...(upgradeOptions.pollIntervalMs === undefined ? {} : { pollIntervalMs: upgradeOptions.pollIntervalMs }),
+    ...(upgradeOptions.maxPollAttempts === undefined ? {} : { maxPollAttempts: upgradeOptions.maxPollAttempts })
+  });
+
+  /** @param {InboundEvent} event */
+  const canManageNotify = (event) => config.owners[event.channel]?.length === 1 ||
+    administrators.has(JSON.stringify([routeKeyOf(event), event.userId]));
+  /** @param {InboundEvent} event */
+  const canManageUpgrade = (event) => (config.owners[event.channel] ?? []).includes(event.userId) && (
+    (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
+    canManageNotify(event)
+  );
+
   const commands = createCommands({
     logger,
     audit,
@@ -382,9 +412,10 @@ export function apply(ctx, rawConfig = {}) {
     /** @param {InboundEvent} event */
     canManageEntry: (event) => (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
       config.owners[event.channel]?.length === 1 || administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
-    /** @param {InboundEvent} event */
-    canManageNotify: (event) => config.owners[event.channel]?.length === 1 ||
-      administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
+    canManageNotify,
+    canManageUpgrade,
+    upgrade,
+    clock: upgradeClock,
     commandsService: () => /** @type {any} */ (ctx.get('commands')),
     questions,
     approvals,
@@ -601,6 +632,7 @@ export function apply(ctx, rawConfig = {}) {
         await outbound.recoverInterrupted(adapter.id);
         await questions.expireStale(store);
         await notifyIdentityChange(adapter.id);
+        await upgrade.reportPostRestart(adapter.id);
       } catch (error) {
         logger.warn(`通道 ${adapter.id} 的启动对账失败：${String(error)}`);
       }
@@ -784,6 +816,7 @@ export function apply(ctx, rawConfig = {}) {
   }, 15_000).unref();
   teardownResources = async () => {
     clearInterval(workspaceRetry);
+    upgrade.dispose();
     approvals.dispose();
     questions.dispose();
     const pendingTasks = tasks.stop();

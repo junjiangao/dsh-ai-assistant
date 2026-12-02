@@ -36,7 +36,7 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
     {
         return exit_status(legacy.status(), "deploy/upgrade.sh");
     }
-    let (home, recover) = arguments(args)?;
+    let (home, recover, dsh_bin) = arguments(args)?;
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
     let lock = OpenOptions::new()
@@ -52,10 +52,12 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
         return Err(format!("无法取得升级锁：{}", io::Error::last_os_error()));
     }
     if unsafe { fcntl(lock.as_raw_fd(), F_SETFD, 0i32) } < 0 {
-        return Err(format!(
+        let err = format!(
             "无法保留子进程的升级锁：{}",
             io::Error::last_os_error()
-        ));
+        );
+        let _ = write_upgrade_result(&home, "failed", "", "", &err);
+        return Err(err);
     }
     let journal = run_dir.join("upgrade-transaction");
     if journal.exists() {
@@ -66,15 +68,19 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
         return Ok(0);
     }
     if !fs::symlink_metadata(home.join(PROFILE)).is_ok_and(|meta| meta.is_dir()) {
-        return Err(format!(
-            "{} 的 assistant Profile 必须是实际目录",
-            home.display()
-        ));
+        let err = format!("{} 的 assistant Profile 必须是实际目录", home.display());
+        let _ = write_upgrade_result(&home, "failed", "", "", &err);
+        return Err(err);
     }
+    let from_dsh_version = probe_dsh_version(dsh_bin.as_deref());
     DirBuilder::new()
         .mode(0o700)
         .create(&journal)
-        .map_err(|error| format!("无法建立升级事务：{error}"))?;
+        .map_err(|error| {
+            let err = format!("无法建立升级事务：{error}");
+            let _ = write_upgrade_result(&home, "failed", &from_dsh_version, "", &err);
+            err
+        })?;
     let outcome = exit_status(
         legacy.env(TRANSACTION_ENV, &journal).status(),
         "deploy/upgrade.sh",
@@ -87,10 +93,42 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
                 == Some("committed") =>
         {
             remove_journal(&journal)?;
+            let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
+            let _ = write_upgrade_result(
+                &home,
+                "committed",
+                &from_dsh_version,
+                &to_dsh_version,
+                "升级完成",
+            );
             Ok(0)
         }
         other => {
-            rollback(repo, &home, &journal)?;
+            if let Err(rb_err) = rollback(repo, &home, &journal) {
+                let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
+                let summary = format!("升级失败且回滚失败：{rb_err}");
+                let _ = write_upgrade_result(
+                    &home,
+                    "failed",
+                    &from_dsh_version,
+                    &to_dsh_version,
+                    &summary,
+                );
+                return Err(rb_err);
+            }
+            let to_dsh_version = probe_dsh_version(dsh_bin.as_deref());
+            let summary = match &other {
+                Ok(0) => "升级脚本缺少提交标记，已回滚到原安装".to_owned(),
+                Ok(code) => format!("升级失败（退出码 {code}），已回滚到原安装"),
+                Err(err) => format!("升级失败（{err}），已回滚到原安装"),
+            };
+            let _ = write_upgrade_result(
+                &home,
+                "rolled_back",
+                &from_dsh_version,
+                &to_dsh_version,
+                &summary,
+            );
             match other {
                 Ok(0) => Err("升级脚本缺少提交标记，已恢复原安装".into()),
                 result => result,
@@ -99,8 +137,11 @@ pub fn run(repo: &Path, args: &[OsString]) -> Result<u8, String> {
     }
 }
 
-fn arguments(args: &[OsString]) -> Result<(PathBuf, bool), String> {
+fn arguments(args: &[OsString]) -> Result<(PathBuf, bool, Option<PathBuf>), String> {
     let mut home = env::var_os("ASSISTANT_HOME")
+        .filter(|arg| !arg.is_empty())
+        .map(PathBuf::from);
+    let mut dsh_bin = env::var_os("DSH_BIN")
         .filter(|arg| !arg.is_empty())
         .map(PathBuf::from);
     let mut recover = false;
@@ -113,9 +154,17 @@ fn arguments(args: &[OsString]) -> Result<(PathBuf, bool), String> {
             home = Some(PathBuf::from(value));
         } else if arg == "--recover" {
             recover = true;
+        } else if arg == "--dsh-bin" {
+            other = true;
+            dsh_bin = Some(PathBuf::from(iter.next().ok_or("--dsh-bin 需要路径")?));
+        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--dsh-bin=")) {
+            other = true;
+            if !value.is_empty() {
+                dsh_bin = Some(PathBuf::from(value));
+            }
         } else {
             other = true;
-            if (arg == "--dsh-bin" || arg == "--dsh-source") && iter.next().is_none() {
+            if arg == "--dsh-source" && iter.next().is_none() {
                 return Err(format!("{} 需要路径", arg.to_string_lossy()));
             }
         }
@@ -129,7 +178,68 @@ fn arguments(args: &[OsString]) -> Result<(PathBuf, bool), String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("无法读取数据根 {}：{error}", root.display()))?;
-    Ok((root, recover))
+    Ok((root, recover, dsh_bin))
+}
+
+pub(crate) fn probe_dsh_version(dsh_bin: Option<&Path>) -> String {
+    let bin = dsh_bin
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("dsh"));
+    let Ok(output) = Command::new(&bin).arg("--version").output() else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub(crate) fn write_upgrade_result(
+    home: &Path,
+    status: &str,
+    from_dsh_version: &str,
+    to_dsh_version: &str,
+    summary: &str,
+) -> Result<(), String> {
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
+    let finished_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis() as u64;
+    let log_path = env::var("DSH_ASSISTANT_UPGRADE_LOG").unwrap_or_default();
+    let payload = json!({
+        "status": status,
+        "finishedAt": finished_at,
+        "fromDshVersion": from_dsh_version,
+        "toDshVersion": to_dsh_version,
+        "summary": summary,
+        "logPath": log_path,
+    });
+    let tmp = run_dir.join(format!("upgrade-result.{}.tmp", std::process::id()));
+    let target = run_dir.join("upgrade-result.json");
+    let outcome = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(payload.to_string().as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &target)?;
+        File::open(&run_dir)?.sync_all()
+    })();
+    if let Err(error) = outcome {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入升级结果失败：{error}"));
+    }
+    Ok(())
 }
 
 pub fn stage_runtime(args: &[OsString]) -> Result<(), String> {

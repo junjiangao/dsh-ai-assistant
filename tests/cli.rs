@@ -641,3 +641,576 @@ fn run_git(checkout: &Path, args: &[&str]) {
             .unwrap(),
     );
 }
+
+#[test]
+fn service_supports_enable_and_disable() {
+    let fixture = Fixture::new("service-enable");
+    fixture.file(
+        "systemctl",
+        "#!/bin/sh\nprintf '%s\n' \"$*\" >> calls\n",
+    );
+    fs::set_permissions(
+        fixture.0.join("systemctl"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    for action in ["enable", "disable"] {
+        assert_success(
+            fixture
+                .cli()
+                .env("PATH", &fixture.0)
+                .args(["service", action])
+                .output()
+                .unwrap(),
+        );
+    }
+    let calls = fs::read_to_string(fixture.0.join("calls")).unwrap();
+    assert_eq!(
+        calls,
+        "--user enable dsh-assistant.service\n--user disable dsh-assistant.service\n"
+    );
+}
+
+#[test]
+fn logs_wraps_journalctl_with_defaults_and_follow() {
+    let fixture = Fixture::new("logs");
+    fixture.file(
+        "journalctl",
+        "#!/bin/sh\nprintf '%s\n' \"$*\" >> calls\n",
+    );
+    fs::set_permissions(
+        fixture.0.join("journalctl"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    assert_success(
+        fixture
+            .cli()
+            .env("PATH", &fixture.0)
+            .arg("logs")
+            .output()
+            .unwrap(),
+    );
+    assert_success(
+        fixture
+            .cli()
+            .env("PATH", &fixture.0)
+            .args(["logs", "-f", "--since", "10m ago"])
+            .output()
+            .unwrap(),
+    );
+    assert_success(
+        fixture
+            .cli()
+            .env("PATH", &fixture.0)
+            .args(["logs", "-n", "25", "--priority", "err"])
+            .output()
+            .unwrap(),
+    );
+
+    let calls = fs::read_to_string(fixture.0.join("calls")).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(
+        lines[0],
+        "--user -u dsh-assistant.service -n 100 --no-pager"
+    );
+    assert_eq!(
+        lines[1],
+        "--user -u dsh-assistant.service -f --since 10m ago"
+    );
+    assert_eq!(
+        lines[2],
+        "--user -u dsh-assistant.service --no-pager -n 25 --priority err"
+    );
+}
+
+#[test]
+fn health_aggregates_service_heartbeat_listeners_and_unit_path() {
+    let fixture = Fixture::new("health");
+    let fake_home = fixture.0.join("fake-user-home");
+    let local_bin = fake_home.join(".local/bin");
+    let tools = fixture.0.join("tools");
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+
+    for tool in ["node", "pnpm"] {
+        let p = tools.join(tool);
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let unit_state_file = fixture.0.join("unit-state.txt");
+    let systemctl_script = format!(
+        "#!/bin/sh\ncat '{}'\n",
+        unit_state_file.display()
+    );
+    fixture.file("bin/systemctl", &systemctl_script);
+    fs::set_permissions(
+        fixture.0.join("bin/systemctl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fixture.file(
+        "bin/ss",
+        "#!/bin/sh\nprintf 'LISTEN 0 511 127.0.0.1:18080 0.0.0.0:* users:((\"node\",pid=4242,fd=21))\n'\n",
+    );
+    fs::set_permissions(
+        fixture.0.join("bin/ss"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let data_home = fixture.0.join("assistant data");
+    fixture.file("assistant data/run/host.pid", "4242\n");
+    fixture.file(
+        "assistant data/run/heartbeat.json",
+        &format!(
+            r#"{{"ts":{},"pid":4242,"inFlight":1,"queueDepth":0,"lastError":null,"adapters":{{"telegram":{{"ok":true}}}}}}"#,
+            now_ms - 5000
+        ),
+    );
+
+    fs::write(
+        &unit_state_file,
+        format!(
+            "ActiveState=active\nSubState=running\nMainPID=4242\nNRestarts=0\nActiveEnterTimestamp=Mon 2026-01-01\nEnvironment=PATH={}:{}\n",
+            tools.display(),
+            local_bin.display()
+        ),
+    )
+    .unwrap();
+
+    let test_path = format!("{}:/usr/bin:/bin", fixture.0.join("bin").display());
+
+    // 1. healthy
+    let ok = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "expected healthy exit 0, stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed["status"], "healthy");
+    assert_eq!(parsed["heartbeat"]["pidMatches"], true);
+    assert_eq!(parsed["heartbeat"]["stale"], false);
+    assert_eq!(parsed["unitPath"]["ok"], true);
+    assert_eq!(parsed["process"]["loopbackOnly"], true);
+
+    // 2. degraded (stale heartbeat)
+    fixture.file(
+        "assistant data/run/heartbeat.json",
+        &format!(
+            r#"{{"ts":{},"pid":4242,"inFlight":0,"queueDepth":0,"lastError":null,"adapters":{{}}}}"#,
+            now_ms.saturating_sub(120_000)
+        ),
+    );
+    let degraded = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .args(["health", "--home"])
+        .arg(&data_home)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!degraded.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&degraded.stdout).unwrap();
+    assert_eq!(parsed["status"], "degraded");
+    assert_eq!(parsed["heartbeat"]["stale"], true);
+
+    // 3. down (inactive service)
+    fs::write(
+        &unit_state_file,
+        "ActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=1\nActiveEnterTimestamp=\nEnvironment=\n",
+    )
+    .unwrap();
+    let down = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(!down.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(parsed["status"], "down");
+}
+
+#[test]
+fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
+    let fixture = Fixture::new("upgrade-sync");
+    // 创建“远端”仓库
+    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
+    fixture.file(
+        "remote/deploy/upgrade.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n\"$DSH_ASSISTANT_UPGRADE_PROBE\" __upgrade-checkpoint \"$(dirname \"$0\")/..\" \"$ASSISTANT_HOME\" /tmp/unused no no 5\n\"$DSH_ASSISTANT_UPGRADE_PROBE\" __upgrade-commit\n",
+    );
+    fs::set_permissions(
+        fixture.0.join("remote/deploy/upgrade.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // upgrade_transaction::checkpoint 调用 node deploy/upgrade-lib.mjs pid --file ...
+    fixture.file(
+        "remote/deploy/upgrade-lib.mjs",
+        "console.log('state\\tgone');\n",
+    );
+    init_git(&fixture.0.join("remote"));
+
+    // 准备目标数据根 + 假 dsh
+    fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
+    fixture.file("bin/dsh", "#!/bin/sh\necho '0.2.3-alpha.3'\n");
+    fs::set_permissions(
+        fixture.0.join("bin/dsh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // 1. --sync 从空缓存克隆并执行升级，写入 upgrade-result.json
+    let outcome = fixture
+        .cli()
+        .env("DSH_BIN", fixture.0.join("bin/dsh"))
+        .env("DSH_ASSISTANT_UPGRADE_LOG", "/tmp/test-upgrade.log")
+        .args(["upgrade", "--sync", "--repo-url"])
+        .arg(fixture.0.join("remote"))
+        .args(["--ref", "master"])
+        .output()
+        .unwrap();
+    assert_success(outcome);
+    assert!(fixture.0.join("assistant data/repo/.git").is_dir());
+
+    let result_json: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result_json["status"], "committed");
+    assert_eq!(result_json["fromDshVersion"], "0.2.3-alpha.3");
+    assert_eq!(result_json["toDshVersion"], "0.2.3-alpha.3");
+    assert_eq!(result_json["logPath"], "/tmp/test-upgrade.log");
+    assert!(result_json["finishedAt"].as_u64().unwrap_or(0) > 0);
+    assert!(!result_json["summary"].as_str().unwrap_or("").is_empty());
+
+    // 2. 本地脏开发仓库传 --sync 时必须拒绝覆盖
+    fixture.file("local-dev/deploy/install.sh", "#!/bin/sh\n");
+    fixture.file("local-dev/deploy/upgrade.sh", "#!/bin/sh\n");
+    fixture.file("local-dev/deploy/bin/doctor.sh", "#!/bin/sh\n");
+    init_git(&fixture.0.join("local-dev"));
+    fixture.file("local-dev/dirty.txt", "uncommitted\n");
+
+    let refused = fixture
+        .cli()
+        .args(["--repo"])
+        .arg(fixture.0.join("local-dev"))
+        .args(["upgrade", "--sync", "--repo-url"])
+        .arg(fixture.0.join("remote"))
+        .args(["--ref", "master"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("未提交改动"));
+}
+
+#[test]
+fn self_update_from_release_and_from_source() {
+    let fixture = Fixture::new("self-update");
+    let release_bin = fixture.0.join("release-asset.bin");
+    fs::write(&release_bin, "#!/bin/sh\necho 'dsh-assistant 9.9.9'\n").unwrap();
+    fs::set_permissions(&release_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let arch = std::env::consts::ARCH;
+    let release_json = fixture.0.join("release.json");
+    fs::write(
+        &release_json,
+        format!(
+            r#"{{"assets":[{{"name":"dsh-assistant-linux-{arch}","browser_download_url":"https://mock.invalid/bin"}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    // Mock curl：遇到 -o <out> 复制 release_bin，否则输出 release.json
+    fixture.file(
+        "mock-bin/curl",
+        &format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then cp '{}' \"$2\"; exit 0; fi\n  shift\ndone\ncat '{}'\n",
+            release_bin.display(),
+            release_json.display()
+        ),
+    );
+    fs::set_permissions(
+        fixture.0.join("mock-bin/curl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let target_bin_dir = fixture.0.join("install-root/bin");
+    let test_path = format!("{}:/usr/bin:/bin", fixture.0.join("mock-bin").display());
+    let ok = fixture
+        .cli()
+        .env("PATH", &test_path)
+        .env("DSH_ASSISTANT_RELEASE_API_URL", "https://mock.invalid/api")
+        .args(["self-update", "--from-release", "--bin-dir"])
+        .arg(&target_bin_dir)
+        .output()
+        .unwrap();
+    assert_success(ok);
+    let installed = target_bin_dir.join("dsh-assistant");
+    assert!(installed.is_file());
+    let ver = Command::new(&installed).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "dsh-assistant 9.9.9");
+
+    // 无匹配产物时 --from-release 明确提示改用 --from-source
+    fs::write(&release_json, r#"{"assets":[]}"#).unwrap();
+    let no_asset = fixture
+        .cli()
+        .env("PATH", &test_path)
+        .env("DSH_ASSISTANT_RELEASE_API_URL", "https://mock.invalid/api")
+        .args(["self-update", "--from-release", "--bin-dir"])
+        .arg(&target_bin_dir)
+        .output()
+        .unwrap();
+    assert!(!no_asset.status.success());
+    assert!(String::from_utf8_lossy(&no_asset.stderr).contains("--from-source"));
+
+    // --from-source 调用 cargo install --root <parent_of_bin_dir> --path <repo> --locked
+    fixture.file("src-repo/Cargo.toml", "[package]\nname=\"dsh-assistant\"\n");
+    fixture.file("src-repo/deploy/install.sh", "");
+    fixture.file("src-repo/deploy/upgrade.sh", "");
+    fixture.file("src-repo/deploy/bin/doctor.sh", "");
+    fixture.file(
+        "mock-bin/cargo",
+        &format!(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" > '{}'\n",
+            fixture.0.join("cargo-args.txt").display()
+        ),
+    );
+    fs::set_permissions(
+        fixture.0.join("mock-bin/cargo"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let from_src = fixture
+        .cli()
+        .env("PATH", &test_path)
+        .args(["--repo"])
+        .arg(fixture.0.join("src-repo"))
+        .args(["self-update", "--from-source", "--bin-dir"])
+        .arg(&target_bin_dir)
+        .output()
+        .unwrap();
+    assert_success(from_src);
+    let cargo_args = fs::read_to_string(fixture.0.join("cargo-args.txt")).unwrap();
+    assert!(cargo_args.contains("install --root"));
+    assert!(cargo_args.contains(&fixture.0.join("install-root").display().to_string()));
+    assert!(cargo_args.contains("--locked"));
+}
+
+#[test]
+fn restore_round_trip_validates_archive_and_protects_env() {
+    let fixture = Fixture::new("restore");
+    fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
+    fixture.file(
+        "assistant data/profiles/assistant/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+    );
+    fixture.file("assistant data/memory/MEMORY.md", "restored memory\n");
+    fixture.file("local config/env", "SECRET=original\n");
+
+    // 1. 先创建标准备份归档
+    assert_success(
+        fixture
+            .cli()
+            .args(["backup", "-o", "backup.tar.gz", "--include-env"])
+            .output()
+            .unwrap(),
+    );
+
+    // 2. 准备模拟 repo（记录 install.sh 调用参数）
+    fixture.file(
+        "mock-repo/deploy/install.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" > '{}'\n",
+            fixture.0.join("install-args.txt").display()
+        ),
+    );
+    fixture.file("mock-repo/deploy/upgrade.sh", "");
+    fixture.file("mock-repo/deploy/bin/doctor.sh", "");
+
+    // 3. 恢复到新目录，已有 env 时无 --force 应拒绝覆盖
+    let target_home = fixture.0.join("restored-home");
+    let target_cfg = fixture.0.join("target-config");
+    fs::create_dir_all(&target_cfg).unwrap();
+    fs::write(target_cfg.join("env"), "SECRET=existing\n").unwrap();
+
+    let blocked = fixture
+        .cli()
+        .env("ASSISTANT_CONFIG_DIR", &target_cfg)
+        .args(["--repo"])
+        .arg(fixture.0.join("mock-repo"))
+        .args([
+            "restore",
+            "--input",
+            "backup.tar.gz",
+            "--home",
+        ])
+        .arg(&target_home)
+        .args(["--include-env", "--no-systemd"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("--force"));
+    assert_eq!(
+        fs::read_to_string(target_cfg.join("env")).unwrap(),
+        "SECRET=existing\n"
+    );
+
+    // 4. 传入 --force 后恢复 data/、0600 env、移开旧 pnpm-lock.yaml 并调用 install.sh
+    assert_success(
+        fixture
+            .cli()
+            .env("ASSISTANT_CONFIG_DIR", &target_cfg)
+            .args(["--repo"])
+            .arg(fixture.0.join("mock-repo"))
+            .args(["restore", "--input", "backup.tar.gz", "--home"])
+            .arg(&target_home)
+            .args(["--include-env", "--no-systemd", "--force"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(target_home.join("memory/MEMORY.md")).unwrap(),
+        "restored memory\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target_cfg.join("env")).unwrap(),
+        "SECRET=original\n"
+    );
+    assert_eq!(
+        fs::metadata(target_cfg.join("env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!target_home.join("profiles/assistant/pnpm-lock.yaml").exists());
+    assert!(!target_home.join("run/host.pid").exists());
+    let install_args = fs::read_to_string(fixture.0.join("install-args.txt")).unwrap();
+    assert!(install_args.contains("--local"));
+    assert!(install_args.contains("--no-systemd"));
+
+    // 5. 含路径穿越的归档必须被拒绝
+    fixture.file("evil-src/escape.txt", "bad");
+    assert_success(
+        Command::new("tar")
+            .args(["-czf", "evil.tar.gz", "--transform=s|^escape.txt|../escape.txt|", "-C", "evil-src", "escape.txt"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap(),
+    );
+    let evil = fixture
+        .cli()
+        .args(["--repo"])
+        .arg(fixture.0.join("mock-repo"))
+        .args(["restore", "--input", "evil.tar.gz", "--home"])
+        .arg(fixture.0.join("evil-home"))
+        .output()
+        .unwrap();
+    assert!(!evil.status.success());
+    assert!(String::from_utf8_lossy(&evil.stderr).contains("路径穿越"));
+}
+
+#[test]
+fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
+    let fixture = Fixture::new("uninstall");
+    let fake_home = fixture.0.join("user-home");
+    let data_home = fake_home.join(".dsh-assistant");
+    let cfg_dir = fake_home.join(".config/dsh-assistant");
+    let unit_file = fake_home.join(".config/systemd/user/dsh-assistant.service");
+    fs::create_dir_all(&data_home).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(unit_file.parent().unwrap()).unwrap();
+    fs::write(data_home.join("keep.txt"), "data").unwrap();
+    fs::write(cfg_dir.join("env"), "KEY=1").unwrap();
+    fs::write(&unit_file, "[Unit]\n").unwrap();
+
+    fixture.file(
+        "mock-bin/systemctl",
+        &format!(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{}'\n",
+            fixture.0.join("sys-calls.txt").display()
+        ),
+    );
+    fs::set_permissions(
+        fixture.0.join("mock-bin/systemctl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let test_path = format!("{}:/usr/bin:/bin", fixture.0.join("mock-bin").display());
+
+    // 1. 默认卸载：移除 unit，保留数据根与配置目录
+    let out = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .env_remove("ASSISTANT_HOME")
+        .env_remove("ASSISTANT_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .arg("uninstall")
+        .output()
+        .unwrap();
+    assert_success(out);
+    assert!(!unit_file.exists());
+    assert!(data_home.exists());
+    assert!(cfg_dir.exists());
+    let calls = fs::read_to_string(fixture.0.join("sys-calls.txt")).unwrap();
+    assert!(calls.contains("--user stop dsh-assistant.service"));
+    assert!(calls.contains("--user disable dsh-assistant.service"));
+    assert!(calls.contains("--user daemon-reload"));
+
+    // 2. 仅 --purge 无 --yes 拒绝执行
+    let denied = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .env_remove("ASSISTANT_HOME")
+        .env_remove("ASSISTANT_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["uninstall", "--purge"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(data_home.exists());
+    assert!(cfg_dir.exists());
+
+    // 3. --purge --yes 一并清理
+    assert_success(
+        fixture
+            .cli()
+            .env("HOME", &fake_home)
+            .env("PATH", &test_path)
+            .env_remove("ASSISTANT_HOME")
+            .env_remove("ASSISTANT_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["uninstall", "--purge", "--yes"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!data_home.exists());
+    assert!(!cfg_dir.exists());
+}

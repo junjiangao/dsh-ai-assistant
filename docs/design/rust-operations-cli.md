@@ -5,11 +5,16 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 
 | 命令 | 当前职责 |
 | --- | --- |
-| `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。 |
-| `upgrade` | Rust 探测安装来源、管理升级锁和回滚点、停启服务，并在独立前缀准备目标运行时。部署脚本负责 Profile 刷新与运行验收。 |
-| `service status\|start\|stop\|restart` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
+| `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。`doctor` 同时核对 `heartbeat.json` 新鲜度及已加载 systemd 单元的有效 `PATH`（含 `node`、`pnpm`、`~/.local/bin`）。 |
+| `upgrade` | Rust 探测安装来源、可选 `--sync` 同步 `$DSH_HOME/repo` 缓存、管理升级锁和回滚点、停启服务，在独立前缀准备目标运行时，并在事务结束时原子写入 `$DSH_HOME/run/upgrade-result.json`。部署脚本负责 Profile 刷新与运行验收。 |
+| `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 下载 GitHub Release 校验 `--version` 后原子替换，或 `--from-source` 通过 `cargo install --locked` 编译安装）。 |
+| `service status\|start\|stop\|restart\|enable\|disable` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
+| `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`，输出 `healthy` / `degraded` / `down`（`healthy` 返回 0，其余返回 1）。 |
+| `logs [-f] [-n <N>] [--since <time>] [--priority <lvl>]` | 包装 `journalctl --user -u dsh-assistant.service`（非 `-f` 模式默认 `-n 100 --no-pager`，支持透传额外 journalctl 参数）。 |
 | `web` | 启动用户单元，从本次启动日志取得登录地址并调用本机浏览器。 |
 | `backup --output <路径>` | Rust 管理人可读的命令入口、运行锁、归档范围和原子发布，调用 GNU tar 生成 gzip 归档。 |
+| `restore --input <归档>` | 校验归档无路径穿越、持有目标 `host.pid` 锁、解包 `data/`、按需恢复 `0600` 权限的 `config/env`（不覆盖已有文件除非 `--force`）、移开旧 `pnpm-lock.yaml` 并调用 `deploy/install.sh --local` 重建 Profile。 |
+| `uninstall [--home <dir>] [--purge --yes]` | 停止并禁用 `dsh-assistant.service`，删除 `~/.config/systemd/user/dsh-assistant.service` 并 `daemon-reload`；默认保留数据与配置目录，仅同时传入 `--purge --yes` 时一并删除。 |
 
 安装、升级和诊断会依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级和数据根下的 `repo`。首次安装可建立该缓存，升级和诊断使用已找到的 checkout。安装来源和选项见[安装指南](../install.md)。
 服务管理、Web 和离线备份可独立运行。部署和备份命令的数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
@@ -25,7 +30,24 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 正式升级核对 `dsh --version`。受管的 npm/pnpm 跨版本升级通过 npm 把目标 DSH 安装在数据根下的独立发布前缀。
 直接运行 `deploy/upgrade.sh` 使用原有兼容路径，其 dry-run 仍可能调用 pnpm。
 
-运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口。目标运行时准备后再停止旧服务，保存 Profile 和用户单元，校验新的启动进程、心跳与 doctor。失败时恢复旧配置并拉起升级前运行的实例。异常中断后可用 `dsh-assistant upgrade --recover --home <数据根>` 恢复。停启前会核对生效单元的文件和数据根是否对应本次事务，发现其他部署占用单元时保留恢复点。回滚点只覆盖本次管理的 Profile 与单元，历史会话和通道账本持续使用原数据根。`link:` 模式的代码仍指向部署 checkout。
+运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口；传入 `--sync [--repo-url <url>] [--ref <ref>]` 时，仅当目标仓库是 `$DSH_HOME/repo` 缓存才拉取远端更新，避免覆盖本地开发 checkout。目标运行时准备后再停止旧服务，保存 Profile 和用户单元，校验新的启动进程、心跳与 doctor。失败时恢复旧配置并拉起升级前运行的实例。异常中断后可用 `dsh-assistant upgrade --recover --home <数据根>` 恢复。停启前会核对生效单元的文件和数据根是否对应本次事务，发现其他部署占用单元时保留恢复点。回滚点只覆盖本次管理的 Profile 与单元，历史会话和通道账本持续使用原数据根。`link:` 模式的代码仍指向部署 checkout。
+
+升级事务进入最终状态（`committed` / `rolled_back` / `failed`）时，CLI 原子写入 `$DSH_HOME/run/upgrade-result.json`（权限 `0600`，含 `status`、`finishedAt`、`fromDshVersion`、`toDshVersion`、`summary` 及可选 `logPath`，读取 `DSH_ASSISTANT_UPGRADE_LOG`）。锁竞争拒绝场景不会覆写正在进行的升级结果。
+
+### IM `/upgrade` 协同
+
+`channel-core` 提供 `/upgrade [check|run|status]` 命令，仅允许私聊 owner、单 owner 或群管理员（`entryAdministrators`）调用，全部操作写入审计日志：
+
+1. **阶段一（只读预检）**：`/upgrade` 或 `/upgrade check` 查询当前 `dsh --version` 与目标基线，并运行 `dsh-assistant upgrade --dry-run --home <DSH_HOME>`。预检通过后，Telegram 附带「确认升级 / 取消」内联按钮（`im-upgrade:` 前缀，5 分钟 TTL，校验发起用户且一次性生效），企业微信提示发送 `/upgrade run`。
+2. **阶段二（脱离 cgroup 执行）**：确认或 `/upgrade run` 先检查活跃 `dsh-assistant-upgrade-*` 单元、事务目录与 `systemd-run` 可用性，原子写入 `$DSH_HOME/run/upgrade-notice.json` 并立即回复聊天，随后通过 `systemd-run --user --unit=<unitName> --collect` 在独立 transient unit 中运行 `dsh-assistant upgrade --maintenance --sync --home <DSH_HOME>`（日志重定向至 `$DSH_HOME/logs/upgrade-<stamp>.log` 并注入 `DSH_ASSISTANT_UPGRADE_LOG`），确保停止 `dsh-assistant.service` 不会终止升级器。
+3. **状态查询与重启后自动回报**：`/upgrade status` 读取 `upgrade-notice.json`、`upgrade-result.json` 与 `systemctl --user is-active` 展示进度或结果及日志尾部。服务重启并在对应通道适配器注册后，若存在 10 分钟内的 `upgrade-notice.json` 且对应 `upgrade-result.json` 就绪（或升级单元已退出），助理自动将最终结果回推至原聊天并清理通知文件。
+
+## 服务健康、日志与生命周期
+
+- **`dsh-assistant health [--home <dir>] [--json]`**：聚合 `systemctl --user show dsh-assistant.service`（`ActiveState`、`SubState`、`MainPID`、`NRestarts`、`ActiveEnterTimestamp`、`Environment`）、`$DSH_HOME/run/heartbeat.json`（PID 与 `MainPID` 比对、心跳年龄 > 90s 判为过期、`inFlight`、`queueDepth`、`lastError`、`adapters`）、`$DSH_HOME/run/host.pid`、回环监听检查（`ss -lntpH`）与单元有效 `PATH` 检查（`node`、`pnpm`、`~/.local/bin`）。综合状态为 `healthy` 时退出码 0，`degraded` 或 `down` 退出码 1。
+- **`dsh-assistant logs [-f|--follow] [-n|--lines <N>] [--since <time>] [--priority <lvl>] [extra args]`**：封装 `journalctl --user -u dsh-assistant.service`，非跟随模式默认附带 `-n 100 --no-pager`。
+- **`dsh-assistant self-update [--from-release|--from-source] [--bin-dir <dir>] [--repo-url <url>] [--ref <ref>] [--home <dir>]`**：默认安装至 `~/.local/bin/dsh-assistant`。`--from-release` 查询 GitHub Releases 下载匹配架构的二进制到目标目录临时文件，校验 `--version` 后原子替换（无发布包时提示改用 `--from-source`）；`--from-source`（或无发布包时的默认回退）同步/复用仓库并执行 `cargo install --root <bin-dir 上级> --path <repo> --locked`。
+- **`dsh-assistant uninstall [--home <dir>] [--purge --yes]`**：停止并禁用用户单元、删除 `~/.config/systemd/user/dsh-assistant.service` 并刷新 `systemd --user`。默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant` 并打印保留路径；仅同时传入 `--purge` 与 `--yes` 时才会删除数据与配置目录。
 
 ## 备份与恢复演练
 
@@ -38,7 +60,17 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 传入 `--include-env` 时，另外把 `$ASSISTANT_CONFIG_DIR/env` 保存为 `config/env`，默认配置目录是 `~/.config/dsh-assistant`。
 归档可能包含会话内容和 DSH 凭据，按敏感文件保存。
 
-在同版本 DSH 和相应项目 checkout 中，将自己生成的归档解到一个新目录：
+可直接使用 `dsh-assistant restore` 完成自动化恢复：
+
+```sh
+dsh-assistant restore --input ./assistant-backup.tar.gz --home /path/to/target
+# 如需一并恢复归档内的 config/env（权限 0600，已有文件需加 --force）：
+dsh-assistant restore --input ./assistant-backup.tar.gz --home /path/to/target --include-env
+```
+
+`restore` 会校验归档存在且不包含路径穿越条目（`..` 或前导 `/`），对目标数据根获取 `host.pid` 锁，解包 `data/`，移开旧 `profiles/assistant/pnpm-lock.yaml`，并调用 `deploy/install.sh --local --home <target>` 重建 Profile 依赖（可选 `--no-systemd`、`--link`）。
+
+若需手动在同版本 DSH 和相应项目 checkout 中做离线恢复演练，也可将归档解到一个新目录：
 
 ```sh
 recovery="$(mktemp -d)"

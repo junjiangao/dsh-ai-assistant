@@ -10,14 +10,14 @@
 
 | 组件 | 定位 | 主要职责 |
 |---|---|---|
-| `dsh-assistant`（Rust CLI，`src/`） | 统一运维与生命周期入口 | 依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级、数据根下的 `repo`。首次安装可从 GitHub 自举，再调用 `deploy/install.sh`。同时提供升级及事务恢复（`upgrade`、`upgrade --recover`）、离线备份（`backup`）、服务操作（`service`）和 Web 入口（`web`）。归档恢复使用 tar 后重建依赖，见[恢复演练](design/rust-operations-cli.md#备份与恢复演练)。 |
+| `dsh-assistant`（Rust CLI，`src/`） | 统一运维与生命周期入口 | 依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级、数据根下的 `repo`。首次安装可从 GitHub 自举，再调用 `deploy/install.sh`。同时提供升级与缓存同步（`upgrade`、`upgrade --sync`、`upgrade --recover`）、CLI 自更新（`self-update`）、离线备份与恢复（`backup`、`restore`）、卸载（`uninstall`）、健康聚合与日志（`health`、`logs`）、服务操作（`service status\|start\|stop\|restart\|enable\|disable`）和 Web 入口（`web`）。详见[运维 CLI 设计](design/rust-operations-cli.md)。 |
 | `deploy/install.sh` | 底层 Profile 与单元安装脚本 | 同步/更新 `$DSH_HOME/repo` 本地缓存（`--local` / `--link` 时使用本地 checkout）、校验 `@deepseek-ai/dsh` 基线版本、初始化数据与配置目录权限、写入不覆盖已有内容的模板文件、安装 `@junjiangao/assistant-bundle` 快照、生成 preset 并渲染 `systemd --user` 服务单元。 |
 
 调用关系：
 
 - 运行 `dsh-assistant install` 时，CLI 定位或拉取仓库后，将参数透传给 `deploy/install.sh` 完成实际安装；
 - 在没有 Rust 工具链的主机上，可直接克隆仓库并运行 `./deploy/install.sh` 完成同样的部署；
-- 执行 `dsh-assistant upgrade` 时，始终以对应 checkout 自身为准（内部传递 `--local`），不会在升级途中切换远端代码。
+- 执行 `dsh-assistant upgrade` 时，默认以对应 checkout 自身为准（内部传递 `--local`），不会在升级途中切换远端代码；需要同步 `$DSH_HOME/repo` 缓存后再升级时，可显式传入 `--sync`（本地开发 checkout 不会被覆盖）。
 
 ---
 
@@ -56,11 +56,13 @@
    pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
    ```
 
-2. **安装 `dsh-assistant` CLI**（可直接从 GitHub 安装，或在本地源码目录执行 `cargo install --path . --locked`）：
+2. **安装 `dsh-assistant` CLI**（标准安装目录为 `~/.local/bin`，与二进制分发一致；可直接从 GitHub 编译安装，或在本地源码目录执行 `cargo install --root ~/.local --path . --locked`）：
 
    ```sh
-   cargo install --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
+   cargo install --root ~/.local --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
    ```
+
+   > 若通过预编译二进制分发安装，直接将 `dsh-assistant` 放入 `~/.local/bin` 并赋予可执行权限即可（不依赖 `~/.cargo/bin`）。若使用默认 `cargo install`（未指定 `--root ~/.local`）做本地编译安装，二进制会落在 `~/.cargo/bin`，请确保 `~/.cargo/bin` 在当前用户 `PATH` 中；执行 `deploy/install.sh` 渲染 systemd 单元时会自动继承净化后的当前用户 `PATH`（并置顶 `node`、`pnpm` 与 `~/.local/bin`）。
 
 3. **执行安装**：
 
@@ -178,7 +180,7 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 
 ## 5. 启动与验收
 
-1. **运行环境与配置自检**：
+1. **运行环境与配置自检**（检查 DSH 版本、目录权限、通道配置、`heartbeat.json` 新鲜度及已加载 systemd 单元的有效 `PATH`）：
 
    ```sh
    dsh-assistant doctor
@@ -186,11 +188,13 @@ DSH_WECOM_WORK_SHOW_THINKING=false
    # ~/.dsh-assistant/repo/deploy/bin/doctor.sh
    ```
 
-2. **启动并检查服务**。默认安装时已启用用户单元，用户退出登录后继续运行还需要 lingering。
+2. **启动并检查服务与健康状态**。默认安装时已启用用户单元，用户退出登录后继续运行还需要 lingering。
 
    ```sh
+   dsh-assistant service enable
    dsh-assistant service start
    dsh-assistant service status
+   dsh-assistant health           # 支持 --json，healthy 返回 0，degraded/down 返回 1
    ```
 
    或直接使用 `systemd --user`：
@@ -203,7 +207,8 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 3. **查看运行日志与访问 Web 控制台**：
 
    ```sh
-   journalctl --user -u dsh-assistant.service -f
+   dsh-assistant logs -f          # 等价于 journalctl --user -u dsh-assistant.service -f
+   dsh-assistant logs -n 50 --since "1 hour ago"
    ```
 
    Web 控制台默认绑定 `127.0.0.1:18080`。在服务所在机器的图形桌面运行 `dsh-assistant web`，CLI 会使用当前服务日志中的 DSH 登录地址。在远程部署时，通过 SSH 端口转发访问：
@@ -213,6 +218,12 @@ DSH_WECOM_WORK_SHOW_THINKING=false
    ```
 
    在本机打开当前服务日志中以 `dsh web:` 开头的地址，保留 `?token=…`。若两端转发端口不同，使用本地端口。登录地址含凭据。
+
+4. **日常升级、恢复与卸载**：
+
+   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run` 预检，再执行 `dsh-assistant upgrade --maintenance --sync`（使用默认 `$DSH_HOME/repo` 缓存时会先同步远端代码）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
+   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；在 Telegram 点击「确认升级」按钮或在企微发送 `/upgrade run` 后，助理会通过独立的 `systemd-run --user` 单元执行升级，并在服务重启恢复后自动向原聊天回报结果。期间可用 `/upgrade status` 查看实时进度或最近结果。
+   - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
 
 ---
 
