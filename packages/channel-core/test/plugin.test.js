@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/apply-core.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { inboundEvent, nextUpdateId, startCore } from './support/core.js';
 import { eventually, settle } from './support/wait.js';
@@ -177,7 +177,10 @@ describe('入站管线', () => {
     await eventually(() => own.adapter.outbox.some((entry) => entry.text === '先说一半'), { label: 'draft message' });
     const ledgerFile = join(own.fake.home, 'channels', 'telegram', 'ledger.json');
     await eventually(() => JSON.parse(readFileSync(ledgerFile, 'utf8')).entries.some((entry) => entry.messageId !== null), { label: 'ledger draft' });
+    const interrupted=readFileSync(ledgerFile,'utf8');
     await own.fake.dispose();
+    // A crash leaves the pre-shutdown ledger. Graceful unload now intentionally seals it.
+    writeFileSync(ledgerFile,interrupted);
 
     const restarted = await startCore({ config: { home: own.fake.home } });
     await eventually(() => restarted.adapter.outbox.some((entry) => entry.text.includes('进程重启时中断')), { label: 'interrupted notice' });

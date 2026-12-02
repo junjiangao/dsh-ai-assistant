@@ -83,6 +83,7 @@
  *   平台能力声明；缺省视为全支持。`edit: false` 的通道（企业微信/微信）不会收到流式草稿编辑，
  *   core 只在回合结束时发一条终稿。
  * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅/回调推送）
+ * @property {()=>void|Promise<void>} [pause] 停止新入站并保留已受理发送
  * @property {() => Promise<void>} stop 停止收事件
  * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean, proactive?: boolean }) => Promise<{ messageId: string }>} send
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
@@ -110,6 +111,8 @@
 /**
  * core 交给适配器的宿主面。
  * @typedef {object} ChannelHost
+ * @property {()=>import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelSnapshot} lifecycle
+ * @property {<T>(action:()=>T|Promise<T>)=>Promise<T>} withLease
  * @property {()=>Promise<void>} unregister 停收并停止适配器；幂等且不会注销同 ID 的后继注册
  * @property {(owners:readonly string[])=>Promise<void>} updateOwners 更新适配器自己的白名单；核心显式配置仍优先
  * @property {(event: InboundEvent, options?: { prepareAttachments?: (event: InboundEvent) => Promise<void> }) => Promise<IngestResult>} ingest

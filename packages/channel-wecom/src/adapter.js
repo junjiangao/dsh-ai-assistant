@@ -478,10 +478,10 @@ export function createWecomAdapter({
     await Promise.resolve();
   }
 
+  function pause() {ready=false;running=false;if(pruneTimer)clearInterval(pruneTimer);wakeAll();}
   /** @returns {Promise<void>} */
   async function stop() {
-    ready = false;
-    running = false;
+    pause();
     transport.stop?.();
     if (pruneTimer !== undefined) clearInterval(pruneTimer);
     pruneTimer = undefined;
@@ -495,6 +495,7 @@ export function createWecomAdapter({
   return {
     id,
     account,
+    pause,
     // core 据此决定"不流式编辑、只发终稿"，以及按钮不当键盘渲染。
     capabilities: { edit: false, buttons: false, typing: false },
     transport,

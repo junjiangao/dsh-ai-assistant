@@ -206,6 +206,8 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
     questionScopes(event) {
       return [...new Set([...sessions.values()].flatMap(spec=>spec.scopes?.(readonlyCopy(event)) ?? []))];
     },
+    /** @param {string} channel */
+    revokeChannel(channel) {for(const [nonce,ticket] of tickets)if(ticket.key.startsWith(channel+':'))tickets.delete(nonce);},
     dispose() { disposed = true; commands.clear(); callbacks.clear(); transforms.clear(); resolvers.clear(); tickets.clear(); sessions.clear(); }
   };
 }

@@ -90,6 +90,7 @@ export function createReceiver({ path, ingest, error, initialOffset = 0, now = D
       }
     },
     size: () => state.items.length,
+    pause() {stopped=true;},
     async stop() { stopped = true; await Promise.allSettled(active.values()); }
   };
 }

@@ -294,10 +294,11 @@ export function createTelegramAdapter({
     await Promise.resolve();
   }
 
+  function pause() {polling?.abort();clearInterval(receiverTimer);receiver?.pause();}
   /** @returns {Promise<void>} */
   async function stop() {
-    polling?.abort();
-    clearInterval(receiverTimer);
+    pause();
+    transport.stop?.();
     await loop;
     await receiver?.stop();
     polling = undefined;
@@ -315,6 +316,7 @@ export function createTelegramAdapter({
       try {
         if (stateDir && !receiver) {
           const me = await transport.getMe();
+          if(signal.aborted)break;
           if (!Number.isSafeInteger(me.id)) throw new Error('Telegram 身份响应缺少有效 Bot ID');
           botId = String(me.id);
           hasTopics = me.has_topics_enabled === true;
@@ -425,7 +427,7 @@ export function createTelegramAdapter({
   }
 
   /** @type {import('@junjiangao/channel-core').ChannelAdapter & {account:string,transport:any,setCommandMenu:typeof setCommandMenu,topicOverview:()=>{hasTopics:boolean,botId:string,created:any[]}}} */
-  const adapter = { id, account, transport, start, stop, admit,
+  const adapter = { id, account, transport, start, pause, stop, admit,
     topicOverview: () => ({ hasTopics, botId, created: topics?.list() ?? [] }), command: async (event) => await topics?.command(event),
     send: (chat, text, options) => required(budget.run(chat.chatId, 'send', () => send(chat, text, options))),
     edit: (chat, messageId, text, options) => required(budget.run(chat.chatId, 'send', () => edit(chat, messageId, text, options))),

@@ -30,6 +30,7 @@ import { shortId } from './util.js';
  * 状态机：`open → answered | expired | skipped`；只有 `expired` 且带 callId 的记录还能补答。
  *
  * @param {object} deps
+ * @param {(id:string)=>boolean} [deps.sessionAllowed]
  * @param {import('./config.js').CoreConfig} deps.config
  * @param {import('./util.js').Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
@@ -40,7 +41,7 @@ import { shortId } from './util.js';
  * @param {{ resolveAgent: (sessionId: string) => Promise<{ agent?: any, error?: any }> }} deps.sessionController
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, buttons?: import('./protocol.js').Button[][] }) => Promise<{ messageId?: string }>} deps.sendDirect
  */
-export function createQuestions({ config, clock, logger, audit, resolveRoute, adapterFor, userQuestions, sessionController, sendDirect }) {
+export function createQuestions({ sessionAllowed=()=>true,config, clock, logger, audit, resolveRoute, adapterFor, userQuestions, sessionController, sendDirect }) {
   /** @type {Map<string, ActiveQuestion>} */
   const active = new Map();
 
@@ -103,7 +104,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     });
 
     const run = createPendingRun();
-    active.set(record.id, { run, timer: undefined });
+    active.set(record.id, { channel:record.channel,run, timer: undefined });
     const expire = () => {
       const entry = active.get(record.id);
       if (entry === undefined || entry.run.settled) return;
@@ -160,7 +161,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     const decoded = event.callback === undefined ? undefined : decodeCallback(event.callback.data);
     const keys = new Set([route.routeKey, ...(route.extraRouteKeys ?? [])]);
     const pending = [...keys].flatMap((key) => route.stores.approvals.pendingForRoute(key));
-    const owned = pending.filter((record) => record.owner === undefined || record.owner === event.userId);
+    const owned = pending.filter(record=>sessionAllowed(record.sessionId) && (record.owner===undefined || record.owner===event.userId));
     if (event.callback !== undefined) {
       if (decoded === undefined) return { handled: false };
       const match = owned.find((record) => record.shortId === decoded.recordShortId);
@@ -367,7 +368,7 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
   async function skip(routeKey, stores, /** @type {string|undefined} */ owner = undefined, /** @type {string|undefined} */ ref = undefined) {
     let count = 0;
     for (const record of stores.approvals.pendingForRoute(routeKey)) {
-      if (record.state === 'expired' || (owner !== undefined && record.owner !== undefined && record.owner !== owner) ||
+      if (!sessionAllowed(record.sessionId) || record.state === 'expired' || (owner !== undefined && record.owner !== undefined && record.owner !== owner) ||
           (ref !== undefined && ref !== record.shortId && ref !== 'q-' + record.shortId)) continue;
       const answers = record.questions.map((question) => ({ id: question.id, selected: [], custom: '（用户跳过该提问）' }));
       record.state = 'skipped';
@@ -429,8 +430,16 @@ export function createQuestions({ config, clock, logger, audit, resolveRoute, ad
     }
   }
 
-  return { handleRequest, tryAnswer, pendingRefs: (/** @type {string} */ key, /** @type {import('./stores.js').ChannelStores} */ stores, /** @type {string} */ owner) =>
-      stores.approvals.pendingForRoute(key).filter((record) => record.state !== 'expired' &&
+  /** @param {string} channel */
+  function revokeChannel(channel) {
+    for(const [id,entry] of active)if(entry.channel===channel){
+      if(entry.timer)clearTimeout(entry.timer);
+      if(!entry.run.settled)entry.run.reject(userQuestionError('通道已停用','ASK_ABORTED'));
+      active.delete(id);
+    }
+  }
+  return { revokeChannel,handleRequest, tryAnswer, pendingRefs: (/** @type {string} */ key, /** @type {import('./stores.js').ChannelStores} */ stores, /** @type {string} */ owner) =>
+      stores.approvals.pendingForRoute(key).filter((record) => sessionAllowed(record.sessionId) && record.state !== 'expired' &&
         (record.owner === undefined || record.owner === owner)).map((record) => 'q-' + record.shortId),
     skip, expireStale, activeCount, dispose };
 }
@@ -571,6 +580,7 @@ function chatOf(record) {
 
 /**
  * @typedef {object} ActiveQuestion
+ * @property {string} channel
  * @property {PendingRun} run
  * @property {NodeJS.Timeout | undefined} timer
  */

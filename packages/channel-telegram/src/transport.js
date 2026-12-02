@@ -57,6 +57,7 @@ export function createSimulatedTransport({ dir }) {
 
   return {
     id: 'simulated',
+    stop() {},
     /** 占位符没有真实长轮询，用短轮询节奏。 */
     longPoll: false,
 
@@ -210,6 +211,7 @@ export function createSimulatedTransport({ dir }) {
 export function createHttpTransport({ token, apiBase = 'https://api.telegram.org', proxy, fetchImpl, timeoutMs = 40000, downloadDir }) {
   if (typeof token !== 'string' || token.trim() === '') throw new Error('createHttpTransport: 需要非空 bot token');
   const resolvedFetch = fetchImpl ?? createProxyFetch(proxy);
+  const lifetime=new AbortController();
 
   /**
    * @param {string} value
@@ -224,7 +226,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
    */
   async function fetchTelegram(url, init) {
     try {
-      return await resolvedFetch(url, { ...init, redirect: 'error' });
+      return await resolvedFetch(url, { ...init, signal:AbortSignal.any([lifetime.signal,...(init.signal ? [init.signal]:[])]),redirect: 'error' });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(cleanErrorText(detail));
@@ -264,6 +266,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
 
   return {
     id: 'http',
+    stop() {lifetime.abort();},
     longPoll: true,
     /** @param {{ offset: number, timeoutSeconds?: number, signal?: AbortSignal }} request */
     async getUpdates({ offset, timeoutSeconds = 0, signal }) {

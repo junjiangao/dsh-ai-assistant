@@ -1,3 +1,4 @@
+import { assertOperationActive,operationIsActive,currentOperation } from '@junjiangao/assistant-runtime/operation-scope';
 import { serviceFacade } from '@junjiangao/assistant-runtime/role-types';
 import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -119,7 +120,7 @@ export function apply(ctx, rawConfig = {}) {
   /** @type {(()=>Promise<void>)|undefined} */
   let teardownResources;
   ctx.effect(()=>supervisor.registerParticipant({id:'channel-core',order:100,stop:async()=>{await teardownResources?.();}}),'channel-core: lifecycle');
-  const state=new RuntimeState({clock});
+  const state=new RuntimeState({clock,allowed:operationIsActive});
   const heartbeat=supervisor.heartbeat,audit=supervisor.audit;
   const pacer = new ChatPacer({ ...config.rate, clock });
 
@@ -138,7 +139,7 @@ export function apply(ctx, rawConfig = {}) {
   const stores = new Map();
   /** @type {Map<string, import('./protocol.js').ChannelAdapter>} */
   const adapters = new Map();
-  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,ready:boolean,menu:Promise<void>,unregister?:Promise<void>}>} */
+  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,ready:boolean,menu:Promise<void>,lifecycle:import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle,unregister?:Promise<void>}>} */
   const registrations = new Map();
   let stopping = false;
   /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
@@ -160,12 +161,12 @@ export function apply(ctx, rawConfig = {}) {
       if (!owned.active || !owned.adapter.setCommandMenu) continue;
       owned.menu = owned.menu.catch(()=>undefined).then(async () => {
         if (registrations.get(id) !== owned || !owned.active) return;
-        await owned.adapter.setCommandMenu?.(commands.list());
+        await owned.lifecycle.run(async()=>{await owned.adapter.setCommandMenu?.(commands.list());});
       }).catch(error=>logger.warn('通道 '+id+' 命令菜单同步失败：'+String(error)));
     }
   }
   /** @param {InboundEvent} event */
-  function isAuthorized(event) { return adapterFor(event.channel) !== undefined && ownerPolicy.authorized(event,event.userId); }
+  function isAuthorized(event) { return operationIsActive() && adapterFor(event.channel) !== undefined && ownerPolicy.authorized(event,event.userId); }
   /** @param {import('./entry-settings.js').EntryRoute} route @param {string} [owner] */
   function authorizeOutbound(route,owner) { return adapterFor(route.channel) !== undefined && ownerPolicy.authorized(route,owner); }
 
@@ -185,6 +186,7 @@ export function apply(ctx, rawConfig = {}) {
         receiptLimit: config.receiptLimit
       });
       stores.set(channel, store);
+      for(const entry of store.ledger.all())if(entry.tombstone)runtime.channels.sealSession(entry.sessionId);
       if (store.recoveredFiles > 0) {
         logger.warn(`通道 ${channel} 有 ${store.recoveredFiles} 个状态文件损坏，已隔离并从空状态继续`);
         audit.record('store-recovered', { channel, files: store.recoveredFiles });
@@ -241,7 +243,9 @@ export function apply(ctx, rawConfig = {}) {
     return resolveRoute(sessionId) ?? allRoutes().find(({ stores, routeKey }) => stores.routes.knownSessions(routeKey).includes(sessionId));
   }
 
-  const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
+  const sessionAllowed=(/** @type {string} */ id)=>!runtime.channels.sessionSealed(id);
+  const admitDelivery=(/** @type {string} */ channel,/** @type {string} */ id)=>{const owned=registrations.get(channel);return owned?.lifecycle.phase==='active' || owned?.lifecycle.phase==='draining' && [...state.inFlight.values()].some(row=>row.sessionId===id);};
+  const outbound = createOutbound({ admitDelivery,sessionAllowed,sealSession:runtime.channels.sealSession,config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
     resolveNotify, entryPolicy, resolveOrigin, storeFor,
     resolveExtensionRoute:extensions.resolveOutbound, authorize:authorizeOutbound });
   const roleService=()=>ctx.get('assistantRoles');
@@ -266,6 +270,7 @@ export function apply(ctx, rawConfig = {}) {
   }
   /** @param {string} sessionId */
   const resolveInteractionRoute = (sessionId) => {
+    if(!sessionAllowed(sessionId))return undefined;
     const special=extensions.interactionRoute(sessionId);
     if(special)return {...special,routeKey:special.scope,stores:storeFor(special.route.channel)};
     if(extensions.suppressSession(sessionId))return undefined;
@@ -275,7 +280,7 @@ export function apply(ctx, rawConfig = {}) {
     return {...origin,owner,denied:owner!==undefined && !ownerPolicy.authorized(origin.route,owner)};
   };
   const questions = createQuestions({
-    config,
+    sessionAllowed,config,
     clock,
     logger,
     audit,
@@ -305,7 +310,7 @@ export function apply(ctx, rawConfig = {}) {
   }
   /** @param {string} id @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} role @param {string} [cwd] */
   async function roleSessionMatches(id,role,cwd) {
-    return roleService() ? await roleService().sessionMatches(id,role,cwd) : role.id==='default';
+    return sessionAllowed(id) && (roleService() ? await roleService().sessionMatches(id,role,cwd) : role.id==='default');
   }
 
   /** @type {Map<string,Promise<unknown>>} */
@@ -365,7 +370,7 @@ export function apply(ctx, rawConfig = {}) {
     notify
   });
   const inbound = createInbound({
-    config, isAuthorized, transformInbound:extensions.transformInbound,
+    sessionAllowed,config, isAuthorized, transformInbound:extensions.transformInbound,
     nativeReplies: {
       open: (event, queued, options) => {
         const reply = adapterFor(event.channel)?.openReply?.(event, queued, options);
@@ -415,22 +420,21 @@ export function apply(ctx, rawConfig = {}) {
   });
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
-  ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
-    if (extensions.suppressSession(session?.id)) return;
-    void outbound.onSessionEvent(session,event).catch(error=>logger.warn('session/event 处理失败：'+String(error)));
-  }, {global:true});
-
-  ctx.on('agent/assistant-stream', (/** @type {any} */ payload) => {
-    if (extensions.suppressSession(payload?.agent?.id ?? payload?.agent?.session?.id)) return;
-    try {
-      outbound.onAssistantStream(payload);
-    } catch (error) {
-      logger.warn(`assistant-stream 处理失败：${String(error)}`);
-    }
-  }, { global: true });
-
-  ctx.on('agent/inbox/claimed', outbound.onInputClaim, { global: true });
-  ctx.on('agent/inbox/discarded', outbound.onInputDiscard, { global: true });
+  /** @param {string|undefined} id @param {()=>void|Promise<void>} action */
+  function dispatchSession(id,action) {
+    if(!id || !sessionAllowed(id) || extensions.suppressSession(id))return;
+    const origin=resolveOrigin(id);
+    const owned=origin ? registrations.get(origin.route.channel):undefined;
+    // Unbound schedule sessions resolve through capability providers in outbound.
+    if(!owned){void Promise.resolve().then(action).catch(error=>logger.warn('出站事件失败：'+String(error)));return;}
+    const continuation=outbound.ownsSession(owned.adapter.id,id) || [...state.inFlight.values()].some(row=>row.sessionId===id);
+    if(owned.lifecycle.phase!=='active' && !(owned.lifecycle.phase==='draining' && continuation))return;
+    void owned.lifecycle.run(action,{continuation}).catch(error=>{if(owned.lifecycle.phase==='active')logger.warn('出站事件失败：'+String(error));});
+  }
+  ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ event)=>dispatchSession(session?.id,()=>outbound.onSessionEvent(session,event)),{global:true});
+  ctx.on('agent/assistant-stream',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id ?? payload?.agent?.session?.id,()=>outbound.onAssistantStream(payload)),{global:true});
+  ctx.on('agent/inbox/claimed',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputClaim(payload)),{global:true});
+  ctx.on('agent/inbox/discarded',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputDiscard(payload)),{global:true});
   ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => {
     outbound.waitForReplyInput(request?.agent?.id);
     return questions.handleRequest(request, next);
@@ -444,68 +448,82 @@ export function apply(ctx, rawConfig = {}) {
    */
   function registerAdapter(adapter) {
     if (stopping) throw new Error('channel-core 已停止');
-    if (typeof adapter?.id !== 'string' || !adapter.id.trim()) throw new TypeError('channel-core: adapter.id 必须是非空字符串');
-    if (registrations.has(adapter.id)) throw new Error(`channel-core: 通道 ${adapter.id} 已经注册过`);
-    const account = adapter.account ?? 'default';
-    if (typeof account !== 'string' || !account.trim()) throw new Error('adapter.account 必须非空');
-    const policy = ownerPolicy.register(adapter.id,account,adapter.owners);
-    const store = storeFor(adapter.id);
-    const owned = {adapter,active:true,ready:false,menu:Promise.resolve(),unregister:/** @type {Promise<void>|undefined} */(undefined)};
+    if (typeof adapter?.id !== 'string' || !adapter.id.trim()) throw new TypeError('adapter.id 必须非空');
+    if (registrations.has(adapter.id) || runtime.channels.get(adapter.id)) throw new Error('通道 '+adapter.id+' 已注册或资源仍被隔离');
+    const account=adapter.account ?? 'default';
+    if(typeof account!=='string' || !account.trim())throw new Error('adapter.account 必须非空');
+    const store=storeFor(adapter.id);
+    const policy=ownerPolicy.register(adapter.id,account,adapter.owners);
+    /** @type {import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle} */
+    let lifecycle;
+    try {
+      lifecycle=runtime.channels.mount(adapter.id,{
+        drainTimeoutMs:config.adapterDrainTimeoutMs,stopTimeoutMs:config.adapterStopTimeoutMs,
+        pending:()=>outbound.hasPendingChannel(adapter.id) || [...state.inFlight.keys()].some(key=>parseRouteKey(key).channel===adapter.id),
+        pause:()=>adapter.pause?.(),
+        seal:async(/** @type {boolean} */ timedOut,/** @type {number} */ epoch)=>{
+          owned.active=false;
+          extensions.revokeChannel(adapter.id);approvals.revokeChannel(adapter.id);questions.revokeChannel(adapter.id);
+          if(timedOut){
+            for(const key of inputQueue.keys())if(parseRouteKey(key).channel===adapter.id)inputQueue.delete(key);
+            await outbound.sealChannel(adapter.id,epoch);
+          }
+          pacer.retireChannel(adapter.id);
+        },
+        stop:async()=>{await adapter.stop();},
+        finalize:async()=>{
+          await store.settled();
+          if(registrations.get(adapter.id)!==owned)return;
+          registrations.delete(adapter.id);adapters.delete(adapter.id);policy.dispose();
+          audit.record('adapter-unregistered',{channel:adapter.id,account,epoch:lifecycle.epoch});
+          refreshCommandMenus();
+        },
+        changed:(/** @type {import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelSnapshot} */ snapshot)=>{heartbeat.report(adapter.id,{ok:snapshot.phase==='active',...snapshot});heartbeat.write();}
+      });
+    } catch(error){policy.dispose();throw error;}
+    const owned={adapter,active:true,ready:false,menu:Promise.resolve(),lifecycle,unregister:/** @type {Promise<void>|undefined} */(undefined)};
     registrations.set(adapter.id,owned);
-    adapters.set(adapter.id,adapter);
-    const active = () => registrations.get(adapter.id) === owned && owned.active;
-    audit.record('adapter-registered',{channel:adapter.id,account});
-    logger.info(`通道 ${adapter.id} 已注册`);
+    const sending=new Set(['send','edit','typing','preview','sendDocument','sendAlbum','ackCallback']);
+    const bound=new Proxy(/** @type {ChannelAdapter} */({}),{get(_target,key){
+      const value=Reflect.get(adapter,key,adapter);
+      if(typeof value!=='function')return value;
+      return sending.has(String(key)) ? (/** @type {any[]} */...args)=>lifecycle.run(()=>Reflect.apply(value,adapter,args)) : value.bind(adapter);
+    }});
+    adapters.set(adapter.id,bound);
+    const active=()=>registrations.get(adapter.id)===owned && owned.active;
+    audit.record('adapter-registered',{channel:adapter.id,account,epoch:lifecycle.epoch});
     /** @type {import('./protocol.js').ChannelHost} */
-    const host = {
-      ingest:async (event,options) => {
-        await ctx.get('loader')?.await?.();
-        if (!active() || event.channel !== adapter.id || event.account !== account) return {status:'denied',detail:'adapter-unavailable'};
-        return await serializeEntry(event,()=>active() ? inbound.ingest(event,options) : Promise.resolve({status:'denied',detail:'adapter-unavailable'}));
+    const host={
+      lifecycle:()=>lifecycle.snapshot(),
+      withLease:action=>lifecycle.run(action),
+      ingest:async(event,options)=>{
+        if(event.channel!==adapter.id || event.account!==account)return {status:'denied',detail:'adapter-identity-mismatch'};
+        try {return await lifecycle.run(async()=>{
+          await ctx.get('loader')?.await?.();lifecycle.assertValid();
+          return await serializeEntry(event,async()=>{lifecycle.assertValid();return await inbound.ingest(event,options);});
+        });}catch(error){return {status:'failed',detail:'adapter-unavailable',error};}
       },
       cursor:{get:()=>store.cursor.get()},
-      advanceCursor:async next => active() ? await store.cursor.advance(next) : {advanced:false},
+      advanceCursor:async next=>{
+        if(!active() || lifecycle.phase!=='active' && currentOperation()?.token!==lifecycle.token)return {advanced:false};
+        assertOperationActive();return await store.cursor.advance(next);
+      },
       reportPoll:ts=>{if(active()){state.recordPoll(ts);heartbeat.update({lastPoll:ts});}},
       reportError:error=>{if(active()){state.recordError(error);heartbeat.update({lastError:state.lastError});audit.record('adapter-error',{channel:adapter.id,error:String(error)});}},
       reportHealth:detail=>{if(active()){heartbeat.report(adapter.id,detail);if(typeof detail?.ok==='boolean'){state.lastGetMeOk=detail.ok;heartbeat.update({lastGetMeOk:detail.ok});}}},
-      saveAttachment:async input=>{if(!active())throw new Error('通道已注销');return await saveAttachment(adapter.id,input);},
+      saveAttachment:async input=>{if(!active())throw new Error('通道已注销');assertOperationActive();return await saveAttachment(adapter.id,input);},
       inboxDir:join(config.workspaceDir,'inbox'),stats:()=>({inFlight:state.inFlightCount,queueDepth:pacer.totalDepth}),
-      log:{info:message=>logger.info(`[${adapter.id}] ${message}`),warn:message=>logger.warn(`[${adapter.id}] ${message}`)},
-      async updateOwners(owners) {
-        if (!active()) throw new Error('通道已注销');
-        policy.update(owners);
-        audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});
-        await outbound.revokeUnauthorized();
-      },
-      unregister() {
-        if (owned.unregister) return owned.unregister;
-        owned.active = false;
-        owned.unregister = (async()=>{
-          try { await outbound.revokeUnauthorized('adapter-unregistered'); }
-          finally { await adapter.stop(); }
-          if (registrations.get(adapter.id) !== owned) return;
-          registrations.delete(adapter.id); adapters.delete(adapter.id); policy.dispose();
-          heartbeat.report(adapter.id,{ok:false,state:'unregistered'});
-          audit.record('adapter-unregistered',{channel:adapter.id,account});
-        })();
-        return owned.unregister;
-      }
+      log:{info:message=>logger.info('['+adapter.id+'] '+message),warn:message=>logger.warn('['+adapter.id+'] '+message)},
+      async updateOwners(owners){if(!active())throw new Error('通道已注销');assertOperationActive();policy.update(owners);audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});await outbound.revokeUnauthorized();},
+      unregister(){return owned.unregister ??= lifecycle.stop();}
     };
     refreshCommandMenus();
-    void (async()=>{
-      try {
-        if (!active()) return;
-        await outbound.recoverInterrupted(adapter.id);
-        if (!active()) return;
-        await questions.expireStale(store);
-        if (!active()) return;
-        await notifyIdentityChange(adapter.id);
-        if (active()) {
-          owned.ready = true;
-          for (const registration of adapterReadyListeners) dispatchAdapterReady(registration,adapter.id);
-        }
-      } catch(error) {logger.warn(`通道 ${adapter.id} 的启动对账失败：${String(error)}`);}
-    })();
+    void lifecycle.run(async()=>{
+      await outbound.recoverInterrupted(adapter.id);lifecycle.assertValid();
+      await questions.expireStale(store);lifecycle.assertValid();
+      await notifyIdentityChange(adapter.id);
+      if(active() && lifecycle.phase==='active'){owned.ready=true;for(const registration of adapterReadyListeners)dispatchAdapterReady(registration,adapter.id);}
+    }).catch(error=>{if(lifecycle.phase==='active')logger.warn('通道启动对账失败：'+String(error));});
     return host;
   }
 
@@ -614,6 +632,7 @@ export function apply(ctx, rawConfig = {}) {
       通知路由: describeNotify(notify.effective()),
       看门狗: describeWatchdog(supervisor.watchdogConfig, supervisor.watchdog),
 
+      通道生命周期: runtime.channels.snapshots(),
       待答提问: questions.activeCount(),
       心跳年龄: `${Math.round(ageMs / 1000)}s`,
       最近轮询: heartbeatSnapshot.lastPoll === null ? '—' : `${Math.round((clock.now() - heartbeatSnapshot.lastPoll) / 1000)}s 前`,
@@ -635,6 +654,7 @@ export function apply(ctx, rawConfig = {}) {
     version: VERSION,
     config,
     registerAdapter,
+    adapterLifecycles:()=>runtime.channels.snapshots(),
     /** @param {{id:string,label:string,read:()=>string|Promise<string>}} spec */
     registerStatusProvider(spec) {
       if(stopping || typeof spec.id!=='string' || !spec.id.trim() || typeof spec.label!=='string' || !spec.label.trim() || typeof spec.read!=='function')throw new Error('状态提供者需要 id、label 和 read');
@@ -738,19 +758,8 @@ export function apply(ctx, rawConfig = {}) {
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
   teardownResources = async () => {
     stopping = true;
-    for (const owned of registrations.values()) owned.active = false;
-    statusProviders.clear();
-    adapterReadyListeners.clear();
-    extensions.dispose();
-    approvals.dispose();
-    questions.dispose();
-    for (const adapter of adapters.values()) {
-      try {
-        await adapter.stop();
-      } catch (error) {
-        logger.warn(`停止通道 ${adapter.id} 失败：${String(error)}`);
-      }
-    }
+    await Promise.allSettled([...registrations.values()].map(owned=>owned.lifecycle.stop()));
+    statusProviders.clear();adapterReadyListeners.clear();extensions.dispose();approvals.dispose();questions.dispose();
     outbound.dispose();
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();

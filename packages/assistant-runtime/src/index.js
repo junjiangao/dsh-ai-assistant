@@ -1,3 +1,4 @@
+import { createChannelLifecycles } from './channel-lifecycle.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from './mode.js';
@@ -23,6 +24,7 @@ export function createAssistantRuntime({ args = [], env = process.env, home } = 
     mode: selection.mode,
     selection: Object.freeze(selection),
     dshHome,
+    channels:createChannelLifecycles(),
     runDir: join(dshHome, 'run'),
     auditDir: join(dshHome, 'audit'),
     get daemon(){return daemon;},

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { afterEach, describe, it } from 'node:test';
 import { resolveWecomConfig } from '../src/config.js';
 import { computeSignature, encryptMessage } from '../src/crypto.js';
@@ -80,6 +81,18 @@ function innerText(msgId, agentId = '1000002') {
 
 /** @param {string} url @param {string} body @param {URLSearchParams} [query] */
 const post = (url, body, query) => fetch(query === undefined ? url : url + '?' + query.toString(), { method: 'POST', body });
+
+it('stop 与 start 并发也释放监听，停止后不会重新打开旧服务',async()=>{
+  const config=resolveWecomConfig({mode:'bridge',port:0,bridgeSendUrl:'http://127.0.0.1:9/send',allowedUsers:['7']},env({}),'/tmp');
+  const make=()=>createInboundServer({mode:'bridge',config,accept:async()=>({})});
+  const neverStarted=make();await neverStarted.stop();await assert.rejects(neverStarted.start(),/已停止/u);
+  const server=make(),starting=server.start(),stopping=server.stop();
+  const address=await starting;await stopping;await server.stop();
+  const replacement=createServer();
+  try {await new Promise((resolve,reject)=>{replacement.once('error',reject);replacement.listen(address.port,address.host,resolve);});}
+  finally {await new Promise(resolve=>replacement.close(resolve));}
+  await assert.rejects(server.start(),/已停止/u);
+});
 
 describe('入站 HTTP 服务（企业微信）', () => {
   it('GET 回调解密 echostr 并原样返回', async () => {

@@ -80,6 +80,10 @@ export class TokenBucket {
 export class ChatPacer {
   /** @type {Map<string, Promise<unknown>>} */
   #chains = new Map();
+  /** @type {Map<string,number>} */
+  #epochs=new Map();
+  /** @type {Map<string,AbortController>} */
+  #controllers=new Map();
   /** @type {Map<string, TokenBucket>} */
   #buckets = new Map();
   /** @type {Map<string, number>} 每个 key 的在途/排队总数 */
@@ -111,7 +115,7 @@ export class ChatPacer {
    * @returns {number} 该 chat 等待中的次数（不含正在执行的一次）
    */
   depth(key) {
-    return Math.max(0, (this.#pending.get(key) ?? 0) - 1);
+    return Math.max(0, (this.#pending.get(this.#version(key)) ?? 0) - 1);
   }
 
   /** @returns {number} 所有 chat 的排队深度之和 */
@@ -129,6 +133,9 @@ export class ChatPacer {
    * @returns {Promise<T>}
    */
   async run(key, operation) {
+    const bucketKey=key;key=this.#version(key);
+    let controller=this.#controllers.get(key);if(!controller){controller=new AbortController();this.#controllers.set(key,controller);}
+    const signal=controller.signal;
     const previous = this.#chains.get(key) ?? Promise.resolve();
     let release = () => {};
     const gate = new Promise((resolve) => {
@@ -138,15 +145,16 @@ export class ChatPacer {
     this.#chains.set(key, chain);
     this.#pending.set(key, (this.#pending.get(key) ?? 0) + 1);
     try {
-      await previous;
-      const bucket = this.#bucket(key);
+      await abortable(previous,signal);signal.throwIfAborted();
+      const bucket = this.#bucket(bucketKey);
       for (let attempt = 0; ; attempt += 1) {
-        await bucket.take();
+        signal.throwIfAborted();
+        await bucket.take(signal);
         try {
           return await operation(attempt);
         } catch (error) {
           if (isRateLimited(error) && attempt < this.#maxRetries) {
-            await this.#sleep(error.retryAfterMs);
+            await this.#sleep(error.retryAfterMs,signal);
             continue;
           }
           throw error;
@@ -157,8 +165,18 @@ export class ChatPacer {
       const remaining = (this.#pending.get(key) ?? 1) - 1;
       if (remaining <= 0) this.#pending.delete(key);
       else this.#pending.set(key, remaining);
-      if (this.#chains.get(key) === chain) this.#chains.delete(key);
+      if (this.#chains.get(key) === chain){this.#chains.delete(key);this.#controllers.delete(key);}
     }
+  }
+
+  /** @param {string} key */
+  #version(key){const channel=key.split(':')[0];return (this.#epochs.get(channel) ?? 0)+'@'+key;}
+  /** Stop waiting in retired queues without letting old finally blocks touch new counts. @param {string} channel */
+  retireChannel(channel) {
+    const epoch=this.#epochs.get(channel) ?? 0;
+    this.#epochs.set(channel,epoch+1);
+    const prefix=epoch+'@'+channel+':';
+    for(const [key,controller] of this.#controllers)if(key.startsWith(prefix)){controller.abort();this.#controllers.delete(key);this.#chains.delete(key);this.#pending.delete(key);}
   }
 
 /** @param {string} key @returns {TokenBucket} */
@@ -181,4 +199,14 @@ export class ChatPacer {
 export function isRateLimited(error) {
   return error instanceof RateLimitedError
     || (typeof error === 'object' && error !== null && 'retryAfterMs' in error && Number.isFinite(Number(/** @type {any} */ (error).retryAfterMs)));
+}
+
+/** @template T @param {Promise<T>} promise @param {AbortSignal} signal @returns {Promise<T>} */
+function abortable(promise,signal) {
+  if(signal.aborted)return Promise.reject(signal.reason);
+  return new Promise((resolve,reject)=>{
+    const abort=()=>{signal.removeEventListener('abort',abort);reject(signal.reason);};
+    signal.addEventListener('abort',abort,{once:true});
+    promise.then(value=>{signal.removeEventListener('abort',abort);resolve(value);},error=>{signal.removeEventListener('abort',abort);reject(error);});
+  });
 }

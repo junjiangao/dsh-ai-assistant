@@ -1,3 +1,4 @@
+import { assertOperationActive } from '@junjiangao/assistant-runtime/operation-scope';
 import { join } from 'node:path';
 import { JsonStore } from './json-store.js';
 import { systemClock } from './util.js';
@@ -49,11 +50,11 @@ export class ChannelStores {
       ledger: join(dir, 'ledger.json'),
       approvals: join(dir, 'approvals.json')
     };
-    this.#cursorStore = new JsonStore({ path: paths.cursor, initial: () => ({ version: 1, offset: null }), logger });
-    this.#receiptStore = new JsonStore({ path: paths.receipts, initial: () => ({ version: 1, entries: [] }), logger });
-    this.#routeStore = new JsonStore({ path: paths.routes, initial: () => ({ version: 1, routes: {} }), logger });
-    this.#ledgerStore = new JsonStore({ path: paths.ledger, initial: () => ({ version: 1, entries: [] }), logger });
-    this.#approvalStore = new JsonStore({ path: paths.approvals, initial: () => ({ version: 1, pending: {} }), logger });
+    this.#cursorStore = new JsonStore({ path: paths.cursor, guard:assertOperationActive, initial: () => ({ version: 1, offset: null }), logger });
+    this.#receiptStore = new JsonStore({ path: paths.receipts, guard:assertOperationActive, initial: () => ({ version: 1, entries: [] }), logger });
+    this.#routeStore = new JsonStore({ path: paths.routes, guard:assertOperationActive, initial: () => ({ version: 1, routes: {} }), logger });
+    this.#ledgerStore = new JsonStore({ path: paths.ledger, guard:assertOperationActive, initial: () => ({ version: 1, entries: [] }), logger });
+    this.#approvalStore = new JsonStore({ path: paths.approvals, guard:assertOperationActive, initial: () => ({ version: 1, pending: {} }), logger });
     let recovered = 0;
     for (const store of [this.#cursorStore, this.#receiptStore, this.#routeStore, this.#ledgerStore, this.#approvalStore]) {
       if (store.load().recovered) recovered += 1;
@@ -244,11 +245,11 @@ export class ChannelStores {
       async draft(id, patch) {
         await self.#ledgerStore.update((data) => {
           const entry = findEntry(data.entries, id);
-          if (entry === undefined) return;
+          if (entry === undefined || entry.tombstone) return;
           if (patch.messageId !== undefined) entry.messageId = patch.messageId;
           if (patch.messageIds !== undefined) entry.messageIds = patch.messageIds;
           if (patch.text !== undefined) entry.text = patch.text;
-          if (patch.segments !== undefined) entry.segments = patch.segments;
+          if (patch.segments !== undefined) entry.segments = structuredClone(patch.segments);
           if (patch.finalPending !== undefined) entry.finalPending = patch.finalPending;
           entry.updatedAt = self.#clock.now();
         });
@@ -262,7 +263,7 @@ export class ChannelStores {
       async finalize(id, final) {
         return await self.#ledgerStore.update((data) => {
           const entry = findEntry(data.entries, id);
-          if (entry === undefined) return { written: false };
+          if (entry === undefined || entry.tombstone) return { written: false };
           if (entry.state === 'final' && entry.finalHash === final.finalHash) return { written: false, entry };
           entry.state = 'final';
           delete entry.finalPending;
@@ -283,10 +284,21 @@ export class ChannelStores {
         await self.#ledgerStore.update((data) => {
           const entry = findEntry(data.entries, id);
           if (entry === undefined) return;
-          if (entry.state === 'final') return;
+          if (entry.state === 'final' || entry.tombstone) return;
           entry.state = 'aborted';
           entry.abandonReason = reason;
           entry.updatedAt = self.#clock.now();
+        });
+      },
+      /** @param {string} id @param {number} epoch */
+      async seal(id,epoch) {
+        await self.#ledgerStore.update(data=>{
+          const entry=findEntry(data.entries,id);if(!entry || entry.state==='final')return;
+          entry.state='aborted';entry.tombstone={epoch,at:self.#clock.now()};entry.abandonReason='adapter-drain-timeout:result-unknown';
+          // Recovery callers may still hold the old segment array while awaiting a platform ACK.
+          if(entry.segments)entry.segments=structuredClone(entry.segments);
+          for(const part of entry.segments ?? [])if(part.status==='sending'){part.status='unknown';part.error='通道停止时平台回执未确认';}
+          entry.updatedAt=self.#clock.now();
         });
       },
       /**
@@ -418,6 +430,7 @@ function findEntry(entries, id) {
  * @typedef {object} LedgerEntry
  * @property {import('./final-delivery.js').Segment[]} [segments]
  * @property {boolean} [finalPending] 原生回复终帧已开始发送，重启后不自动补发
+ * @property {{epoch:number,at:number}} [tombstone] 热卸载超时封口，晚到写入不能覆盖
  * @property {string} id
  * @property {string} routeKey
  * @property {string} sessionId

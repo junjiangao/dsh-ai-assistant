@@ -272,3 +272,22 @@ dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
 安装器递归检查本地 `file:` / `link:` 依赖，循环、包名冲突或源清单缺失会在 Profile 包管理操作前失败。`--link` 按依赖顺序显式连接全部本地包；生产安装仍用快照。升级新鲜度检查从每个父包的实际解析作用域查找子包，能检测多层漏装与陈旧副本。Profile 排序器去除完整组合已提供的重复能力层并保留用户额外 bundle。
 
 旧实例按 ID 覆盖的配置不需改写；安装预检会拒绝用户补丁再次 `insert` 保留 ID，需将该段改为普通 ID 覆盖。Profile 内角色设置、入口偏好与实例业务台账保持原路径。升级 checkpoint 与离线回滚仍由 Rust CLI 负责，本次没有扩大业务台账的回滚范围。
+
+## 通道热启停与配置重载
+
+DSH `0.2.3-alpha.3` 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中启停 `channel-telegram` 或 `channel-wecom` 行，以及重载通道配置；企微插件行包含全部启用实例，每个实例按自己的适配器 ID 独立排空。只改配置文件而宿主未执行 HMR reconcile 时不会自动生效；无 HMR 的启动方式需要重启服务。验收应检查运行期插件行和 `/status` 生命周期状态、轮询/连接释放及重装后的收发，不能只看 `dsh plugin add` 返回成功。
+
+停用先拒绝新输入并暂停轮询/回调消费，然后等待已受理消息与终稿。核心 row 可配置等待时间，默认如下（实例 Profile 补丁中的 `config` 是整段覆盖，需保留原有其他核心配置）：
+
+```yaml
+- id: channel-core
+  config:
+    adapterDrainTimeoutMs: 15000
+    adapterStopTimeoutMs: 5000
+```
+
+正常排空后关闭平台资源并撤销注册，可重启同 ID 通道。排空超时会封口旧活跃会话，平台结果未确认的分段标记为未知，不自动重发；后续 IM 消息创建新会话，旧记录仍可在 Web 查看。宿主中已经执行的工具副作用不会撤销。账本路径及版本不变，仅新增可选 tombstone；旧版本仍能读到 `aborted` 状态，不会因此重放未知投递。
+
+停止超时或清理失败会显示 `quarantined` 并保留该 ID，避免新连接与旧资源争用。此时使用 `dsh-assistant service restart` 恢复；迟到的 stop 返回也不会自动解除隔离。单通道热停用不会停止 Web、其他通道或进程 watchdog。
+
+JavaScript 代码版本更新受 Node.js ESM 缓存影响，仍使用 `dsh-assistant upgrade --maintenance` 完成受管重启。热启停与配置重载不替代升级事务和失败回滚。

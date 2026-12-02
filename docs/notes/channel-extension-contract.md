@@ -99,7 +99,13 @@ export function apply(ctx) {
 - `host.updateOwners(list)` 更新适配器的内存声明并撤销不再授权的在途投递；核心显式配置不被该方法覆盖，持久配置仍由所属插件维护。
 - `host.unregister()` 同步停止接收新入站，再等待适配器停止与清理；重复调用返回同一个 Promise。成功后允许同 ID 重新注册，旧 host 不再推进游标、写附件或汇报新实例状态。清理或停止失败时保留 ID 占位，防止另一个实例争用未确认释放的资源。
 
-M1b 的注销原语尚未包含 M4b 的有界 drain、独立 stop 超时、完整 epoch/tombstone 与隔离态恢复，不能据此宣称已完成任意在途任务下的无损热重载。代码升级仍走受管重启。
+M4b 的生命周期为 `active → draining → stopping → stopped`，失败则进入 `quarantined`。`host.withLease(action)` 将适配器初始化、Web 发起的通道操作纳入排空屏障；入站和发送由核心自动纳入。`host.lifecycle()` 返回 `{id,epoch,phase,leases,reason?}`，`channelCore.adapterLifecycles()` 提供当前进程注册项。默认 `adapterDrainTimeoutMs=15000`、`adapterStopTimeoutMs=5000`，在核心 row 配置，均须为正整数。
+
+`unregister()` 进入 draining 后新输入返回 `failed`，不落收据、不推进游标；已受理的 lease 和已有会话终稿可排空。`pause()` 只停入站，保留已受理回复所需传输；`stop()` 才关闭底层资源。排空超时后旧异步作用域不能再写通道状态或发送，旧输入/限速队列与新代次分离。账本以可选 `tombstone:{epoch,at}` 和 `aborted` 封口，发送中的段标记为 `unknown`，不猜测平台结果或自动重发。封口覆盖该通道旧活跃会话；Web 历史保留，后续 IM 输入新建会话。正在执行的宿主模型/工具并不因此回滚。
+
+停止超时或清理失败保留进程级隔离占位，同 ID 不可重装；即使迟到的 stop 返回也不自动解封，需 `dsh-assistant service restart`。单通道停用不停止 watchdog、Web 或其他通道。撤销目标通道交互票据、提问和审批；共享命令/转换器和独立 doctor row 由各自 fiber disposer 管理，不因一个适配器卸载而删除。
+
+运行期热重载依赖宿主 `hmr` 服务；支持插件行启停、配置重载和首次动态装入。升级已经加载的 JavaScript 代码仍走受管重启，不能仅以 `dsh plugin add` 成功判断旧代码已替换。
 
 ## 能力会话与入口复用
 

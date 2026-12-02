@@ -8,7 +8,7 @@ import { createProbeMachine } from '../src/watchdog-probe.js';
 import { createTripAction } from '../src/watchdog-trip.js';
 import { resolveWatchdogConfig, startWatchdog } from '../src/watchdog.js';
 import { PidLock, isAlive } from '../src/lock.js';
-import { apply } from '../src/index.js';
+import { apply } from './support/apply-core.js';
 import { createFakeDsh } from './support/fake-dsh.js';
 
 /**

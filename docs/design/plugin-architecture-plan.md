@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1–M4a 已落地，后续推进 M4b**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**M1a–M4b 全部完成；按阶段提交独立 PR，等待依赖顺序合入**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -128,7 +128,7 @@ flowchart TB
 **单包即插件的稳定 Row ID、去重与层编排约定（M4）**：
 - 每个可独立装卸的包在 `package.json` 中声明 `dsh.bundle.patch`（指向包内 `cordis.patch.yml`）、完整 `files` 清单与显式 `exports`（包含主入口与 `./doctor` 轻量探针子导出）。
 - 所有 row id 采用全局唯一命名空间（如 `assistant:channel-telegram`、`assistant:channel-telegram:doctor`、`assistant:stt`、`assistant:ops-bridge`）。
-- **唯一插入源与冲突显式失败**（对齐宿主 `applyPatches` 语义：DSH 对 `insert` 执行数组 `push`，不会因 ID 相同自动删除重复插入项）：每个 row 只允许由其所属单包提供唯一的 `insert` 定义；组合编排层在装配/生成前按包与 row 身份去重，后续层只允许对该 row 做配置覆盖而不得重复 `insert`；若检测到相同包或 row 身份存在版本/定义冲突，必须直接失败报错，绝不静默择一。
+- **唯一插入源与冲突显式失败**（对齐宿主 `applyPatches` 语义：DSH 对 `insert` 执行数组 `push`，不会因 ID 相同自动删除重复插入项）：基础组合为全部可选 row 提供唯一的禁用槽位 `insert` 定义，单包与完整组合只交付激活覆盖；生成器按包与 row 身份校验唯一插入，后续层不得重复 `insert`；若检测到相同包或 row 身份存在版本/定义冲突，必须直接失败报错，绝不静默择一。
 - **依赖层显式有序激活**：npm 本地依赖递归安装不等于 Profile 层递归激活。在纯 Web（`assistant-core-bundle`）基础上单独 `dsh plugin add` 通道包（如 `channel-telegram`）时，安装与编排流程必须保证其依赖的 `channel-core` bundle 层按 `dsh-base → dsh-web-app → assistant-core-bundle → [channel-core] → [按需能力/通道包或 assistant-bundle] → 实例补丁` 顺序唯一激活；“全功能包 + 再次 `add` 同能力”与反向移除均按上述唯一插入源规则收敛。
 - **旧实例 Row ID 覆盖兼容**：对现有已部署实例中按旧 row id 书写的实例级 `cordis.patch.yml` 覆盖项，在 M4 引入新 `assistant:*` 命名空间时必须保留旧 ID 兼容入口或提供显式迁移映射与升级前预检，避免旧实例补丁因 target 不存在被静默跳过。
 
@@ -238,7 +238,7 @@ flowchart TB
 2. **单通道热卸载 / 热重载协议（M4 必选验收，不停止进程级 watchdog）**：
    - **Phase 1（`draining`：停收新流量、保留在途 lease）**：将目标 `adapter/epoch` 标记为 `draining`，立即拒绝新入站与新注册请求，但**已受理在途请求持有的执行 lease 仍保持有效**，确保正常排空不丢失权限与上下文。
    - **Phase 2（在途排空屏障 Drain Barrier 与超时封口）**：等待该通道当前在途 lease 与未结算终稿投递完成（带可配置上限超时，如 `15s`）。若排空超时，对旧 `(sessionId, turn)` 与 `epoch` 写入归属/`tombstone` 封口：晚到的宿主事件不得在新 `epoch` 创建新 delivery，旧异步返回不得改写新记录；对已发出但平台响应未知的请求标记为结果未知，不因超时自动重发。
-   - **Phase 3（独立超时 `adapter.stop()` 与最终撤销）**：为 `adapter.stop()` 设置独立超时上限；确认底层轮询/长连接/本地回调监听停止后，**最终撤销**该通道的所有注册资源（adapter、command、callback、transform、doctor）并刷新命令菜单。若 `adapter.stop()` 超时且无法确认底层资源已释放，该 `adapter.id` 进入**隔离态（quarantined）**，禁止新 `epoch` 争用同一端口/长连接，其余通道与 Web 控制台照常运行。
+   - **Phase 3（独立超时 `adapter.stop()` 与最终撤销）**：为 `adapter.stop()` 设置独立超时上限；确认底层轮询/长连接/本地回调监听停止后，**最终撤销**该通道的 adapter 与交互票据、提问及审批，并刷新命令菜单。command / transform 属于独立能力 fiber，doctor 属于独立诊断 row，由各自 disposer 撤销；停用单个通道不删除其他通道仍需使用的共享能力。若 `adapter.stop()` 超时且无法确认底层资源已释放，该 `adapter.id` 进入**隔离态（quarantined）**，禁止新 `epoch` 争用同一端口/长连接，其余通道与 Web 控制台照常运行。
    - **热重载**：确认旧实例干净退出后，同 `adapter.id` 重新加载（修改配置、启停 Cordis 行、动态挂载新通道）分配新的 `registrationToken` 与递增 `epoch`，防止旧短号冲突与旧回调串入。
 3. **整进程有序停服协议（与现有 `channel-core` 对齐）**：
    - `assistantRuntime` 通过单一协调入口串行执行：**先同步停止进程级 watchdog（防止正常慢收尾触发 `SIGKILL`）→ 停新入站/排空/调用各 `adapter.stop()` 并完成必要落盘 → 停止 heartbeat → 最后释放 `host.pid` 锁**。
@@ -283,7 +283,7 @@ flowchart TB
 
 验证默认按影响范围运行定向测试与类型/语法检查，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围时执行。
 
-### 实施进度（2026-12-02）
+### 实施进度（2026-12-03）
 
 | 阶段 | 状态 | 结果或后续工作 |
 | --- | --- | --- |
@@ -294,7 +294,7 @@ flowchart TB
 | M3a | 已完成 | 运行时统一守护与并发停服屏障；纯 Web 角色、工作区、人格及中性记忆作用域 |
 | M3b | 已完成 | 独立后台委派、调度捕获/对账/归档迁移与三态出站解析；支持纯 Web |
 | M4a | 已完成 | 单包激活补丁、双组合、唯一可选槽位与递归依赖闭包 |
-| M4b | 下一阶段 | 带 lease/epoch 的通道热卸载与重装 |
+| M4b | 已完成 | 有界 drain、独立 stop 超时、代次/票据隔离与持久封口；真实 Harness HMR 验收通过 |
 
 M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理函数、原子 JSON 写入与只读 PID/心跳读取到 `assistant-runtime`。`channel-core` 保留原导出兼容层；角色会话业务、`JsonStore` 类、锁与心跳写入、看门狗及审计生命周期仍留待 M3a，既有业务文件路径与 schema 不变。默认全功能 bundle 显式依赖 runtime，兼容现有安装器的同级依赖扫描；递归闭包和独立包自动激活仍属 M4a。
 
@@ -370,6 +370,8 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
   1. 在 `channel-core` 与 `assistant-runtime` 完整落地第 4.4 节通道热卸载/热重载协议（`draining` 保留在途 lease → 带超时上限的排空屏障与 `tombstone` 封口 → 独立超时 `adapter.stop()` 与超时隔离态 `quarantined` → 最终撤销注册资源 → 同 `adapter.id` 重装新 token / 新 epoch）。
   2. 补齐 `channel-telegram`、`channel-wecom` 的注销与重装清理路径，明确宿主 HMR 前置校验；更新 `README.md` 与 `docs/install.md` 的独立插件拼装与接入指南。
 - **验收**：自动化分别覆盖「同 `adapter.id` 卸载再注册」「初始化失败清理」「drain 超时封口（晚到事件不建新 delivery、响应未知不自动重发）」「延迟 `stop()` 超时进入 `quarantined` 隔离态且不影响其余通道/Web」；实机按运行期 row/fiber、服务与 adapter 注册状态验收热启停单通道（不以 `plugin add` 退出码 0 替代运行期激活）。
+- **落地结果（2026-12-03）**：runtime 持有跨 fiber 的通道代次和隔离占位；核心提供 `host.withLease()` / `host.lifecycle()` / `adapterLifecycles()`。默认排空 15 秒、停止 5 秒，均可配置。超时会话写入 ledger 的可选 `tombstone:{epoch,at}`，状态为 `aborted`；平台响应未确认的 segment 标为 `unknown`，不自动重发。新 IM 输入创建新会话，Web 保留旧记录。TG 中断轮询/HTTP，企微协调消费者、WebSocket 与监听器；旧队列不阻塞新代次。停止超时或清理失败进入隔离，必须受管重启后恢复该 ID。
+- **已验证**：正常排空、迟到终稿/转换、旧回调、新代次、停止超时、初始化失败和监听器启停竞态均有回归；在真实 DSH `0.2.3-alpha.3` 中使用本地平台端点验证原生插件行启停、TG 配置重载、轮询/socket 释放、其他通道/Web/原 watchdog 持续运行。真实平台与 systemd 托管升级回滚仍按部署环境验收，不属于本地模拟通过的结论。
 
 ---
 

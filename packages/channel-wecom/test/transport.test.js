@@ -23,6 +23,23 @@ const WECOM_ENV = env({
 /** @param {any} payload @param {number} [status] */
 const json = (payload, status = 200) => new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
 
+for(const mode of ['wecom','bridge'])it(mode+' stop 取消在途发送/下载并拒绝旧传输新请求',async()=>{
+  const config=resolveWecomConfig({mode,bridgeSendUrl:'http://127.0.0.1:9/send'},WECOM_ENV,'/tmp');
+  let count=0,ready;const started=new Promise(resolve=>{ready=resolve;});
+  const fetchImpl=async(input,init)=>{
+    if(String(input).includes('/gettoken'))return json({errcode:0,access_token:'fixture',expires_in:7200});
+    count++;if(count===2)ready();
+    return await new Promise((resolve,reject)=>{init.signal.addEventListener('abort',()=>reject(init.signal.reason),{once:true});});
+  };
+  const transport=(mode==='wecom' ? createWecomTransport:createBridgeTransport)({config,fetchImpl});
+  const sending=assert.rejects(transport.sendMessage({chatId:'zhangsan',text:'in flight'}),{name:'AbortError'});
+  const downloading=assert.rejects(transport.downloadFile({fileId:mode==='wecom' ? 'fixture':'http://127.0.0.1:9/file'}),{name:'AbortError'});
+  await started;transport.stop();await Promise.all([sending,downloading]);
+  await assert.rejects(transport.sendMessage({chatId:'zhangsan',text:'too late'}),{name:'AbortError'});assert.equal(count,2);
+  const healthy=createWecomTransport({config:resolveWecomConfig({},WECOM_ENV,'/tmp'),fetchImpl:fakeApi().fetchImpl});
+  assert.ok((await healthy.sendMessage({chatId:'zhangsan',text:'other instance'})).message_id);
+});
+
 /**
  * 一个可编排的企业微信 API 桩。
  * @param {{ tokenExpires?: number, onSend?: (body: any, token: string, count: number) => any }} [options]
