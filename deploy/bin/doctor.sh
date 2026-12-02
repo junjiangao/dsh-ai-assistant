@@ -92,7 +92,8 @@ echo "  模型：$model_provider/$model_name（$model_detail）"
 WEB_PORT="${DSH_ASSISTANT_WEB_PORT:-18080}"
 echo "  Web 控制台：http://127.0.0.1:${WEB_PORT}（远程访问：ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} <本机>）"
 
-# 监听检查：只允许 loopback（127.0.0.1 / [::1]），其它地址一律报错。
+# 监听检查：Web 控制台与未声明端口只允许 loopback（127.0.0.1 / [::1]）；
+# 按 DSH_WECOM_* 配置显式绑定到非 loopback 的企业微信入站回调（wecom/bridge）允许放行。
 PID_FILE="$DSH_HOME/run/host.pid"
 pid=""
 pid_alive=0
@@ -107,9 +108,59 @@ if [ -f "$PID_FILE" ]; then
       addresses="$(printf '%s\n' "$listeners" | awk '{print $4}')"
       non_loopback="$(printf '%s\n' "$addresses" | grep -Ev '^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]):[0-9]+$' || true)"
       if [ -n "$non_loopback" ]; then
-        echo "❌ 监听：进程 $pid 有非 loopback 监听端口：" >&2
-        printf '%s\n' "$non_loopback" >&2
-        status=1
+        if command -v node >/dev/null 2>&1; then
+          classify="$(node -e '
+            const env = process.env;
+            const webPort = String(env.DSH_ASSISTANT_WEB_PORT || "18080").trim();
+            const rawInstances = (env.DSH_WECOM_INSTANCES || "").trim();
+            const explicit = rawInstances !== "";
+            const names = explicit
+              ? [...new Set(rawInstances.split(/[\s,]+/u).filter(Boolean))]
+              : [(env.DSH_WECOM_INSTANCE || "").trim() || "wecom"];
+            const allowed = [];
+            for (const name of names) {
+              const usePrefix = explicit || name !== "wecom";
+              const prefix = "DSH_WECOM_" + name.toUpperCase().replaceAll("-", "_") + "_";
+              const read = (key) => {
+                if (usePrefix && env[prefix + key] !== undefined && env[prefix + key] !== "") return env[prefix + key].trim();
+                if (explicit && key === "MODE") return (env[prefix + key] || "").trim();
+                return (env["DSH_WECOM_" + key] || "").trim();
+              };
+              const mode = read("MODE");
+              if (mode !== "wecom" && mode !== "bridge") continue;
+              const host = read("HOST") || "127.0.0.1";
+              const port = read("PORT") || "8787";
+              if (!/^[0-9]+$/u.test(port) || port === webPort) continue;
+              allowed.push({ host, port });
+            }
+            const matches = (addr, spec) => {
+              const idx = addr.lastIndexOf(":");
+              if (idx <= 0) return false;
+              const rawHost = addr.slice(0, idx);
+              const port = addr.slice(idx + 1);
+              if (port !== spec.port) return false;
+              const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+              const want = spec.host.startsWith("[") && spec.host.endsWith("]") ? spec.host.slice(1, -1) : spec.host;
+              if (want === "0.0.0.0") return host === "0.0.0.0" || host === "*" || host === "::";
+              if (want === "::") return host === "::" || host === "*";
+              return host === want;
+            };
+            const unexpected = [];
+            for (const addr of process.argv[1].split("\n").map((s) => s.trim()).filter(Boolean)) {
+              if (!allowed.some((spec) => matches(addr, spec))) unexpected.push(addr);
+            }
+            process.stdout.write(unexpected.join("\n"));
+          ' "$non_loopback" 2>/dev/null || printf '%s' "$non_loopback")"
+        else
+          classify="$non_loopback"
+        fi
+        if [ -n "$classify" ]; then
+          echo "❌ 监听：进程 $pid 有未授权的非 loopback 监听端口：" >&2
+          printf '%s\n' "$classify" >&2
+          status=1
+        else
+          echo "✅ 监听：loopback + 已配置的企业微信回调（$(printf '%s\n' "$addresses" | paste -sd, -)）"
+        fi
       else
         echo "✅ 监听：仅 loopback（$(printf '%s\n' "$addresses" | paste -sd, -)）"
       fi

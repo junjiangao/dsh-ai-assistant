@@ -121,10 +121,10 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         }
     }
 
-    if !listeners.non_loopback.is_empty() {
+    if !listeners.unexpected_non_loopback.is_empty() {
         issues.push(format!(
-            "检测到非 loopback 监听端口：{}",
-            listeners.non_loopback.join(", ")
+            "检测到未授权的非 loopback 监听端口：{}",
+            listeners.unexpected_non_loopback.join(", ")
         ));
     }
 
@@ -173,6 +173,8 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 "ssAvailable": listeners.ss_available,
                 "listeners": listeners.addresses,
                 "nonLoopback": listeners.non_loopback,
+                "allowedNonLoopback": listeners.allowed_non_loopback,
+                "unexpectedNonLoopback": listeners.unexpected_non_loopback,
                 "loopbackOnly": listeners.non_loopback.is_empty(),
             },
             "unitPath": {
@@ -438,6 +440,148 @@ struct ListenerInfo {
     ss_available: bool,
     addresses: Vec<String>,
     non_loopback: Vec<String>,
+    allowed_non_loopback: Vec<String>,
+    unexpected_non_loopback: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedCallback {
+    host: String,
+    port: String,
+}
+
+fn load_effective_env() -> std::collections::HashMap<String, String> {
+    let mut map: std::collections::HashMap<String, String> = env::vars().collect();
+    let config_dir = env::var_os("ASSISTANT_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config/dsh-assistant"))
+        });
+    if let Some(dir) = config_dir {
+        if let Ok(text) = fs::read_to_string(dir.join("env")) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let trimmed = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let val = v.trim();
+                    let unquoted = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(val);
+                    map.insert(key.to_owned(), unquoted.to_owned());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn resolve_allowed_wecom_callbacks(
+    env_map: &std::collections::HashMap<String, String>,
+) -> Vec<AllowedCallback> {
+    let web_port = env_map
+        .get("DSH_ASSISTANT_WEB_PORT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("18080");
+    let raw_instances = env_map
+        .get("DSH_WECOM_INSTANCES")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let explicit = !raw_instances.is_empty();
+    let names: Vec<String> = if explicit {
+        let mut seen = std::collections::HashSet::new();
+        raw_instances
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter(|s| seen.insert((*s).to_owned()))
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let single = env_map
+            .get("DSH_WECOM_INSTANCE")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("wecom");
+        vec![single.to_owned()]
+    };
+
+    let mut allowed = Vec::new();
+    for name in names {
+        let use_prefix = explicit || name != "wecom";
+        let prefix = format!("DSH_WECOM_{}_", name.to_uppercase().replace('-', "_"));
+        let read = |key: &str| -> String {
+            if use_prefix {
+                if let Some(val) = env_map.get(&format!("{prefix}{key}")) {
+                    let t = val.trim();
+                    if !t.is_empty() {
+                        return t.to_owned();
+                    }
+                }
+            }
+            if explicit && key == "MODE" {
+                return env_map
+                    .get(&format!("{prefix}MODE"))
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
+            }
+            env_map
+                .get(&format!("DSH_WECOM_{key}"))
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let mode = read("MODE");
+        if mode != "wecom" && mode != "bridge" {
+            continue;
+        }
+        let host = {
+            let h = read("HOST");
+            if h.is_empty() { "127.0.0.1".to_owned() } else { h }
+        };
+        let port = {
+            let p = read("PORT");
+            if p.is_empty() { "8787".to_owned() } else { p }
+        };
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port == web_port {
+            continue;
+        }
+        allowed.push(AllowedCallback { host, port });
+    }
+    allowed
+}
+
+fn matches_allowed_callback(addr: &str, spec: &AllowedCallback) -> bool {
+    let Some((raw_host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if port != spec.port {
+        return false;
+    }
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let want = spec
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&spec.host);
+    match want {
+        "0.0.0.0" => host == "0.0.0.0" || host == "*" || host == "::",
+        "::" => host == "::" || host == "*",
+        _ => host == want,
+    }
 }
 
 fn query_listeners(pid: Option<u32>) -> ListenerInfo {
@@ -446,6 +590,8 @@ fn query_listeners(pid: Option<u32>) -> ListenerInfo {
             ss_available: true,
             addresses: Vec::new(),
             non_loopback: Vec::new(),
+            allowed_non_loopback: Vec::new(),
+            unexpected_non_loopback: Vec::new(),
         };
     };
 
@@ -456,16 +602,33 @@ fn query_listeners(pid: Option<u32>) -> ListenerInfo {
                 ss_available: false,
                 addresses: Vec::new(),
                 non_loopback: Vec::new(),
+                allowed_non_loopback: Vec::new(),
+                unexpected_non_loopback: Vec::new(),
             };
         }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (addresses, non_loopback) = parse_ss_listeners(&stdout, pid);
+    let allowed_specs = resolve_allowed_wecom_callbacks(&load_effective_env());
+    let mut allowed_non_loopback = Vec::new();
+    let mut unexpected_non_loopback = Vec::new();
+    for addr in &non_loopback {
+        if allowed_specs
+            .iter()
+            .any(|spec| matches_allowed_callback(addr, spec))
+        {
+            allowed_non_loopback.push(addr.clone());
+        } else {
+            unexpected_non_loopback.push(addr.clone());
+        }
+    }
     ListenerInfo {
         ss_available: true,
         addresses,
         non_loopback,
+        allowed_non_loopback,
+        unexpected_non_loopback,
     }
 }
 
@@ -658,5 +821,30 @@ LISTEN 0 511 [::1]:18081 [::]:* users:((\"node\",pid=4242,fd=22))
         let (addrs, non_lb) = parse_ss_listeners(sample, 4242);
         assert_eq!(addrs, vec!["127.0.0.1:18080", "[::1]:18081"]);
         assert!(non_lb.is_empty());
+    }
+
+    #[test]
+    fn allows_configured_wecom_non_loopback_callback_but_blocks_web_and_unconfigured() {
+        let mut env_map = std::collections::HashMap::new();
+        env_map.insert("DSH_ASSISTANT_WEB_PORT".into(), "18080".into());
+        env_map.insert("DSH_WECOM_INSTANCES".into(), "bot,app".into());
+        env_map.insert("DSH_WECOM_BOT_MODE".into(), "bot".into());
+        env_map.insert("DSH_WECOM_APP_MODE".into(), "wecom".into());
+        env_map.insert("DSH_WECOM_APP_HOST".into(), "0.0.0.0".into());
+        env_map.insert("DSH_WECOM_APP_PORT".into(), "28790".into());
+
+        let specs = resolve_allowed_wecom_callbacks(&env_map);
+        assert_eq!(
+            specs,
+            vec![AllowedCallback {
+                host: "0.0.0.0".into(),
+                port: "28790".into(),
+            }]
+        );
+        assert!(matches_allowed_callback("0.0.0.0:28790", &specs[0]));
+        assert!(matches_allowed_callback("*:28790", &specs[0]));
+        assert!(matches_allowed_callback("[::]:28790", &specs[0]));
+        assert!(!matches_allowed_callback("0.0.0.0:18080", &specs[0]));
+        assert!(!matches_allowed_callback("0.0.0.0:9999", &specs[0]));
     }
 }
