@@ -6,6 +6,14 @@ import { parseProxyUrl } from '@junjiangao/channel-core';
 export const WECOM_MODES = /** @type {readonly string[]} */ (['simulated', 'wecom', 'bot', 'bridge']);
 
 /**
+ * 企业微信自建应用的出站消息格式（只影响 `wecom` 模式的 message/send）。
+ *
+ * `markdown` 只支持企业微信的子集语法（标题、加粗、链接、列表等，不支持表格与内联代码块），
+ * 并且在「微信插件」里看不到——插件只渲染纯文本。因此默认仍是 `text`。
+ */
+export const MSG_FORMATS = /** @type {readonly string[]} */ (['text', 'markdown']);
+
+/**
  * 默认实例名。**必须保持 `wecom`**：它是适配器 id，也是 `$DSH_HOME/channels/` 下的目录名，
  * 单实例部署的数据目录与设置页路径都依赖它，改名会让既有收件箱与路由账本失联。
  */
@@ -108,6 +116,7 @@ export const DEFAULT_MAX_TEXT_BYTES = 2048;
  * @property {ReadonlyArray<string>} allowedUsers owner 白名单（与 core 的 owners 同源）
  * @property {number} timeoutMs 出站/下载超时
  * @property {'off'|'status'|'stream'} streaming 编排普通用户回合的展示方式
+ * @property {'text'|'markdown'} msgFormat 自建应用出站消息格式（默认 text；其它模式忽略）
  * @property {boolean} showThinking 是否显示智能机器人的思考与进度提示
  * @property {number} maxTextBytes 单条文本字节上限
  */
@@ -149,6 +158,11 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   // 端口允许 0：测试与"让内核挑一个空闲端口"都靠它。
   const port = nonNegativeInt(raw.port ?? env.DSH_WECOM_PORT, 8787, 'DSH_WECOM_PORT');
   if (port > 65535) throw new Error('DSH_WECOM_PORT 必须在 0 至 65535 之间');
+  // 格式大小写不敏感；非法值在启动解析时就报错，而不是等到第一次出站才发现。
+  const msgFormat = (stringOrUndefined(raw.msgFormat) ?? stringOrUndefined(env.DSH_WECOM_MSG_FORMAT) ?? 'text').toLowerCase();
+  if (!MSG_FORMATS.includes(msgFormat)) {
+    throw new Error('channel-wecom: DSH_WECOM_MSG_FORMAT 只能是 text / markdown');
+  }
   const streaming = stringOrUndefined(env.DSH_WECOM_STREAMING) ?? 'off';
   const showThinking = stringOrUndefined(env.DSH_WECOM_SHOW_THINKING)?.toLowerCase() ?? 'true';
   if (mode === 'bot' && streaming !== 'off' && streaming !== 'status' && streaming !== 'stream') {
@@ -192,6 +206,7 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
     allowedUsers: Object.freeze(allowedUsers),
     timeoutMs,
     streaming: mode === 'bot' && (streaming === 'status' || streaming === 'stream') ? streaming : 'off',
+    msgFormat: /** @type {'text'|'markdown'} */ (msgFormat),
     showThinking: mode === 'bot' && showThinking === 'true',
     maxTextBytes
   };

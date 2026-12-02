@@ -83,6 +83,34 @@ describe('通道配置', () => {
     assert.throws(() => resolveWecomConfig(raw, env({ DSH_WECOM_SHOW_THINKING: 'yes' })), /true \/ false/u);
   });
 
+  it('出站消息格式默认 text，大小写不敏感，非法值在启动解析时报错', () => {
+    assert.equal(resolveWecomConfig({}, env(FULL), '/home/me').msgFormat, 'text');
+    assert.equal(resolveWecomConfig({ msgFormat: 'Markdown' }, env(FULL), '/home/me').msgFormat, 'markdown');
+    assert.equal(resolveWecomConfig({}, env({ ...FULL, DSH_WECOM_MSG_FORMAT: ' TEXT ' }), '/home/me').msgFormat, 'text');
+    // patch 优先于 env：部署默认改了也不影响实例显式配置。
+    assert.equal(resolveWecomConfig({ msgFormat: 'markdown' }, env({ ...FULL, DSH_WECOM_MSG_FORMAT: 'text' }), '/home/me').msgFormat, 'markdown');
+    for (const bad of ['html', 'plain', 'markdown,text']) {
+      assert.throws(() => resolveWecomConfig({}, env({ ...FULL, DSH_WECOM_MSG_FORMAT: bad }), '/home/me'), /只能是 text \/ markdown/u, bad);
+      assert.throws(() => resolveWecomConfig({ msgFormat: bad }, env(FULL), '/home/me'), /只能是 text \/ markdown/u, bad);
+    }
+  });
+
+  it('出站消息格式来源：Profile 补丁 > 实例前缀 > 全局 > 默认', async () => {
+    const { resolveInstances } = await import('../src/instances.js');
+    const fromProfile = resolveInstances({ msgFormat: 'markdown' }, env(FULL));
+    assert.equal(fromProfile[0].config?.msgFormat, 'markdown');
+    assert.equal(fromProfile[0].formatSource, 'Profile');
+    assert.equal(resolveInstances({}, env({ ...FULL, DSH_WECOM_MSG_FORMAT: 'markdown' }))[0].formatSource, 'DSH_WECOM_MSG_FORMAT');
+    assert.equal(resolveInstances({}, env(FULL))[0].formatSource, '默认');
+  });
+
+  it('出站消息格式跟随实例前缀：非默认实例读自己的 DSH_WECOM_<NAME>_MSG_FORMAT', () => {
+    const shared = env({ ...FULL, DSH_WECOM_PROD_2_MODE: 'wecom', DSH_WECOM_PROD_2_MSG_FORMAT: 'markdown' });
+    assert.equal(resolveWecomConfig({}, envForInstance(shared, 'prod-2', true)).msgFormat, 'markdown');
+    // 默认实例读无前缀键，不会被别的实例前缀串味。
+    assert.equal(resolveWecomConfig({}, envForInstance(shared, 'wecom', true)).msgFormat, 'text');
+  });
+
   it('bridge 模式要出站地址；默认路径与 wecom 不同', () => {
     assert.throws(() => resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'bridge', DSH_WECOM_ALLOWED_USERS: 'a' })), /DSH_WECOM_BRIDGE_URL/u);
     const config = resolveWecomConfig({}, env({ DSH_WECOM_MODE: 'bridge', DSH_WECOM_BRIDGE_URL: 'http://127.0.0.1:9000/send', DSH_WECOM_ALLOWED_USERS: 'a' }), '/home/me');

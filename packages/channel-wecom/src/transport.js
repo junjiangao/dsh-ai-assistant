@@ -132,9 +132,11 @@ export function createSimulatedTransport({ dir }) {
  * @param {typeof fetch} [options.fetchImpl]
  * @param {{ now: () => number }} [options.clock]
  * @param {{ warn?: (m: string) => void }} [options.logger]
+ * @param {() => 'text'|'markdown'} [options.msgFormat] 动态读取当前格式：控制台切换后下一条消息即生效
  * @returns {WecomTransport & { invalidateToken: () => void }}
  */
-export function createWecomTransport({ config, fetchImpl, clock = { now: () => Date.now() }, logger }) {
+export function createWecomTransport({ config, fetchImpl, clock = { now: () => Date.now() }, logger,
+  msgFormat = () => config.msgFormat }) {
   // 未显式传入 fetchImpl 时按配置决定：有代理走代理，没有代理就是原来的全局 fetch。
   const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
   const base = config.apiBase.replace(/\/$/u, '');
@@ -223,11 +225,14 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
   return {
     id: 'wecom',
     async sendMessage({ chatId, text }) {
+      // 每次发送都重新读取格式：Web 控制台切换后不需要重启进程或重建传输。
+      // markdown 不支持表格/代码块，渲染层仍按纯文本生成正文，这里只换 msgtype。
+      const format = msgFormat() === 'markdown' ? 'markdown' : 'text';
       const result = await callWithToken('/cgi-bin/message/send', {
         touser: chatId,
-        msgtype: 'text',
+        msgtype: format,
         agentid: config.agentId,
-        text: { content: text }
+        [format]: { content: text }
       });
       return { message_id: String(result.msgid ?? 'wecom-' + String(clock.now())) };
     },

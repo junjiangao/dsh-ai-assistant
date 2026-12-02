@@ -602,7 +602,30 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function changeFormat(entry, msgFormat) {
+        setSaving(entry.instance);
+        setFeedback(null);
+        try {
+          const response = await fetch('/assistant-settings/wecom', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ instance: entry.instance, revision: entry.msgFormat.revision, msgFormat })
+          });
+          const updated = await response.json();
+          if (!response.ok) {
+            if (response.status === 409) setAttempt((value) => value + 1);
+            throw new Error(updated.error ?? '无法保存消息格式');
+          }
+          setData(updated);
+          setFeedback({ text: '已保存，从下一条消息起生效。', error: false });
+        } catch (failure) {
+          setFeedback({ text: failure.message, error: true });
+        } finally {
+          setSaving('');
+        }
+      }
+
       const replyModes = { off: '仅终稿', status: '显示进度', stream: '流式正文' };
+      const formatLabels = { text: '纯文本', markdown: 'Markdown 子集' };
       const modes = { simulated: '本地模拟', wecom: '企业微信应用回调', bot: '智能机器人长连接', bridge: '桥接进程' };
       const states = {
         starting: '正在启动', connected: '长连接已连接', disconnected: '长连接已断开',
@@ -622,7 +645,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'assistant-policy' },
         h('div', { className: 'assistant-policy-heading' },
           h('div', null, h('h3', null, '企业微信'),
-            h('p', { className: 'assistant-policy-note' }, '查看各实例的连接，调整智能机器人的回复展示。')),
+            h('p', { className: 'assistant-policy-note' }, '查看各实例的连接，调整智能机器人的回复展示与自建应用的消息格式。')),
           data ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
             onClick: () => setAttempt((value) => value + 1) }, '刷新状态') : null),
         feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
@@ -646,7 +669,10 @@ window.__ModuleLoader__.load({
                   h('dt', null, '连接状态'), h('dd', null, status.label),
                   h('dt', null, '回复展示'), h('dd', null, replyModes[entry.streaming?.mode] ?? '仅终稿'),
                   entry.streaming?.source ? h('dt', null, '展示来源') : null,
-                  entry.streaming?.source ? h('dd', null, entry.streaming.source) : null),
+                  entry.streaming?.source ? h('dd', null, entry.streaming.source) : null,
+                  entry.msgFormat ? h('dt', null, '消息格式') : null,
+                  entry.msgFormat ? h('dd', null, (formatLabels[entry.msgFormat.value] ?? entry.msgFormat.value)
+                    + (entry.msgFormat.source ? ' · ' + entry.msgFormat.source : '')) : null),
                 status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null,
                 ...((entry.notes ?? []).map((note) => h('p', { key: note, className: 'assistant-policy-note' }, note))),
                 entry.streaming?.supported ? h('div', { className: 'assistant-task-card' },
@@ -662,7 +688,18 @@ window.__ModuleLoader__.load({
                     h('input', { type: 'checkbox', checked: entry.streaming.showThinking, disabled: saving !== '',
                       onChange: (event) => void changeReply(entry, { showThinking: event.target.checked }) }),
                     h('span', null, '显示思考与进度提示')),
-                  h('p', { className: 'assistant-policy-note' }, '关闭后等待正文。模型推理强度在 DeepSeek Harness 中设置。')) : null);
+                  h('p', { className: 'assistant-policy-note' }, '关闭后等待正文。模型推理强度在 DeepSeek Harness 中设置。')) : null,
+                entry.msgFormat?.supported ? h('div', { className: 'assistant-task-card' },
+                  h('div', { className: 'assistant-policy-actions' },
+                    field('出站消息格式 · ' + entry.instance, h('select', {
+                      value: entry.msgFormat.value, disabled: saving !== '',
+                      onChange: (event) => void changeFormat(entry, event.target.value)
+                    }, ...Object.entries(formatLabels).map(([key, label]) => h('option', { key, value: key }, label)))),
+                    entry.msgFormat.override
+                      ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
+                        onClick: () => void changeFormat(entry, null) }, '恢复部署默认') : null),
+                  h('p', { className: 'assistant-policy-note' },
+                    'markdown 只支持企业微信的子集语法（标题、加粗、链接、列表），微信插件里看不到；默认 text 兼容插件。')) : null);
             }),
             h('p', { className: 'assistant-policy-note' }, '连接模式、凭据和端口通过部署配置重启生效。'))
       );

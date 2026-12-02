@@ -5,7 +5,7 @@ import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 import { DEFAULT_INSTANCE, INSTANCES_ENV, WECOM_MODES, envForInstance, instanceEnvPrefix, resolveInstanceNames, resolveWecomConfig } from './config.js';
 
 /** @typedef {ReturnType<typeof resolveWecomConfig>} Config */
-/** @typedef {{instance:string, mode:string, modeSource:string, replySource?:string, config?:Config, issue?:string, notes:string[]}} Instance */
+/** @typedef {{instance:string, mode:string, modeSource:string, replySource?:string, formatSource?:string, config?:Config, issue?:string, notes:string[]}} Instance */
 
 /** @param {Record<string,unknown>} raw @param {NodeJS.ProcessEnv} env @returns {Instance[]} */
 export function resolveInstances(raw, env) {
@@ -36,6 +36,12 @@ export function resolveInstances(raw, env) {
       row.config = resolveWecomConfig({ ...options, mode }, scoped);
       row.replySource = (explicit || instance !== DEFAULT_INSTANCE) && env[prefix + 'STREAMING']?.trim()
         ? prefix + 'STREAMING' : env.DSH_WECOM_STREAMING?.trim() ? 'DSH_WECOM_STREAMING' : '默认';
+      // 出站消息格式的来源与展示设置同口径：Profile 补丁优先（仅默认实例），其次实例级前缀，再全局，最后内置默认。
+      const fromProfileFormat = !explicit && instance === DEFAULT_INSTANCE
+        && typeof raw.msgFormat === 'string' && raw.msgFormat.trim() !== '';
+      row.formatSource = fromProfileFormat ? 'Profile'
+        : (explicit || instance !== DEFAULT_INSTANCE) && env[prefix + 'MSG_FORMAT']?.trim()
+          ? prefix + 'MSG_FORMAT' : env.DSH_WECOM_MSG_FORMAT?.trim() ? 'DSH_WECOM_MSG_FORMAT' : '默认';
       if (explicit) {
         const fields = {
           bot: ['BOT_ID', 'BOT_SECRET'], wecom: ['CORP_ID', 'CORP_SECRET', 'AGENT_ID', 'TOKEN', 'ENCODING_AES_KEY'],

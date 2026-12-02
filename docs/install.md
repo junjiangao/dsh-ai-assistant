@@ -156,6 +156,7 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 - 在 `$DSH_HOME/profiles/assistant/cordis.patch.yml` 的 `channel-core.config.owners` 中添加同名键，如 `work: ['work-owner-id']`。覆盖时保留原有 `config` 和其他白名单。默认 `wecom` 的 Bundle 白名单可从 `DSH_WECOM_WECOM_ALLOWED_USERS` 读取。
 - 智能机器人展示可用 `off`（仅终稿，默认）、`status`（进度与终稿）或 `stream`（原位流式正文）。优先级为实例 Web 覆盖、实例环境变量、全局 `DSH_WECOM_STREAMING`、默认值。通过「设置 → 个人助手 → 消息通道」修改展示或恢复部署默认。传输配置仍通过环境文件重启生效。自建应用与桥接提供终稿投递。
 - 每个智能机器人可在同一页面关闭「显示思考与进度提示」，从下一条消息起生效。部署默认由实例的 `DSH_WECOM_<实例名大写>_SHOW_THINKING`、全局 `DSH_WECOM_SHOW_THINKING` 依次决定，缺省为 `true`。关闭后，`status` 等待终稿，`stream` 等首段正文再开流。若正文超过企微 5 秒的流式首帧窗口才出现，改为投递终稿。
+- 企业微信自建应用可在同一页面选择出站消息格式：`text`（默认，微信插件也能看）或 `markdown`（只支持企业微信的标题、加粗、链接、列表等子集，微信插件里看不到）。优先级为实例 Web 覆盖、实例环境变量 `DSH_WECOM_<实例名大写>_MSG_FORMAT`、全局 `DSH_WECOM_MSG_FORMAT`、默认 `text`；切换后下一条消息生效，选择「恢复部署默认」删除覆盖。智能机器人、桥接与占位符模式不使用该设置。
 
 ### 4.3 Telegram 和企业微信聊天设置
 

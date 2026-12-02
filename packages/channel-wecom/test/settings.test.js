@@ -216,7 +216,7 @@ it('owner 可并发编辑不同 Bot 的展示设置，同实例旧版本冲突�
     config: { ...config, instance, mode: 'bot' },
     getHealth: okHealth,
     streaming: () => model.read(instance, 'off', '部署'),
-    editStreaming: (revision, mode, showThinking) => model.save(instance, revision, mode, showThinking)
+    edit: (revision, patch) => model.save(instance, revision, patch)
   })));
   async function save(instance, changes, revision = 0, origin = 'http://local') {
     const route = host.routes.find(({ path }) => path === '/assistant-settings/wecom');
@@ -246,4 +246,74 @@ it('owner 可并发编辑不同 Bot 的展示设置，同实例旧版本冲突�
   assert.equal(model.read('ops', 'off', '部署', false).showThinking, false);
   assert.equal(model.read('work', 'off', '部署').mode, 'status');
   assert.equal(model.read('work', 'off', '部署').showThinking, true);
+});
+
+it('自建应用可在控制台切换出站消息格式，清空覆盖回退部署默认', async (t) => {
+  const { Readable } = await import('node:stream');
+  const { mkdtemp, rm, readFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createReplySettings } = await import('../src/settings.js');
+  const root = await mkdtemp(join(tmpdir(), 'wecom-format-setting-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'settings.json');
+  const model = createReplySettings(path);
+  const host = createCtx();
+  register(host, [
+    {
+      config: { ...config, instance: 'wecom', mode: 'wecom' }, getHealth: okHealth,
+      streaming: () => ({ mode: /** @type {const} */ ('off'), source: '传输模式', revision: 0, override: false,
+        showThinking: false, thinkingOverride: false }),
+      msgFormat: () => model.readFormat('wecom', 'text', 'DSH_WECOM_MSG_FORMAT'),
+      edit: (revision, patch) => model.save('wecom', revision, patch)
+    },
+    {
+      config: { ...config, instance: 'bot-chat', mode: 'bot' }, getHealth: okHealth,
+      streaming: () => model.read('bot-chat', 'off', '部署'),
+      edit: (revision, patch) => model.save('bot-chat', revision, patch)
+    }
+  ]);
+  const route = host.routes.find(({ path: value }) => value === '/assistant-settings/wecom');
+  assert.ok(route !== undefined, '未注册 /assistant-settings/wecom');
+  /** @param {any} input */
+  async function put(input) {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(input))]), {
+      method: 'PUT', headers: { origin: 'http://local', host: 'local', 'content-type': 'application/json' }
+    });
+    let status = 0;
+    let payload = '';
+    await route.handler(req, {
+      writeHead(value) { status = value; return this; },
+      end(/** @type {string} */ value) { payload = value ?? ''; }
+    }, { principal: { kind: 'owner' } });
+    return { status, body: payload === '' ? undefined : JSON.parse(payload) };
+  }
+
+  const initial = JSON.parse(String(call(host).body));
+  // 默认 text：微信插件只能看纯文本，切 markdown 是显式选择。
+  assert.deepEqual(initial.instances[0].msgFormat, {
+    value: 'text', source: 'DSH_WECOM_MSG_FORMAT', revision: 0, override: false, supported: true
+  });
+  assert.equal(initial.instances[0].streaming.supported, false, '自建应用的回复展示不可编辑');
+  assert.equal(initial.instances[1].msgFormat, undefined, '智能机器人没有出站消息格式');
+
+  const switched = await put({ instance: 'wecom', revision: 0, msgFormat: 'markdown' });
+  assert.equal(switched.status, 200);
+  assert.deepEqual(switched.body.instances[0].msgFormat, {
+    value: 'markdown', source: 'Web', revision: 1, override: true, supported: true
+  });
+  assert.equal(model.readFormat('wecom', 'text', 'x').value, 'markdown', '保存后立即生效');
+
+  assert.equal((await put({ instance: 'wecom', revision: 1, msgFormat: 'html' })).status, 400, '非法格式');
+  assert.equal((await put({ instance: 'wecom', revision: 1, mode: 'stream' })).status, 400, '回复展示字段只给 bot');
+  assert.equal((await put({ instance: 'bot-chat', revision: 0, msgFormat: 'markdown' })).status, 400, '智能机器人没有消息格式');
+  assert.equal((await put({ instance: 'wecom', revision: 0, msgFormat: 'text' })).status, 409, '旧版本冲突');
+
+  const cleared = await put({ instance: 'wecom', revision: 1, msgFormat: null });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body.instances[0].msgFormat, {
+    value: 'text', source: 'DSH_WECOM_MSG_FORMAT', revision: 2, override: false, supported: true
+  });
+  const saved = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(saved.wecom.msgFormat, null, '清空覆盖写回 null，下一次读回退到部署默认');
 });

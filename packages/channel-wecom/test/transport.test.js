@@ -78,6 +78,39 @@ describe('企业微信传输', () => {
     assert.equal(api.tokenCalls(), 2);
   });
 
+  it('markdown 格式发 msgtype=markdown，运行期切换后下一条立即生效', async () => {
+    const api = fakeApi();
+    const config = resolveWecomConfig({}, WECOM_ENV, '/home/me');
+    let format = 'text';
+    const transport = createWecomTransport({ config, fetchImpl: api.fetchImpl, msgFormat: () => format });
+    const lastBody = () => JSON.parse(String(api.calls.filter((call) => call.url.includes('/message/send')).at(-1)?.init.body));
+
+    await transport.sendMessage({ chatId: 'zhangsan', text: '**粗**' });
+    assert.deepEqual(lastBody(), { touser: 'zhangsan', msgtype: 'text', agentid: 1000002, text: { content: '**粗**' } });
+
+    // 同一个传输实例，只换配置来源：不需要重启或重建。
+    format = 'markdown';
+    await transport.sendMessage({ chatId: 'zhangsan', text: '**粗**' });
+    assert.deepEqual(lastBody(), { touser: 'zhangsan', msgtype: 'markdown', agentid: 1000002, markdown: { content: '**粗**' } });
+
+    // 附件消息不受格式影响。
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-md-file-'));
+    const path = join(dir, 'a.txt');
+    writeFileSync(path, 'bytes');
+    await transport.sendDocument({ chatId: 'zhangsan', path });
+    assert.equal(lastBody().msgtype, 'file');
+  });
+
+  it('未注入 getter 时按配置里的 DSH_WECOM_MSG_FORMAT 发送', async () => {
+    const api = fakeApi();
+    const config = resolveWecomConfig({}, env({ ...WECOM_ENV, DSH_WECOM_MSG_FORMAT: 'markdown' }), '/home/me');
+    const transport = createWecomTransport({ config, fetchImpl: api.fetchImpl });
+    await transport.sendMessage({ chatId: 'zhangsan', text: '你好' });
+    const body = JSON.parse(String(api.calls.filter((call) => call.url.includes('/message/send')).at(-1)?.init.body));
+    assert.equal(body.msgtype, 'markdown');
+    assert.deepEqual(body.markdown, { content: '你好' });
+  });
+
   it('token 失效（42001）时清缓存重试一次', async () => {
     const api = fakeApi({ onSend: (_body, token, count) => (count === 1 ? { errcode: 42001, errmsg: 'access_token expired' } : undefined) });
     const transport = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: api.fetchImpl });

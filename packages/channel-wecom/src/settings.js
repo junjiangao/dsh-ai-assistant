@@ -2,7 +2,8 @@
  * 控制台「消息通道」页签用的企业微信状态接口。
  *
  * 与 channel-telegram 的同名接口保持同样的鉴权与错误语义（非 owner 403、非 GET 405），
- * 只暴露**非敏感**字段：模式、账号、owner 白名单人数与健康状态。
+ * 只暴露**非敏感**字段：模式、账号、owner 白名单人数、健康状态，以及可在线编辑的两项设置——
+ * 智能机器人的回复展示、自建应用的出站消息格式（text / markdown）。
  * corpSecret、token、encodingAESKey、botId/corpId、代理与 allowedUsers 成员列表一律不出接口：
  * 这些值复制到浏览器里没有任何用途，却会被缓存、截图或误贴到别处。
  *
@@ -10,6 +11,10 @@
  * 模式、账号与健康状态。控制台必须一次看全，否则"只显示默认实例"会让另一个实例的
  * 断线/失败完全隐形。因此默认路径返回 `instances` 数组，顶层字段保留默认实例的值
  * 兼容既有脚本；非默认实例另外保留单实例子路径，供程序化探针直连。
+ *
+ * **在线编辑**：PUT 带 `instance` + `revision` + 要改的字段（`mode`/`showThinking` 只给 bot，
+ * `msgFormat` 只给自建应用），字段与实例能力不配套时按 400 拒绝；`null` 表示清空覆盖、回退部署默认。
+ * 两类设置共用同一个 revision 计数器（同一个文件），并发写只会有一次成功，另一次拿到 409。
  *
  * @typedef {object} WecomHealth
  * @property {boolean} ok
@@ -22,29 +27,38 @@ import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 import { DEFAULT_INSTANCE } from './config.js';
 
 /** @typedef {'off'|'status'|'stream'} ReplyMode */
+/** @typedef {'text'|'markdown'} MsgFormat */
 /** @typedef {{mode:ReplyMode,source:string,revision:number,override:boolean,showThinking:boolean,thinkingOverride:boolean}} ReplySetting */
+/** @typedef {{value:MsgFormat,source:string,revision:number,override:boolean}} FormatSetting */
+/** @typedef {{mode?:ReplyMode|null,showThinking?:boolean|null,msgFormat?:MsgFormat|null}} SettingsPatch */
 /** @typedef {{config:Pick<import('./config.js').WecomConfig,'instance'|'account'|'mode'|'allowedUsers'>,
  * getHealth:()=>WecomHealth, modeSource?:string, notes?:string[], streaming?:()=>ReplySetting,
- * editStreaming?:(revision:number,mode?:ReplyMode|null,showThinking?:boolean|null)=>boolean}} MountedInstance */
+ * msgFormat?:()=>FormatSetting, edit?:(revision:number,patch:SettingsPatch)=>boolean}} MountedInstance */
 
 /** @param {unknown} mode @returns {mode is ReplyMode} */
 function validReplyMode(mode) {
   return mode === 'off' || mode === 'status' || mode === 'stream';
 }
 
+/** @param {unknown} format @returns {format is MsgFormat} */
+function validMsgFormat(format) {
+  return format === 'text' || format === 'markdown';
+}
+
 /** @param {string} path */
 export function createReplySettings(path) {
-  /** @type {Record<string,{revision:number,mode:ReplyMode|null,showThinking?:boolean|null}>} */
+  /** @type {Record<string,{revision:number,mode:ReplyMode|null,showThinking?:boolean|null,msgFormat?:MsgFormat|null}>} */
   let states = Object.create(null);
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value) ||
         Object.values(value).some((row) => !row || !Number.isSafeInteger(row.revision) || row.revision < 0 ||
           (row.mode !== null && !validReplyMode(row.mode)) ||
+          (row.msgFormat != null && !validMsgFormat(row.msgFormat)) ||
           (row.showThinking != null && typeof row.showThinking !== 'boolean'))) throw new Error();
     states = Object.assign(Object.create(null), value);
   } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') throw new Error('无法读取企微回复展示配置');
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') throw new Error('无法读取企微实例设置');
   }
   return {
     /**
@@ -63,16 +77,30 @@ export function createReplySettings(path) {
       };
     },
     /**
-     * @param {string} instance @param {number} revision
-     * @param {ReplyMode|null} [mode] @param {boolean|null} [showThinking]
+     * 自建应用的出站消息格式。与回复展示共用一份文件与同一个 revision 计数器：
+     * 一个实例只会有一种模式，两个入口不会互相覆盖。
+     * @param {string} instance @param {MsgFormat} fallback @param {string} source @returns {FormatSetting}
      */
-    save(instance, revision, mode, showThinking) {
+    readFormat(instance, fallback, source) {
+      const state = states[instance];
+      return {
+        value: state?.msgFormat ?? fallback,
+        source: state?.msgFormat != null ? 'Web' : source,
+        revision: state?.revision ?? 0,
+        override: state?.msgFormat != null
+      };
+    },
+    /**
+     * @param {string} instance @param {number} revision @param {SettingsPatch} patch
+     */
+    save(instance, revision, patch) {
       const state = states[instance];
       if (revision !== (state?.revision ?? 0)) return false;
       const next = Object.assign(Object.create(null), states, { [instance]: {
         revision: revision + 1,
-        mode: mode === undefined ? state?.mode ?? null : mode,
-        showThinking: showThinking === undefined ? state?.showThinking ?? null : showThinking
+        mode: patch.mode === undefined ? state?.mode ?? null : patch.mode,
+        showThinking: patch.showThinking === undefined ? state?.showThinking ?? null : patch.showThinking,
+        msgFormat: patch.msgFormat === undefined ? state?.msgFormat ?? null : patch.msgFormat
       } });
       writeJsonAtomicSync(path, next);
       states = next;
@@ -109,9 +137,10 @@ export function wecomSettingsPath(instance) {
 /**
  * 单个实例的非敏感视图。逐字段挑而不是整对象透传：
  * 将来 transport 在 health 上附加诊断字段也不会漏出去。
+ * 可编辑设置沿用配置项名（streaming / msgFormat），值里带 revision 供 PUT 做乐观并发。
  * @param {MountedInstance} entry
  */
-function instanceView({ config, getHealth, modeSource, notes, streaming, editStreaming }) {
+function instanceView({ config, getHealth, modeSource, notes, streaming, msgFormat, edit }) {
   const health = getHealth();
   return {
     instance: config.instance,
@@ -120,7 +149,9 @@ function instanceView({ config, getHealth, modeSource, notes, streaming, editStr
     allowedUserCount: config.allowedUsers.length,
     ...(modeSource === undefined ? {} : { modeSource }),
     ...(notes === undefined ? {} : { notes }),
-    ...(streaming === undefined ? {} : { streaming: { ...streaming(), supported: editStreaming !== undefined } }),
+    // 回复展示只对智能机器人可编辑；出站消息格式只对自建应用可编辑。两者共用同一个 edit。
+    ...(streaming === undefined ? {} : { streaming: { ...streaming(), supported: edit !== undefined && config.mode === 'bot' } }),
+    ...(msgFormat === undefined ? {} : { msgFormat: { ...msgFormat(), supported: edit !== undefined } }),
     health: { ok: health.ok === true, state: String(health.state), detail: String(health.detail) }
   };
 }
@@ -172,15 +203,25 @@ export function registerWecomSettingsOverview(ctx, mounted) {
           try { input = await readUpdate(request); }
           catch { error(400, '请求格式无效'); return; }
           const entry = editable.find((row) => row.config.instance === input?.instance);
-          if (entry?.editStreaming === undefined || !Number.isSafeInteger(input?.revision) || input.revision < 0 ||
-              (input.mode === undefined && input.showThinking === undefined) ||
-              (input.mode != null && !validReplyMode(input.mode)) ||
-              (input.showThinking != null && typeof input.showThinking !== 'boolean')) {
+          /** @type {SettingsPatch} */
+          const patch = {};
+          if (input?.mode !== undefined) patch.mode = input.mode;
+          if (input?.showThinking !== undefined) patch.showThinking = input.showThinking;
+          if (input?.msgFormat !== undefined) patch.msgFormat = input.msgFormat;
+          const replyFields = patch.mode !== undefined || patch.showThinking !== undefined;
+          if (entry?.edit === undefined || !Number.isSafeInteger(input?.revision) || input.revision < 0 ||
+              Object.keys(patch).length === 0 ||
+              (patch.mode != null && !validReplyMode(patch.mode)) ||
+              (patch.showThinking != null && typeof patch.showThinking !== 'boolean') ||
+              (patch.msgFormat != null && !validMsgFormat(patch.msgFormat)) ||
+              // 字段与能力必须配套：回复展示只给 bot，消息格式只给自建应用。
+              (replyFields && (entry.streaming === undefined || entry.config.mode !== 'bot')) ||
+              (patch.msgFormat !== undefined && entry.msgFormat === undefined)) {
             error(400, '实例、展示设置或版本无效');
             return;
           }
           try {
-            if (!entry.editStreaming(input.revision, input.mode, input.showThinking)) {
+            if (!entry.edit(input.revision, patch)) {
               error(409, '设置已在其他页面更新，请刷新后重试');
               return;
             }
@@ -199,12 +240,12 @@ export function registerWecomSettingsOverview(ctx, mounted) {
       const instances = mounted.map(instanceView);
       const primary = instances.find((view) => view.instance === DEFAULT_INSTANCE) ?? instances[0];
       return { ...primary, instances };
-    }, mounted.filter((entry) => entry.editStreaming !== undefined));
+    }, mounted.filter((entry) => entry.edit !== undefined));
 
     // 非默认实例的单实例子路径：运维脚本按实例名直连，不必自己从数组里挑。
     for (const entry of mounted) {
       if (entry.config.instance === DEFAULT_INSTANCE) continue;
-      serve(wecomSettingsPath(entry.config.instance), () => instanceView(entry), entry.editStreaming === undefined ? [] : [entry]);
+      serve(wecomSettingsPath(entry.config.instance), () => instanceView(entry), entry.edit === undefined ? [] : [entry]);
     }
   });
 }

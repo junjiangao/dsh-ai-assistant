@@ -343,7 +343,11 @@ describe('channel-wecom 插件', () => {
       port: 0
     });
     await sleep(80);
-    assert.deepEqual(settingsOverview(host).health, { ok: true, state: 'listening', detail: '入站回调服务已就绪' });
+    const overview = settingsOverview(host);
+    assert.deepEqual(overview.health, { ok: true, state: 'listening', detail: '入站回调服务已就绪' });
+    // 自建应用暴露可在线切换的出站消息格式；默认 text 兼容微信插件。
+    assert.deepEqual(overview.msgFormat, { value: 'text', source: '默认', revision: 0, override: false, supported: true });
+    assert.equal(overview.streaming.supported, false, '自建应用不走智能机器人的回复展示');
     await host.disposeAll();
   });
 

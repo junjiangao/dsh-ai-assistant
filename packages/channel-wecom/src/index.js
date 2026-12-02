@@ -80,11 +80,16 @@ export function apply(ctx, rawConfig = {}) {
         ? replies.read(config.instance, config.streaming, row.replySource ?? '默认', config.showThinking)
         : { mode: /** @type {'off'} */ ('off'), source: '传输模式', revision: 0, override: false,
           showThinking: false, thinkingOverride: false };
-      /** @type {import('./settings.js').MountedInstance['editStreaming']} */
-      const editStreaming = config.mode === 'bot'
-        ? (revision, mode, showThinking) => replies.save(config.instance, revision, mode, showThinking)
+      // 出站消息格式只对自建应用有意义：默认 text 兼容微信插件，可在控制台在线切到 markdown。
+      const msgFormat = config.mode === 'wecom'
+        ? () => replies.readFormat(config.instance, config.msgFormat, row.formatSource ?? '默认')
         : undefined;
-      mounted.push({ ...metadata, ...mountInstance(ctx, config, streaming), streaming, editStreaming });
+      /** @type {import('./settings.js').MountedInstance['edit']} */
+      const edit = config.mode === 'bot' || config.mode === 'wecom'
+        ? (revision, patch) => replies.save(config.instance, revision, patch)
+        : undefined;
+      mounted.push({ ...metadata, ...mountInstance(ctx, config, streaming, msgFormat), streaming, edit,
+        ...(msgFormat === undefined ? {} : { msgFormat }) });
     } catch (error) {
       const detail = row.issue ?? (error instanceof Error && !('syscall' in error) ? error.message : '实例启动失败');
       ctx.logger.warn('channel-wecom: ' + instance + ' · ' + detail);
@@ -99,8 +104,9 @@ export function apply(ctx, rawConfig = {}) {
  * @param {any} ctx
  * @param {Readonly<import('./config.js').WecomConfig>} config
  * @param {() => import('./settings.js').ReplySetting} streaming
+ * @param {(() => import('./settings.js').FormatSetting) | undefined} msgFormat
  */
-function mountInstance(ctx, config, streaming) {
+function mountInstance(ctx, config, streaming, msgFormat) {
   const logger = {
     info: (/** @type {string} */ message) => ctx.logger.info('[channel-wecom] ' + message),
     warn: (/** @type {string} */ message) => ctx.logger.warn('[channel-wecom] ' + message),
@@ -111,7 +117,7 @@ function mountInstance(ctx, config, streaming) {
     config, replyMode: () => streaming().mode, showThinking: () => streaming().showThinking
   }) : undefined;
   const transport = bot ?? (config.mode === 'wecom'
-    ? createWecomTransport({ config, logger })
+    ? createWecomTransport({ config, logger, msgFormat: () => msgFormat?.().value ?? config.msgFormat })
     : config.mode === 'bridge'
       ? createBridgeTransport({ config })
       : createSimulatedTransport({ dir: config.simulateDir }));
