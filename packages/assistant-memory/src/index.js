@@ -44,7 +44,7 @@ export function apply(ctx, rawConfig = {}) {
       if (roles) scope = roles.resolveSessionScope(sessionId)?.memoryScope;
       else {
         const metadata = bindings.lookup(sessionId);
-        if (metadata.role || metadata.task || metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
+        if (metadata.memoryScope || metadata.role || metadata.task || metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
             metadata.routes.some(({key}) => key.split(':').length === 6)) {
           throw new Error('此会话已关联角色或任务，角色作用域服务不可用');
         }

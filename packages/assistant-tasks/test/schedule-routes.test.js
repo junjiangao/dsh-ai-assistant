@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { apply } from './support/composed.js';
-import { canonicalWorkspacePath } from '../src/workspace.js';
+import { apply } from '../../channel-core/test/support/composed.js';
+import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
 import { createScheduleRoutes, listAllSchedules, parseReminderScheduleIds } from '../src/schedule-routes.js';
-import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
-import { inboundEvent, startCore } from './support/core.js';
-import { eventually, settle } from './support/wait.js';
+import { createFakeAdapter, createFakeDsh } from '../../channel-core/test/support/fake-dsh.js';
+import { inboundEvent, startCore } from '../../channel-core/test/support/core.js';
+import { eventually, settle } from '../../channel-core/test/support/wait.js';
 
 /** 与宿主 `renderReminderFraming` 一致的正文（契约 §13）。 */
 function reminderFraming(scheduleId) {

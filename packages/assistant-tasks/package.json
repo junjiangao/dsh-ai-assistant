@@ -1,0 +1,27 @@
+{
+  "name": "@junjiangao/assistant-tasks",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "后台角色委派与定时任务路由，可独立于 IM 使用",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./tasks": "./src/tasks.js",
+    "./schedule-routes": "./src/schedule-routes.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-roles": "file:../assistant-roles",
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  }
+}

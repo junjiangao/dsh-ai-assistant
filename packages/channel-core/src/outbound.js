@@ -3,7 +3,7 @@ import { parseRouteKey } from './util.js';
 import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
-import { parseReminderScheduleIds } from './schedule-routes.js';
+import { parseReminderScheduleIds } from '@junjiangao/assistant-runtime/schedule-source';
 import { hashText, routeKey } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
@@ -58,9 +58,8 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * @param {(sessionId: string) => { routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores } | undefined} [deps.resolveOrigin]
  *   会话来源回溯：活跃路由之外还覆盖 routes.json 的 history（`/new` 之后的旧会话）
  * @param {(channel: string) => import('./stores.js').ChannelStores} [deps.storeFor] 按通道取状态库（定时任务路由用）
- * @param {Pick<import('./schedule-routes.js').ScheduleRoutes, 'routeOf' | 'noteDelivery'>} [deps.scheduleRoutes] 定时任务 → 物理聊天入口
  */
-export function createOutbound({ config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, scheduleRoutes }) {
+export function createOutbound({ config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor }) {
   /**
    * 以 `(routeKey, sessionId, turn)` 为键。
    *
@@ -256,21 +255,6 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
       return {routeKey:routeKey(route),route,stores,owner};
     }
     if (scheduled === undefined) return permitted(resolveRoute(sessionId));
-    // 直接装配出站模块的旧调用方仍可使用 scheduleRoutes；插件组合走扩展注册表。
-    for (const scheduleId of resolveExtensionRoute ? [] : scheduled.scheduleIds) {
-      const record = scheduleRoutes?.routeOf(scheduleId);
-      if (record === undefined || typeof record.channel !== 'string' ||
-          typeof record.account !== 'string' || typeof record.chatId !== 'string') continue;
-      if (!authorizedOwner(record.channel, record.owner)) {
-        noteOwnerDenied(sessionId, scheduleId, record.channel, record.owner);
-        return undefined;
-      }
-      const chat = { channel: record.channel, account: record.account, chatId: record.chatId,
-        ...(record.threadId === undefined ? {} : { threadId: record.threadId }) };
-      const stores = storeFor?.(record.channel);
-      if (stores === undefined) continue;
-      return { routeKey:routeKey(chat), route:chat, stores, owner:record.owner };
-    }
     // 没有来源回溯依赖时退回当前绑定：行为与加入 history 回溯之前一致。
     const origin = resolveOrigin === undefined ? resolveRoute(sessionId) : resolveOrigin(sessionId);
     if (origin !== undefined) {
@@ -845,12 +829,11 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
 
     // 调度标记必须**在**路由判定之前更新：这一轮到底是谁发起的，只有这条用户消息说得清。
     if (event.type === 'user/message') {
-      const source = typeof event.data?.source?.kind === 'string' ? event.data.source.kind : undefined;
+      const source = typeof event.data?.source?.kind === 'string' ? event.data.source.kind : typeof event.data?.source === 'string' ? event.data.source : undefined;
       if (source === 'schedule') {
         const scheduleIds = parseReminderScheduleIds(textOf(event.data));
         scheduledSessions.set(sessionId, { at: clock.now(), scheduleIds });
         // new 目标的会话 id 只在投递时才由宿主分配：记下来，角色人格与记忆作用域才找得到它。
-        scheduleRoutes?.noteDelivery(sessionId, scheduleIds);
         // turn/start 可能已经先到：把这一轮的投递改判为无人值守。
         adoptScheduleSource(sessionId);
       } else if (source === 'user') {

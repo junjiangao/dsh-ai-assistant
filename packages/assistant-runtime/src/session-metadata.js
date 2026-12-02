@@ -25,6 +25,10 @@ export function createSessionMetadataIndex(dshHome) {
     read,
     /** @param {string} sessionId */
     lookup(sessionId) {
+      const scopeRecords=read(join(channelsDir,'session-scopes.json'));
+      if(scopeRecords!==undefined && (!object(scopeRecords) || scopeRecords.version!==1 || !object(scopeRecords.scopes)))throw new Error('会话作用域快照格式错误');
+      const memoryScope=scopeRecords?.scopes?.[sessionId];
+      if(memoryScope!==undefined && (typeof memoryScope!=='string' || !memoryScope))throw new Error('会话作用域快照无效');
       const roleRecords=read(join(channelsDir,'role-sessions.json'));
       if(roleRecords!==undefined && !object(roleRecords))throw new Error('角色会话元数据格式错误');
       const role=roleRecords?.[sessionId];
@@ -55,7 +59,7 @@ export function createSessionMetadataIndex(dshHome) {
           routes.push({key,entry});
         }
       }
-      return {role,roleRecordsPresent:roleRecords!==undefined,task:tasks[0],schedules,routes};
+      return {memoryScope,role,roleRecordsPresent:roleRecords!==undefined,task:tasks[0],schedules,routes};
     }
   };
 }

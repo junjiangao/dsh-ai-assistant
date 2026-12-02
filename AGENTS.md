@@ -11,9 +11,10 @@
 | `assistant-bundle` | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)组合插件、配置 Web 回环监听和模式门控，随包交付生成的 [standard preset](packages/assistant-bundle/generated/preset-standard.patch.yml)。 |
 | `assistant-runtime` | [中立运行时](packages/assistant-runtime/src/index.js)唯一解析模式并提供诊断注册表及进程守护、有序停服；共享工作区、代理与状态文件辅助函数，无通道包依赖。 |
 | `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)消费运行时模式并注册身份、执行一次性任务和聚合诊断，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
-| `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批，以及待拆出的后台任务与调度。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
+| `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批，扩展注册表与通用会话策略。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
 | `channel-telegram` / `channel-wecom` | 分别实现 [Telegram](packages/channel-telegram/src/index.js) 和[企业微信](packages/channel-wecom/src/index.js)的传输、归一化、渲染和平台交互，通过 `channelCore.registerAdapter` 接入核心。 |
 | `assistant-ops-bridge` | [运维桥](packages/assistant-ops-bridge/src/index.js)通过扩展 API 注册 `/upgrade` 和确认回调，[管理器](packages/assistant-ops-bridge/src/manager.js)保留受限 argv 与升级状态文件契约。 |
+| `assistant-tasks` | [任务能力](packages/assistant-tasks/src/index.js)独立提供角色委派、结果读取与调度路由；通道为可选注入。 |
 | `assistant-stt` | [独立转写插件](packages/assistant-stt/src/index.js)可选接入核心入站转换与状态项，单独注册 doctor 探针；[转写器](packages/assistant-stt/src/transcriber.js)实现 HTTP / 本地命令。 |
 | `assistant-roles` | [中性角色服务](packages/assistant-roles/src/index.js)提供人格、工作区、Web 配置与会话作用域；可选接入核心命令。 |
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从可选角色服务获取角色或任务记忆作用域。 |

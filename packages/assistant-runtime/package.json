@@ -24,7 +24,8 @@
     "./supervisor": "./src/supervisor.js",
     "./legacy-config": "./src/legacy-config.js",
     "./role-types": "./src/role-types.js",
-    "./session-metadata": "./src/session-metadata.js"
+    "./session-metadata": "./src/session-metadata.js",
+    "./schedule-source": "./src/schedule-source.js"
   },
   "files": [
     "src/"

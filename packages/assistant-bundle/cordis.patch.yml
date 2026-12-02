@@ -169,6 +169,10 @@
 
     # 通道无关的治理层。owner 白名单来自 TELEGRAM_OWNER_ID；未设置时退化为
     # 占位值 0（不匹配任何真实用户；部署里请务必显式设置）。
+    - id: assistant-tasks
+      name: '@junjiangao/assistant-tasks'
+      disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+
     - id: channel-core
       name: '@junjiangao/channel-core'
       inject: [assistantStartup]

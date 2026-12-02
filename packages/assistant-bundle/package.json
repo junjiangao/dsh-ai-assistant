@@ -25,6 +25,7 @@
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
     "@junjiangao/assistant-startup": "file:../assistant-startup",
     "@junjiangao/assistant-stt": "file:../assistant-stt",
+    "@junjiangao/assistant-tasks": "file:../assistant-tasks",
     "@junjiangao/channel-core": "file:../channel-core",
     "@junjiangao/channel-telegram": "file:../channel-telegram",
     "@junjiangao/channel-wecom": "file:../channel-wecom"

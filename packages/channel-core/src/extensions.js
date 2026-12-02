@@ -5,14 +5,16 @@ import { randomBytes } from 'node:crypto';
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string,owner:string}} OutboundTarget */
 /** @typedef {{status:'resolved',route:OutboundTarget}|{status:'not-applicable'}|{status:'denied',reason:string}} RouteResolution */
 /** @typedef {{sessionId:string,source:'user'|'schedule',scheduleIds:readonly string[]}} ResolverContext */
-/** @typedef {{event:Readonly<InboundEvent>,command:{name:string,args:string},route:Readonly<import('./tasks.js').TaskRoute>,routeKey:string,sessionId?:string,reply:(text:string,buttons?:import('./protocol.js').Button[][])=>Promise<void>,createCallback:(prefix:string,payload?:unknown,options?:number|{ttlMs?:number,group?:string})=>string}} ChannelCommandContext */
+/** @typedef {{event:Readonly<InboundEvent>,command:{name:string,args:string},route:Readonly<import('./protocol.js').ChatRef & {channel:string,account:string}>,routeKey:string,sessionId?:string,reply:(text:string,buttons?:import('./protocol.js').Button[][])=>Promise<void>,createCallback:(prefix:string,payload?:unknown,options?:number|{ttlMs?:number,group?:string})=>string}} ChannelCommandContext */
 /** @typedef {{name:string,input?:string,description:string,permission?:CommandPermission,hidden?:boolean,handler:(context:ChannelCommandContext)=>Promise<void|string>|void|string}} ChannelCommandSpec */
-/** @typedef {{event:Readonly<InboundEvent>,route:Readonly<import('./tasks.js').TaskRoute>,routeKey:string,actor:string,payload:unknown,reply:(text:string)=>Promise<void>}} CallbackContext */
+/** @typedef {{event:Readonly<InboundEvent>,route:Readonly<import('./protocol.js').ChatRef & {channel:string,account:string}>,routeKey:string,actor:string,payload:unknown,reply:(text:string)=>Promise<void>}} CallbackContext */
 /** @typedef {(context:CallbackContext)=>void|string|Promise<void|string>} CallbackHandler */
 /** @typedef {{text?:string,transcripts?:Array<{index:number,text?:string,error?:string}>}} TransformResult */
 /** @typedef {{event:Readonly<InboundEvent>,requestId:string,sessionId?:string}} TransformContext */
 /** @typedef {{id:string,order?:number,transform:(input:Readonly<{text:string,attachments:readonly Readonly<import('./protocol.js').AttachmentRef>[]}>,context:TransformContext)=>void|TransformResult|Promise<void|TransformResult>}} InboundTransformSpec */
 /** @typedef {{id:string,order?:number,resolve:(context:Readonly<ResolverContext>)=>RouteResolution}} OutboundRouteResolverSpec */
+/** @typedef {{route:{channel:string,account:string,chatId:string,threadId?:string},owner:string,scope:string,denied?:boolean,taskId?:string}} InteractionRoute */
+/** @typedef {{id:string,suppress?:(sessionId:string)=>boolean,interaction?:(sessionId:string)=>InteractionRoute|undefined,scopes?:(event:Readonly<InboundEvent>)=>string[]}} SessionPolicySpec */
 
 /** @template T @param {T} value @returns {Readonly<T>} */
 export function readonlyCopy(value) {
@@ -40,6 +42,8 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
   const transforms = new Map();
   /** @type {Map<string,Readonly<OutboundRouteResolverSpec>>} */
   const resolvers = new Map();
+  /** @type {Map<string,Readonly<SessionPolicySpec>>} */
+  const sessions = new Map();
   /** @type {Map<string,{registration:Readonly<{handler:CallbackHandler}>,key:string,actor:string,expires:number,payload:unknown,permission:CommandPermission,group?:string}>} */
   const tickets = new Map();
   const reserved = new Set([...reservedCommands, 'start']);
@@ -178,6 +182,30 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
       }
       return { status: 'not-applicable' };
     },
-    dispose() { disposed = true; commands.clear(); callbacks.clear(); transforms.clear(); resolvers.clear(); tickets.clear(); }
+    /** @param {SessionPolicySpec} spec */
+    registerSessionPolicy(spec) {
+      if (!['suppress','interaction','scopes'].some(key=>typeof /** @type {any} */(spec)[key]==='function')) throw new Error('会话策略需要处理器');
+      return register(sessions,spec);
+    },
+    /** @param {string} sessionId */
+    suppressSession(sessionId) {
+      for (const spec of sessions.values()) {
+        try {if(spec.suppress?.(sessionId))return true;} catch {return true;}
+      }
+      return false;
+    },
+    /** @param {string} sessionId */
+    interactionRoute(sessionId) {
+      for (const spec of sessions.values()) {
+        const result=spec.interaction?.(sessionId);
+        if(result)return readonlyCopy(result);
+      }
+      return undefined;
+    },
+    /** @param {InboundEvent} event */
+    questionScopes(event) {
+      return [...new Set([...sessions.values()].flatMap(spec=>spec.scopes?.(readonlyCopy(event)) ?? []))];
+    },
+    dispose() { disposed = true; commands.clear(); callbacks.clear(); transforms.clear(); resolvers.clear(); tickets.clear(); sessions.clear(); }
   };
 }

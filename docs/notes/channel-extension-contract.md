@@ -100,3 +100,11 @@ export function apply(ctx) {
 - `host.unregister()` 同步停止接收新入站，再等待适配器停止与清理；重复调用返回同一个 Promise。成功后允许同 ID 重新注册，旧 host 不再推进游标、写附件或汇报新实例状态。清理或停止失败时保留 ID 占位，防止另一个实例争用未确认释放的资源。
 
 M1b 的注销原语尚未包含 M4b 的有界 drain、独立 stop 超时、完整 epoch/tombstone 与隔离态恢复，不能据此宣称已完成任意在途任务下的无损热重载。代码升级仍走受管重启。
+
+## 能力会话与入口复用
+
+`registerSessionPolicy({id,suppress?,interaction?,scopes?})` 以所有权 token 注册能力会话策略。`suppress(sessionId)` 阻止原生子会话流被当作日常通道回复；`interaction(sessionId)` 返回 `{route,owner,scope,denied?,taskId?}`，由核心统一处理提问/审批和存储；`scopes(event)` 提供当前入口可回答的提问短号范围。注销后不再调用该策略。
+
+能力命令可调用 `ensureMessageSession(event)` 复用入口授权、角色工作区和会话绑定规则；`answerScopedQuestion(event,scope)` 仍执行 owner 校验。`isOwnerAuthorized(route,owner)` 与 `isRouteReachable(route)` 提供动态授权及可用性查询。`registerStatusProvider.read` 可返回字符串或 Promise，核心等待结果并在失败时显示状态不可用。
+
+调度能力通过普通三态解析器接入；核心独立识别调度消息来源和无人值守结算，即使解析器已卸载也不占日常对话在途名额。
