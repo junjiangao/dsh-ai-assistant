@@ -394,16 +394,49 @@ fi
 if toolinfo="$(lib "${toolinfo_args[@]}")"; then
   tool_pnpm_path="$(kv "$toolinfo" pnpmpath)"
   tool_pnpm_version="$(kv "$toolinfo" pnpmversion)"
+  tool_pnpm_major="$(kv "$toolinfo" pnpmmajor)"
   tool_profile_pnpm="$(kv "$toolinfo" profilepnpm)"
   repo_pnpm="$(kv "$toolinfo" repopm)"
   profile_pm="$(kv "$toolinfo" profilepm)"
+  tool_npm_path="$(kv "$toolinfo" npmpath)"
+  tool_npm_version="$(kv "$toolinfo" npmversion)"
+  tool_npm_major="$(kv "$toolinfo" npmmajor)"
+  tool_http_proxy="$(kv "$toolinfo" httpproxy)"
+  tool_https_proxy="$(kv "$toolinfo" httpsproxy)"
+  tool_no_proxy="$(kv "$toolinfo" noproxy)"
+  tool_registry="$(kv "$toolinfo" registry)"
   say "upgrade: pnpm        ${tool_pnpm_path:-（PATH 里没有 pnpm）}（禁止自动切换时可用版本 ${tool_pnpm_version:-$tool_missing}）"
-  say "upgrade: 仓库 pnpm   ${repo_pnpm:-（未声明）}（根 package.json 的 packageManager）"
+  say "upgrade: 仓库 pnpm   ${repo_pnpm:-（未声明）}（根 package.json 的 packageManager；依赖版本由 pnpm-lock.yaml 锁定）"
   say "upgrade: Profile pnpm ${tool_profile_pnpm:-$tool_missing}（在 profile 目录实跑；禁止自动切换时的可用版本）"
-  say "upgrade: Profile 声明 ${profile_pm:-（未声明）}（profile package.json 的 packageManager）"
+  say "upgrade: Profile 声明 ${profile_pm:-（未声明）}（profile package.json 的 packageManager，不覆盖）"
+  say "upgrade: npm        ${tool_npm_path:-（PATH 里没有 npm）}（版本 ${tool_npm_version:-$tool_missing}）"
   say "upgrade: 仓库 commit $(kv "$toolinfo" repocommit)"
+  # 代理 / registry 只报告"配了什么"：lib 已抹掉 userinfo，绝不回显用户名/密码/token。
+  say "upgrade: 代理        HTTP_PROXY=${tool_http_proxy:-未设置}｜HTTPS_PROXY=${tool_https_proxy:-未设置}｜NO_PROXY=${tool_no_proxy:-未设置}"
+  say "upgrade: registry    ${tool_registry:-未设置}"
+  # 仓库对 pnpm 与 npm 两个安装来源都只要求大版本 >= 12（不锁补丁号）。
+  if [ -n "$tool_pnpm_path" ]; then
+    case "$tool_pnpm_major" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$tool_pnpm_major" -lt 12 ]; then
+          warn "可用 pnpm 主版本是 $tool_pnpm_major（< 12）：pnpm 10/11 在非交互无 TTY 时会 abort 掉需要重建的 node_modules，file: 快照可能刷不新。建议升级到 pnpm 12+（仓库 engines.pnpm 要求 >= 12；依赖版本由 pnpm-lock.yaml 锁定，不锁补丁号）"
+        fi ;;
+    esac
+  fi
+  if [ -n "$tool_npm_path" ]; then
+    case "$tool_npm_major" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$tool_npm_major" -lt 12 ]; then
+          npm_hint=""
+          if [ "$KIND" = "npm" ]; then npm_hint="：本次从 npm 全局安装升级，建议先把 npm 升到 12+"; fi
+          warn "检测到可用 npm 主版本是 $tool_npm_major（< 12）$npm_hint（仓库 engines.npm 要求 >= 12；依赖版本由锁文件锁定，不锁补丁号）"
+        fi ;;
+    esac
+  fi
 else
-  warn "读不到 pnpm / 仓库 commit 的预检信息（不影响继续，但排障时缺少现场）"
+  warn "读不到 pnpm / 仓库 commit / 代理的预检信息（不影响继续，但排障时缺少现场）"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then

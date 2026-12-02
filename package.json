@@ -3,9 +3,10 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "packageManager": "pnpm@10.18.3",
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.18.0",
+    "pnpm": ">=12",
+    "npm": ">=12"
   },
   "scripts": {
     "test": "node --test packages/channel-core/test/*.test.js packages/channel-telegram/test/*.test.js packages/channel-wecom/test/*.test.js packages/assistant-startup/test/*.test.js packages/assistant-memory/test/*.test.js deploy/test/*.test.js",

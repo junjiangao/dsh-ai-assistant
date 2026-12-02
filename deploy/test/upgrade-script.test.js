@@ -746,6 +746,58 @@ describe('生效单元：EnvironmentFile 布局与数据根/ExecStart 核对', (
 });
 
 describe('P2：只读探测与工具链/Node 一致性', () => {
+
+  it('pnpm 主版本 < 12 明确告警（无 TTY 会 abort 刷新），12+ 放行', () => {
+    const old = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', pnpmVersion: '10.18.3' });
+    const oldRun = old.runExpectFailure(['--home', old.home, '--maintenance'], FAST);
+    assert.equal(oldRun.status, 0, oldRun.stderr);
+    assert.match(oldRun.stderr, /可用 pnpm 主版本是 10（< 12）/u);
+    assert.match(oldRun.stderr, /abort/u);
+    assert.match(oldRun.stderr, /engines\.pnpm/u);
+
+    const current = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', pnpmVersion: '12.25.1' });
+    const okRun = current.runExpectFailure(['--home', current.home, '--maintenance'], FAST);
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.match(okRun.stdout, /禁止自动切换时可用版本 12\.25\.1/u);
+    assert.doesNotMatch(okRun.stderr, /可用 pnpm 主版本/u);
+  });
+
+  it('npm 主版本 < 12 同样告警：两条安装来源同一大版本基线', () => {
+    const box = sandbox({ kind: 'npm', version: '9.9.9', running: false, npmVersion: '11.6.0' });
+    const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /检测到可用 npm 主版本是 11（< 12）/u);
+    assert.match(result.stderr, /本次从 npm 全局安装升级/u);
+    assert.match(result.stderr, /engines\.npm/u);
+
+    const ok = sandbox({ kind: 'npm', version: '9.9.9', running: false, npmVersion: '12.2.3' });
+    const okRun = ok.runExpectFailure(['--home', ok.home, '--maintenance'], FAST);
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.doesNotMatch(okRun.stderr, /可用 npm 主版本/u);
+  });
+
+  it('代理 / registry 预检脱敏：只留协议//主机端口，解析失败只给隐藏占位', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file' });
+    const result = box.runExpectFailure(['--home', box.home, '--dry-run'], {
+      ...FAST,
+      // 小写变体置空：否则会叠加「大小写同名不同值」提示，让断言依赖调用方 shell。
+      http_proxy: '',
+      https_proxy: '',
+      no_proxy: '',
+      HTTP_PROXY: 'http://user:secret@proxy.corp:8080/base?token=xyz',
+      // 缺 scheme：必须只给占位，绝不回显原值。
+      HTTPS_PROXY: 'proxy2.corp:8443',
+      npm_config_registry: 'https://token:abc123@registry.example.com/some/path?x=1'
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /HTTP_PROXY=http:\/\/proxy\.corp:8080（已脱敏）/u);
+    assert.match(result.stdout, /HTTPS_PROXY=已设置（已隐藏）/u);
+    assert.match(result.stdout, /registry\s+https:\/\/registry\.example\.com（已脱敏）/u);
+    for (const leak of ['user:secret', 'secret', 'abc123', 'token=', 'proxy2.corp', 'base', 'some/path']) {
+      assert.ok(!result.stdout.includes(leak) && !result.stderr.includes(leak), '不能泄露 ' + leak);
+    }
+  });
+
   it('--dry-run 真的零写入：不调用 npm、也不创建 HOME/XDG/cache 里的任何东西', () => {
     const box = sandbox({ kind: 'npm', version: '0.0.1', running: false });
     const fresh = join(box.root, 'fresh');

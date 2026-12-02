@@ -1062,10 +1062,13 @@ export function bundleFreshness({ home, repoRoot }) {
 /**
  * 预检用：实际会使用的 pnpm 与仓库状态。
  *
- * 升级现场最常见的事故是"以为用的 pnpm 与实际子进程用的不是一个版本"，所以三者都要如实打印：
- * PATH 的 pnpm 与实际解析到的版本、仓库 package.json 声明的 packageManager、以及 profile 目录里
- * 再跑一次 `pnpm --version` 得到的版本。子进程带 manage-package-manager-versions=false，
+ * 升级现场最常见的事故是"以为用的 pnpm 与实际子进程用的不是一个版本"，所以都要如实打印：
+ * PATH 的 pnpm / npm 与实际解析到的版本、仓库 package.json 声明的 packageManager、以及 profile
+ * 目录里再跑一次 `pnpm --version` 得到的版本。子进程带 manage-package-manager-versions=false，
  * 避免预检为了报版本去下另一个 pnpm（升级预检必须能在离线/弱网下跑完）。
+ *
+ * 仓库对两条安装来源都只要求大版本 >= 12（不锁补丁号）：pnpm 负责 profile 依赖与 file: 快照刷新，
+ * npm 只是 DSH 的另一种全局安装来源。
  * dry-run 保持"只读预检不执行任何包管理器"的约定：那时只报路径与 package.json 声明，
  * 版本字段留空（由调用方显示成"dry-run 未执行"）。
  * @param {{ home: string, repoRoot: string, dryRun?: boolean }} input
@@ -1075,24 +1078,119 @@ export function toolchainInfo({ home, repoRoot, dryRun = false }) {
   const offline = { npm_config_manage_package_manager_versions: 'false' };
   const viaPath = run('sh', ['-c', 'command -v pnpm']);
   const pnpmPath = viaPath.ok ? viaPath.out : '';
+  const viaNpm = run('sh', ['-c', 'command -v npm']);
+  const npmPath = viaNpm.ok ? viaNpm.out : '';
   const repoManifest = readJson(join(repoRoot, 'package.json'));
   const profileDir = join(home, 'profiles', 'assistant');
   const profileManifest = readJson(join(profileDir, 'package.json'));
-  /** @param {string} cwd @returns {string} */
-  const spawn = (cwd) => (dryRun || pnpmPath === '' || pathPresence(cwd) === 'absent'
+  /**
+   * 跑一次版本探测并取最后一行（多行输出里只有最后一行是版本号）。
+   * dry-run 一律不执行：预检承诺"只读、不碰包管理器"。
+   * @param {string} bin 包管理器路径（空串表示 PATH 里没有）
+   * @param {string} cwd 在哪个目录里探测
+   * @returns {string}
+   */
+  const spawn = (bin, cwd) => (dryRun || bin === '' || pathPresence(cwd) === 'absent'
     ? ''
-    : run(pnpmPath, ['--version'], { cwd, env: { ...process.env, ...offline } }).out);
-  const pnpmVersion = spawn(tmpdir());
-  const profileVersion = spawn(profileDir);
+    : run(bin, ['--version'], { cwd, env: { ...process.env, ...offline } }).out);
+  const pnpmVersion = spawn(pnpmPath, tmpdir());
+  const npmVersion = spawn(npmPath, tmpdir());
+  const profileVersion = spawn(pnpmPath, profileDir);
   const head = run('git', ['-C', repoRoot, 'rev-parse', 'HEAD']);
+  const version = pnpmVersion.split('\n').at(-1) ?? '';
+  const npm = npmVersion.split('\n').at(-1) ?? '';
+  /** @param {string[]} names @returns {string} */
+  /**
+   * 展示一组"大小写同名"的环境变量：两者都非空且值不同时附加提示，
+   * 避免让人以为展示的就是子进程实际采用的那一份。
+   * @param {string} upper 优先读的变量名
+   * @param {string} lower 备用（大小写变体）变量名
+   * @param {(value: string) => string} mask
+   * @returns {string}
+   */
+  const pair = (upper, lower, mask) => {
+    const first = process.env[upper] ?? '';
+    const second = process.env[lower] ?? '';
+    const raw = first !== '' ? first : second;
+    const shown = mask(raw);
+    if (shown === '') return '';
+    const conflict = first !== '' && second !== '' && first !== second;
+    return conflict ? shown + '（存在大小写同名变量且值不同）' : shown;
+  };
   return {
     pnpmpath: pnpmPath,
-    pnpmversion: pnpmVersion.split('\n').at(-1) ?? '',
+    pnpmversion: version,
+    // 主版本单独给出来：预检据此判断"低于 12 会 abort 刷新"，不锁定补丁号。
+    pnpmmajor: majorOf(version),
+    // npm 安装来源同样核对：两条路径都以大版本 >= 12 为基线（同样不锁补丁号）。
+    npmpath: npmPath,
+    npmversion: npm,
+    npmmajor: majorOf(npm),
     repopm: typeof repoManifest?.packageManager === 'string' ? repoManifest.packageManager : '',
     profilepm: typeof profileManifest?.packageManager === 'string' ? profileManifest.packageManager : '',
     profilepnpm: profileVersion.split('\n').at(-1) ?? '',
-    repocommit: head.ok ? head.out : ''
+    repocommit: head.ok ? head.out : '',
+    // 代理 / registry 只展示"配了什么"，凭据一律抹掉（升级日志常被贴进聊天和工单）。
+    // 大小写同名变量同时存在且值不同时附加提示：子进程到底用哪个取决于具体实现，别让人误判。
+    httpproxy: pair('HTTP_PROXY', 'http_proxy', maskSecretUrl),
+    httpsproxy: pair('HTTPS_PROXY', 'https_proxy', maskSecretUrl),
+    noproxy: pair('NO_PROXY', 'no_proxy', maskNoProxy),
+    registry: pair('npm_config_registry', 'NPM_CONFIG_REGISTRY', maskSecretUrl)
   };
+}
+
+/**
+ * 取版本号的主版本（"12.25.1" → "12"）。读不到或格式不认识时给空串，由调用方决定怎么提示。
+ * @param {string} version
+ * @returns {string}
+ */
+export function majorOf(version) {
+  return (/^v?(\d+)/u.exec(String(version))?.[1]) ?? '';
+}
+
+/** 无法安全展示时的占位：只说明"配了"，不说明内容。 */
+const HIDDEN = '已设置（已隐藏）';
+
+/**
+ * 展示用的 URL 脱敏：严格白名单输出 协议 + 主机端口。
+ *
+ * 代理和私有 registry 的凭据常被塞进 URL（http://user:secret@proxy:8080/path?token=x），
+ * 而升级日志会被贴进聊天、工单和 CI 输出里。这里**只**输出 URL 的 protocol 与 host：
+ * userinfo、pathname、search、hash 一律丢弃（不是"替换成 ***"，而是根本不出现）；
+ * 解析失败（缺 scheme、非法格式）也绝不回退原文，统一给 HIDDEN。
+ * @param {string} value
+ * @returns {string} 空串表示未设置
+ */
+export function maskSecretUrl(value) {
+  if (typeof value !== 'string' || value === '') return '';
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    // 解析失败（缺 scheme、非法格式）绝不回退原文：宁可不说明，也不能回显。
+    return HIDDEN;
+  }
+  // 只按白名单输出 协议 + 主机端口。pathname / search / hash 一律不出现，
+  // 连"原样展示"这条路都不留（query 里塞 token 是常见现象）。
+  if (!value.includes('//') || url.host === '') return HIDDEN;
+  const trimmed = url.username !== '' || url.password !== ''
+    || url.search !== '' || url.hash !== ''
+    || (url.pathname !== '' && url.pathname !== '/');
+  return url.protocol + '//' + url.host + (trimmed ? '（已脱敏）' : '');
+}
+
+/**
+ * NO_PROXY 是逗号分隔的主机 / IP / CIDR / 域名后缀列表，不是 URL：
+ * 只有每一项都只含这类字符时才原样展示，否则统一隐藏（避免把带凭据的写法当列表打出来）。
+ * @param {string} value
+ * @returns {string}
+ */
+export function maskNoProxy(value) {
+  if (typeof value !== 'string' || value === '') return '';
+  const entries = value.split(',').map((entry) => entry.trim()).filter((entry) => entry !== '');
+  if (entries.length === 0) return HIDDEN;
+  const safe = entries.every((entry) => /^[A-Za-z0-9._:*\[\]/-]+$/u.test(entry) && !/(:\/\/|\/\/)/u.test(entry));
+  return safe ? entries.join(',') : HIDDEN;
 }
 
 /**

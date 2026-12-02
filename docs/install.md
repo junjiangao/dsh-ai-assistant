@@ -40,7 +40,9 @@
 
 - **操作系统**：Linux（支持 `systemd --user`；容器或无 systemd 环境可用 `--no-systemd`）
 - **基础工具**：`bash`、`git`、`tar`（GNU tar，用于备份/恢复）
-- **Node.js 运行时**：Node.js 22.18+，项目指定 `pnpm 10.18.3`
+- **Node.js 运行时**：Node.js 22.18+。
+- **包管理器**：pnpm 与 npm 两种安装来源都支持，两者都只要求**最低主版本 ≥ 12**（当前基线 pnpm 12.x / npm 12.x）。仓库不在 `package.json` 里写死具体补丁号，依赖版本由 `pnpm-lock.yaml`（本仓库）与 Profile 自己的锁文件锁定，并用 `pnpm install --frozen-lockfile` 校验；升级到任意 12+ 版本都不需要改仓库配置。pnpm < 12 在非交互无 TTY 时会 abort 掉需要重建的 `node_modules`（`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`），升级预检会明确告警。
+- **代理与 registry**：`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（含小写变体）与 `npm_config_registry` 原样透传给 pnpm/npm 子进程。升级预检只展示 URL 的**协议与主机端口**（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不输出；无法解析的值只显示 `已设置（已隐藏）`，`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时才原样展示。
 - **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.3`
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
 

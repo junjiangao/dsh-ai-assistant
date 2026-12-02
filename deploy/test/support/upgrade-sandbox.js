@@ -47,6 +47,8 @@ function json(path, value) {
  * @param {boolean} [options.native] 模拟 Rust 受管事务（提供 DSH_ASSISTANT_UPGRADE_TRANSACTION/PROBE）
  * @param {'fresh'|'old'|'wrongpid'} [options.heartbeat]
  * @param {{ active: string, subState: string, mainPid?: number, controlPid?: number }} [options.unitState]
+ * @param {string} [options.pnpmVersion] 假 pnpm 的 --version（默认 10.18.3，用于验证 < 12 告警）
+ * @param {string} [options.npmVersion] 假 npm 的 --version（默认 12.2.3）
  * @param {Record<string, string>} [options.flags] FAKE_* 开关（见假命令实现）
  * @param {Record<string, string|number>} [options.source] 源码树的假 git 状态
  */
@@ -112,6 +114,7 @@ export function makeSandbox(options = {}) {
     + '  fi\n'
     + 'fi\n';
   writeFileSync(join(state, 'pnpm-version'), (options.pnpmVersion ?? '10.18.3') + '\n');
+  writeFileSync(join(state, 'npm-version'), (options.npmVersion ?? '12.2.3') + '\n');
 
   // pnpm 全局：shim 是脚本（带 cmd-shim-target），包与 dsh-web-app/dsh-base 同作用域。
   mkdirSync(pnpmBinDir, { recursive: true });
@@ -258,6 +261,7 @@ export function makeSandbox(options = {}) {
     + '  *) mkdir -p "${npm_config_cache:-$HOME/.npm}/_logs"; : > "${npm_config_cache:-$HOME/.npm}/_logs/fake.log" ;;\n'
     + 'esac\n'
     + 'case "${1:-}" in\n'
+    + '  --version|-v) cat \'' + state + '/npm-version\' ;;\n'
     + '  prefix) echo "' + npmPrefix + '" ;;\n'
     + '  root) echo "' + npmRoot + '" ;;\n'
     + '  ls) printf \'%s\\n\' "{\\"dependencies\\":{\\"@deepseek-ai/dsh\\":{\\"version\\":\\"$(cat \'' + state + '/dsh-version\')\\"}}}" ;;\n'

@@ -9,6 +9,9 @@ import {
   classifyDshBin,
   compareTrees,
   findOnPath,
+  majorOf,
+  maskNoProxy,
+  maskSecretUrl,
   heartbeatStatus,
   isInside,
   normalizeRemote,
@@ -801,6 +804,120 @@ describe('P1-5：unit-match 核对生效单元与本次目标', () => {
     }
   });
 });
+
+
+  it('pnpm 与 npm 都探测主版本：都按大版本 >= 12 判定，不锁补丁号', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    try {
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'pnpm'), '#!/bin/sh\necho 10.18.3\n');
+      writeFileSync(join(binDir, 'npm'), '#!/bin/sh\necho 12.2.3\n');
+      chmodSync(join(binDir, 'pnpm'), 0o755);
+      chmodSync(join(binDir, 'npm'), 0o755);
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ engines: { pnpm: '>=12', npm: '>=12' } }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        const info = toolchainInfo({ home: join(root, 'home'), repoRoot });
+        assert.equal(info.pnpmversion, '10.18.3');
+        assert.equal(info.pnpmmajor, '10');
+        assert.equal(info.npmversion, '12.2.3');
+        assert.equal(info.npmmajor, '12');
+        // dry-run 一律不执行：主版本留空，由调用方显示"未执行"。
+        const dry = toolchainInfo({ home: join(root, 'home'), repoRoot, dryRun: true });
+        assert.equal(dry.pnpmmajor, '');
+        assert.equal(dry.npmmajor, '');
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('代理与 registry 只展示 协议//主机端口：path/query/hash/凭据一律不出现', () => {
+    const root = tempDir();
+    const keys = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'npm_config_registry'];
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    try {
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(repoRoot, 'package.json'), '{}\n');
+      // 先清掉继承来的大小写变体，否则会误触「大小写同名不同值」提示。
+      for (const key of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'npm_config_registry']) delete process.env[key];
+      process.env.HTTP_PROXY = 'http://user:secret@proxy.corp:8080/path?token=xyz#frag';
+      process.env.http_proxy = 'http://other@proxy.corp:9090';
+      process.env.HTTPS_PROXY = 'http://proxy2.corp:8443';
+      process.env.NO_PROXY = 'localhost,127.0.0.1,.example.com';
+      process.env.npm_config_registry = 'https://token:abc@registry.example.com/some/path?x=1';
+      const info = toolchainInfo({ home: join(root, 'home'), repoRoot, dryRun: true });
+      assert.equal(info.httpproxy, 'http://proxy.corp:8080（已脱敏）（存在大小写同名变量且值不同）');
+      assert.equal(info.httpsproxy, 'http://proxy2.corp:8443');
+      assert.equal(info.noproxy, 'localhost,127.0.0.1,.example.com');
+      assert.equal(info.registry, 'https://registry.example.com（已脱敏）');
+      const dump = JSON.stringify(info);
+      for (const leak of ['user:secret', 'token:abc', 'token=xyz', 'frag', 'some/path', 'x=1', 'other@', '9090']) {
+        assert.ok(!dump.includes(leak), '不能泄露 ' + leak + '：' + dump);
+      }
+    } finally {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('无法解析的 URL 与不像主机列表的 NO_PROXY 只给隐藏占位，绝不回退原文', () => {
+    const root = tempDir();
+    const keys = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'npm_config_registry'];
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    try {
+      const repoRoot = join(root, 'repo');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(repoRoot, 'package.json'), '{}\n');
+      for (const key of keys) delete process.env[key];
+      process.env.HTTPS_PROXY = 'proxy.corp:8443';
+      process.env.NO_PROXY = 'localhost,user:pass@internal';
+      process.env.npm_config_registry = '这不是一个 URL';
+      const info = toolchainInfo({ home: join(root, 'home'), repoRoot, dryRun: true });
+      assert.equal(info.httpsproxy, '已设置（已隐藏）');
+      assert.equal(info.noproxy, '已设置（已隐藏）');
+      assert.equal(info.registry, '已设置（已隐藏）');
+      const dump = JSON.stringify(info);
+      for (const leak of ['proxy.corp:8443', 'user:pass', 'internal']) {
+        assert.ok(!dump.includes(leak), '不能泄露 ' + leak + '：' + dump);
+      }
+    } finally {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('maskSecretUrl / maskNoProxy：白名单输出与隐藏占位', () => {
+    assert.equal(maskSecretUrl(''), '');
+    assert.equal(maskSecretUrl('http://proxy:8080'), 'http://proxy:8080');
+    assert.equal(maskSecretUrl('socks5://proxy:1080'), 'socks5://proxy:1080');
+    assert.equal(maskSecretUrl('http://u:p@proxy:8080'), 'http://proxy:8080（已脱敏）');
+    assert.equal(maskSecretUrl('http://proxy:8080/base?token=x'), 'http://proxy:8080（已脱敏）');
+    assert.equal(maskSecretUrl('http://proxy:8080/#frag'), 'http://proxy:8080（已脱敏）');
+    // 缺 scheme / 非法格式：不回退原文
+    assert.equal(maskSecretUrl('proxy:8080'), '已设置（已隐藏）');
+    assert.equal(maskSecretUrl('不是 URL'), '已设置（已隐藏）');
+    assert.equal(maskNoProxy(''), '');
+    assert.equal(maskNoProxy('localhost,10.0.0.0/8,::1,.corp.example'), 'localhost,10.0.0.0/8,::1,.corp.example');
+    assert.equal(maskNoProxy('localhost,user:pass@internal'), '已设置（已隐藏）');
+    assert.equal(maskNoProxy('http://proxy:8080'), '已设置（已隐藏）');
+    assert.equal(majorOf('12.25.1'), '12');
+    assert.equal(majorOf('v10.2.0'), '10');
+    assert.equal(majorOf(''), '');
+  });
 
 describe('快照比对：明确陈旧 vs 读取错误', () => {
   /** @param {string} root */

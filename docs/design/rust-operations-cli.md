@@ -48,7 +48,9 @@ pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与
 
 有残留事务目录时，"上一次已确立的生效 commit"**不读** `upgrade-result.json`（那份结果可能还是旧的）：`committed` 事务取它自己的 `appCommit`；其它未完成阶段（`stopping`/`protected`/`restored`）或事务日志损坏一律视为未知（`null`）。本次事务自己的事务目录不算残留。
 
-另有 `coldRebuild`（`{attempted, state, backupPath, reason, moved}` 或 `null`）。`deploy/upgrade.sh` 的预检还会打印 PATH 的 pnpm 路径与"禁止自动切换时可用版本"、根仓库 `packageManager`、Profile 目录里实跑的 pnpm 版本与 Profile 自己声明的 `packageManager`、repo commit。
+另有 `coldRebuild`（`{attempted, state, backupPath, reason, moved}` 或 `null`）。`deploy/upgrade.sh` 的预检还会打印 PATH 的 pnpm / npm 路径与"禁止自动切换时可用版本"、根仓库 `packageManager`、Profile 目录里实跑的 pnpm 版本与 Profile 自己声明的 `packageManager`、repo commit。
+
+包管理器只按**大版本**核对，不锁补丁号：仓库 `engines` 声明 `pnpm >= 12` 与 `npm >= 12`（当前最低主版本要求），依赖版本由锁文件锁定并用 `pnpm install --frozen-lockfile` 校验，因此不必在仓库里写死补丁号。预检在 pnpm 主版本 < 12 时告警（pnpm 10 在非交互无 TTY 下会 abort 掉需要重建的 `node_modules`）；检测到 npm 主版本 < 12 时同样告警，且仅当本次安装来源是 npm 时附注它影响本次全局升级。代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 及小写变体）与 `npm_config_registry` 在预检里按**白名单**展示：URL 只输出协议与主机端口（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不出现，解析失败只给 `已设置（已隐藏）`；`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时原样展示；大小写同名变量同时存在且值不同会附加提示。运行期这些变量仍原样透传给 pnpm/npm 子进程。
 
 零写入范围限定**普通 `--dry-run`**：它不建事务、不写 `upgrade-result.json`、不执行包管理器。`--sync --dry-run` 仍会拉取并切换 `$DSH_HOME/repo` 缓存，不属于零写入。
 
