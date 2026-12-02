@@ -43,6 +43,10 @@ function stubTransport(script) {
       calls.push({ method: 'sendChatAction', request });
       return true;
     },
+    async sendMessageDraft(request) {
+      calls.push({ method: 'sendMessageDraft', request });
+      return typeof script.draft === 'function' ? await script.draft(request) : script.draft ?? true;
+    },
     async getMe() {
       return { username: 'stub-bot' };
     }
@@ -302,5 +306,72 @@ describe('适配器', () => {
     const callsAfterStop = transport.calls.length;
     await sleep(30);
     assert.equal(transport.calls.length, callsAfterStop);
+  });
+});
+
+describe('原生草稿与流式模式', () => {
+  const privateChat = { chatId: '42' };
+  const groupChat = { chatId: '-1001234' };
+
+  it('默认 streaming=auto：私聊调 sendMessageDraft', async () => {
+    const transport = stubTransport({ updates: [] });
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    assert.equal(await adapter.preview(privateChat, 11, '半句话'), true);
+    const call = transport.calls.find((entry) => entry.method === 'sendMessageDraft');
+    assert.ok(call, '私聊必须走原生草稿');
+    assert.equal(call.request.chatId, 42);
+    assert.equal(call.request.draftId, 11);
+    assert.equal(call.request.text, '半句话');
+  });
+
+  it('auto 下群聊不调 sendMessageDraft，回退到消息编辑', async () => {
+    const transport = stubTransport({ updates: [] });
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    assert.equal(await adapter.preview(groupChat, 11, '半句话'), false);
+    assert.equal(transport.calls.filter((entry) => entry.method === 'sendMessageDraft').length, 0);
+    const sent = await adapter.send(groupChat, '正文');
+    assert.equal(transport.calls.at(-1)?.method, 'sendMessage');
+    assert.equal(sent.messageId, '77');
+  });
+
+  it('显式 streaming=edit 时 preview 恒为 false（即使入口要求流式）', async () => {
+    const transport = stubTransport({ updates: [] });
+    const adapter = createTelegramAdapter({ transport, streaming: 'edit', normalize: normalizeUpdate });
+    assert.equal(await adapter.preview(privateChat, 11, '半句话', true), false);
+    assert.equal(adapter.capabilities.streaming, true);
+    assert.equal(transport.calls.filter((entry) => entry.method === 'sendMessageDraft').length, 0);
+  });
+
+  it('streaming=off 只在入口显式要流式时试一次原生草稿', async () => {
+    const transport = stubTransport({ updates: [] });
+    const adapter = createTelegramAdapter({ transport, streaming: 'off', normalize: normalizeUpdate });
+    assert.equal(adapter.capabilities.streaming, false);
+    assert.equal(await adapter.preview(privateChat, 11, '半句话'), false);
+    assert.equal(await adapter.preview(privateChat, 11, '半句话', true), true);
+  });
+
+  it('草稿接口返回非 true 时静默降级为编辑', async () => {
+    const transport = stubTransport({ updates: [], draft: false });
+    /** @type {string[]} */
+    const warns = [];
+    const adapter = createTelegramAdapter({ transport, logger: { warn: (m) => warns.push(m) }, normalize: normalizeUpdate });
+    assert.equal(await adapter.preview(privateChat, 11, '半句话'), false);
+    assert.deepEqual(warns, [], '返回 false 表示不支持，不该刷告警');
+  });
+
+  it('草稿异常（非 429）记一次 warn 后降级为编辑', async () => {
+    const transport = stubTransport({ updates: [], draft: () => { throw new Error('draft unsupported'); } });
+    /** @type {string[]} */
+    const warns = [];
+    const adapter = createTelegramAdapter({ transport, logger: { warn: (m) => warns.push(m) }, normalize: normalizeUpdate });
+    assert.equal(await adapter.preview(privateChat, 11, '半句话'), false);
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /原生草稿暂不可用/u);
+  });
+
+  it('429（retryAfterMs）原样上抛，交给限速器而不是静默降级', async () => {
+    const transport = stubTransport({ updates: [], draft: () => { throw Object.assign(new Error('flood'), { retryAfterMs: 1500 }); } });
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    await assert.rejects(async () => await adapter.preview(privateChat, 11, '半句话'), /flood/u);
   });
 });

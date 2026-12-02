@@ -131,9 +131,9 @@
 | 企业微信智能机器人 | `DSH_WECOM_MODE=bot`，并设置 `DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和逗号分隔的成员白名单 `DSH_WECOM_ALLOWED_USERS`。 |
 | 企业微信自建应用 / 微信桥接 | 分别用 `DSH_WECOM_MODE=wecom` 或 `bridge`，按[模板](../deploy/templates/env.example)填写凭据和回调配置。两种模式默认监听本机，外部回调通过反向代理或隧道到达。 |
 
-修改 `env` 后重启服务。在「设置 → 个人助手 → 消息通道」核对 Telegram 的生效配置和企业微信各实例的健康状态。已启用的 Telegram 支持用 `DSH_TELEGRAM_STREAMING` 选择 `auto`、`edit` 或 `off`。两个通道可分别设置 `DSH_TELEGRAM_PROXY` 和 `DSH_WECOM_PROXY`。
+修改 `env` 后重启服务。在「设置 → 个人助手 → 消息通道」核对 Telegram 的生效配置和企业微信各实例的健康状态。已启用的 Telegram 支持用 `DSH_TELEGRAM_STREAMING` 选择 `auto`（默认：私聊优先用原生流式草稿 `sendMessageDraft`，群聊用 `editMessageText` 编辑同一条消息，原生草稿不可用时自动退化为编辑）、`edit`（一律编辑同一条消息）或 `off`（只发终稿）。两个通道可分别设置 `DSH_TELEGRAM_PROXY` 和 `DSH_WECOM_PROXY`。
 
-在同一页的 Telegram 区域可关闭「显示思考与进度提示」，从下一回合起隐藏「正在输入」和工具进度。私聊和群组话题的正文按原流式模式发送，提问和审批仍会作为消息投递。部署默认值为 `DSH_TELEGRAM_SHOW_THINKING=true`。Web 覆盖写入 `$DSH_HOME/channels/telegram/reply-settings.json`，可在页面恢复部署默认。模型推理强度由 DeepSeek Harness 设置。
+在同一页的 Telegram 区域可关闭「显示思考与进度提示」，从下一回合起只隐藏思考/工具进度提示行与工具结果摘要；「正在输入」不再受它控制：只要 `channel-core` 的 `typingIntervalMs` 大于 0（默认 4000ms），收到用户消息时先打一次，回合进行中按该间隔续期，回合结束即停。私聊和群组话题的正文按原流式模式发送，提问和审批仍会作为消息投递。部署默认值为 `DSH_TELEGRAM_SHOW_THINKING=true`。Web 覆盖写入 `$DSH_HOME/channels/telegram/reply-settings.json`，可在页面恢复部署默认。模型推理强度由 DeepSeek Harness 设置。
 
 ### 4.2 企业微信多实例
 

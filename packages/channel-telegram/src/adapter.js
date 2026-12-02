@@ -16,7 +16,7 @@ import { renderMarkdown, splitMarkdown } from './markdown.js';
  * @param {string} [options.account]
  * @param {any} options.transport
  * @param {number} [options.pollIntervalMs]
- * @param {'auto'|'edit'|'off'} [options.streaming]
+ * @param {'auto'|'edit'|'off'} [options.streaming] 默认 auto：私聊先试原生草稿，群聊只用编辑
  * @param {() => boolean} [options.showProgress]
  * @param {number} [options.initialBackoffMs]
  * @param {number} [options.backoffMaxMs]
@@ -163,10 +163,22 @@ export function createTelegramAdapter({
     });
   }
 
-  /** @param {{ chatId:string, threadId?:string }} chat @param {number} draftId @param {string} text @param {boolean} [override] */
+  /**
+   * 原生草稿（sendMessageDraft）只在两种情况下尝试：
+   * - streaming === 'auto'（默认）：私聊（chatId > 0）优先用原生草稿，群聊（chatId < 0）不走；
+   * - streaming === 'off' 且入口这次显式要流式（override）：保留旧的兜底语义。
+   *
+   * streaming === 'edit' 一律返回 false —— 即使入口设置里 effectiveReply === 'stream'，
+   * 也只能走 editMessageText 编辑同一条消息。
+   *
+   * 返回 false 或抛非 429 异常时由调用方保住 messageId，回退到 editMessageText；
+   * 429（retryAfterMs）原样抛出，交给限速器，不静默降级。
+   * @param {{ chatId:string, threadId?:string }} chat @param {number} draftId @param {string} text @param {boolean} [override]
+   */
   async function preview(chat, draftId, text, override) {
     const chatId = numericChatId(chat.chatId);
-    if ((streaming !== 'auto' && !(streaming === 'off' && override === true)) || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
+    const allowDraft = streaming === 'auto' || (streaming === 'off' && override === true);
+    if (!allowDraft || chatId < 0 || typeof transport.sendMessageDraft !== 'function') return false;
     try {
       return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId), draftId, text: clampText(text) }) === true;
     } catch (error) {

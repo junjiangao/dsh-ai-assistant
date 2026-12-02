@@ -17,7 +17,7 @@ import { eventually, settle } from './support/wait.js';
 /**
  * 直接装配出站编排（不启动整个插件），时间与 sleep 完全可控。
  */
-async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy } = {}) {
+async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy, logger } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-outbound-'));
   const channelDir = join(dir, 'channels', 'telegram');
   const clock = { now: () => now };
@@ -46,7 +46,7 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
   const outbound = createOutbound({
     config,
     clock,
-    logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    logger: logger ?? { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     audit,
     state,
     heartbeat,
@@ -70,6 +70,7 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
     outbound,
     state,
     config,
+    logger,
     advance(ms) {
       now += ms;
     },
@@ -309,32 +310,30 @@ describe('出站编排', () => {
     await eventually(() => h.adapter.lastText() === '结果出来了', { label: 'status cleared by text' });
   });
 
-  it('隐藏提示时保留流式正文，设置变更从下一回合采纳', async () => {
+  it('关闭思考与进度提示只隐藏工具状态行，「正在输入」照常续期', async () => {
     const h = await harness({ typingIntervalMs: 20 });
-    let showProgress = false;
-    h.adapter.adapter.showProgress = () => showProgress;
+    // 部署/入口把「显示思考与进度提示」关掉。
+    h.adapter.adapter.showProgress = () => false;
     const frames = [];
     h.adapter.adapter.preview = async (_chat, _id, text) => { frames.push(text); return true; };
     h.state.markInFlight('telegram:default:42:', 'session-1');
     await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
-    showProgress = true;
+    // typing 与 showProgress 解耦：关掉提示也要让用户看到「正在输入」。
+    await eventually(() => h.adapter.typings.length >= 1, { label: 'typing without progress' });
     await h.sessionEvent('session-1', {
       type: 'assistant/message',
       data: { turn: 1, step: 0, message: { content: [{ type: 'tool-call', id: 'check', name: 'example' }] } }
     });
     await settle();
-    assert.deepEqual(frames, []);
-    assert.deepEqual(h.adapter.typings, []);
+    assert.deepEqual(frames, [], '工具调用期间不出草稿：状态行归 showProgress 管');
     h.delta('正文');
     await eventually(() => frames.length === 1);
     assert.deepEqual(frames, ['正文']);
-    assert.deepEqual(h.adapter.typings, []);
     await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-    assert.deepEqual(h.adapter.outbox.map(({ kind, text }) => [kind, text]), [['send', '正文']]);
-    h.state.markInFlight('telegram:default:42:', 'session-1');
-    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 2 } });
-    assert.equal(h.adapter.typings.length, 1);
-    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    assert.deepEqual(h.adapter.outbox.map(({ kind, text }) => [kind, text]), [['send', '正文']], '终稿不带工具摘要');
+    const afterEnd = h.adapter.typings.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.adapter.typings.length, afterEnd, '回合结束后不再 typing');
   });
 
   it('流式草稿超长时只显示首段并提示分条补发', async () => {
@@ -496,6 +495,104 @@ describe('出站编排', () => {
     assert.equal(h.adapter.outbox.length, before, '同一回合重复 turn/end 不能重投');
     assert.equal(h.outbound.activeFinalizations, 0);
     assert.equal(h.outbound.activeDeliveries, 0, '投递槽位已清理');
+  });
+
+  it('“正在输入”刷新失败只在本回合记一次 warn，投递不受影响', async () => {
+    /** @type {string[]} */
+    const warns = [];
+    const h = await harness({
+      typingIntervalMs: 10,
+      logger: { debug: () => {}, info: () => {}, warn: (m) => warns.push(m), error: () => {} }
+    });
+    h.adapter.adapter.typing = async () => { throw new Error('chat action boom'); };
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    // 间隔 10ms，几十毫秒内会续期多次：warn 必须只有一条。
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(warns.filter((line) => line.includes('正在输入')).length, 1, '同一回合只记一次');
+    h.delta('照常投递');
+    await eventually(() => h.adapter.outbox.length === 1);
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(h.adapter.outbox.at(-1)?.text, '照常投递');
+  });
+
+  it('首帧草稿做短聚合：不抢发一两个字，攒够 40 字立即发', async () => {
+    const h = await harness({ editIntervalMs: 1000 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.delta('你');
+    await settle();
+    assert.equal(h.adapter.outbox.length, 0, '首帧不能因为 lastEditAt=0 就抢跑，把整个窗口锁死');
+    h.delta('好'.repeat(39));
+    await eventually(() => h.adapter.outbox.length === 1);
+    assert.equal(/** @type {string} */ (h.adapter.outbox[0]?.text).length, 40, '攒够 40 字立即发，不等窗口');
+  });
+
+  it('首帧攒够 40 字立即发送时清掉已挂的短窗口定时器，不会在节流窗口内二次刷新', async () => {
+    const h = await harness({ editIntervalMs: 1000 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    // 5 个字：按首帧短窗口挂起 200ms 定时器。
+    h.delta('一二三四五');
+    await settle();
+    assert.equal(h.adapter.outbox.length, 0, '首帧先挂起，不抢发');
+    // 再补 35 个字，合计 40 字触发立即发送；此时旧的 200ms 定时器必须被清掉。
+    h.delta('字'.repeat(35));
+    await eventually(() => h.adapter.outbox.length === 1);
+    assert.equal(/** @type {string} */ (h.adapter.outbox[0]?.text).length, 40);
+    // 等到旧定时器本该到点之后再确认：没有第二次草稿（那会绕过 editIntervalMs=1000 的节流）。
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    assert.equal(h.adapter.outbox.length, 1, '旧定时器未清理时会在这里多发一条草稿');
+  });
+
+  it('首帧短窗口到点也会发出去，不必等到完整的 editIntervalMs', async () => {
+    const h = await harness({ editIntervalMs: 1000 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.delta('两字');
+    await eventually(() => h.adapter.outbox.length === 1, { timeoutMs: 500, label: 'first draft within short window' });
+    assert.equal(h.adapter.outbox[0]?.text, '两字');
+  });
+
+  it('终稿取消还没触发的首帧定时器，直接用当前正文收尾', async () => {
+    const h = await harness({ editIntervalMs: 1000 });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.delta('短句');
+    await settle();
+    assert.equal(h.adapter.outbox.length, 0);
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.deepEqual(h.adapter.outbox.map(({ kind, text }) => [kind, text]), [['send', '短句']]);
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    assert.equal(h.adapter.outbox.length, 1, '定时器已取消，终稿之后不能再补一条草稿');
+  });
+
+  it('chunk 帧不带 step 时归位到上一个 start 帧的 step：多步旁白不粘连、重试只覆盖本步', async () => {
+    const h = await harness({ editIntervalMs: 1 });
+    /** DSH 的 chunk 帧没有 step 字段。 @param {string} text */
+    const chunkNoStep = (text) => h.outbound.onAssistantStream({
+      agent: { id: 'session-1', session: { id: 'session-1' } },
+      frame: { type: 'chunk', turn: 1, chunk: { type: 'text-delta', text } }
+    });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.start(1, { step: 0 });
+    h.delta('第一步');
+    await eventually(() => h.adapter.outbox.length === 1);
+
+    h.start(1, { step: 1 });
+    chunkNoStep('第二步');
+    h.advance(1000);
+    chunkNoStep('的续写');
+    await eventually(() => h.adapter.lastText().includes('的续写'));
+    assert.equal(h.adapter.lastText(), '第一步\n\n第二步的续写', '两个 step 之间必须分段，不能粘成一行');
+
+    // 同一 step 重试：只覆盖这一步，别的步骤保留。
+    h.start(1, { step: 1 });
+    chunkNoStep('第二步重来');
+    h.advance(1000);
+    await eventually(() => h.adapter.lastText().includes('重来'));
+    assert.equal(h.adapter.lastText(), '第一步\n\n第二步重来', '重试要清掉该步的残句');
   });
 });
 

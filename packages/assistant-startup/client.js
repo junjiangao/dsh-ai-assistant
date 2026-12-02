@@ -536,7 +536,7 @@ window.__ModuleLoader__.load({
                   h('span', null, '显示思考与进度提示')),
                 data.replyDisplay.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving,
                   onClick: () => void changeThinking(null) }, '恢复部署默认') : null),
-              h('p', { className: 'assistant-policy-note' }, '关闭后隐藏输入状态和工具进度。正文按上方的流式模式发送。'),
+              h('p', { className: 'assistant-policy-note' }, '关闭后只隐藏思考与工具进度提示，「正在输入」仍会显示。正文按上方的流式模式发送。'),
               feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
                 className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success' }, feedback.text) : null),
             h('h4', { className: 'assistant-channel-heading' }, '话题路由'),

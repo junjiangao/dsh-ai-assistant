@@ -25,8 +25,8 @@ export function isPlaceholderToken(token) {
  * @property {number} timeoutMs
  * @property {string} simulateDir
  * @property {string} settingsPath 群/topic 角色配置（可缺失）
- * @property {'auto'|'edit'|'off'} streaming
- * @property {boolean} showThinking
+ * @property {'auto'|'edit'|'off'} streaming 流式方式：auto（默认，私聊先试原生草稿、群聊编辑同一条消息）/ edit（一律编辑）/ off（只发终稿）
+ * @property {boolean} showThinking 是否显示思考与工具进度提示（不再影响「正在输入」）
  */
 
 /**
@@ -39,6 +39,8 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
   const rawHome = typeof raw.home === 'string' && raw.home.trim() !== '' ? raw.home.trim() : undefined;
   const dshHome = resolve(rawHome ?? env.DSH_HOME ?? join(home, '.dsh-assistant'));
   const token = (typeof raw.token === 'string' && raw.token.trim() !== '' ? raw.token.trim() : (env.TELEGRAM_BOT_TOKEN ?? '').trim());
+  // 默认 auto：私聊（chatId > 0）优先走原生草稿 sendMessageDraft，接口不支持或返回失败时
+  // 自动退化为 editMessageText；群聊（chatId < 0）不走原生草稿，一律编辑同一条消息。
   const streaming = raw.streaming ?? env.DSH_TELEGRAM_STREAMING ?? 'auto';
   if (streaming !== 'auto' && streaming !== 'edit' && streaming !== 'off') {
     throw new Error('channel-telegram: streaming 只能是 auto / edit / off');

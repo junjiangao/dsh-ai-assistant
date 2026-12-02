@@ -8,6 +8,17 @@ import { hashText, routeKey } from './util.js';
 /** @typedef {import('./protocol.js').NativeReply} NativeReply */
 
 /**
+ * 首帧草稿的最短聚合窗口（毫秒）。
+ *
+ * 没有它时，第一个 `text-delta` 因为 `lastEditAt === 0` 会立刻把 1~2 个字发出去，
+ * 随后整个 `editIntervalMs` 窗口都被这条「抢跑」的草稿占着，看起来像卡住不动。
+ */
+const FIRST_DRAFT_WINDOW_MS = 200;
+
+/** 首帧草稿攒够这么多字符就不再等窗口，立即发出去（长句开头不必再等 200ms）。 */
+const FIRST_DRAFT_MIN_CHARS = 40;
+
+/**
  * 这次投递的目标：要么是会话已绑定的聊天，要么是默认通知路由（调度会话）。
  * @typedef {object} DeliveryRoute
  * @property {string} routeKey
@@ -533,6 +544,7 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       ledgerReady: /** @type {Promise<{ id: string }>} */ (/** @type {unknown} */ (undefined)),
       stores: resolved.stores,
       turn,
+      currentStep: 0,
       kind,
       messageId: null,
       draftId: randomInt(1, 2147483648),
@@ -552,7 +564,8 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       sending: false,
       sendingPromise: undefined,
       dirty: false,
-      finalized: false
+      finalized: false,
+      typingWarned: false
     };
     // 先把投递放进内存，再异步落账本：否则 turn/start 与第一个 text-delta 之间的
     // 异步间隙会把流式首个文本块丢掉。
@@ -567,18 +580,27 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * 回合进行中的“正在输入”。Telegram 的 typing 5 秒过期，所以按配置间隔续；
-   * 只是体验，失败一律吞掉，不能影响投递。
+   * 回合进行中的“正在输入”。Telegram 的 typing 5 秒过期，所以按配置间隔续。
+   *
+   * **不受** showProgress（Web 的「显示思考与进度提示」/ 入口的 progress）控制：
+   * 那个开关只管文字草稿里的工具状态行（progressLine）与工具结果摘要；
+   * 「正在输入」是「消息已收到、正在处理」的基础反馈，关掉思考提示时反而更需要它。
+   *
+   * 失败只在本回合记一次 warn（限频，不影响投递主流程）。
    * @param {Delivery} delivery
    * @returns {void}
    */
   function startTyping(delivery) {
-    if (!delivery.showProgress || config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined) return;
+    if (config.typingIntervalMs <= 0 || delivery.typingTimer !== undefined) return;
     const adapter = adapterFor(delivery.channel);
     if (typeof adapter?.typing !== 'function') return;
     const chat = { chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
     const ping = () => {
-      void Promise.resolve(/** @type {any} */ (adapter).typing(chat)).catch(() => undefined);
+      void Promise.resolve(/** @type {any} */ (adapter).typing(chat)).catch((error) => {
+        if (delivery.typingWarned) return;
+        delivery.typingWarned = true;
+        logger.warn(`channel-core: “正在输入”刷新失败（${delivery.channel}:${delivery.chatId}）：${messageOf(error)}`);
+      });
     };
     ping();
     delivery.typingTimer = setInterval(ping, config.typingIntervalMs);
@@ -669,18 +691,22 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
   }
 
   /**
-   * 按 `editIntervalMs` 安排下一次草稿刷新（同一时刻最多一个定时器）。
+   * 按 `intervalMs`（默认 editIntervalMs）安排下一次草稿刷新（同一时刻最多一个定时器）。
+   * 首帧草稿会传更短的窗口，见 onAssistantStream。
    * @param {Delivery} delivery
+   * @param {number} [intervalMs]
    * @returns {void}
    */
-  function scheduleFlush(delivery) {
+  function scheduleFlush(delivery, intervalMs = config.editIntervalMs) {
     if (delivery.finalized || delivery.timer !== undefined) return;
     if (delivery.sending) {
       // 飞行期间来的文本先记账；飞完后 flushDraft 的 finally 会再补一次。
       delivery.dirty = true;
       return;
     }
-    const delay = Math.max(1, config.editIntervalMs - (clock.now() - delivery.lastEditAt));
+    // 同上：lastEditAt === 0 表示还没发过草稿，等满一整个窗口，而不是用绝对时钟去减。
+    const waited = delivery.lastEditAt === 0 ? 0 : clock.now() - delivery.lastEditAt;
+    const delay = Math.max(1, intervalMs - waited);
     delivery.timer = setTimeout(() => {
       delivery.timer = undefined;
       void flushDraft(delivery);
@@ -706,7 +732,11 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
 
     if (frame?.type === 'start') {
       // 同一 (turn, step) 的重试覆盖该步既有文本，避免失败尝试的残句混进终稿。
-      if (typeof frame.step === 'number') delivery.steps.set(frame.step, '');
+      if (typeof frame.step === 'number') {
+        // chunk 帧不带 step：记住这一步，后续 chunk 才能归位到同一步。
+        delivery.currentStep = frame.step;
+        delivery.steps.set(frame.step, '');
+      }
       // 重试的步骤会把工具调用再发一遍；旧 callId 的状态已经失效。
       delivery.tools.clear();
       delivery.toolStarts.clear();
@@ -718,16 +748,30 @@ export function createOutbound({ config, clock, logger, audit, state, heartbeat,
       delivery.reply.update('', '正在分析…');
     }
     if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text === '') return;
-    const step = typeof frame.step === 'number' ? frame.step : 0;
+    // DSH 只在 start 帧带 step，chunk 帧没有：不记住当前步，多步回合的后续步骤会全部落回 0 号步，
+    // 重试清理与步间分隔都失效（不同步的旁白粘成一坨，重试还把整段覆盖掉）。
+    const step = typeof frame.step === 'number' ? frame.step : delivery.currentStep;
     delivery.steps.set(step, `${delivery.steps.get(step) ?? ''}${chunk.text}`);
     delivery.text = draftText(delivery, false);
 
     const now = clock.now();
-    if (!delivery.sending && now - delivery.lastEditAt >= config.editIntervalMs) {
+    // 首帧草稿做一次短聚合：1~2 个字就发包会立刻把整个 editIntervalMs 窗口占满，
+    // 用户看到的是「半天不动的一两个字」。攒到短窗口（或足够多字）再发，首字依然很快可见。
+    const firstDraft = delivery.messageId === null && delivery.lastEditAt === 0;
+    const window = firstDraft ? Math.min(FIRST_DRAFT_WINDOW_MS, config.editIntervalMs) : config.editIntervalMs;
+    // lastEditAt === 0 是「还没发过任何草稿」的哨兵值，不能拿去算间隔（时钟起点不一定是 0）。
+    const waited = delivery.lastEditAt === 0 ? 0 : now - delivery.lastEditAt;
+    if (!delivery.sending && (waited >= window || (firstDraft && delivery.text.length >= FIRST_DRAFT_MIN_CHARS))) {
+      // 立即刷新前必须清掉已挂的定时器：否则 t=0 挂起的 200ms 定时器会在这次发送之后再到点，
+      // 绕过 editIntervalMs 的节流窗口多发一次草稿。
+      if (delivery.timer !== undefined) {
+        clearTimeout(delivery.timer);
+        delivery.timer = undefined;
+      }
       void flushDraft(delivery);
       return;
     }
-    scheduleFlush(delivery);
+    scheduleFlush(delivery, window);
   }
 
   /**
@@ -1064,6 +1108,7 @@ async function draftRecord(delivery, patch) {
  * @property {Promise<{ id: string }>} ledgerReady
  * @property {import('./stores.js').ChannelStores} stores
  * @property {number} turn
+ * @property {number} currentStep 本回合最近一个 `start` 帧的步号；`chunk` 帧不带 step 时归位到它
  * @property {'user'|'unattended'} kind
  * @property {string | null} messageId
  * @property {NativeReply} [reply]
@@ -1085,6 +1130,7 @@ async function draftRecord(delivery, patch) {
  * @property {Promise<void> | undefined} sendingPromise 在飞行的投递
  * @property {boolean} dirty 飞行期间又来了新文本
  * @property {boolean} finalized
+ * @property {boolean} typingWarned 本回合是否已经为 typing 失败记过 warn（限频用）
  */
 
 /**

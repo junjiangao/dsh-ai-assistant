@@ -30,13 +30,14 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(event: import('./protocol.js').InboundEvent) => string[]} [deps.questionScopes]
  * @param {(id:string, role:import('./agent-routing.js').AgentRole) => Promise<boolean>} [deps.roleSessionMatches]
  * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
+ * @param {(route: import('./protocol.js').ChatRef & { channel: string, account: string }) => Promise<unknown> | undefined} [deps.typing] 提前打一次「正在输入」（失败只记日志，不影响入站；返回 undefined 表示适配器不支持）
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe }) {
+export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -50,6 +51,30 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
     if (role === undefined) return undefined;
     if (role.cwd !== undefined) return role.cwd;
     return role.id === 'default' ? undefined : config.workspaceDir;
+  }
+
+  /** 已经因为 typing 失败记过 warn 的路由（同一路由只记一次，最多 200 条）。 @type {Set<string>} */
+  const typingWarned = new Set();
+
+  /**
+   * 收到消息到 `turn/start` 之间还有建会话、下载附件、排队的空窗。
+   * 先打一次「正在输入」，用户就不会觉得消息石沉大海；失败只记一次日志，绝不影响入站。
+   * 是否续期由 outbound 的回合级 typing 心跳接管，这里只负责填掉开头的空窗。
+   * @param {import('./protocol.js').ChatRef & { channel: string, account: string }} route
+   * @returns {Promise<void>}
+   */
+  async function pingTyping(route) {
+    if (typing === undefined || config.typingIntervalMs <= 0) return;
+    try {
+      await typing(route);
+    } catch (error) {
+      const key = routeKey(route);
+      if (typingWarned.has(key)) return;
+      // 长跑实例里路由会越来越多：到上限就整份清空，只丢去重记忆，不泄漏。
+      if (typingWarned.size >= 200) typingWarned.clear();
+      typingWarned.add(key);
+      logger.warn(`channel-core: 入站「正在输入」失败（${key}）：${messageOf(error)}`);
+    }
   }
 
   /**
@@ -159,11 +184,22 @@ export function createInbound({ config, nativeReplies, claimGroup, entryPolicy, 
     const display = entryPolicy?.(route);
     const requestedMode = promptMode ?? display?.policy.input ?? 'queue';
     const steeringActive = requestedMode === 'steer' && (hasActiveTurn?.(rk) ?? false);
+    const hasInput = event.text.trim() !== '' || (event.attachments?.length ?? 0) > 0;
+    // 命令/按钮/提问都已经拦截完，这条确实要提交给模型：在开建会话、下附件、排队之前
+    // 先给一个「正在输入」，消掉收到消息到 turn/start 之间的空窗。
+    //
+    // 两道门：
+    // - 真正的 steer 插话（已经有回合在跑）不重复打；入口配了 steer 但当前没有活跃回合时，
+    //   这一条其实是正常新开回合，照样要打。
+    // - 纯空消息/不支持的媒体（既没文本也没附件）不会提交模型，打了只是噪音。
+    //
+    // fire-and-forget：sendChatAction 的超时以十秒计，await 会让网络抖动卡住整条入站链路
+    // （建会话、下附件、提交模型）甚至拖慢长轮询；失败在 pingTyping 内部 catch 并去重告警。
+    if (!steeringActive && hasInput) void pingTyping(route);
     const receiptDisplay = steeringActive && display !== undefined
       ? { ...display, effectiveReply: /** @type {const} */ ('final'),
         policy: { ...display.policy, progress: /** @type {const} */ ('off') } } : display;
-    const reply = event.text.trim() || event.attachments?.length
-      ? nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
+    const reply = hasInput ? nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
     let submitted = false;
     let trackedSession;
     try {

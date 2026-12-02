@@ -84,7 +84,7 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
     identityFiles: Object.freeze([join(dshHome, 'identity', 'SOUL.md'), join(dshHome, 'identity', 'SYSTEM.md'), join(dshHome, 'AGENTS.md')]),
     receiptLimit: integer('receiptLimit', 5000, 16),
     maxPromptChars: integer('maxPromptChars', 32000, 1000),
-    editIntervalMs: integer('editIntervalMs', 1200, 300),
+    editIntervalMs: integer('editIntervalMs', 700, 300),
     typingIntervalMs: integer('typingIntervalMs', 4000, 0),
     maxMessageChars: integer('maxMessageChars', 4000, 200),
     heartbeatIntervalMs: integer('heartbeatIntervalMs', 30000, 1000),

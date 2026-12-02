@@ -417,6 +417,13 @@ it('默认显示提示，部署可以关闭', () => {
   assert.throws(() => resolveTelegramConfig({}, { DSH_TELEGRAM_SHOW_THINKING: 'yes' }), /true \/ false/u);
 });
 
+it('流式模式默认 auto：私聊原生草稿、群聊编辑', () => {
+  assert.equal(resolveTelegramConfig({}, {}).streaming, 'auto');
+  assert.equal(resolveTelegramConfig({}, { DSH_TELEGRAM_STREAMING: 'edit' }).streaming, 'edit');
+  assert.equal(resolveTelegramConfig({ streaming: 'off' }, { DSH_TELEGRAM_STREAMING: 'auto' }).streaming, 'off');
+  assert.throws(() => resolveTelegramConfig({}, { DSH_TELEGRAM_STREAMING: 'draft' }), /auto \/ edit \/ off/u);
+});
+
 it('未配置 TELEGRAM_BOT_TOKEN 时不注册控制台接口（前端据此隐藏卡片）', () => {
   /** @type {any[]} */
   const routes = [];
