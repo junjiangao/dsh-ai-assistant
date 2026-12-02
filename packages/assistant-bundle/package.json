@@ -21,6 +21,7 @@
   "dependencies": {
     "@junjiangao/assistant-memory": "file:../assistant-memory",
     "@junjiangao/assistant-ops-bridge": "file:../assistant-ops-bridge",
+    "@junjiangao/assistant-roles": "file:../assistant-roles",
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
     "@junjiangao/assistant-startup": "file:../assistant-startup",
     "@junjiangao/assistant-stt": "file:../assistant-stt",

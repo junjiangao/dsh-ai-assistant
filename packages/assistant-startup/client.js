@@ -319,9 +319,23 @@ window.__ModuleLoader__.load({
       const { saved, draft, working } = editor;
       const [expanded, setExpanded] = useState(null);
       const [invalid, setInvalid] = useState(null);
+      const [creating, setCreating] = useState(null);
+      const [sessionStatus, setSessionStatus] = useState(null);
       const editSequence = useRef(0);
       const prefix = useId();
       const dirty = JSON.stringify(normalizeRoles(draft)) !== JSON.stringify(normalizeRoles(saved.roles));
+
+      async function createSession(roleId) {
+        if (dirty || working || creating) return;
+        setCreating(roleId);setSessionStatus(null);
+        try {
+          const response=await fetch(agentEndpoint+'/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roleId})});
+          const data=await response.json();
+          if(!response.ok)throw new Error(data.error || '创建会话失败');
+          setSessionStatus({text:'已创建角色会话 '+data.sessionId+'，可从会话列表打开。'});
+        } catch(error) {setSessionStatus({error:true,text:error.message});}
+        finally {setCreating(null);}
+      }
 
       function addRole() {
         const key = 'new:' + ++editSequence.current;
@@ -376,6 +390,8 @@ window.__ModuleLoader__.load({
                   role.id && role.locked ? h('code', null, role.id) : null,
                   role.description ? h('p', { className: 'assistant-policy-note' }, role.description) : null
                 ),
+                role.locked ? h(Button, {type:'button',variant:'outline',size:'sm',disabled:dirty || working || creating !== null,
+                  onClick:()=>void createSession(role.id)}, creating===role.id ? '创建中…':'创建会话') : null,
                 h(Button, { type: 'button', variant: 'ghost', size: 'sm', 'aria-label': (open ? '收起 ' : '编辑 ') + name,
                   'aria-expanded': open, 'aria-controls': detailId,
                   onClick: () => setExpanded(open ? null : role.key) }, open ? '收起' : '编辑')
@@ -390,7 +406,7 @@ window.__ModuleLoader__.load({
                 workspace ? h('dl', { key: 'workspace', className: 'assistant-task-card assistant-channel-details' },
                   h('dt', null, '生效工作区'), h('dd', null, workspace),
                   h('dt', null, '目录来源'), h('dd', null, saved.roles.find((item) => item.id === role.id)?.cwd
-                    ? '角色设置' : role.id === 'default' ? '默认工作区' : '自动分配'),
+                    ? '角色设置' : '共享默认工作区'),
                   h('dt', null, '会话关联'), h('dd', null, linkStatus?.linked || linkStatus?.pending
                     ? '已关联 ' + linkStatus.linked + ' · 待关联 ' + linkStatus.pending : '暂无已登记会话'),
                   h('dt', null, '入口绑定'), h('dd', null, linked.length
@@ -403,6 +419,7 @@ window.__ModuleLoader__.load({
             );
           })
         ),
+        sessionStatus ? h('p',{role:sessionStatus.error ? 'alert':'status',className:'assistant-policy-note'},sessionStatus.text) : null,
         h(PolicyActions, { editor, dirty })
       );
     }

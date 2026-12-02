@@ -1,3 +1,4 @@
+import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseNotifyRoute } from './notify.js';
@@ -96,13 +97,7 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
   });
 }
 
-/** @param {unknown} value */
-export function validateTaskTimeout(value) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 86400000) {
-    throw new Error('任务期限必须是 0 至 86400000 毫秒的整数');
-  }
-  return value;
-}
+export { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
 
 /**
  * 白名单必须显式给出：空白名单会让助理对所有人开放，因此允许为空但由调用方决定是否拒答。

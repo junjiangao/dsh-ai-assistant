@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1–M2 已落地，后续按 M3a → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1–M3a 已落地，后续按 M3b → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -291,7 +291,7 @@ flowchart TB
 | M1b | 已完成 | 命令、回调票据、入站转换、三态出站解析及只读绑定查询；统一 owner 策略与适配器注销原语 |
 | M2a | 已完成 | 独立运维桥注册命令与确认票据，保留升级状态文件及重启回报 |
 | M2b | 已完成 | 独立 STT 转换、无核心依赖的诊断与可选状态提供者 |
-| M3a | 下一阶段 | 完整迁移守护底座并抽离中性角色服务 |
+| M3a | 已完成 | 运行时统一守护与并发停服屏障；纯 Web 角色、工作区、人格及中性记忆作用域 |
 | M3b | 待实施 | 抽离任务与调度路由 |
 | M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
 
@@ -334,6 +334,8 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 - **验收**：`channel-core` 零 STT 代码；禁用 `assistant-stt` 后语音附件按原约定透传不报错；转写与失败降级回归通过。
 
 ### M3a：守护底座迁入 `assistant-runtime` + 抽离中性 `assistant-roles`
+
+**状态：已完成。** 角色 Web 页可直接创建绑定角色工作区的原生会话，已有角色/任务绑定在服务缺失时拒绝退回全局记忆。M2b 见 [PR #9](https://github.com/junjiangao/dsh-ai-assistant/pull/9)。
 - **范围**：
   1. 将 `lock.js`、`heartbeat.js`、`watchdog*.js`、`audit.js`、`json-store.js` 迁入 `assistant-runtime`，建立单一协调停服链（先同步停 watchdog → 停通道与落盘 → 停 heartbeat → 放 PID 锁）。
   2. 抽离 `packages/assistant-roles/`（角色配置、人格、策略 A 默认共享默认工作区、Web 设置页、中性 `resolveSessionScope` 读写服务、可选 `/agent` 命令）。

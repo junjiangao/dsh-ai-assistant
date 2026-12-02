@@ -30,10 +30,10 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {import('./heartbeat.js').Heartbeat} deps.heartbeat
  * @param {(channel: string) => import('./stores.js').ChannelStores} deps.storeFor
  * @param {{ prompt: (request: any, signal: AbortSignal) => Promise<unknown>, create: (request: any) => Promise<{ sessionId: string, agentPreset?: string, cwd?: string }> }} deps.sessionController
- * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
- * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{ sessionId: string, agentPreset?: string, cwd?: string }>} [deps.createRoleSession]
+ * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} [deps.agentRouting]
+ * @param {(request: any, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<{ sessionId: string, agentPreset?: string, cwd?: string }>} [deps.createRoleSession]
  * @param {(event: import('./protocol.js').InboundEvent) => string[]} [deps.questionScopes]
- * @param {(id:string, role:import('./agent-routing.js').AgentRole) => Promise<boolean>} [deps.roleSessionMatches]
+ * @param {(id:string, role:import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<boolean>} [deps.roleSessionMatches]
  * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
  * @param {(route: import('./protocol.js').ChatRef & { channel: string, account: string }) => Promise<unknown> | undefined} [deps.typing] 提前打一次「正在输入」（失败只记日志，不影响入站；返回 undefined 表示适配器不支持）
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
@@ -48,7 +48,7 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
    * 必须按有效目录判定，而不是只看 `role.cwd !== undefined`：策略 A 之后"清空显式 cwd"意味着
    * 角色回到默认工作区，若还按"有 cwd 才校验"跳过，就会继续发往旧项目目录的会话。
    * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录，不改旧行为）。
-   * @param {import('./agent-routing.js').AgentRole | undefined} role
+   * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole | undefined} role
    * @returns {string | undefined}
    */
   function roleWorkspaceDir(role) {
@@ -361,7 +361,7 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
   /**
    * 按话题规则建会话；规则里的 preset/cwd 坏了就回退默认，而不是让这个聊天永久失败。
    * @param {{ name?: string, preset?: string, cwd?: string } | undefined} topic
-   * @param {import('./agent-routing.js').AgentRole} [role]
+   * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} [role]
    * @returns {Promise<{ sessionId: string, agentPreset?: string, cwd?: string } | { error: unknown }>}
    */
   async function createSession(topic, role) {

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { configuredRoles } from './agent-routing.js';
-import { validateTaskTimeout } from './config.js';
-import { writeJsonAtomicSync } from './json-store.js';
+import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
 import { configuredRoleBindings } from './role-bindings.js';
-import { canonicalWorkspacePath } from './workspace.js';
+import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
 
 /** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
 /** @typedef {Record<string, Omit<AgentRole, 'id'>>} RoleConfig */

@@ -1,6 +1,7 @@
+import { serviceFacade, describeRole } from '@junjiangao/assistant-runtime/role-types';
+import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AuditLog } from './audit.js';
 import { createApprovals } from './approvals.js';
 import { createOwnerPolicy } from './owner-policy.js';
 import { createChannelExtensions, readonlyCopy } from './extensions.js';
@@ -10,10 +11,6 @@ import { maskProxyUrl } from './proxy.js';
 import { createEntrySettings, validEntryRoute } from './entry-settings.js';
 import { resolveCoreConfig } from './config.js';
 import { configuredGroupRouting, createGroupClaims } from './group-routing.js';
-import { Heartbeat } from './heartbeat.js';
-import { createAgentRouting, createRoleSession, describeRole } from './agent-routing.js';
-import { createAgentSettings } from './agent-settings.js';
-import { registerAgentSettings } from './agent-settings-web.js';
 import { createInbound } from './inbound.js';
 import { isAlive, LockHeldError, PidLock } from './lock.js';
 import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
@@ -26,9 +23,8 @@ import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
 import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
-import { startWatchdog } from './watchdog.js';
 import { createScheduleRoutes, listAllSchedules } from './schedule-routes.js';
-import { canonicalWorkspacePath, createRoleWorkspaces, ensureWorkspace } from './workspace.js';
+import { canonicalWorkspacePath, ensureWorkspace, createSessionInWorkspace, attachSessionWorkspace } from './workspace.js';
 
 /**
  * 通道契约的类型别名：适配器包通过 `import('@junjiangao/channel-core').ChannelHost` 取用，
@@ -83,6 +79,7 @@ export function apply(ctx, rawConfig = {}) {
   // 兜底：patch 层已按启动参数关掉这些行；即便有人手工改了 patch，也不在 --once/--doctor 里起通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
+  if(ctx.get('assistantRuntime') && ctx.get('assistantRuntime').mode!=='daemon')return;
   const baseConfig = resolveCoreConfig(rawConfig);
   const ownerPolicy = createOwnerPolicy(baseConfig.owners);
   const config = Object.freeze({...baseConfig,owners:ownerPolicy.owners});
@@ -107,59 +104,25 @@ export function apply(ctx, rawConfig = {}) {
   // 启动对账（登记默认工作区、补挂会话、收敛定时任务路由）在下面服务接线完成后统一发起：
   // 它需要 roleWorkspaces、schedule 与 outbound，且 workspaceRegistry 要等 Loader 收敛才挂上。
 
-  // ── 单实例锁 ────────────────────────────────────────────────────────────────
-  const lock = new PidLock({ path: join(config.runDir, 'host.pid') });
+  let runtime=ctx.get('assistantRuntime');
+  if(!runtime) {
+    runtime=createAssistantRuntime({home:config.dshHome});
+    ctx.provide('assistantRuntime',runtime);
+  }
+  if(runtime.mode!=='daemon')return;
+  /** @type {ReturnType<import('@junjiangao/assistant-runtime/supervisor').createSupervisor>} */
+  let supervisor;
   try {
-    const result = lock.acquire();
-    if (result.stolenFrom !== undefined) logger.warn(`接管了已死进程 ${result.stolenFrom} 遗留的 pid 锁`);
-  } catch (error) {
-    if (error instanceof LockHeldError) {
-      // appExit 可能在日志刷出前就结束进程，所以先同步写 stderr，再请求退出。
-      process.stderr.write(`dsh: ${error.message}\n`);
-      logger.error(error.message);
-      ctx.get('appExit')?.(1);
-      throw error;
-    }
+    supervisor=runtime.ensureDaemon({config,logger,own:(/** @type {()=>Promise<void>} */ dispose)=>ctx.effect(()=>dispose,'assistant-runtime: supervisor')});
+  } catch(error) {
+    if(error instanceof LockHeldError){process.stderr.write('dsh: '+error.message+'\n');ctx.get('appExit')?.(1);}
     throw error;
   }
-
-  /** 看门狗与心跳定时器的句柄在注册 disposer 之后才就位，这里先声明以便 disposer 闭包捕获。 @type {{ stop: () => void, running: boolean } | undefined} */
-  let watchdog;
-  /** @type {() => void} */
-  let stopHeartbeat = () => {};
-  /** 资源收尾（adapter.stop() 等异步清理），由后面的初始化流程在末尾挂上。 @type {(() => Promise<void>) | undefined} */
+  /** @type {(()=>Promise<void>)|undefined} */
   let teardownResources;
-
-  // ── 取锁后立刻注册唯一的清理钩子并起看门狗（契约 §19.3 的启动顺序）────────────
-  // 顺序不能反：取锁之后的**每一次同步磁盘 I/O**（notify.load() 读状态文件、各 store 首次读盘、
-  // 首次心跳原子写）都必须已经在看门狗监控范围内，否则慢盘上第一次读就可能卡死整个进程而无兜底。
-  //
-  // 清理钩子**只能有一个**：基线 Cordis 卸载时用 Promise.all 并发执行同一插件的多个 effect，
-  // 拆成两个的话"释放 pid 锁"会抢在 adapter.stop() 收尾之前跑完，下一个实例可能与收尾中的实例重叠。
-  // 所以唯一这个 effect 里严格串行：停看门狗 →（若有）等资源收尾 → 无论如何释放锁。
-  // 初始化中途抛错时 teardownResources 还是 undefined，此时只需要停看门狗 + 释放锁。
-  ctx.effect(() => async () => {
-    // 先同步解除看门狗（幂等）：一次慢 stop() 不该拖过探针窗口，白挨一次 SIGKILL。
-    watchdog?.stop();
-    try {
-      await teardownResources?.();
-    } finally {
-      lock.release();
-    }
-  }, 'channel-core: lifecycle');
-  watchdog = config.watchdog.enabled ? startWatchdog({ config: config.watchdog, logger }) : undefined;
-  if (watchdog === undefined) {
-    logger.info('看门狗未启用（受管环境由 systemd 注入 DSH_ASSISTANT_WATCHDOG=1）');
-  } else {
-    logger.info(
-      '看门狗已启用：探针每 ' + String(config.watchdog.intervalMs) + 'ms 一次，单轮等 ' + String(config.watchdog.timeoutMs)
-      + 'ms，连续 ' + String(config.watchdog.maxStrikes) + ' 次无回包即 SIGKILL（systemd 按 on-failure 拉起）'
-    );
-  }
-
-  const state = new RuntimeState({ clock });
-  const heartbeat = new Heartbeat({ path: join(config.runDir, 'heartbeat.json'), intervalMs: config.heartbeatIntervalMs, clock });
-  const audit = new AuditLog({ dir: config.auditDir, logger });
+  ctx.effect(()=>supervisor.registerParticipant({id:'channel-core',order:100,stop:async()=>{await teardownResources?.();}}),'channel-core: lifecycle');
+  const state=new RuntimeState({clock});
+  const heartbeat=supervisor.heartbeat,audit=supervisor.audit;
   const pacer = new ChatPacer({ ...config.rate, clock });
 
   // ── 默认通知路由（设计文档 §7.6）──────────────────────────
@@ -297,16 +260,18 @@ export function apply(ctx, rawConfig = {}) {
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
     resolveNotify, entryPolicy, resolveOrigin, storeFor, scheduleRoutes: scheduleRouteLookup,
     resolveExtensionRoute:extensions.resolveOutbound, authorize:authorizeOutbound });
-  const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
-  const agentSettings = createAgentSettings({
-    path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
-    rawBindings: rawConfig.roleBindings, taskTimeoutMs: config.taskTimeoutMs, workspaceDir: config.workspaceDir
-  });
-  const agentRouting = createAgentRouting({ policy: agentSettings.routing, dir: config.channelsDir,
-    workspaceDir: config.workspaceDir, owners: config.owners, logger });
-  const roleWorkspaces = createRoleWorkspaces({ dshHome: config.dshHome, dir: config.channelsDir,
-    registry: () => ctx.get('workspaceRegistry'), roles: () => agentRouting.roles, warn: logger.warn,
-    workspaceDir: config.workspaceDir });
+  const roleService=()=>ctx.get('assistantRoles');
+  /** @type {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} */
+  const defaultRouting={enabled:false,roles:new Map([['default',{id:'default'}]]),fixed:()=>false,
+    current:event=>({key:routeKeyOf(event),role:{id:'default'},...(rawConfig.agents === undefined && rawConfig.roleBindings === undefined && !existsSync(join(ctx.get('profileContext')?.dir ?? config.channelsDir,'assistant-agent-settings.json')) ? {} : {invalid:true})}),
+    select:async()=>false,reset:async()=>false};
+  const agentRouting=serviceFacade(()=>roleService()?.routing,defaultRouting);
+  /** @type {import('@junjiangao/assistant-runtime/role-types').RoleSettingsView} */
+  const defaultSettings={read:()=>({taskTimeoutMs:config.taskTimeoutMs,workspaces:{}}),onRolesChanged:()=>()=>{}};
+  const agentSettings=serviceFacade(()=>roleService()?.settings,defaultSettings);
+  /** @type {import('@junjiangao/assistant-runtime/role-types').RoleWorkspaces} */
+  const defaultWorkspaces={prepare:(role,fallback)=>canonicalWorkspacePath(role.cwd ?? fallback),get:()=>undefined,record:async()=>{},status:()=>({}),retry:async()=>{}};
+  const roleWorkspaces=serviceFacade(()=>roleService()?.workspaces,defaultWorkspaces);
   const entrySettings = createEntrySettings(join(config.channelsDir, 'entry-settings.json'), logger.warn);
   const sessionControls = createSessionControls(ctx);
   /** @param {import('./entry-settings.js').EntryRoute} route */
@@ -445,74 +410,23 @@ export function apply(ctx, rawConfig = {}) {
     outbound.waitForReplyInput(request?.agent?.id);
     return approvals.request(request, next);
   }, { global: true, prepend: true });
-  /**
-   * 建角色会话，并把工作区绑定拆成两步看清楚：
-   * 1. 优先让宿主按 `workspaceId` 建会话（建与挂接由宿主做，失败也不回退重建）；
-   * 2. 记录角色快照——宿主已挂接时就记 pending=false，否则交给 retry() 补挂。
-   * @param {any} request @param {import('./agent-routing.js').AgentRole} [role]
-   */
-  const createForRole = async (request, role) => {
-    const snapshot = role ?? { id: 'default' };
-    const fallback = request.cwd ?? config.workspaceDir;
-    const cwd = role?.cwd === undefined ? canonicalWorkspacePath(fallback) : roleWorkspaces.prepare(role, fallback);
-    const created = await createRoleSession(ctx, { ...request, cwd }, role === undefined ? undefined : { ...role, cwd },
-      { defaultWorkspaceDir: config.workspaceDir, warn: logger.warn });
-    await roleWorkspaces.record(created.sessionId, snapshot, cwd, { linked: created.linked === true,
-      ...(created.agentPreset === undefined ? {} : { preset: created.agentPreset }) });
-    return created;
+  /** @param {any} request @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} [role] */
+  const createForRole=async(request,role)=>{
+    if(roleService())return await roleService().createSession(request,role);
+    if(role?.id && role.id!=='default')throw new Error('角色服务不可用');
+    const result=await createSessionInWorkspace({controller:ctx.get('sessionController'),registry:ctx.get('workspaceRegistry'),cwd:request.cwd ?? config.workspaceDir,request,warn:logger.warn});
+    return {...result.created,cwd:result.cwd,linked:result.linked};
   };
-
-  /**
-   * 把会话幂等登记到它**实际**的 cwd 对应工作区（启动对账与 /resume 共用）。
-   * 角色取已有快照，没有就按 default——绝不拿"当前角色配置目录"覆盖会话历史的实际目录。
-   * @param {string} sessionId @param {string} cwd
-   * @returns {Promise<void>}
-   */
-  async function attachWorkspaceFor(sessionId, cwd) {
-    const roleId = roleWorkspaces.get(sessionId)?.roleId ?? 'default';
-    const role = agentRouting.roles.get(roleId) ?? { id: roleId };
-    await roleWorkspaces.record(sessionId, role, canonicalWorkspacePath(cwd));
+  /** @param {string} id @param {string} cwd */
+  async function attachWorkspaceFor(id,cwd) {
+    if(roleService())return await roleService().attachSession(id,cwd);
+    await ensureWorkspace({registry:ctx.get('workspaceRegistry'),workspaceDir:cwd});
+    await attachSessionWorkspace({registry:ctx.get('workspaceRegistry'),sessionId:id,cwd,warn:logger.warn});
   }
-  /** @param {string} sessionId @param {import('./agent-routing.js').AgentRole} role @param {string} [actualCwd] */
-  async function roleSessionMatches(sessionId, role, actualCwd) {
-    const cwd = roleWorkspaces.prepare(role, config.workspaceDir);
-    const snapshot = roleWorkspaces.get(sessionId);
-    if (snapshot !== undefined) return snapshot.cwd === cwd && snapshot.roleId === role.id;
-    if (actualCwd === undefined) {
-      const result = await ctx.get('sessionController').list({}, new AbortController().signal);
-      actualCwd = result.items?.find((/** @type {any} */ item) => item.sessionId === sessionId)?.cwd;
-    }
-    if (typeof actualCwd !== 'string' || canonicalWorkspacePath(actualCwd) !== cwd) return false;
-    const { persona: _persona, ...historical } = role;
-    await roleWorkspaces.record(sessionId, historical, cwd);
-    return true;
+  /** @param {string} id @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} role @param {string} [cwd] */
+  async function roleSessionMatches(id,role,cwd) {
+    return roleService() ? await roleService().sessionMatches(id,role,cwd) : role.id==='default';
   }
-  /**
-   * 独立调度会话（new / new_once）的角色：按 schedule-routes 记下的 roleId 显式恢复，
-   * 不用 cwd 猜——多个角色可以合法共享同一个工作区。
-   * @param {string} sessionId
-   * @returns {import('./agent-routing.js').AgentRole | undefined}
-   */
-  function scheduledRole(sessionId) {
-    const record = scheduleRoutes?.forSession(sessionId);
-    if (record?.roleId === undefined) return undefined;
-    return agentRouting.roles.get(record.roleId);
-  }
-
-  /** @param {any} target */
-  const registerPersona = (target) => target.effect(() => {
-    const service = target.get('systemPrompt');
-    return service.section({ name: 'assistant-role-persona', order: 100, interpolate: false,
-      text: (/** @type {any} */ context) => {
-        const sessionId = context?.session?.id;
-        if (typeof sessionId !== 'string') return '';
-        const role = tasks.findChild(sessionId)?.role ?? roleWorkspaces.get(sessionId) ?? scheduledRole(sessionId);
-        return role?.persona === undefined ? '' : '## 当前角色人格\n\n' + role.persona;
-      }
-    });
-  });
-  if (ctx.get('systemPrompt')?.section) registerPersona(ctx);
-  else ctx.inject?.(['systemPrompt'], registerPersona);
 
   /**
    * 面向消息通道的定时任务目标引导。
@@ -852,7 +766,15 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     refresh();
-    const unsubscribe = agentSettings.onRolesChanged(refresh);
+    let unsubscribe = () => {};
+    if (typeof ctx.inject === 'function') ctx.inject(['assistantRoles'], (/** @type {any} */ child) => {
+      child.effect(() => {
+        refresh();
+        const stop = child.get('assistantRoles').settings.onRolesChanged(refresh);
+        return () => {stop(); for (const dispose of registered) dispose(); registered = [];};
+      }, 'channel-core: role tools');
+    });
+    else unsubscribe = agentSettings.onRolesChanged(refresh);
     return () => {
       unsubscribe();
       for (const dispose of registered) dispose();
@@ -1046,7 +968,7 @@ export function apply(ctx, rawConfig = {}) {
       队列深度: pacer.totalDepth,
       未投递: state.droppedCount,
       通知路由: describeNotify(notify.effective()),
-      看门狗: describeWatchdog(config.watchdog, watchdog),
+      看门狗: describeWatchdog(supervisor.watchdogConfig, supervisor.watchdog),
 
       待答提问: questions.activeCount(),
       心跳年龄: `${Math.round(ageMs / 1000)}s`,
@@ -1102,27 +1024,18 @@ export function apply(ctx, rawConfig = {}) {
       const found = history ? resolveOrigin(sessionId) : resolveRoute(sessionId);
       return found === undefined ? undefined : readonlyCopy({routeKey:found.routeKey,route:found.route,entry:found.entry});
     },
+    /** @param {string} key */
+    messageBindingForKey(key) {const found=allRoutes().find(item=>item.routeKey===key);return found ? readonlyCopy({routeKey:found.routeKey,route:found.route,entry:found.entry}) : undefined;},
+    /** @param {string} id */
+    taskMetadata(id) {const task=tasks.findChild(id);return task ? readonlyCopy(task) : undefined;},
+    /** @param {string} id */
+    taskRole(id) {const role=tasks.findChild(id)?.role;return role ? readonlyCopy(role) : undefined;},
+    /** @param {string} id */
+    scheduleBinding(id) {const binding=scheduleRoutes?.forSession(id);return binding ? readonlyCopy(binding) : undefined;},
+    taskRuns:()=>readonlyCopy(tasks.recent().map(({id,role,route,state,delivery,dependsOn})=>({id,role:role.id,cwd:role.cwd,route:routeKeyOf(route),state,delivery,dependsOn}))),
     listMessageBindings:()=>readonlyCopy(allRoutes().map(({routeKey,route,entry})=>({routeKey,route,entry}))),
     /** @param {string} sessionId */
-    memoryScope(sessionId) {
-      const task = tasks.findChild(sessionId);
-      if (task !== undefined) return JSON.stringify(['task', task.id]);
-      if (!agentRouting.enabled) return undefined;
-      for (const store of stores.values()) {
-        const key = store.routes.ownerKeyOf(sessionId);
-        const parts = key?.split(':');
-        if (parts?.length === 6) return JSON.stringify([parts[0], parts[1], parts[4], parts[5]]);
-      }
-      // 独立调度会话（new / new_once）不在路由表里：按 schedule-routes 记下的入口 + 角色还原同一份作用域，
-      // 这样定时任务读写的是该聊天该角色的记忆，而不是进程全局记忆。
-      const scheduled = scheduleRoutes?.forSession(sessionId);
-      if (scheduled !== undefined && typeof scheduled.owner === 'string' &&
-          scheduled.channel !== undefined && scheduled.account !== undefined) {
-        return JSON.stringify([scheduled.channel, scheduled.account,
-          Buffer.from(scheduled.owner).toString('base64url'), scheduled.roleId ?? 'default']);
-      }
-      return undefined;
-    },
+    memoryScope(sessionId) { return roleService()?.resolveSessionScope(sessionId)?.memoryScope; },
     /** 供 `--doctor`/测试读取的只读状态。 @param {string} [routeKeyValue] @returns {Promise<Record<string, unknown>>} */
     status: buildStatus,
     /**
@@ -1158,13 +1071,9 @@ export function apply(ctx, rawConfig = {}) {
 
   // 收尾逻辑**挂到取锁后那个唯一的 effect 上**，不再新增 effect（并发 dispose 的理由见那里）。
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
-  const workspaceRetry = setInterval(() => {
-    void roleWorkspaces.retry().catch(() => logger.warn('会话工作区补挂失败'));
-  }, 15_000).unref();
   teardownResources = async () => {
     stopping = true;
     for (const owned of registrations.values()) owned.active = false;
-    clearInterval(workspaceRetry);
     statusProviders.clear();
     adapterReadyListeners.clear();
     extensions.dispose();
@@ -1180,7 +1089,6 @@ export function apply(ctx, rawConfig = {}) {
     }
     await pendingTasks;
     outbound.dispose();
-    stopHeartbeat();
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();
   };
@@ -1240,12 +1148,7 @@ export function apply(ctx, rawConfig = {}) {
     })
   });
 
-  registerAgentSettings(ctx, agentSettings, () => ({
-    workspaceStatus: roleWorkspaces.status(agentSettings.read().workspaces),
-    taskRuns: tasks.recent().map(({ id, role, route, state, delivery, dependsOn }) => ({
-      id, role: role.id, cwd: role.cwd, route: routeKeyOf(route), state, delivery, dependsOn
-    }))
-  }));
+
 
   /**
    * 按会话**实际** cwd 幂等补挂工作区（启动对账用）。
@@ -1314,8 +1217,7 @@ export function apply(ctx, rawConfig = {}) {
     }
   })();
 
-  // ── 心跳（看门狗已在取锁后启动，这里才第一次同步写盘）────────────────────────
-  stopHeartbeat = heartbeat.start();
+  // 刷新通道指标；心跳与看门狗由运行时统一持有。
   heartbeat.update({ inFlight: 0, queueDepth: 0 });
 }
 

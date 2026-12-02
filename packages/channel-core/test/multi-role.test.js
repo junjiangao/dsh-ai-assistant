@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/composed.js';
 import { configuredGroupRouting, createGroupClaims } from '../src/group-routing.js';
-import { canonicalWorkspacePath, createRoleWorkspaces } from '../src/workspace.js';
+import { canonicalWorkspacePath, createRoleWorkspaces } from '../../assistant-roles/src/workspace.js';
 import { inboundEvent } from './support/core.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { eventually } from './support/wait.js';

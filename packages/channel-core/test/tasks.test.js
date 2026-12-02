@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/composed.js';
 import { createTasks } from '../src/tasks.js';
 import { inboundEvent } from './support/core.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';

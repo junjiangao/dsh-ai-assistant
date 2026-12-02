@@ -16,8 +16,8 @@ import { selectionLabel } from './session-controls.js';
  * @param {import('./runtime.js').RuntimeState} options.state
  * @param {any} options.sessionController
  * @param {string} options.workspaceDir
- * @param {(request:any,role?:import('./agent-routing.js').AgentRole)=>Promise<{sessionId:string,cwd?:string,agentPreset?:string}>} [options.createRoleSession]
- * @param {(id:string,role:import('./agent-routing.js').AgentRole)=>Promise<boolean>} [options.roleSessionMatches]
+ * @param {(request:any,role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole)=>Promise<{sessionId:string,cwd?:string,agentPreset?:string}>} [options.createRoleSession]
+ * @param {(id:string,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole)=>Promise<boolean>} [options.roleSessionMatches]
  */
 export function createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry, state,
   sessionController, workspaceDir, createRoleSession, roleSessionMatches }) {

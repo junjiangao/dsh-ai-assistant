@@ -8,7 +8,7 @@ import { truncate } from './util.js';
 
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('./agent-routing.js').AgentRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'}} Task */
+/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'}} Task */
 /** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>,diagnostic?:string}} TaskOutcome */
 /** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>,reply?:(text:string)=>void}} TaskActivation */
 /** @typedef {{controller:AbortController, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */

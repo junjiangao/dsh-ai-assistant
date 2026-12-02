@@ -3,11 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/composed.js';
 import {
-  ASSISTANT_WORKSPACE_TITLE, attachSessionWorkspace, canonicalWorkspacePath, createRoleWorkspaces,
+  ASSISTANT_WORKSPACE_TITLE, attachSessionWorkspace, canonicalWorkspacePath,
   defaultWorkspaceTitle, ensureWorkspace
 } from '../src/workspace.js';
+import { createRoleWorkspaces } from '../../assistant-roles/src/workspace.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
 import { inboundEvent, startCore } from './support/core.js';
 import { eventually, settle } from './support/wait.js';

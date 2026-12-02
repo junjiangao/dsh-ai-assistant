@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomicSync } from './json-store.js';
-import { validPart } from './role-bindings.js';
+import { validPart } from '@junjiangao/assistant-runtime/util';
 
 /** @typedef {{channel:string, account:string, alias:string}} GroupMember */
 /** @typedef {{chatId:string, primary:string, mode:'primary'|'round-robin', maxResponders:number, members:GroupMember[], botUsers:Set<string>}} GroupPolicy */

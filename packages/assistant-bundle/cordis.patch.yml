@@ -161,6 +161,9 @@
     # 以及 memory_read / memory_update 两个工具。
     # 三种模式都挂着：--once 要用同一份记忆，--doctor 要能读 assistantMemory 状态。
     # 依赖（tools / systemPrompt）由插件自己声明，不在这里注入。
+    - id: assistant-roles
+      name: '@junjiangao/assistant-roles'
+
     - id: assistant-memory
       name: '@junjiangao/assistant-memory'
 
