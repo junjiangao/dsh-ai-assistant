@@ -9,7 +9,7 @@
     "npm": ">=12"
   },
   "scripts": {
-    "test": "node --test packages/assistant-runtime/test/*.test.js packages/channel-core/test/*.test.js packages/channel-telegram/test/*.test.js packages/channel-wecom/test/*.test.js packages/assistant-startup/test/*.test.js packages/assistant-memory/test/*.test.js deploy/test/*.test.js",
+    "test": "node --test packages/assistant-ops-bridge/test/*.test.js packages/assistant-runtime/test/*.test.js packages/channel-core/test/*.test.js packages/channel-telegram/test/*.test.js packages/channel-wecom/test/*.test.js packages/assistant-startup/test/*.test.js packages/assistant-memory/test/*.test.js deploy/test/*.test.js",
     "typecheck": "tsc -p tsconfig.json",
     "verify": "pnpm run typecheck && pnpm run test && node deploy/gen-preset.mjs --check",
     "gen:preset": "node deploy/gen-preset.mjs",

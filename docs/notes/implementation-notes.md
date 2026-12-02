@@ -27,6 +27,14 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 接口和使用示例见 [消息通道扩展契约](channel-extension-contract.md)。
 
+### 插件化重构 M2a
+
+`assistant-ops-bridge` 独立承接 `/upgrade check|run|status`、确认/取消交互及重启回报。核心无 `systemd-run` 引用，禁用运维桥不影响其他命令。`upgrade-notice.json` / `upgrade-result.json` 路径和字段保持兼容，受限 argv 执行及回滚状态判定沿用原管理器。回推同时校验原发起 owner，避免白名单撤销后仍发送历史通知。
+
+验证：120 项定向测试、类型检查、preset 检查通过；真实 DSH 配本地 TG/企微协议与假升级 runner 验证独立运维桥预检和已有消息场景，未实际操作宿主服务。
+
+独立 row 配置优先，旧 `channel-core.config.upgrade` 继续由兼容视图读取。确认与取消使用核心分组票据，任一操作都会撤销整组。适配器就绪订阅由注册所有权保护，插件退出后不再收到新回调。升级仍通过宿主 Rust CLI 执行，不把事务逻辑重新实现到 JS 中。
+
 ## 2. 实现取舍
 
 - 身份 section 由启动器运行期注册且关闭插值，避免 patch 求值时读取尚未注入的服务。

@@ -1,0 +1,26 @@
+{
+  "name": "@junjiangao/assistant-ops-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "IM 运维命令与受限宿主机升级桥接",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./manager": "./src/manager.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime",
+    "@junjiangao/channel-core": "file:../channel-core"
+  }
+}

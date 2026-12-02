@@ -176,6 +176,10 @@
           # 企业微信/微信通道的 owner 白名单：空白名单 = 拒绝所有人（通道本身也未启用时无所谓）。
           wecom: !!js "((process.env.DSH_WECOM_INSTANCES ?? '').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '')).split(',').map((value) => value.trim()).filter((value) => value !== '')"
 
+    - id: assistant-ops-bridge
+      name: '@junjiangao/assistant-ops-bridge'
+      disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+
     # Telegram 通道。**没配置真实 TELEGRAM_BOT_TOKEN 就整行关闭**，与下面企业微信的
     # "没配 DSH_WECOM_MODE 就关" 同一条口径：通道不存在（不注册适配器、不建数据目录、
     # 控制台也不出现卡片），而不是挂一个占位符适配器空转。

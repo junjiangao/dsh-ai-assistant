@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string,owner:string}} OutboundTarget */
 /** @typedef {{status:'resolved',route:OutboundTarget}|{status:'not-applicable'}|{status:'denied',reason:string}} RouteResolution */
 /** @typedef {{sessionId:string,source:'user'|'schedule',scheduleIds:readonly string[]}} ResolverContext */
-/** @typedef {{event:Readonly<InboundEvent>,command:{name:string,args:string},route:Readonly<import('./tasks.js').TaskRoute>,routeKey:string,sessionId?:string,reply:(text:string,buttons?:import('./protocol.js').Button[][])=>Promise<void>,createCallback:(prefix:string,payload?:unknown,ttlMs?:number)=>string}} ChannelCommandContext */
+/** @typedef {{event:Readonly<InboundEvent>,command:{name:string,args:string},route:Readonly<import('./tasks.js').TaskRoute>,routeKey:string,sessionId?:string,reply:(text:string,buttons?:import('./protocol.js').Button[][])=>Promise<void>,createCallback:(prefix:string,payload?:unknown,options?:number|{ttlMs?:number,group?:string})=>string}} ChannelCommandContext */
 /** @typedef {{name:string,input?:string,description:string,permission?:CommandPermission,hidden?:boolean,handler:(context:ChannelCommandContext)=>Promise<void|string>|void|string}} ChannelCommandSpec */
 /** @typedef {{event:Readonly<InboundEvent>,route:Readonly<import('./tasks.js').TaskRoute>,routeKey:string,actor:string,payload:unknown,reply:(text:string)=>Promise<void>}} CallbackContext */
 /** @typedef {(context:CallbackContext)=>void|string|Promise<void|string>} CallbackHandler */
@@ -40,7 +40,7 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
   const transforms = new Map();
   /** @type {Map<string,Readonly<OutboundRouteResolverSpec>>} */
   const resolvers = new Map();
-  /** @type {Map<string,{registration:Readonly<{handler:CallbackHandler}>,key:string,actor:string,expires:number,payload:unknown,permission:CommandPermission}>} */
+  /** @type {Map<string,{registration:Readonly<{handler:CallbackHandler}>,key:string,actor:string,expires:number,payload:unknown,permission:CommandPermission,group?:string}>} */
   const tickets = new Map();
   const reserved = new Set([...reservedCommands, 'start']);
   let disposed = false;
@@ -80,7 +80,7 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
 
     /** @param {string} prefix @param {CallbackHandler} handler */
     registerCallback(prefix, handler) {
-      const protectedPrefixes = ['q:', 'a:', 'ap:', 'v1|', 'im-think:', 'im-select:', 'im-upgrade:'];
+      const protectedPrefixes = ['q:', 'a:', 'ap:', 'v1|', 'im-think:', 'im-select:'];
       if (!/^[a-z][a-z0-9_-]*:$/u.test(prefix) || prefix.length > 30 || typeof handler !== 'function') throw new Error('回调需要有效前缀与 handler');
       if (protectedPrefixes.some(p => p.startsWith(prefix) || prefix.startsWith(p))) throw new Error('回调前缀由系统保留：' + prefix);
       if ([...callbacks.keys()].some(p => p.startsWith(prefix) || prefix.startsWith(p))) throw new Error('回调前缀冲突：' + prefix);
@@ -93,16 +93,17 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
         for (const [nonce, ticket] of tickets) if (ticket.registration === owned) tickets.delete(nonce);
       };
     },
-    /** @param {{prefix:string,routeKey:string,actor:string,payload?:unknown,ttlMs?:number,permission?:CommandPermission}} spec */
-    createCallback({ prefix, routeKey, actor, payload, ttlMs = 300000, permission = 'any' }) {
+    /** @param {{prefix:string,routeKey:string,actor:string,payload?:unknown,ttlMs?:number,permission?:CommandPermission,group?:string}} spec */
+    createCallback({ prefix, routeKey, actor, payload, ttlMs = 300000, permission = 'any', group }) {
       const registration = callbacks.get(prefix);
       if (disposed || !registration) throw new Error('回调前缀尚未注册：' + prefix);
       if (!routeKey || !actor || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86400000) throw new Error('回调需要入口、操作者与有效 TTL');
       checkPermission(permission);
+      if (group !== undefined && (typeof group !== 'string' || !group || group.length > 128)) throw new Error('回调 group 必须为 1–128 字符');
       for (const [nonce, ticket] of tickets) if (ticket.expires <= now()) tickets.delete(nonce);
       if (tickets.size >= 1024) throw new Error('待处理回调数量已达上限');
       const nonce = randomBytes(12).toString('base64url');
-      tickets.set(nonce, { registration, key: routeKey, actor, expires: now() + ttlMs, payload: readonlyCopy(payload), permission });
+      tickets.set(nonce, { registration, key: routeKey, actor, expires: now() + ttlMs, payload: readonlyCopy(payload), permission, group });
       return prefix + nonce;
     },
     /** @param {string} data @param {string} key @param {string} actor @param {(permission:CommandPermission)=>boolean} allowed */
@@ -118,6 +119,9 @@ export function createChannelExtensions({ reservedCommands, changed, now }) {
       }
       if (ticket.key !== key || ticket.actor !== actor || !allowed(ticket.permission)) return { status: /** @type {const} */ ('denied') };
       tickets.delete(nonce);
+      if (ticket.group !== undefined) for(const [id,other] of tickets) {
+        if(other.group === ticket.group && other.registration === registration && other.key === key && other.actor === actor) tickets.delete(id);
+      }
       return { status: /** @type {const} */ ('claimed'), handler: registration.handler, payload: ticket.payload };
     },
 

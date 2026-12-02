@@ -20,6 +20,7 @@
   ],
   "dependencies": {
     "@junjiangao/assistant-memory": "file:../assistant-memory",
+    "@junjiangao/assistant-ops-bridge": "file:../assistant-ops-bridge",
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
     "@junjiangao/assistant-startup": "file:../assistant-startup",
     "@junjiangao/channel-core": "file:../channel-core",

@@ -2,13 +2,27 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { parseCommand } from '../src/commands.js';
-import { apply } from '../src/index.js';
-import { writeJsonAtomicSync } from '../src/json-store.js';
-import { UPGRADE_NOTICE_TTL_MS } from '../src/upgrade.js';
-import { inboundEvent, startCore } from './support/core.js';
-import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
-import { eventually } from './support/wait.js';
+import { parseCommand as parseCoreCommand } from '../../channel-core/src/commands.js';
+import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
+import { apply as applyBridge } from '../src/index.js';
+const parseCommand=text=>parseCoreCommand(text,name=>name==='upgrade');
+import { apply as applyCore } from '../../channel-core/src/index.js';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
+import { UPGRADE_NOTICE_TTL_MS } from '../src/manager.js';
+import { inboundEvent, startCore as startTransportCore } from '../../channel-core/test/support/core.js';
+import { createFakeAdapter, createFakeDsh } from '../../channel-core/test/support/fake-dsh.js';
+import { eventually } from '../../channel-core/test/support/wait.js';
+
+function installBridge(ctx,home,config={}) {
+  ctx.provide('assistantRuntime',createAssistantRuntime({home,env:{}}));
+  applyBridge(ctx,config);
+}
+async function startCore(options={}) {
+  const result=await startTransportCore(options);
+  installBridge(result.fake.ctx,result.fake.home,options.config?.upgrade ?? {});
+  return result;
+}
+function apply(ctx,config) {applyCore(ctx,config);installBridge(ctx,config.home,config.upgrade ?? {});}
 
 /**
  * 构造可记录调用的假命令执行器。
@@ -17,7 +31,7 @@ import { eventually } from './support/wait.js';
 function makeRunner(handler) {
   /** @type {Array<{ command: string, args: string[] }>} */
   const calls = [];
-  /** @type {import('../src/upgrade.js').CommandRunner} */
+  /** @type {import('../src/manager.js').CommandRunner} */
   const runner = async (command, args) => {
     calls.push({ command, args: [...args] });
     const res = handler(command, args);
@@ -54,6 +68,22 @@ const DRY_RUN_MATCHED = [
 ].join('\n');
 
 describe('/upgrade 命令与权限门控', () => {
+  it('运维桥可独立装卸，核心不含升级命令且其他命令照常运行',async ()=>{
+    const fake=createFakeDsh();
+    applyCore(fake.ctx,{home:fake.home,owners:{telegram:['7']}});
+    fake.ctx.provide('assistantRuntime',createAssistantRuntime({home:fake.home,env:{}}));
+    const core=fake.ctx.get('channelCore'),transport=createFakeAdapter(),host=core.registerAdapter(transport.adapter);
+    const disposers=[];
+    const child={...fake.ctx,effect:factory=>{const dispose=factory();disposers.push(dispose);return dispose;}};
+    try {
+      assert.equal(core.botCommands().some(item=>item.name==='upgrade'),false);
+      applyBridge(child,{runner:makeRunner(()=>({code:0,stdout:DRY_RUN_MATCHED})).runner});
+      assert.equal(core.botCommands().some(item=>item.name==='upgrade'),true);
+      for(const dispose of disposers.reverse())dispose();
+      assert.equal(core.botCommands().some(item=>item.name==='upgrade'),false);
+      assert.equal((await host.ingest(inboundEvent({text:'/status'}))).status,'command');
+    } finally {await fake.dispose();}
+  });
   it('parseCommand 识别 /upgrade 及子命令', () => {
     assert.deepEqual(parseCommand('/upgrade'), { name: 'upgrade', args: '' });
     assert.deepEqual(parseCommand('/upgrade check'), { name: 'upgrade', args: 'check' });
@@ -85,7 +115,7 @@ describe('/upgrade 命令与权限门控', () => {
 
       // 审计中记录了被拒绝的调用。
       const auditText = readFileSync(join(core.fake.home, 'audit', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
-      assert.match(auditText, /"kind":"command-upgrade".*"userId":"8".*"allowed":false/u);
+      assert.match(auditText, /"kind":"command-denied".*"userId":"8"/u);
 
       // 用户 8 在私聊中仍是 owner：允许执行。
       await core.host.ingest(inboundEvent({
@@ -132,9 +162,9 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
       assert.ok(Array.isArray(sent.buttons) && sent.buttons.length === 1);
       assert.equal(sent.buttons[0].length, 2);
       assert.equal(sent.buttons[0][0].label, '确认升级');
-      assert.match(sent.buttons[0][0].data, /^im-upgrade:run:/u);
+      assert.match(sent.buttons[0][0].data, /^im-upgrade:/u);
       assert.equal(sent.buttons[0][1].label, '取消');
-      assert.match(sent.buttons[0][1].data, /^im-upgrade:cancel:/u);
+      assert.match(sent.buttons[0][1].data, /^im-upgrade:/u);
       assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run')));
     } finally {
       await core.fake.dispose();
@@ -238,7 +268,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
         text: '',
         callback: { id: 'q-other', data: runToken }
       }));
-      assert.match(core.adapter.acks.at(-1) ?? '', /仅发起升级的用户可操作/u);
+      assert.match(core.adapter.acks.at(-1) ?? '', /无权操作该按钮/u);
 
       // 用户 7 点击取消：成功取消并消耗 nonce。
       await core.host.ingest(inboundEvent({
@@ -250,7 +280,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
         text: '',
         callback: { id: 'q-cancel', data: cancelToken }
       }));
-      assert.match(core.adapter.acks.at(-1) ?? '', /已取消升级/u);
+      assert.match(core.adapter.acks.at(-1) ?? '', /正在处理/u);
       assert.match(core.adapter.lastText(), /已取消升级/u);
 
       // 再次点击确认按钮：应已失效。
@@ -293,7 +323,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
         text: '',
         callback: { id: 'q-run', data: runToken }
       }));
-      assert.match(core.adapter.acks.at(-1) ?? '', /正在启动升级/u);
+      assert.match(core.adapter.acks.at(-1) ?? '', /正在处理/u);
       assert.match(core.adapter.lastText(), /已开始维护升级/u);
       assert.equal(calls.filter((call) => call.command === 'systemd-run' && call.args.includes('--collect')).length, 1);
 
@@ -311,8 +341,9 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
     }
   });
 
-  it('超过 5 分钟 TTL 的确认按钮被拒绝', async () => {
+  it('超过 5 分钟 TTL 的确认按钮被拒绝', async (t) => {
     let now = 1_700_000_000_000;
+    t.mock.method(Date,'now',()=>now);
     const { runner } = makeRunner((command, args) => {
       if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
       if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
