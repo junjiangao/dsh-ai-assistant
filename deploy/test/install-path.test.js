@@ -161,4 +161,47 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
     assert.ok(res.envLine.includes(':/opt/100%%/bin:'), '应将 % 转义为 %%');
     assert.ok(res.envLine.includes(':/opt/hash#dir/bin:'), '含 # 的路径不应破坏模板渲染');
   });
+
+  it('sync_repository 拉取远端缓存后自动 exec 切换到新版 install.sh（避免旧脚本渲染新模板）', () => {
+    const root = mkdtempSync(join(tmpdir(), 'install-reexec-'));
+    try {
+      const origin = join(root, 'origin-repo');
+      const launcher = join(root, 'launcher');
+      const assistantHome = join(root, 'assistant-home');
+      const marker = join(root, 'reexec.log');
+
+      mkdirSync(join(origin, 'deploy'), { recursive: true });
+      mkdirSync(join(launcher, 'deploy'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(launcher, 'deploy', 'install.sh'));
+      chmodSync(join(launcher, 'deploy', 'install.sh'), 0o755);
+
+      // 远端仓库里的新版 install.sh 只需记录自己被 exec 调用（带 SKIP_REPO_SYNC=1 与 REEXECED=1）即可证明重载生效。
+      writeFileSync(join(origin, 'deploy', 'install.sh'), [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `printf "REEXEC_OK SKIP=%s REEXECED=%s ARGS=%s\\n" "\${DSH_ASSISTANT_SKIP_REPO_SYNC:-}" "\${DSH_ASSISTANT_REEXECED:-}" "$*" > "${marker}"`,
+        'exit 0',
+        ''
+      ].join('\n'));
+      chmodSync(join(origin, 'deploy', 'install.sh'), 0o755);
+
+      execFileSync('git', ['init', '-b', 'main', origin], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'add', 'deploy/install.sh'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'commit', '-m', 'init'], { stdio: 'ignore' });
+
+      const out = execFileSync(
+        'bash',
+        [join(launcher, 'deploy', 'install.sh'), '--home', assistantHome, '--repo-url', origin, '--ref', 'main'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+
+      assert.match(out, /切换到同步后的新版安装脚本继续执行/u);
+      const recorded = readFileSync(marker, 'utf8').trim();
+      assert.match(recorded, /^REEXEC_OK SKIP=1 REEXECED=1 ARGS=--home /u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

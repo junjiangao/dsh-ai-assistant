@@ -35,6 +35,9 @@
 #   6. 跑一次 identity-snapshot。
 set -euo pipefail
 
+# 保存原始参数，供 sync_repository 更新缓存后 exec 重载新版安装脚本时原样透传。
+ORIG_ARGS=("$@")
+
 # 当前 checkout（脚本自己所在的那份）：--local/--link 用它，默认模式下只作为兜底。
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$SOURCE_ROOT"
@@ -164,6 +167,11 @@ sync_repository() {
   if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$REPO_ROOT/deploy/install.sh" ]; then
     echo "install: $REPO_ROOT 不是有效的项目 checkout（缺少 deploy/install.sh）" >&2
     exit 1
+  fi
+  # 缓存已同步到最新代码：立即重载新版 install.sh，避免内存中的旧版脚本渲染新版模板或漏掉新逻辑。
+  if [ "$DRY_RUN" -eq 0 ] && [ "${DSH_ASSISTANT_REEXECED:-0}" != "1" ]; then
+    say "install: 切换到同步后的新版安装脚本继续执行"
+    DSH_ASSISTANT_SKIP_REPO_SYNC=1 DSH_ASSISTANT_REEXECED=1 exec bash "$REPO_ROOT/deploy/install.sh" "${ORIG_ARGS[@]}"
   fi
 }
 sync_repository

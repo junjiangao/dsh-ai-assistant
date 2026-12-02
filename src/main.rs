@@ -115,17 +115,31 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             };
             let rest = &args[1..];
             let home = home_dir(rest)?;
-            // 自举时把已同步的缓存交给 deploy/install.sh，同一次安装不再联网 fetch 第二遍，
-            // 同时不篡改 --offline（首次缓存仍需联网安装部署脚本依赖）。
+            // 自举或默认缓存同步模式下，先由 CLI 同步 ~/.dsh-assistant/repo，再用同步后的新版脚本执行，
+            // 避免运行旧缓存里的 install.sh 去渲染新版模板，且同一次安装不再联网 fetch 第二遍。
             let mut skip_repo_sync = false;
-            let root = match repo_root(repo.as_deref(), &home)? {
-                Some(root) => root,
-                // 没有本地 checkout 时只有 install 能自举：先把仓库同步到数据根内的缓存。
-                None if command == "install" => {
-                    skip_repo_sync = true;
-                    install_from_remote(rest, &home)?
+            let install_syncs_cache = command == "install"
+                && repo.is_none()
+                && !has_flag(rest, "--local")
+                && !has_flag(rest, "--link")
+                && !has_flag(rest, "--offline")
+                && !has_flag(rest, "--dry-run")
+                && !has_flag(rest, "--help")
+                && !has_flag(rest, "-h")
+                && home.join("repo").join(".git").is_dir();
+            let root = if install_syncs_cache {
+                skip_repo_sync = true;
+                install_from_remote(rest, &home)?
+            } else {
+                match repo_root(repo.as_deref(), &home)? {
+                    Some(root) => root,
+                    // 没有本地 checkout 时只有 install 能给出明确参数提示或尝试自举。
+                    None if command == "install" => {
+                        skip_repo_sync = true;
+                        install_from_remote(rest, &home)?
+                    }
+                    None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
                 }
-                None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
             };
             let mut child = Command::new("bash");
             child.arg(root.join(script)).args(rest);
