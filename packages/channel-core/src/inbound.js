@@ -39,10 +39,9 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean>, handleExtensionCallback?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
- * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
+export function createInbound({ config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -163,7 +162,6 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
       }
       if (command.name === 'plan' && event.attachments?.length && command.args !== 'off' && stores.routes.get(rk)) {
         await prepareAttachments?.(event);
-        await transcribeVoice(event);
         const planEvent = { ...event, text:command.args };
         try { await transformInbound?.(planEvent, {requestId:`${event.channel}:${event.rawId}`,sessionId:stores.routes.get(rk)?.sessionId}); }
         catch (error) { return {status:'failed',error}; }
@@ -264,7 +262,6 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
 
       // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
       await prepareAttachments?.(event);
-      await transcribeVoice(event);
       try { await transformInbound?.(event, {requestId,sessionId}); }
       catch (error) {
         audit.record('inbound-failed', {channel:event.channel,rawId:event.rawId,stage:'transform',error:messageOf(error)});
@@ -359,36 +356,6 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
   async function rejectRole(event, route, message) {
     await notice?.(route, message);
     return await settle(event, 'accepted', { detail: 'role-unavailable' });
-  }
-
-  /**
-   * 语音/音频附件转写（设计文档 §7.7）。只处理已经落盘的 voice/audio；
-   * 任何异常都退化成"附件还在、附一句降级说明"，绝不让入站失败。
-   * @param {import('./protocol.js').InboundEvent} event
-   * @returns {Promise<void>}
-   */
-  async function transcribeVoice(event) {
-    if (transcribe === undefined) return;
-    for (const attachment of event.attachments ?? []) {
-      if (attachment.kind !== 'voice' && attachment.kind !== 'audio') continue;
-      if (attachment.path === undefined) continue;
-      // 平台自己给了转写（例如企业微信的 Recognition）：直接用，不重复消耗一次 STT。
-      if (attachment.transcript !== undefined) continue;
-      try {
-        const result = await transcribe({ path: attachment.path, kind: attachment.kind });
-        if (typeof result?.text === 'string' && result.text.trim() !== '') {
-          attachment.transcript = result.text.trim();
-          audit.record('transcribed', { channel: event.channel, rawId: event.rawId, kind: attachment.kind, chars: attachment.transcript.length });
-        } else {
-          attachment.transcriptError = result?.error ?? '转写结果为空';
-          audit.record('transcribe-failed', { channel: event.channel, rawId: event.rawId, kind: attachment.kind, error: attachment.transcriptError });
-        }
-      } catch (error) {
-        attachment.transcriptError = messageOf(error);
-        audit.record('transcribe-failed', { channel: event.channel, rawId: event.rawId, kind: attachment.kind, error: attachment.transcriptError });
-        logger.warn(`channel-core: 语音转写异常（${attachment.path}）：${messageOf(error)}`);
-      }
-    }
   }
 
   /**

@@ -54,7 +54,7 @@ export function apply(ctx) {
 
 ## 入站转换
 
-普通消息依次经过收据去重、owner 校验、命令/问答等拦截、角色路由和附件准备，再执行转换，最后调用 DSH `prompt`。既有 STT 暂时先于扩展转换执行，M2b 再迁入独立能力包。带附件的 `/plan` 使用同一转换入口。重复收据、未授权事件和已被命令处理的输入不进入普通消息转换。
+普通消息依次经过收据去重、owner 校验、命令/问答等拦截、角色路由和附件准备，再执行转换，最后调用 DSH `prompt`。M2b 起，STT 已由独立插件在 order 100 注册为转换器。带附件的 `/plan` 使用同一转换入口。重复收据、未授权事件和已被命令处理的输入不进入普通消息转换。
 
 转换器按 `order` 从小到大执行，同值保持注册顺序。`input` 包含只读 `text` 和附件快照，`context` 包含深度只读的完整归一化事件，以及 `requestId` 和可选的 `sessionId`。身份、路由、收据键与请求 ID 不通过可写引用暴露。
 
@@ -82,9 +82,11 @@ export function apply(ctx) {
 
 传输调用前重新检查目标、owner 和当前适配器，覆盖限速排队期间的撤销；已有草稿、终稿、附件和企微原生回复沿用同一授权边界。
 
-## 能力插件接线（M2a）
+## 能力插件接线（M2）
 
 `sendMessage(chat, text, options?)` 使用同一出站授权与限速；传入 `options.owner` 可明确关联发起者。`recordAudit(kind, data)` 写入既有审计日志。`canManageOperation(event)` 重用 owner 管理谓词。
+
+`registerStatusProvider({ id, label, read })` 返回 disposer，注册可选的同步状态项；同名 ID 或 label 不允许重复，不能覆盖核心状态字段。
 
 `onAdapterReady(listener)` 返回 disposer，会对已完成启动对账的适配器回放一次，并监听后续就绪事件；通知执行前核对订阅与适配器注册所有权。用于能力插件在不引用具体通道的情况下处理重启回报。`legacyConfig` 是旧核心 row 的配置兼容视图，独立能力 row 的显式配置优先；它不代表能力实现仍归核心。
 

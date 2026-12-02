@@ -176,6 +176,9 @@
           # 企业微信/微信通道的 owner 白名单：空白名单 = 拒绝所有人（通道本身也未启用时无所谓）。
           wecom: !!js "((process.env.DSH_WECOM_INSTANCES ?? '').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '')).split(',').map((value) => value.trim()).filter((value) => value !== '')"
 
+    - id: assistant-stt
+      name: '@junjiangao/assistant-stt'
+
     - id: assistant-ops-bridge
       name: '@junjiangao/assistant-ops-bridge'
       disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"

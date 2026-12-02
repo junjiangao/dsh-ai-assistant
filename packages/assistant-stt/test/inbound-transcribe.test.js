@@ -3,12 +3,14 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { AuditLog } from '../src/audit.js';
-import { resolveCoreConfig } from '../src/config.js';
-import { Heartbeat } from '../src/heartbeat.js';
-import { createInbound } from '../src/inbound.js';
-import { RuntimeState } from '../src/runtime.js';
-import { ChannelStores } from '../src/stores.js';
+import { createSttTransform } from '../src/index.js';
+import { createChannelExtensions } from '../../channel-core/src/extensions.js';
+import { AuditLog } from '../../channel-core/src/audit.js';
+import { resolveCoreConfig } from '../../channel-core/src/config.js';
+import { Heartbeat } from '../../channel-core/src/heartbeat.js';
+import { createInbound } from '../../channel-core/src/inbound.js';
+import { RuntimeState } from '../../channel-core/src/runtime.js';
+import { ChannelStores } from '../../channel-core/src/stores.js';
 
 /**
  * 直接装配入站管线：会话控制器与命令面都是桩，只观察"提交给模型的内容"。
@@ -22,6 +24,8 @@ function harness({ transcribe, owners = { telegram: ['7'] } } = {}) {
   /** @type {any[]} */
   const prompts = [];
   const audit = new AuditLog({ dir: join(dir, 'audit') });
+  const extensions=createChannelExtensions({reservedCommands:[],changed(){},now:clock.now});
+  if(transcribe)extensions.registerInboundTransform({id:'stt',transform:createSttTransform({transcribe,audit,logger:{warn(){}}})});
   const inbound = createInbound({
     config,
     clock,
@@ -39,7 +43,7 @@ function harness({ transcribe, owners = { telegram: ['7'] } } = {}) {
     },
     questions: { tryAnswer: async () => ({ handled: false }) },
     commands: { parse: () => undefined, handle: async () => ({ handled: false }) },
-    ...(transcribe === undefined ? {} : { transcribe })
+    transformInbound:extensions.transformInbound
   });
   return { inbound, prompts, dir, auditDir: join(dir, 'audit') };
 }

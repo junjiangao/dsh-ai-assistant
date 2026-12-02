@@ -1,7 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseNotifyRoute } from './notify.js';
-import { resolveSttConfig } from './stt.js';
 import { resolveWatchdogConfig } from './watchdog.js';
 
 /**
@@ -25,7 +24,6 @@ import { resolveWatchdogConfig } from './watchdog.js';
  * @property {Readonly<Record<string, readonly string[]>>} owners 通道 → 允许的用户 id 白名单
  * @property {boolean} pushIdentityDiff 启动时把身份变更推给 owner
  * @property {import('./notify.js').NotifyRoute | undefined} notifyRoute 无聊天绑定会话的默认推送目标
- * @property {import('./stt.js').SttConfig} stt 语音转写配置（未配置时 enabled=false）
  * @property {import('./watchdog.js').WatchdogConfig} watchdog 进程内看门狗（默认关闭，受管环境由 systemd 注入）
  */
 
@@ -94,7 +92,6 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
     owners,
     pushIdentityDiff: raw.pushIdentityDiff === undefined ? true : raw.pushIdentityDiff === true,
     notifyRoute: parseNotifyRoute(raw.notifyRoute ?? env.DSH_ASSISTANT_NOTIFY_ROUTE),
-    stt: resolveSttConfig(env, /** @type {Record<string, unknown>} */ (raw.stt ?? {})),
     watchdog: resolveWatchdogConfig(env, /** @type {Record<string, unknown>} */ (raw.watchdog ?? {}))
   });
 }

@@ -51,10 +51,10 @@ export function resolveSttConfig(env = process.env, raw = {}) {
     try {
       parsed = new URL(url);
     } catch {
-      throw new Error('channel-core: DSH_ASSISTANT_STT_URL 不是合法 URL：' + JSON.stringify(url));
+      throw new Error('assistant-stt: DSH_ASSISTANT_STT_URL 不是合法 URL：' + JSON.stringify(url));
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('channel-core: DSH_ASSISTANT_STT_URL 必须是 http(s) 地址：' + JSON.stringify(url));
+      throw new Error('assistant-stt: DSH_ASSISTANT_STT_URL 必须是 http(s) 地址：' + JSON.stringify(url));
     }
     return {
       enabled: true,
@@ -69,7 +69,7 @@ export function resolveSttConfig(env = process.env, raw = {}) {
 
   if (commandText !== undefined) {
     const command = splitCommand(commandText);
-    if (command.length === 0) throw new Error('channel-core: DSH_ASSISTANT_STT_CMD 不能为空');
+    if (command.length === 0) throw new Error('assistant-stt: DSH_ASSISTANT_STT_CMD 不能为空');
     return { enabled: true, mode: 'cmd', command, model, ...(language === undefined ? {} : { language }), timeoutMs };
   }
 
@@ -113,7 +113,7 @@ export function splitCommand(text) {
     current += char;
     started = true;
   }
-  if (quote !== '') throw new Error('channel-core: DSH_ASSISTANT_STT_CMD 的引号没有闭合：' + JSON.stringify(text));
+  if (quote !== '') throw new Error('assistant-stt: DSH_ASSISTANT_STT_CMD 的引号没有闭合：' + JSON.stringify(text));
   if (started) argv.push(current);
   return argv;
 }
@@ -163,14 +163,14 @@ export function createTranscriber({ config, logger, fetchImpl, execFileImpl }) {
         : await transcribeCommand(config, input, doExec);
       const text = parseTranscript(raw).trim();
       if (text === '') {
-        logger?.warn?.('channel-core: 语音转写返回空文本（' + input.path + '）');
+        logger?.warn?.('assistant-stt: 语音转写返回空文本（' + input.path + '）');
         return { error: '转写结果为空' };
       }
-      logger?.info?.('channel-core: 语音转写完成（' + String(text.length) + ' 字符）');
+      logger?.info?.('assistant-stt: 语音转写完成（' + String(text.length) + ' 字符）');
       return { text };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      logger?.warn?.('channel-core: 语音转写失败：' + message);
+      logger?.warn?.('assistant-stt: 语音转写失败：' + message);
       return { error: message };
     }
   }
@@ -278,7 +278,7 @@ function positiveInt(value, fallback, label) {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = typeof value === 'number' ? value : Number(String(value));
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error('channel-core: ' + label + ' 必须是正整数，收到 ' + JSON.stringify(value));
+    throw new Error('assistant-stt: ' + label + ' 必须是正整数，收到 ' + JSON.stringify(value));
   }
   return parsed;
 }
