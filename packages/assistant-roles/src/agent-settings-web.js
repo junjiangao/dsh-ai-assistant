@@ -1,5 +1,5 @@
 import { configuredRoles } from './agent-routing.js';
-import { validateTaskTimeout } from './config.js';
+import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
 import { configuredRoleBindings } from './role-bindings.js';
 
 const PATH = '/assistant-settings/agent';
@@ -176,6 +176,31 @@ export function registerAgentSettings(ctx, settings, details) {
         webServer: child.webServer, settings, details, agentPresets: () => child.get('agentPresets'),
         sessionController: child.get('sessionController'), logger: child.logger
       })
-    }), 'channel-core: agent settings');
+    }), 'assistant-roles: agent settings');
   });
+}
+
+/** @param {{protocol:string}} webServer @param {(id:string)=>Promise<any>} create */
+export function createRoleSessionHandler(webServer, create) {
+  /** @param {import('node:http').IncomingMessage} request @param {import('node:http').ServerResponse} response @param {any} peer */
+  return async (request, response, peer) => {
+    if (peer?.principal?.kind !== 'owner') return send(response, 403, {error:'需要宿主所有者权限'});
+    if (request.method !== 'POST') {response.setHeader('Allow','POST');return send(response,405,{error:'此方法不可用'});}
+    if (request.headers.origin !== webServer.protocol+'//'+request.headers.host) return send(response,403,{error:'请从控制台页面创建会话'});
+    if (request.headers['content-type']?.split(';',1)[0] !== 'application/json') return send(response,400,{error:'请求格式无效'});
+    let body;
+    try {
+      let bytes=0;
+      const chunks=[];
+      for await (const chunk of request) {
+        const buffer=Buffer.from(chunk);bytes+=buffer.length;
+        if(bytes>4096)throw new Error('请求过大');
+        chunks.push(buffer);
+      }
+      body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if(!hasOnlyFields(body,['roleId']) || typeof body.roleId!=='string')throw new Error('请选择已保存的角色');
+    } catch {return send(response,400,{error:'请选择已保存的角色'});}
+    try {return send(response,201,await create(body.roleId));}
+    catch {return send(response,503,{error:'角色会话创建失败，请核对工作区和角色配置'});}
+  };
 }

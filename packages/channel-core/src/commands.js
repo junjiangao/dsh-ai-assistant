@@ -2,7 +2,6 @@ import { readonlyCopy } from './extensions.js';
 import { randomBytes } from 'node:crypto';
 import { createImControls } from './im-controls.js';
 import { describeEntry, ENTRY_FIELDS } from './entry-settings.js';
-import { describeRole } from './agent-routing.js';
 import { selectionLabel } from './session-controls.js';
 import { parseRouteKey, routeKey } from './util.js';
 
@@ -37,7 +36,6 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'steer', input: '<消息>', description: '将本条消息插入当前回合' },
   { name: 'plan', input: '[off|消息]', description: '切换 Harness 计划模式' },
   { name: 'permission', input: '[预设]', description: '查询或切换允许的会话权限' },
-  { name: 'agent', input: 'list | use <角色> | reset', description: '查看或切换对话角色' },
   { name: 'task', input: 'start | list | status | reply | cancel', description: '管理后台任务' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
@@ -90,9 +88,9 @@ export function parseCommand(text, additional = () => false) {
  *   modelCatalog?: () => Promise<any>
  * }} deps.sessionController
  * @param {() => any} deps.agentPresets
- * @param {ReturnType<import('./agent-routing.js').createAgentRouting>} [deps.agentRouting]
- * @param {(id:string, role:import('./agent-routing.js').AgentRole, actualCwd?:string) => Promise<boolean>} [deps.roleSessionMatches]
- * @param {(request: any, role?: import('./agent-routing.js').AgentRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
+ * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} [deps.agentRouting]
+ * @param {(id:string, role:import('@junjiangao/assistant-runtime/role-types').AssistantRole, actualCwd?:string) => Promise<boolean>} [deps.roleSessionMatches]
+ * @param {(request: any, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
  * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
  *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
  * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
@@ -160,7 +158,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent & { command: { name: string, args: string, expectedModel?:string } }} event
-   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
+   * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @returns {Promise<{ handled: boolean }>}
    */
   async function handle(event, context) {
@@ -272,27 +270,6 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           }
           return { handled: true };
         }
-        case 'agent': {
-          const args = event.command.args.trim();
-          const selected = agentRouting?.current(event, context.stores);
-          if (agentRouting === undefined || (!agentRouting.enabled && selected?.binding === undefined)) {
-            await reply('当前未配置多 Agent 模式。');
-          } else if (args === '' || args === 'list') {
-            const status = selected?.invalid ? '当前入口绑定的角色无效。' : selected?.binding === undefined ? '' :
-              '入口绑定 · ' + selected.binding.roleId + ' · ' + (selected.binding.mode === 'fixed' ? '固定' : '默认');
-            await reply([status, ...[...agentRouting.roles.values()].map((role) =>
-              (role.id === context.role?.id ? '当前 · ' : '') + describeRole(role))].filter(Boolean).join('\n'));
-          } else if (agentRouting.fixed(event)) {
-            await reply('当前入口固定到配置的角色。');
-          } else if (args === 'reset') {
-            await reply(await agentRouting.reset(event) ? '已恢复入口默认角色。' : '当前入口未启用手动角色选择。');
-          } else {
-            const id = /^use\s+(\S+)$/u.exec(args)?.[1];
-            const switched = id !== undefined && await agentRouting.select(event, id);
-            await reply(switched ? '已切换到角色 ' + id : '用法：/agent list、/agent use <角色> 或 /agent reset。');
-          }
-          return { handled: true };
-        }
         case 'task':
           await reply(await taskCommand(event, context));
           return { handled: true };
@@ -355,7 +332,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('./agent-routing.js').AgentRole}} context
+   * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole}} context
    */
   async function taskCommand(event, context) {
     if (tasks === undefined || !agentRouting?.enabled) return '当前未配置后台委派。';
@@ -407,7 +384,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @param {string} args
    * @returns {Promise<string>}
    */
@@ -448,7 +425,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @returns {Promise<string>}
    */
   async function presetCommand(event, context) {
@@ -521,7 +498,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @returns {Promise<string>}
    */
   async function sessionsText(event, context) {
@@ -556,7 +533,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @returns {Promise<string>}
    */
   async function resumeSession(event, context) {
@@ -666,7 +643,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
    * 转发 DSH 官方命令。它们只写 command/run 与 command/done，不产生回合，
    * 所以结果直接回一条消息，不参与流式编辑。
    * @param {import('./protocol.js').InboundEvent} event
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @param {string} name
    * @returns {Promise<string>}
    */
@@ -731,7 +708,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
    *
    * 数据源是**持久会话事件**里的 `assistant/message.data.usage`（TokenUsage：inputTokens 只含未缓存输入，
    * 缓存读取/写入分开计），不是流帧：流帧可能重试、可能丢，而日志的一条对应一次真实模型调用。
-   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('./agent-routing.js').AgentRole }} context
+   * @param {{ routeKey: string, stores: import('./stores.js').ChannelStores, role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole }} context
    * @returns {Promise<string>}
    */
   async function usageText(context, /** @type {string} */ scope) {
@@ -815,7 +792,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
    * 与 inbound 同一口径：策略 A 之后"清空显式 cwd"意味着回到默认工作区，
    * 只按 `role.cwd !== undefined` 判定会漏掉这种角色，继续沿用旧项目目录的会话。
    * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录）。
-   * @param {import('./agent-routing.js').AgentRole} role
+   * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} role
    * @returns {string | undefined}
    */
   function roleWorkspaceDir(role) {

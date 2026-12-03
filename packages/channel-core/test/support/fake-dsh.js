@@ -31,6 +31,10 @@ export function createFakeDsh({ dshHome } = {}) {
 
   /** @type {Map<string, unknown>} */
   const services = new Map();
+  const injections = [];
+  const settleInjections = () => {
+    for (const row of injections) if (!row.active && row.names.every(name => services.has(name))) {row.active=true;row.callback(ctx);}
+  };
   /** @type {Map<string, { callback: Function, global: boolean }[]>} */
   const listeners = new Map();
   /** @type {Array<{ label: string, dispose: () => void | Promise<void> }>} */
@@ -96,7 +100,11 @@ export function createFakeDsh({ dshHome } = {}) {
      */
     provide(name, value) {
       services.set(name, value);
+      settleInjections();
       return () => services.delete(name);
+    },
+    inject(names, callback) {
+      const row={names,callback,active:false};injections.push(row);settleInjections();
     },
     /**
      * @param {string} name
@@ -597,9 +605,9 @@ export function createFakeDsh({ dshHome } = {}) {
     dispatchAgentEvent(name, payload) {
       dispatch(name, payload);
     },
-    /** 运行所有 effect disposer（逆序），用于验证 dispose 路径。 */
+    /** 与 Cordis 一样并发执行 effect disposer，用于验证显式停服协调。 */
     async dispose() {
-      for (const effect of [...effects].reverse()) await effect.dispose();
+      await Promise.all([...effects].reverse().map(effect=>Promise.resolve().then(()=>effect.dispose())));
       effects.length = 0;
     },
     /** @param {string} path */

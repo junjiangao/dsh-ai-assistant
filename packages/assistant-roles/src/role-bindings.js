@@ -1,3 +1,4 @@
+import { validPart } from '@junjiangao/assistant-runtime/util';
 /** @typedef {{channel:string,account:string,chatId?:string,threadId?:string,roleId:string,mode:'fixed'|'default'}} RoleBinding */
 
 /** @param {unknown} input @returns {RoleBinding[]} */
@@ -24,12 +25,9 @@ export function configuredRoleBindings(input) {
   });
 }
 
-/** @param {unknown} value @returns {value is string} */
-export function validPart(value) {
-  return typeof value === 'string' && value.length <= 160 && /^[^:\s\p{Cc}]+$/u.test(value);
-}
+export { validPart };
 
-/** @param {import('./protocol.js').InboundEvent} event @param {RoleBinding[]} bindings */
+/** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event @param {RoleBinding[]} bindings */
 export function matchRoleBinding(event, bindings) {
   let instance;
   for (const row of bindings) {

@@ -9,6 +9,7 @@ export const DEFAULT_LIMIT_BYTES = 16384;
 
 /**
  * @typedef {object} MemoryConfig
+ * @property {string} dshHome 实例数据根
  * @property {string} dir 记忆目录（默认 `$DSH_HOME/memory`）
  * @property {number} limitBytes 单个文件的字节上限
  */
@@ -30,6 +31,7 @@ export function resolveMemoryConfig(raw = {}, env = process.env, home = homedir(
     throw new TypeError('assistant-memory: limitBytes 必须是正整数，收到 ' + JSON.stringify(raw.limitBytes));
   }
   return Object.freeze({
+    dshHome,
     dir: rawDir === undefined ? join(dshHome, 'memory') : resolve(dshHome, rawDir),
     limitBytes
   });

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { writeJsonAtomicSync } from './json-store.js';
-import { validPart } from './role-bindings.js';
+import { validPart } from '@junjiangao/assistant-runtime/util';
 import { routeKey } from './util.js';
 
 export const ENTRY_FIELDS = Object.freeze({

@@ -1,3 +1,4 @@
+import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { resolveMemoryConfig } from './config.js';
@@ -34,9 +35,21 @@ export const VERSION = '0.1.0';
 export function apply(ctx, rawConfig = {}) {
   const config = resolveMemoryConfig(rawConfig);
   const store = new MemoryStore(config);
+  const bindings = createSessionMetadataIndex(config.dshHome);
   /** @param {string | undefined} sessionId */
   function storeFor(sessionId) {
-    const scope = sessionId === undefined ? undefined : ctx.get?.('channelCore')?.memoryScope?.(sessionId);
+    let scope;
+    if (sessionId !== undefined) {
+      const roles = ctx.get?.('assistantRoles');
+      if (roles) scope = roles.resolveSessionScope(sessionId)?.memoryScope;
+      else {
+        const metadata = bindings.lookup(sessionId);
+        if (metadata.role || metadata.task || metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
+            metadata.routes.some(({key}) => key.split(':').length === 6)) {
+          throw new Error('此会话已关联角色或任务，角色作用域服务不可用');
+        }
+      }
+    }
     if (typeof scope !== 'string') return store;
     const directory = createHash('sha256').update(scope).digest('hex');
     return new MemoryStore({ ...config, dir: join(config.dir, 'agents', directory) });

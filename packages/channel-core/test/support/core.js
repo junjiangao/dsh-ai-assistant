@@ -1,5 +1,5 @@
 import { createFakeAdapter, createFakeDsh } from './fake-dsh.js';
-import { apply } from '../../src/index.js';
+import { apply } from './composed.js';
 
 /**
  * 起一个真实的 channel-core 插件实例（跑在假宿主上）。

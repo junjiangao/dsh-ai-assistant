@@ -29,6 +29,9 @@ importers:
       '@junjiangao/assistant-ops-bridge':
         specifier: file:../assistant-ops-bridge
         version: link:../assistant-ops-bridge
+      '@junjiangao/assistant-roles':
+        specifier: file:../assistant-roles
+        version: link:../assistant-roles
       '@junjiangao/assistant-runtime':
         specifier: file:../assistant-runtime
         version: link:../assistant-runtime
@@ -48,7 +51,11 @@ importers:
         specifier: file:../channel-wecom
         version: link:../channel-wecom
 
-  packages/assistant-memory: {}
+  packages/assistant-memory:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
 
   packages/assistant-ops-bridge:
     dependencies:
@@ -58,6 +65,12 @@ importers:
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core
+
+  packages/assistant-roles:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
 
   packages/assistant-runtime: {}
 

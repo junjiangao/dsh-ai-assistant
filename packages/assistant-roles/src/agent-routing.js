@@ -1,8 +1,8 @@
 import { join, resolve } from 'node:path';
-import { JsonStore } from './json-store.js';
-import { routeKey } from './util.js';
+import { JsonStore } from '@junjiangao/assistant-runtime/json-store';
+import { routeKey } from '@junjiangao/assistant-runtime/util';
 import { matchRoleBinding } from './role-bindings.js';
-import { createSessionInWorkspace, defaultWorkspaceTitle } from './workspace.js';
+import { createSessionInWorkspace, defaultWorkspaceTitle } from '@junjiangao/assistant-runtime/workspace';
 
 /** @typedef {{id: string, name?: string, description?: string, persona?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
 
@@ -72,14 +72,14 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
     loaded = true;
   }
   if (policy().enabled) loadSelections();
-  /** @param {import('./protocol.js').InboundEvent} event */
+  /** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event */
   const actor = (event) => routeKey(event) + ':' + Buffer.from(event.userId).toString('base64url');
 
   /**
    * 保留已有默认会话的键。启用角色后，其他会话按 owner 和角色独立绑定，
    * 发送时仍由 transport 识别原有四段物理路由。
-   * @param {import('./protocol.js').InboundEvent} event
-   * @param {import('./stores.js').ChannelStores} stores
+   * @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event
+   * @param {{routes:{get:(key:string)=>{userId?:string}|undefined}}} stores
    */
   function current(event, stores) {
     const { enabled, roles, bindings = [] } = policy();
@@ -107,10 +107,10 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
   return {
     get enabled() { return policy().enabled; },
     get roles() { return policy().roles; },
-    /** @param {import('./protocol.js').InboundEvent} event */
+    /** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event */
     fixed(event) { return matchRoleBinding(event, policy().bindings ?? [])?.mode === 'fixed'; },
     current,
-    /** @param {import('./protocol.js').InboundEvent} event @param {string} id */
+    /** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event @param {string} id */
     async select(event, id) {
       const { enabled, roles } = policy();
       if (!enabled || !roles.has(id) || this.fixed(event)) return false;
@@ -118,7 +118,7 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
       await store.update((data) => { (data.selections ??= {})[actor(event)] = id; });
       return true;
     },
-    /** @param {import('./protocol.js').InboundEvent} event */
+    /** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event */
     async reset(event) {
       if (!policy().enabled || this.fixed(event)) return false;
       loadSelections();

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/composed.js';
 import { canonicalWorkspacePath } from '../src/workspace.js';
 import { createScheduleRoutes, listAllSchedules, parseReminderScheduleIds } from '../src/schedule-routes.js';
 import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';

@@ -1,0 +1,29 @@
+{
+  "name": "@junjiangao/assistant-roles",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "中性角色、人格、工作区、会话作用域与 Web 设置",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./routing": "./src/agent-routing.js",
+    "./settings": "./src/agent-settings.js",
+    "./settings-web": "./src/agent-settings-web.js",
+    "./bindings": "./src/role-bindings.js",
+    "./workspace": "./src/workspace.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  }
+}

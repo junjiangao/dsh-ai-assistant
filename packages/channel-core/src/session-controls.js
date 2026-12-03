@@ -1,6 +1,6 @@
 /** @typedef {{provider:string,model:string,reasoningEffort?:string}} Selection */
 /** @typedef {{id:string,label?:string}} Effort */
-/** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
+/** @typedef {import('@junjiangao/assistant-runtime/role-types').AssistantRole} AgentRole */
 /** @typedef {{route:import('./entry-settings.js').EntryRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:AgentRole}} CommandContext */
 
 /** @param {any} ctx */
