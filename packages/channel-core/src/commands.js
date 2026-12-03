@@ -36,7 +36,6 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'steer', input: '<消息>', description: '将本条消息插入当前回合' },
   { name: 'plan', input: '[off|消息]', description: '切换 Harness 计划模式' },
   { name: 'permission', input: '[预设]', description: '查询或切换允许的会话权限' },
-  { name: 'task', input: 'start | list | status | reply | cancel', description: '管理后台任务' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
   { name: 'goal', input: '[目标|clear|edit 目标|pause|resume]', description: '查看、创建或管理 Harness 目标' },
@@ -93,7 +92,6 @@ export function parseCommand(text, additional = () => false) {
  * @param {(request: any, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
  * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
  *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
- * @param {ReturnType<import('./tasks.js').createTasks>} [deps.tasks]
  * @param {(id:string)=>Promise<number>} [deps.retryDelivery]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
@@ -112,7 +110,7 @@ export function parseCommand(text, additional = () => false) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][],owner?:string}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
@@ -270,9 +268,6 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           }
           return { handled: true };
         }
-        case 'task':
-          await reply(await taskCommand(event, context));
-          return { handled: true };
         case 'new':
           await reply(await newSession(event, context, event.command.args));
           return { handled: true };
@@ -328,58 +323,6 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
       await reply(`命令 /${event.command.name} 执行失败：${detail}`);
       return { handled: true };
     }
-  }
-
-  /**
-   * @param {import('./protocol.js').InboundEvent} event
-   * @param {{route:import('./tasks.js').TaskRoute,routeKey:string,stores:import('./stores.js').ChannelStores,role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole}} context
-   */
-  async function taskCommand(event, context) {
-    if (tasks === undefined || !agentRouting?.enabled) return '当前未配置后台委派。';
-    const [, action, reference, text] = /^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]*))?$/u.exec(event.command?.args.trim() ?? '') ?? [];
-    const owned = tasks.list(context.route, event.userId);
-    if (action === 'list' || action === undefined) {
-      return owned.slice(-10).reverse().map((task) => task.id + ' · ' + task.role.id + ' · ' + task.state).join('\n') || '当前话题没有后台任务。';
-    }
-    if (action === 'start') {
-      const role = reference === undefined ? undefined : agentRouting.roles.get(reference);
-      if (role === undefined || !text?.trim() || text.length > 12000 || createRoleSession === undefined) return '用法：/task start <角色> <任务说明>。';
-      /** @type {string | undefined} */
-      let parentId = context.stores.routes.get(context.routeKey)?.sessionId;
-      if (parentId !== undefined && context.role !== undefined && roleWorkspaceDir(context.role) !== undefined &&
-          roleSessionMatches !== undefined && !(await roleSessionMatches(parentId, context.role))) {
-        if (state.inFlight.has(context.routeKey)) return '旧会话仍在运行，请在回合结束后重试。';
-        parentId = undefined;
-      }
-      if (parentId === undefined) {
-        const created = await createRoleSession({ cwd: event.topic?.cwd ?? workspaceDir }, context.role);
-        parentId = created.sessionId;
-        await context.stores.routes.bind(context.routeKey, { sessionId: parentId, userId: event.userId,
-          ...(created.cwd === undefined ? {} : { cwd: created.cwd }),
-          ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) });
-      }
-      const id = tasks.enqueue({ parentId, owner: event.userId, route: context.route, role, prompt: text.trim(),
-        requestId: JSON.stringify([event.channel, event.account, event.rawId]) });
-      return '已接受任务 ' + id + '。可用 /task status ' + id + ' 查看状态。';
-    }
-    const task = owned.find((item) => item.id === reference);
-    if (task === undefined) return '当前话题未找到该任务。';
-    if (action === 'status') {
-      const delivery = { pending: '待投递', sending: '投递中', sent: '已投递', unknown: '投递待核对' };
-      const deliveryText = task.delivery === undefined ? '' : ' · ' + delivery[task.delivery];
-      return [task.id, task.role.id, task.state].join(' · ') + deliveryText +
-        (task.role.cwd ? '\n工作区 ' + task.role.cwd : '') + (task.result ? '\n' + task.result : '');
-    }
-    if (action === 'cancel') return await tasks.cancel(task) ? '已请求取消 ' + task.id : '任务已经结束。';
-    if (action === 'reply' && text?.trim() && text.length <= 12000) {
-      const answer = await questions.tryAnswer?.({ ...event, text: text.trim() }, {
-        ...context, routeKey: routeKey(task.route) + ':task:' + task.id
-      });
-      if (answer?.handled) return '已回答任务 ' + task.id;
-      await tasks.reply(task, text.trim());
-      return '已提交给任务 ' + task.id;
-    }
-    return '用法：/task list、/task status <任务>、/task reply <任务> <内容> 或 /task cancel <任务>。';
   }
 
   /**

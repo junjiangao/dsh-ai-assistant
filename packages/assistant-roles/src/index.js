@@ -49,8 +49,8 @@ export function apply(ctx,rawConfig={}) {
     await workspaces.record(id,historical,cwd);return true;
   }
   const scope=createRoleScopeResolver({dshHome,enabled:()=>routing.enabled,role:id=>routing.roles.get(id),snapshot:id=>workspaces.get(id),
-    task:id=>ctx.get('assistantTasks')?.findChild?.(id) ?? ctx.get('channelCore')?.taskMetadata?.(id),
-    schedule:id=>ctx.get('assistantTasks')?.forSession?.(id) ?? ctx.get('channelCore')?.scheduleBinding?.(id)});
+    task:id=>ctx.get('assistantTasks')?.findChild?.(id),
+    schedule:id=>ctx.get('assistantTasks')?.forSession?.(id)});
   const service={routing,settings,workspaces,createSession,attachSession,sessionMatches,resolveSessionScope:scope,
     /** @param {string} roleId */
     async createSessionForRole(roleId) {
@@ -64,14 +64,14 @@ export function apply(ctx,rawConfig={}) {
   const persona=target=>target.effect(()=>target.get('systemPrompt').section({name:'assistant-role-persona',order:100,interpolate:false,
     text:(/** @type {any} */ context)=>{
       const id=context?.session?.id;if(typeof id!=='string')return '';
-      const role=workspaces.get(id) ?? ctx.get('assistantTasks')?.roleOfSession?.(id) ?? ctx.get('channelCore')?.taskRole?.(id) ??
-        routing.roles.get((ctx.get('assistantTasks')?.forSession?.(id) ?? ctx.get('channelCore')?.scheduleBinding?.(id))?.roleId);
+      const role=workspaces.get(id) ?? ctx.get('assistantTasks')?.roleOfSession?.(id) ??
+        routing.roles.get((ctx.get('assistantTasks')?.forSession?.(id))?.roleId);
       return role?.persona ? '## 当前角色人格\n\n'+role.persona : '';
     }}),'assistant-roles: persona');
   if(typeof ctx.inject==='function')ctx.inject(['systemPrompt'],persona);else if(ctx.get('systemPrompt'))persona(ctx);
 
   registerAgentSettings(ctx,settings,()=>({workspaceStatus:workspaces.status(settings.read().workspaces),
-    taskRuns:ctx.get('assistantTasks')?.recentRuns?.() ?? ctx.get('channelCore')?.taskRuns?.() ?? []}));
+    taskRuns:ctx.get('assistantTasks')?.recentRuns?.() ?? []}));
   ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
     child.effect(()=>child.webServer.register({kind:'exact',path:'/assistant-settings/agent/session',auth:'required',
       handler:createRoleSessionHandler(child.webServer,service.createSessionForRole)}),'assistant-roles: create Web session');

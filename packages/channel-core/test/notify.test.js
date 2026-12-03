@@ -113,9 +113,14 @@ async function harness({ notify, owners = { telegram: ['7'] }, scheduleRoute } =
     resolveNotify,
     storeFor: (channel) => (channel === 'telegram' ? stores : undefined),
     ...(scheduleRoute === undefined ? {} : {
-      scheduleRoutes: {
-        routeOf: (ids) => { routeOfCalls.push(ids); return scheduleRoute; },
-        noteDelivery: () => {}
+      resolveExtensionRoute: context => {
+        if(context.source!=='schedule')return {status:'not-applicable'};
+        for(const id of context.scheduleIds) {
+          routeOfCalls.push(id);
+          if(!scheduleRoute.owner || !(owners[scheduleRoute.channel] ?? []).includes(scheduleRoute.owner))return {status:'denied',reason:'schedule-owner-denied'};
+          return {status:'resolved',route:scheduleRoute};
+        }
+        return {status:'not-applicable'};
       }
     })
   });

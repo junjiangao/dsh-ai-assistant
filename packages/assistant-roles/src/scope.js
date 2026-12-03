@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 
 /**
@@ -31,7 +33,8 @@ export function createRoleScopeResolver({dshHome,enabled,role,snapshot,task,sche
     }
     for(const binding of bindings) {
       if(!configured && (!binding.roleId || binding.roleId==='default'))continue;
-      if(binding.channel && binding.account) {
+      if(binding.channel==='web' && binding.roleId)scopes.add(JSON.stringify(['role',binding.roleId]));
+      else if(binding.channel && binding.account) {
         if(typeof binding.owner!=='string' || !binding.owner)throw new Error('调度会话缺少作用域 owner');
         scopes.add(JSON.stringify([binding.channel,binding.account,Buffer.from(binding.owner).toString('base64url'),binding.roleId ?? 'default']));
       } else if(binding.roleId)scopes.add(JSON.stringify(['role',binding.roleId]));
@@ -39,9 +42,16 @@ export function createRoleScopeResolver({dshHome,enabled,role,snapshot,task,sche
     if(scopes.size>1)throw new Error('会话关联多个不同角色作用域，拒绝跨作用域访问');
     const scheduledRole=bindings.find(item=>item.roleId)?.roleId;
     const details=saved ?? (scheduledRole ? role(scheduledRole) : undefined);
-    if(scopes.size===0 && saved && metadata.routes.length===0 && bindings.length===0)scopes.add(JSON.stringify(['role',saved.roleId]));
-    const memoryScope=scopes.values().next().value;
+    if(scopes.size===0 && !metadata.memoryScope && saved && metadata.routes.length===0 && bindings.length===0)scopes.add(JSON.stringify(['role',saved.roleId]));
+    const calculated=scopes.values().next().value;
+    if(metadata.memoryScope && calculated && metadata.memoryScope!==calculated)throw new Error('会话作用域快照与当前绑定不一致');
+    const memoryScope=metadata.memoryScope ?? calculated;
     if(memoryScope===undefined)return undefined;
+    if(!metadata.memoryScope) {
+      const file=join(dshHome,'channels','session-scopes.json');
+      const previous=index.read(file) ?? {version:1,scopes:{}};
+      writeJsonAtomicSync(file,{version:1,scopes:{...previous.scopes,[sessionId]:memoryScope}});
+    }
     return Object.freeze({...(details ?? {}),roleId:saved?.roleId ?? scheduledRole ?? 'default',memoryScope});
   };
 }

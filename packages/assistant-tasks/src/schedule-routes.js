@@ -1,6 +1,6 @@
 import { join } from 'node:path';
-import { JsonStore } from './json-store.js';
-import { routeKey } from './util.js';
+import { JsonStore } from '@junjiangao/assistant-runtime/json-store';
+import { routeKey } from '@junjiangao/assistant-runtime/util';
 
 /**
  * 定时任务的物理投递入口（设计文档 §7.6、接口契约 §13）。
@@ -40,29 +40,7 @@ import { routeKey } from './util.js';
  * @param {string} text
  * @returns {string[]}
  */
-export function parseReminderScheduleIds(text) {
-  if (typeof text !== 'string' || text === '') return [];
-  /** @type {string[]} */
-  const ids = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    const single = /^schedule_id_json:\s*(.+)$/u.exec(line);
-    if (single !== null) {
-      const id = parseJson(single[1]);
-      if (typeof id === 'string' && id !== '') ids.push(id);
-      continue;
-    }
-    const batch = /^reminders_json:\s*(.+)$/u.exec(line);
-    if (batch === null) continue;
-    const value = parseJson(batch[1]);
-    if (!Array.isArray(value)) continue;
-    for (const item of value) {
-      const id = item?.schedule_id;
-      if (typeof id === 'string' && id !== '') ids.push(id);
-    }
-  }
-  return [...new Set(ids)];
-}
+export { parseReminderScheduleIds } from '@junjiangao/assistant-runtime/schedule-source';
 
 /**
  * 拉全量任务列表（契约 §7：list 分页返回 {items, shown, total, limit, offset}，默认每页 100 条）。
@@ -154,7 +132,7 @@ function messageOf(error) {
  * @param {(sessionId: string) => { cwd?: string, agentPreset?: string } | Promise<{ cwd?: string, agentPreset?: string }>} [deps.sessionMeta]
  *   原会话的实际元数据（header 里的 cwd / agentPreset），归档迁移优先用它
  * @param {(roleId: string) => { cwd?: string, preset?: string } | undefined} [deps.roleOf]
- * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string) => Promise<unknown>} [deps.send]
+ * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, owner?:string) => Promise<unknown>} [deps.send]
  * @returns {ScheduleRoutes}
  */
 export function createScheduleRoutes({
@@ -474,7 +452,7 @@ export function createScheduleRoutes({
         const text = '⏰ 定时任务「' + String(item.title ?? id) + '」原所在的日常会话已归档，'
           + '已自动迁移到独立调度会话；后续提醒仍会发到本聊天。';
         try {
-          await deliver(chat.route, text);
+          await deliver(chat.route, text, chat.owner);
         } catch (error) {
           logger.warn('channel-core: 归档迁移通知发送失败：' + messageOf(error));
         }

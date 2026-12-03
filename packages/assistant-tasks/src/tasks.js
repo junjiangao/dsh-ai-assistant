@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { writeJsonAtomicSync } from './json-store.js';
+import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
 import { startRoleTaskSession } from './role-task-session.js';
-import { canonicalWorkspacePath } from './workspace.js';
-import { truncate } from './util.js';
+import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
+import { truncate } from '@junjiangao/assistant-runtime/util';
 
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */

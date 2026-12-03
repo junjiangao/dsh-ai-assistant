@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { apply } from './support/composed.js';
+import { apply } from '../../channel-core/test/support/composed.js';
 import { createTasks } from '../src/tasks.js';
-import { inboundEvent } from './support/core.js';
-import { createFakeAdapter, createFakeDsh } from './support/fake-dsh.js';
-import { eventually } from './support/wait.js';
+import { inboundEvent } from '../../channel-core/test/support/core.js';
+import { createFakeAdapter, createFakeDsh } from '../../channel-core/test/support/fake-dsh.js';
+import { eventually } from '../../channel-core/test/support/wait.js';
 
 const input = {
   parentId: 'parent', owner: 'owner', route: { channel: 'wecom', account: 'default', chatId: 'owner' },

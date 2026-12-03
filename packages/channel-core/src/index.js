@@ -1,4 +1,4 @@
-import { serviceFacade, describeRole } from '@junjiangao/assistant-runtime/role-types';
+import { serviceFacade } from '@junjiangao/assistant-runtime/role-types';
 import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,9 +21,7 @@ import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
-import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
-import { createScheduleRoutes, listAllSchedules } from './schedule-routes.js';
 import { canonicalWorkspacePath, ensureWorkspace, createSessionInWorkspace, attachSessionWorkspace } from './workspace.js';
 
 /**
@@ -101,8 +99,8 @@ export function apply(ctx, rawConfig = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
-  // 启动对账（登记默认工作区、补挂会话、收敛定时任务路由）在下面服务接线完成后统一发起：
-  // 它需要 roleWorkspaces、schedule 与 outbound，且 workspaceRegistry 要等 Loader 收敛才挂上。
+  // 启动对账（登记默认工作区、补挂会话）在下面服务接线完成后统一发起：
+  // 它需要 roleWorkspaces 与 outbound，且 workspaceRegistry 要等 Loader 收敛才挂上。
 
   let runtime=ctx.get('assistantRuntime');
   if(!runtime) {
@@ -145,7 +143,7 @@ export function apply(ctx, rawConfig = {}) {
   let stopping = false;
   /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
   const adapterReadyListeners = new Set();
-  /** @type {Map<string,{label:string,read:()=>string}>} */
+  /** @type {Map<string,{label:string,read:()=>string|Promise<string>}>} */
   const statusProviders = new Map();
   /** @param {{listener:(id:string)=>void|Promise<unknown>}} owned @param {string} id */
   function dispatchAdapterReady(owned,id) {
@@ -243,22 +241,8 @@ export function apply(ctx, rawConfig = {}) {
     return resolveRoute(sessionId) ?? allRoutes().find(({ stores, routeKey }) => stores.routes.knownSessions(routeKey).includes(sessionId));
   }
 
-  /**
-   * 定时任务 → 物理聊天入口的映射。先声明后赋值：它需要 outbound（发通知）与 roleWorkspaces（角色目录/preset），
-   * 而 outbound 又要按它解析调度投递目标。两边都只通过这层薄门面互相引用，避免真实循环依赖。
-   * @type {ReturnType<typeof createScheduleRoutes> | undefined}
-   */
-  let scheduleRoutes;
-  /** @type {Pick<ReturnType<typeof createScheduleRoutes>, 'routeOf' | 'noteDelivery'>} */
-  const scheduleRouteLookup = {
-    /** @param {string} scheduleId */
-    routeOf: (scheduleId) => scheduleRoutes?.routeOf(scheduleId),
-    /** @param {string} sessionId @param {readonly string[]} scheduleIds */
-    noteDelivery: (sessionId, scheduleIds) => { scheduleRoutes?.noteDelivery(sessionId, scheduleIds); }
-  };
-
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
-    resolveNotify, entryPolicy, resolveOrigin, storeFor, scheduleRoutes: scheduleRouteLookup,
+    resolveNotify, entryPolicy, resolveOrigin, storeFor,
     resolveExtensionRoute:extensions.resolveOutbound, authorize:authorizeOutbound });
   const roleService=()=>ctx.get('assistantRoles');
   /** @type {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} */
@@ -266,9 +250,6 @@ export function apply(ctx, rawConfig = {}) {
     current:event=>({key:routeKeyOf(event),role:{id:'default'},...(rawConfig.agents === undefined && rawConfig.roleBindings === undefined && !existsSync(join(ctx.get('profileContext')?.dir ?? config.channelsDir,'assistant-agent-settings.json')) ? {} : {invalid:true})}),
     select:async()=>false,reset:async()=>false};
   const agentRouting=serviceFacade(()=>roleService()?.routing,defaultRouting);
-  /** @type {import('@junjiangao/assistant-runtime/role-types').RoleSettingsView} */
-  const defaultSettings={read:()=>({taskTimeoutMs:config.taskTimeoutMs,workspaces:{}}),onRolesChanged:()=>()=>{}};
-  const agentSettings=serviceFacade(()=>roleService()?.settings,defaultSettings);
   /** @type {import('@junjiangao/assistant-runtime/role-types').RoleWorkspaces} */
   const defaultWorkspaces={prepare:(role,fallback)=>canonicalWorkspacePath(role.cwd ?? fallback),get:()=>undefined,record:async()=>{},status:()=>({}),retry:async()=>{}};
   const roleWorkspaces=serviceFacade(()=>roleService()?.workspaces,defaultWorkspaces);
@@ -283,116 +264,15 @@ export function apply(ctx, rawConfig = {}) {
         progress: adapter?.showProgress?.() === false ? 'off' : 'on' }
     });
   }
-  const tasks = createTasks({
-    dir: config.channelsDir, timeoutMs: () => agentSettings.read().taskTimeoutMs, ctx, logger,
-    authorized: (task) => agentRouting.enabled && (config.owners[task.route.channel] ?? []).includes(task.owner),
-    isReachable: async (task) => (await adapterFor(task.route.channel)?.probe())?.ok === true,
-    send: (task, text) => outbound.sendDirect(task.route, text, { throws: true, owner:task.owner }),
-    prepareWorkspace: (role) => roleWorkspaces.prepare(role, config.workspaceDir),
-    attachWorkspace: (id, role, cwd) => roleWorkspaces.record(id, role, cwd)
-  });
-  /**
-   * 会话自身的元数据：header 里的 `cwd` 与 `agentPreset`（`dsh-session/src/types.ts` 的 SessionWireHeader）。
-   * 归档迁移靠它保留原会话的实际目录与 preset，而不是回退到角色配置的默认值。
-   * @param {string} sessionId
-   * @returns {{ cwd?: string, agentPreset?: string }}
-   */
-  function sessionMetaOf(sessionId) {
-    const session = /** @type {any} */ (ctx.get('sessions'))?.get?.(sessionId);
-    const header = session?.header;
-    if (header === undefined || header === null) return {};
-    return {
-      ...(typeof header.cwd === 'string' && header.cwd !== '' ? { cwd: header.cwd } : {}),
-      ...(typeof header.agentPreset === 'string' && header.agentPreset !== '' ? { agentPreset: header.agentPreset } : {})
-    };
-  }
-
-  // 定时任务 → 物理聊天入口。宿主的 schedule 只认识会话，不认识聊天；这张表补上那一层。
-  scheduleRoutes = createScheduleRoutes({
-    dir: config.channelsDir,
-    clock,
-    logger: { warn: logger.warn, info: logger.info },
-    resolveOrigin,
-    owners: config.owners,
-    schedule: () => /** @type {any} */ (ctx.get('schedule')),
-    archivedSessionIds: () => /** @type {any} */ (ctx.get('workspaceRegistry'))?.archivedSessionIds ?? [],
-    cwdOf: (sessionId) => roleWorkspaces.get(sessionId)?.cwd,
-    sessionMeta: sessionMetaOf,
-    roleOf: (roleId) => agentRouting.roles.get(roleId),
-    send: (chat, text) => outbound.sendDirect(/** @type {any} */ (chat), text)
-  });
-
-  // 内置解析器先占首位；M3b 迁入 assistant-tasks 时沿用相同三态契约。
-  extensions.registerOutboundRouteResolver({id:'channel-core.schedule-routes',order:-1000,resolve(context) {
-    if (context.source !== 'schedule') return {status:'not-applicable'};
-    for (const id of context.scheduleIds) {
-      const record = scheduleRoutes?.routeOf(id);
-      if (!record?.channel || !record.account || !record.chatId) continue;
-      if (!record.owner || !ownerPolicy.authorized({channel:record.channel,account:record.account},record.owner)) return {status:'denied',reason:'schedule-owner-denied'};
-      return {status:'resolved',route:{channel:record.channel,account:record.account,chatId:record.chatId,owner:record.owner,
-        ...(record.threadId === undefined ? {} : {threadId:record.threadId})}};
-    }
-    return {status:'not-applicable'};
-  }});
-
-  /**
-   * 建任务时实时捕获物理入口。
-   *
-   * 为什么不能只靠对账：involvedSessionIds 只保证"建账时的入口是唯一的"，
-   * 用户之后可能在别的聊天里编辑同一个任务；实时捕获才能钉住**创建那一刻**的用户入口。
-   * @param {string} sessionId
-   * @param {any} event tool/result 事件
-   * @param {string | undefined} toolName
-   * @returns {Promise<void>}
-   */
-  async function captureScheduleCreate(sessionId, event, toolName) {
-    if (toolName !== 'schedule_create' || event?.data?.message?.isError === true) return;
-    const origin = resolveOrigin(sessionId);
-    if (origin === undefined) return;
-    const text = (event.data?.message?.content ?? [])
-      .filter((/** @type {any} */ block) => block?.type === 'text' && typeof block.text === 'string')
-      .map((/** @type {any} */ block) => block.text).join('');
-    /** @type {any} */
-    let task;
-    try {
-      task = JSON.parse(text);
-    } catch {
-      return;
-    }
-    if (typeof task?.id !== 'string' || task.id === '' || typeof task?.target?.kind !== 'string') return;
-    const target = task.target;
-    const targetSessionId = target.kind === 'session' || target.kind === 'new_once' ? target.sessionId : undefined;
-    const roleId = roleWorkspaces.get(sessionId)?.roleId;
-    const meta = sessionMetaOf(sessionId);
-    await scheduleRoutes?.bind(task.id, {
-      channel: origin.route.channel,
-      account: origin.route.account,
-      chatId: origin.route.chatId,
-      ...(origin.route.threadId === undefined ? {} : { threadId: origin.route.threadId }),
-      ...(origin.entry.userId === undefined ? {} : { owner: origin.entry.userId }),
-      ...(roleId === undefined ? {} : { roleId }),
-      ...(meta.agentPreset === undefined ? {} : { preset: meta.agentPreset }),
-      ...(meta.cwd === undefined ? {} : { cwd: meta.cwd }),
-      targetKind: target.kind,
-      ...(typeof targetSessionId === 'string' ? { targetSessionId } : {})
-    }, { source: 'created' });
-    audit.record('schedule-route-captured', { channel: origin.route.channel, scheduleId: task.id, targetKind: target.kind });
-  }
-
   /** @param {string} sessionId */
   const resolveInteractionRoute = (sessionId) => {
-    const task = tasks.runningChild(sessionId);
-    if (task === undefined) {
-      if (tasks.findChild(sessionId) !== undefined) return undefined;
-      const origin = resolveOrigin(sessionId);
-      if (origin === undefined) return undefined;
-      const owner = origin.entry.userId;
-      const denied = owner !== undefined && !(config.owners[origin.route.channel] ?? []).includes(owner);
-      return { ...origin, owner, denied };
-    }
-    const denied = !(config.owners[task.route.channel] ?? []).includes(task.owner);
-    return { routeKey: routeKeyOf(task.route) + ':task:' + task.id, route: task.route,
-      stores: storeFor(task.route.channel), owner: task.owner, taskId: task.id, denied };
+    const special=extensions.interactionRoute(sessionId);
+    if(special)return {...special,routeKey:special.scope,stores:storeFor(special.route.channel)};
+    if(extensions.suppressSession(sessionId))return undefined;
+    const origin=resolveOrigin(sessionId);
+    if(!origin)return undefined;
+    const owner=origin.entry.userId;
+    return {...origin,owner,denied:owner!==undefined && !ownerPolicy.authorized(origin.route,owner)};
   };
   const questions = createQuestions({
     config,
@@ -428,34 +308,6 @@ export function apply(ctx, rawConfig = {}) {
     return roleService() ? await roleService().sessionMatches(id,role,cwd) : role.id==='default';
   }
 
-  /**
-   * 面向消息通道的定时任务目标引导。
-   *
-   * 只有在 IM 会话里才注入：Web 控制台的会话没有聊天入口，调度产出本来就该留在 Web，
-   * 对它们说"别用 this_session"是噪音。文本用函数式 text，每次组装都按当前会话判定。
-   * @param {any} target
-   */
-  const registerScheduleGuidance = (target) => target.effect(() => {
-    const service = target.get('systemPrompt');
-    return service.section({ name: 'assistant-schedule-targets', order: 200, interpolate: false,
-      text: (/** @type {any} */ context) => {
-        const sessionId = context?.session?.id;
-        if (typeof sessionId !== 'string' || resolveOrigin(sessionId) === undefined) return '';
-        return [
-          '## 定时任务的目标选择',
-          '',
-          '你在消息通道里对话，日常会话会被 /new、归档或重置替换。因此在消息通道里调用 schedule_create 时：',
-          '- 周期提醒与固定提醒用 target: "new_once"（专用调度会话，首次投递时创建并长期复用，推荐）；',
-          '- 每次都要独立上下文的周期工作用 target: "new"；',
-          '- 不要用 target: "this_session"：任务会绑死当前日常会话，一旦 /new 或归档就断掉，产出也会与日常对话混在一起。',
-          '',
-          '调度产出会由通道层投回发起任务的聊天，不需要在提示词里写聊天地址。'
-        ].join('\n');
-      }
-    });
-  });
-  if (ctx.get('systemPrompt')?.section) registerScheduleGuidance(ctx);
-  else ctx.inject?.(['systemPrompt'], registerScheduleGuidance);
   /** @type {Map<string,Promise<unknown>>} */
   const inputQueue = new Map();
   /**
@@ -492,7 +344,6 @@ export function apply(ctx, rawConfig = {}) {
     createRoleSession: createForRole,
     attachWorkspace: attachWorkspaceFor,
     roleSessionMatches,
-    tasks,
     retryDelivery: outbound.retryPending,
     fallbackProviders: () => ctx.get('assistantModelFallback')?.providers() ?? [],
     observedFallback: (id, primary) => ctx.get('assistantModelFallback')?.observed?.(id, primary),
@@ -555,8 +406,7 @@ export function apply(ctx, rawConfig = {}) {
     questionScopes: (event) => [
       ...allRoutes().filter((item) => item.entry.userId === event.userId && routeKeyOf(item.route) === routeKeyOf(event))
         .map((item) => item.routeKey),
-      ...tasks.list(event, event.userId).filter((task) => tasks.runningChild(task.childId) !== undefined)
-        .map((task) => routeKeyOf(task.route) + ':task:' + task.id)
+      ...extensions.questionScopes(event)
     ],
     questions,
     approvals,
@@ -565,98 +415,13 @@ export function apply(ctx, rawConfig = {}) {
   });
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
-  /**
-   * callId → 工具名。schedule_create 的物理入口必须在工具结果落地的那一刻捕获：
-   * 之后任务可能在别的聊天里被编辑，那时就再也还原不出"创建它的用户入口"了。
-   * @type {Map<string, string>}
-   */
-  const toolCallNames = new Map();
-
-  /** @param {string} callId @param {string} name @returns {void} */
-  function rememberToolCall(callId, name) {
-    if (toolCallNames.size >= 500) toolCallNames.clear();
-    toolCallNames.set(callId, name);
-  }
-
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
-    const sessionId = session?.id;
-    if (typeof sessionId !== 'string') return;
-    if (event.type === 'tool/call' && typeof event.data?.callId === 'string' && typeof event.data?.name === 'string') {
-      rememberToolCall(event.data.callId, event.data.name);
-    } else if (event.type === 'assistant/message') {
-      for (const block of event.data?.message?.content ?? []) {
-        if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
-          rememberToolCall(block.id, block.name);
-        }
-      }
-    } else if (event.type === 'tool/result') {
-      const callId = event.data?.message?.source?.callId;
-      const name = typeof callId === 'string' ? toolCallNames.get(callId) : undefined;
-      if (typeof callId === 'string') toolCallNames.delete(callId);
-      if (name === 'schedule_create') {
-        void captureScheduleCreate(sessionId, event, name)
-          .catch((error) => logger.warn('定时任务入口捕获失败：' + String(error)));
-      }
-    }
-    if (tasks.findChild(sessionId) !== undefined) return;
-    void outbound.onSessionEvent(session, event).catch((error) => logger.warn(`session/event 处理失败：${String(error)}`));
-  }, { global: true });
-
-  /**
-   * 定时任务路由对账：任务增删改后重新收敛 schedule-routes.json。
-   *
-   * 单飞 + dirty 重跑：一次对账是"读全量 → 删陈旧 → 建缺失"的多步写，两个 `schedule/changed`
-   * 并发进来会拿着交叉的快照互相覆盖（删掉对方刚建的记录）。所以同一时刻只跑一轮，
-   * 期间再来的触发只置一个 dirty 标记，本轮结束后补跑一次。
-   * @returns {Promise<unknown>}
-   */
-  /** @type {Promise<unknown> | undefined} */
-  let reconcileTask;
-  let reconcileDirty = false;
-  function reconcileScheduleRoutes() {
-    const service = /** @type {any} */ (ctx.get('schedule'));
-    if (typeof service?.list !== 'function' || scheduleRoutes === undefined) return Promise.resolve(undefined);
-    if (reconcileTask !== undefined) {
-      reconcileDirty = true;
-      return reconcileTask;
-    }
-    reconcileTask = (async () => {
-      try {
-        do {
-          reconcileDirty = false;
-          // 分页拉全量：只读第一页会把页外任务当成已删除，进而清掉它们的路由记录。
-          const page = await listAllSchedules(service);
-          await scheduleRoutes.reconcile(async () => ({ items: page.tasks, complete: page.complete }));
-        } while (reconcileDirty);
-      } catch (error) {
-        logger.warn('定时任务路由对账失败：' + String(error));
-      } finally {
-        reconcileTask = undefined;
-      }
-    })();
-    return reconcileTask;
-  }
-
-  ctx.on('schedule/changed', () => { void reconcileScheduleRoutes(); }, { global: true });
-  // 兜底：stopActivity:true 的强制归档由宿主先删任务再发本事件，此时通常已无任务可迁。
-  ctx.on('workspace/session-archived', (/** @type {any} */ request) => {
-    void scheduleRoutes?.migrateArchived({ sessionId: request?.sessionId })
-      .catch((error) => logger.warn('归档定时任务迁移失败：' + String(error)));
-  }, { global: true });
-  // 主动介入点：普通归档（stopActivity 未开）先跑 workspace/session-activity waterfall，
-  // 宿主 schedule 会把仍指向该会话的活跃任务报成 activity，从而**直接拒绝归档**。
-  // 在交给下游之前把任务迁成 new_once，归档才走得下去，提醒也不会断。
-  ctx.on('workspace/session-activity', async (/** @type {any} */ request, /** @type {any} */ next) => {
-    try {
-      await scheduleRoutes?.migrateArchived({ sessionId: request?.sessionId });
-    } catch (error) {
-      logger.warn('归档前迁移定时任务失败：' + String(error));
-    }
-    return await next();
-  }, { global: true, prepend: true });
+    if (extensions.suppressSession(session?.id)) return;
+    void outbound.onSessionEvent(session,event).catch(error=>logger.warn('session/event 处理失败：'+String(error)));
+  }, {global:true});
 
   ctx.on('agent/assistant-stream', (/** @type {any} */ payload) => {
-    if (tasks.findChild(payload?.agent?.id ?? payload?.agent?.session?.id) !== undefined) return;
+    if (extensions.suppressSession(payload?.agent?.id ?? payload?.agent?.session?.id)) return;
     try {
       outbound.onAssistantStream(payload);
     } catch (error) {
@@ -670,116 +435,6 @@ export function apply(ctx, rawConfig = {}) {
     outbound.waitForReplyInput(request?.agent?.id);
     return questions.handleRequest(request, next);
   }, { global: true, prepend: true });
-
-  const tools = ctx.get('tools');
-  if (tools?.register !== undefined) ctx.effect(() => {
-    /** @param {unknown} sessionId */
-    const taskOrigin = (sessionId) => {
-      if (typeof sessionId !== 'string' || tasks.findChild(sessionId) !== undefined) return undefined;
-      const origin = resolveOrigin(sessionId);
-      const owner = origin?.entry.userId;
-      if (origin === undefined || owner === undefined || !(config.owners[origin.route.channel] ?? []).includes(owner)) return undefined;
-      return { sessionId, owner, route: origin.route };
-    };
-    /** @param {unknown} value @param {string} field @param {(item:string)=>boolean} valid */
-    function taskList(value, field, valid) {
-      if (value === undefined) return undefined;
-      if (!Array.isArray(value) || value.length > 5 ||
-          !value.every((item) => typeof item === 'string' && valid(item.trim()))) {
-        throw new TypeError(field + '须包含不超过 5 项有效内容');
-      }
-      return [...new Set(value.map((item) => item.trim()))];
-    }
-    const registerDelegate = () => tools.register({
-      name: 'assistant_delegate',
-      description: '向已配置的角色分派后台任务，返回任务 ID。用 assistant_task_results 回读结果。\n可选角色：\n' +
-        [...agentRouting.roles.values()].map(describeRole).join('\n'),
-      parameters: { type: 'object', additionalProperties: false, required: ['role', 'prompt'],
-        properties: {
-          role: { type: 'string' }, prompt: { type: 'string', description: '可独立执行的任务目标' },
-          constraints: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '工作范围、输入或交付约束' },
-          acceptance: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '逐项可核对的验收要求' },
-          dependsOn: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '本会话前置任务 ID，全部完成后开始' }
-        } },
-      output: { schema: { type: 'object', additionalProperties: false, required: ['task'],
-        properties: { task: { type: 'string' } } },
-        render: (/** @type {unknown} */ _args, /** @type {{task:string}} */ result) => [{ type: 'text', text: '已接受后台任务 ' + result.task }] },
-      execute(/** @type {{role:string,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[]}} */ args, /** @type {any} */ exec) {
-        const origin = taskOrigin(exec.agent?.id);
-        const role = agentRouting.roles.get(args.role);
-        if (origin === undefined || typeof exec.callId !== 'string' || !exec.callId ||
-            role === undefined || typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.length > 12000) {
-          throw new Error('后台委派需要已绑定且受授权的聊天、已配置角色和有效任务描述');
-        }
-        const textItem = (/** @type {string} */ item) => item.length > 0 && item.length <= 500;
-        const constraints = taskList(args.constraints, '约束', textItem);
-        const acceptance = taskList(args.acceptance, '验收项', textItem);
-        const dependsOn = taskList(args.dependsOn, '前置任务', (id) => /^[a-f0-9]{12}$/u.test(id));
-        return { task: tasks.enqueue({ constraints, acceptance, dependsOn, parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
-          prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
-      }
-    });
-    const registerResults = () => tools.register({
-      name: 'assistant_task_results',
-      description: '按任务 ID 回读本会话委派的后台任务状态与结果，每次最多 5 项。按已完成、未完成和失败情况汇总。读取不会启动任务。',
-      parameters: { type: 'object', additionalProperties: false, required: ['tasks'],
-        properties: { tasks: { type: 'array', items: { type: 'string' }, description: 'assistant_delegate 返回的任务 ID' } } },
-      output: {
-        schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
-          results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
-            properties: { id: { type: 'string' }, state: { type: 'string' }, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
-        } },
-        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
-          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.delivery].filter(Boolean).join(' · ') +
-            (item.result === undefined ? '' : '\n' + item.result) }))
-      },
-      execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
-        const origin = taskOrigin(exec.agent?.id);
-        if (origin === undefined) throw new Error('任务回读需要已绑定且受授权的原会话');
-        if (!Array.isArray(args.tasks) || args.tasks.length < 1 || args.tasks.length > 5 ||
-            args.tasks.some((id) => typeof id !== 'string' || !/^[a-f0-9]{12}$/u.test(id))) {
-          throw new Error('请提供 1 至 5 个有效任务 ID');
-        }
-        const ids = [...new Set(args.tasks)];
-        return { results: ids.map((id) => {
-          const task = tasks.get(id);
-          if (task === undefined || task.parentId !== origin.sessionId || task.owner !== origin.owner ||
-              routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
-          const result = task.result;
-          return { id, role: task.role.id, state: task.state,
-            ...(task.role.cwd === undefined ? {} : { cwd: task.role.cwd }),
-            ...(task.delivery === undefined ? {} : { delivery: task.delivery }),
-            ...(result === undefined ? {} : {
-            result: ids.length > 1 && result.length > 4000 ? result.slice(0, 4000) + '\n（可单独读取此任务。）' : result
-          }) };
-        }) };
-      }
-    });
-    /** @type {Array<()=>void>} */
-    let registered = [];
-    function refresh() {
-      for (const dispose of registered) dispose();
-      registered = [];
-      if (agentRouting.enabled) {
-        registered.push(registerDelegate());
-        registered.push(registerResults());
-      }
-    }
-    refresh();
-    let unsubscribe = () => {};
-    if (typeof ctx.inject === 'function') ctx.inject(['assistantRoles'], (/** @type {any} */ child) => {
-      child.effect(() => {
-        refresh();
-        const stop = child.get('assistantRoles').settings.onRolesChanged(refresh);
-        return () => {stop(); for (const dispose of registered) dispose(); registered = [];};
-      }, 'channel-core: role tools');
-    });
-    else unsubscribe = agentSettings.onRolesChanged(refresh);
-    return () => {
-      unsubscribe();
-      for (const dispose of registered) dispose();
-    };
-  }, 'channel-core: delegation tools');
 
   // ── 服务面 ────────────────────────────────────────────────────────────────
   /**
@@ -943,17 +598,6 @@ export function apply(ctx, rawConfig = {}) {
         channels[id] = `探活失败：${error instanceof Error ? error.message : String(error)}`;
       }
     }
-    let scheduleCount = '—';
-    const schedule = /** @type {any} */ (ctx.get('schedule'));
-    if (schedule !== undefined) {
-      try {
-        const tasks = await schedule.list({});
-        // 分页：用宿主给的 total，别把一页当全部。
-        scheduleCount = String(tasks?.total ?? (tasks?.items ?? tasks ?? []).length ?? '—');
-      } catch (error) {
-        scheduleCount = `读取失败：${error instanceof Error ? error.message : String(error)}`;
-      }
-    }
     const routes = allRoutes();
     const proxy = process.env.https_proxy ?? process.env.HTTPS_PROXY ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
     const currentSession = routeKeyValue === undefined ? undefined : [...stores.values()].map((store) => store.routes.get(routeKeyValue)?.sessionId).find((value) => value !== undefined);
@@ -973,14 +617,13 @@ export function apply(ctx, rawConfig = {}) {
       待答提问: questions.activeCount(),
       心跳年龄: `${Math.round(ageMs / 1000)}s`,
       最近轮询: heartbeatSnapshot.lastPoll === null ? '—' : `${Math.round((clock.now() - heartbeatSnapshot.lastPoll) / 1000)}s 前`,
-      定时任务: scheduleCount,
       最近错误: state.lastError ?? '—'
     };
     /** @type {Record<string,unknown>} */
     const report = {...result};
     for(const provider of statusProviders.values()) {
       if (Object.hasOwn(report,provider.label)) continue;
-      try { report[provider.label]=provider.read(); }
+      try { report[provider.label]=await provider.read(); }
       catch { report[provider.label]='状态不可用'; }
     }
     return report;
@@ -992,7 +635,7 @@ export function apply(ctx, rawConfig = {}) {
     version: VERSION,
     config,
     registerAdapter,
-    /** @param {{id:string,label:string,read:()=>string}} spec */
+    /** @param {{id:string,label:string,read:()=>string|Promise<string>}} spec */
     registerStatusProvider(spec) {
       if(stopping || typeof spec.id!=='string' || !spec.id.trim() || typeof spec.label!=='string' || !spec.label.trim() || typeof spec.read!=='function')throw new Error('状态提供者需要 id、label 和 read');
       if(statusProviders.has(spec.id) || [...statusProviders.values()].some(item=>item.label===spec.label))throw new Error('状态提供者重复注册：'+spec.id);
@@ -1001,6 +644,35 @@ export function apply(ctx, rawConfig = {}) {
     },
     legacyConfig:Object.freeze({...rawConfig}),
     sendMessage:outbound.sendDirect,
+    isOwnerAuthorized:(/** @type {{channel:string,account:string}} */ route,/** @type {string} */ owner)=>ownerPolicy.authorized(route,owner),
+    isRouteReachable:async(/** @type {{channel:string}} */ route)=>(await adapterFor(route.channel)?.probe())?.ok === true,
+    registerSessionPolicy:extensions.registerSessionPolicy,
+    /** 已授权命令内复用普通入口建会话规则，不把业务能力放回核心。 @param {InboundEvent} event */
+    async ensureMessageSession(event) {
+      if(stopping || !isAuthorized(event))throw new Error('入口 owner 已撤销');
+      const storage=storeFor(event.channel),selected=agentRouting.current(event,storage);
+      if(selected.invalid)throw new Error('当前入口角色不可用');
+      /** @type {string|undefined} */
+      let id=storage.routes.get(selected.key)?.sessionId;
+      if(id && !(await roleSessionMatches(id,selected.role))) {
+        if(state.inFlight.has(selected.key) || outbound.hasActiveTurn(selected.key))throw new Error('旧会话仍在运行，请在回合结束后重试。');
+        id=undefined;
+      }
+      if(!id) {
+        const created=await createForRole({cwd:event.topic?.cwd ?? config.workspaceDir},selected.role);
+        const sessionId=created.sessionId;
+        if(typeof sessionId!=='string')throw new Error('宿主未返回会话 ID');
+        id=sessionId;
+        await storage.routes.bind(selected.key,{sessionId,userId:event.userId,...(created.cwd ? {cwd:created.cwd}:{}),
+          ...(created.agentPreset ? {agentPreset:created.agentPreset}:{})});
+      }
+      return id;
+    },
+    /** @param {InboundEvent} event @param {string} scope */
+    async answerScopedQuestion(event,scope) {
+      if(!isAuthorized(event))return {handled:false};
+      return await questions.tryAnswer(event,{routeKey:scope,route:event,stores:storeFor(event.channel)});
+    },
     canManageOperation:(/** @type {InboundEvent} */ event)=>isAuthorized(event) && canManageOwner(event),
     recordAudit:(/** @type {string} */ kind,/** @type {Record<string,unknown>} */ data)=>audit.record(kind,data),
     /** @param {(id:string)=>void|Promise<unknown>} listener */
@@ -1026,13 +698,6 @@ export function apply(ctx, rawConfig = {}) {
     },
     /** @param {string} key */
     messageBindingForKey(key) {const found=allRoutes().find(item=>item.routeKey===key);return found ? readonlyCopy({routeKey:found.routeKey,route:found.route,entry:found.entry}) : undefined;},
-    /** @param {string} id */
-    taskMetadata(id) {const task=tasks.findChild(id);return task ? readonlyCopy(task) : undefined;},
-    /** @param {string} id */
-    taskRole(id) {const role=tasks.findChild(id)?.role;return role ? readonlyCopy(role) : undefined;},
-    /** @param {string} id */
-    scheduleBinding(id) {const binding=scheduleRoutes?.forSession(id);return binding ? readonlyCopy(binding) : undefined;},
-    taskRuns:()=>readonlyCopy(tasks.recent().map(({id,role,route,state,delivery,dependsOn})=>({id,role:role.id,cwd:role.cwd,route:routeKeyOf(route),state,delivery,dependsOn}))),
     listMessageBindings:()=>readonlyCopy(allRoutes().map(({routeKey,route,entry})=>({routeKey,route,entry}))),
     /** @param {string} sessionId */
     memoryScope(sessionId) { return roleService()?.resolveSessionScope(sessionId)?.memoryScope; },
@@ -1079,7 +744,6 @@ export function apply(ctx, rawConfig = {}) {
     extensions.dispose();
     approvals.dispose();
     questions.dispose();
-    const pendingTasks = tasks.stop();
     for (const adapter of adapters.values()) {
       try {
         await adapter.stop();
@@ -1087,7 +751,6 @@ export function apply(ctx, rawConfig = {}) {
         logger.warn(`停止通道 ${adapter.id} 失败：${String(error)}`);
       }
     }
-    await pendingTasks;
     outbound.dispose();
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();
@@ -1183,10 +846,9 @@ export function apply(ctx, rawConfig = {}) {
 
   /**
    * 启动对账（不阻塞通道接线）：
-   * 登记默认工作区 → 补挂待关联会话 → 按实际 cwd 扫描路由表 → 收敛定时任务路由 → 迁移归档任务。
+   * 登记默认工作区 → 补挂待关联会话 → 按实际 cwd 扫描路由表。
    *
-   * 顺序不能乱：`roleWorkspaces.retry()` 依赖注册表已就绪；定时任务对账要用到路由表，
-   * 而归档迁移的前提是路由与任务都能解析出物理聊天入口。
+   * `roleWorkspaces.retry()` 依赖工作区注册表已就绪。
    */
   void (async () => {
     await /** @type {any} */ (ctx.get('loader'))?.await?.();
@@ -1207,13 +869,6 @@ export function apply(ctx, rawConfig = {}) {
       if (linked > 0) logger.info('channel-core: 启动对账补挂了 ' + String(linked) + ' 个会话的工作区');
     } catch (error) {
       logger.warn('channel-core: 启动时扫描会话工作区失败：' + (error instanceof Error ? error.message : String(error)));
-    }
-    await reconcileScheduleRoutes();
-    try {
-      const migrated = await scheduleRoutes?.migrateArchived();
-      if (migrated !== undefined && migrated > 0) logger.info('channel-core: 归档迁移了 ' + String(migrated) + ' 个定时任务');
-    } catch (error) {
-      logger.warn('channel-core: 启动时迁移归档定时任务失败：' + (error instanceof Error ? error.message : String(error)));
     }
   })();
 

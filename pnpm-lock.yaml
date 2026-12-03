@@ -41,6 +41,9 @@ importers:
       '@junjiangao/assistant-stt':
         specifier: file:../assistant-stt
         version: link:../assistant-stt
+      '@junjiangao/assistant-tasks':
+        specifier: file:../assistant-tasks
+        version: link:../assistant-tasks
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core
@@ -82,6 +85,15 @@ importers:
 
   packages/assistant-stt:
     dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
+
+  packages/assistant-tasks:
+    dependencies:
+      '@junjiangao/assistant-roles':
+        specifier: file:../assistant-roles
+        version: link:../assistant-roles
       '@junjiangao/assistant-runtime':
         specifier: file:../assistant-runtime
         version: link:../assistant-runtime
