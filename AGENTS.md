@@ -25,6 +25,7 @@
 | 修改范围 | 入口文档 |
 | --- | --- |
 | 通道、会话、事件、审批和调度 | [DSH 接口契约](docs/notes/dsh-api-contract.md) §3–7、§13–14、§17，以及 [Profile 设计](docs/design/v4-定稿与实施计划.md) §7。 |
+| 插件化扩展点与适配器注销 | [消息通道扩展契约](docs/notes/channel-extension-contract.md)和[重构计划](docs/design/plugin-architecture-plan.md) §4.3–4.4；M1b 注销原语不等同于 M4b 完整热卸载。 |
 | 通道适配器、入站回调和平台降级 | [ChannelAdapter 契约](packages/channel-core/src/protocol.js)、DSH 接口契约 §18 和[消息通道设计](docs/design/reliable-upgrade-and-messaging.md)。 |
 | 工具、动态提示词、角色委派和 Web 设置 | DSH 接口契约 §16、§20–21 和[角色与后台任务设计](docs/design/agent-delegation.md)。 |
 | Bundle、preset 或宿主版本 | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)顶部说明、[生成器](deploy/gen-preset.mjs)的替换次数与引用校验，以及 DSH 接口契约 §2、§9、§15。 |

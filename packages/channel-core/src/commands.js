@@ -1,3 +1,4 @@
+import { readonlyCopy } from './extensions.js';
 import { randomBytes } from 'node:crypto';
 import { createImControls } from './im-controls.js';
 import { describeEntry, ENTRY_FIELDS } from './entry-settings.js';
@@ -18,7 +19,7 @@ import { parseRouteKey, routeKey } from './util.js';
  */
 
 /** 命令注册表：既驱动 /help，也驱动 Telegram 的客户端菜单（单一来源）。 */
-const REGISTRY = Object.freeze([
+export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'help', description: '命令说明' },
   { name: 'status', input: '[full]', description: '进程、通道、会话与心跳状态' },
   { name: 'whoami', input: '[full]', description: '当前聊天、话题与用户标识' },
@@ -49,7 +50,7 @@ const REGISTRY = Object.freeze([
   { name: 'upgrade', input: '[check|run|status]', description: '检查 DSH 版本并执行服务升级' }
 ]);
 
-const KNOWN = new Set(REGISTRY.map((command) => command.name));
+const KNOWN = new Set(BUILTIN_COMMANDS.map((command) => command.name));
 
 /**
  * 群里的命令会带 bot 用户名：`/new@example_bot standard`。
@@ -59,20 +60,23 @@ const COMMAND = /^\/([a-zA-Z][a-zA-Z0-9_-]*)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?
 
 /**
  * @param {string} text
+ * @param {(name:string)=>boolean} [additional]
  * @returns {{ name: string, args: string } | undefined}
  */
-export function parseCommand(text) {
+export function parseCommand(text, additional = () => false) {
   const match = COMMAND.exec(text.trim());
   if (match === null) return undefined;
   let name = (match[1] ?? '').toLowerCase();
   // Telegram 客户端第一次打开 bot 会自动发 /start：当成 /help，别浪费一次模型回合。
   if (name === 'start') name = 'help';
-  if (!KNOWN.has(name)) return undefined;
+  if (!KNOWN.has(name) && !additional(name)) return undefined;
   return { name, args: (match[2] ?? '').trim() };
 }
 
 /**
  * @param {object} deps
+ * @param {ReturnType<import('./extensions.js').createChannelExtensions>} [deps.extensions]
+ * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
  * @param {{ info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
  * @param {import('./audit.js').AuditLog} deps.audit
  * @param {import('./runtime.js').RuntimeState} deps.state
@@ -109,10 +113,10 @@ export function parseCommand(text) {
  * @param {{ skip: (routeKey: string, userId?:string, reference?:string) => number, pendingRefs?:(key:string,owner:string)=>string[] }} deps.approvals
  * @param {(context?: { routeKey?: string }) => Promise<Record<string, unknown>>} deps.report
  * @param {(event:import('./protocol.js').InboundEvent,text:string)=>Promise<void>|undefined} deps.ackChoice
- * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][]}) => Promise<{ messageId?: string }>} deps.sendDirect
+ * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][],owner?:string}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, tasks, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageUpgrade, upgrade, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
@@ -183,13 +187,14 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
    * @returns {Promise<{ handled: boolean }>}
    */
   async function handle(event, context) {
-    const chat = { channel: context.route.channel, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
+    const chat = { channel: context.route.channel, account: context.route.account, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
     const reply = async (/** @type {string} */ text,
       /** @type {import('./protocol.js').Button[][]|undefined} */ buttons = undefined) => {
       // 只有 /status、/whoami 默认把家目录缩成 ~；其它命令（以及显式 full）保留原文，
       // 否则用户要绝对路径时会被抹掉。
-      await sendDirect(chat, text, buttons === undefined ? undefined : { buttons });
+      await sendDirect(chat, text, { owner: event.userId, ...(buttons === undefined ? {} : { buttons }) });
     };
+    if (isAuthorized && !isAuthorized(event)) return { handled: true };
     audit.record('command', {
       channel: context.route.channel,
       chatId: context.route.chatId,
@@ -199,6 +204,22 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     });
 
     try {
+      const spec = extensions?.command(event.command.name);
+      if (spec) {
+        if (!allowed(spec.permission ?? 'any', event)) {
+          audit.record('command-denied', { channel:event.channel, userId:event.userId, name:spec.name });
+          await reply('无权执行该命令。');
+          return { handled:true };
+        }
+        const sessionId = context.stores.routes.get(context.routeKey)?.sessionId;
+        const result = await spec.handler({ event:readonlyCopy(event), command:Object.freeze({...event.command}),
+          route:readonlyCopy(context.route), routeKey:context.routeKey, ...(sessionId === undefined ? {} : {sessionId}), reply,
+          createCallback:(prefix,payload,ttlMs) => /** @type {NonNullable<typeof extensions>} */ (extensions).createCallback({
+            prefix, routeKey:context.routeKey, actor:event.userId, payload, ttlMs, permission:spec.permission ?? 'any'
+          }) });
+        if (typeof result === 'string') await reply(result);
+        return {handled:true};
+      }
       switch (event.command.name) {
         case 'delivery': {
           const binding = context.stores.routes.get(context.routeKey);
@@ -213,7 +234,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
           await reply(await restoreTopic(event, context));
           return { handled: true };
         case 'help':
-          await reply(helpText(event.command.args, entryPolicy(context.route).supported));
+          await reply(helpText(event.command.args, entryPolicy(context.route).supported, commandList()));
           return { handled: true };
         case 'status':
           await reply(await statusText(event, context));
@@ -980,8 +1001,8 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
           allowed: true
         });
         await ackChoice(event, '已取消升级')?.catch(() => undefined);
-        const chat = { channel: context.route.channel, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
-        await sendDirect(chat, '已取消升级。');
+        const chat = { channel: context.route.channel, account: context.route.account, chatId: context.route.chatId, ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId }) };
+        await sendDirect(chat, '已取消升级。', { owner:event.userId });
         return true;
       }
       await ackChoice(event, '正在启动升级…')?.catch(() => undefined);
@@ -998,7 +1019,7 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
       await ackChoice(event, '正在处理')?.catch(() => undefined);
       if (action === 'next' || action === 'prev') {
         const page = offered.page + (action === 'next' ? 1 : -1);
-        if (page >= 0 && page * 8 < offered.items.length) await sendDirect(context.route, '选择 ' + offered.command + ' · 第 ' + (page + 1) + ' 页', { buttons: pickerButtons(event, context, offered.command, offered.items, page) });
+        if (page >= 0 && page * 8 < offered.items.length) await sendDirect(context.route, '选择 ' + offered.command + ' · 第 ' + (page + 1) + ' 页', { owner:event.userId, buttons: pickerButtons(event, context, offered.command, offered.items, page) });
       } else {
         const item = offered.items[Number(action)];
         if (item) await handle({ ...event, command: { name: offered.command, args: item.args } }, context);
@@ -1017,13 +1038,43 @@ export function createCommands({ logger, audit, state, workspaceDir, sessionCont
     return true;
   }
 
-  return { handle, handleChoice, parse: parseCommand, list: () => REGISTRY.map(({ name, description }) => ({ name, description })) };
+  /** @param {import('./extensions.js').CommandPermission} permission @param {import('./protocol.js').InboundEvent} event */
+  function allowed(permission, event) {
+    if (isAuthorized && !isAuthorized(event)) return false;
+    if (permission === 'entry') return canManageEntry(event);
+    if (permission === 'notify') return canManageNotify(event);
+    if (permission === 'owner') return (canManageUpgrade ?? canManageNotify)(event);
+    return true;
+  }
+  function commandList() { return [...BUILTIN_COMMANDS, ...(extensions?.commands() ?? [])].filter(spec => !('hidden' in spec && spec.hidden)); }
+  /** @param {import('./protocol.js').InboundEvent} event @param {Parameters<typeof handle>[1]} context */
+  async function handleExtensionCallback(event, context) {
+    if (!event.callback || !extensions) return false;
+    const claim = extensions.claimCallback(event.callback.data, context.routeKey, event.userId, permission => allowed(permission,event));
+    if (!claim) return false;
+    audit.record('callback', {channel:event.channel,account:event.account,userId:event.userId,routeKey:context.routeKey,status:claim.status});
+    await ackChoice(event, claim.status === 'claimed' ? '正在处理' : claim.status === 'denied' ? '无权操作该按钮。' : '操作已失效，请重新查询。')?.catch(() => undefined);
+    if (claim.status !== 'claimed') return true;
+    const reply = async (/** @type {string} */ text) => { await sendDirect(context.route, text, { owner:event.userId }); };
+    try {
+      const text = await claim.handler({event:readonlyCopy(event),route:readonlyCopy(context.route),routeKey:context.routeKey,actor:event.userId,payload:claim.payload,reply});
+      if (typeof text === 'string') await reply(text);
+    } catch (error) {
+      logger.error('扩展回调失败：' + messageOf(error));
+      await reply('操作执行失败，请查看服务日志。');
+    }
+    return true;
+  }
+  return { handle, handleChoice, handleExtensionCallback,
+    parse: (/** @type {string} */ text) => parseCommand(text, name => extensions?.command(name) !== undefined),
+    list: () => commandList().map(({name,description}) => ({name,description})) };
+
 }
 
-/** @param {string} requested @param {string[]} replyModes @returns {string} */
-function helpText(requested, replyModes) {
+/** @param {string} requested @param {string[]} replyModes @param {Array<{name:string,input?:string,description:string}>} registry @returns {string} */
+function helpText(requested, replyModes, registry) {
   if (requested !== '') {
-    const item = REGISTRY.find(({ name }) => name === requested.replace(/^\//u, ''));
+    const item = registry.find(({ name }) => name === requested.replace(/^\//u, ''));
     if (!item) return '未识别该命令。发送 /help 查看列表。';
     const usage = '/' + item.name + (item.input === undefined ? '' : ' ' + item.input);
     return item.name === 'display' ? usage + '\n' + Object.entries(ENTRY_FIELDS).filter(([name]) => name !== 'input')
@@ -1031,7 +1082,7 @@ function helpText(requested, replyModes) {
       '\n作用于当前聊天或话题，从下一条消息起生效。' : usage + ' — ' + item.description;
   }
   const lines = ['可用命令（不会进模型上下文）：'];
-  for (const command of REGISTRY) {
+  for (const command of registry) {
     lines.push(`/${command.name}${command.input === undefined ? '' : ` ${command.input}`} — ${command.description}`);
   }
   lines.push('', 'Telegram 群可用 /new@BotName 指定机器人。/compact、/goal、/plan 和 /permission 由当前 Harness 预设提供。');

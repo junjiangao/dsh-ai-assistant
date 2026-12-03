@@ -2,7 +2,9 @@ import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync
 import { join } from 'node:path';
 import { AuditLog } from './audit.js';
 import { createApprovals } from './approvals.js';
-import { createCommands } from './commands.js';
+import { createOwnerPolicy } from './owner-policy.js';
+import { createChannelExtensions, readonlyCopy } from './extensions.js';
+import { BUILTIN_COMMANDS, createCommands } from './commands.js';
 import { registerEntrySettings } from './entry-settings-web.js';
 import { maskProxyUrl } from './proxy.js';
 import { createEntrySettings, validEntryRoute } from './entry-settings.js';
@@ -53,6 +55,12 @@ export const name = 'channel-core';
 export const inject = ['sessionController'];
 
 export const VERSION = '0.1.0';
+/** @typedef {import('./extensions.js').ChannelCommandSpec} ChannelCommandSpec */
+/** @typedef {import('./extensions.js').ChannelCommandContext} ChannelCommandContext */
+/** @typedef {import('./extensions.js').CallbackContext} CallbackContext */
+/** @typedef {import('./extensions.js').InboundTransformSpec} InboundTransformSpec */
+/** @typedef {import('./extensions.js').OutboundRouteResolverSpec} OutboundRouteResolverSpec */
+/** @typedef {import('./extensions.js').RouteResolution} RouteResolution */
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
 export { isAlive, LockHeldError, PidLock, writeJsonAtomicSync };
@@ -66,7 +74,7 @@ export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, mas
  * 提供 `channelCore` 服务，适配器（`@junjiangao/channel-telegram`）通过 `registerAdapter` 接入；
  * 会话、路由、去重、账本、限速、提问、心跳与单实例锁都在这里，适配器一律不重复实现。
  *
- * 生命周期：持有 pid 锁 → 起心跳 → 恢复账本 → 等适配器注册 → 收事件。dispose 时逆序释放，
+ * 生命周期：持有 pid 锁 → 起心跳 → 恢复账本 → 等适配器注册 → 收事件。dispose 通过显式生命周期协调器停看门狗、停通道、落盘并释放锁，
  * 且**不注册**自己的 signal handler / `process.exit`（设计文档 §9.5，信号由启动器兜底）。
  *
  * @param {any} ctx Cordis 插件上下文
@@ -77,7 +85,9 @@ export function apply(ctx, rawConfig = {}) {
   // 兜底：patch 层已按启动参数关掉这些行；即便有人手工改了 patch，也不在 --once/--doctor 里起通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
-  const config = resolveCoreConfig(rawConfig);
+  const baseConfig = resolveCoreConfig(rawConfig);
+  const ownerPolicy = createOwnerPolicy(baseConfig.owners);
+  const config = Object.freeze({...baseConfig,owners:ownerPolicy.owners});
   const groupPolicies = configuredGroupRouting(rawConfig.groupRouting);
   const admins = rawConfig.entryAdministrators ?? [];
   if (!Array.isArray(admins) || admins.some((row) => !validEntryRoute(row) || typeof (/** @type {any} */ (row)).userId !== 'string')) {
@@ -170,6 +180,24 @@ export function apply(ctx, rawConfig = {}) {
   const stores = new Map();
   /** @type {Map<string, import('./protocol.js').ChannelAdapter>} */
   const adapters = new Map();
+  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,menu:Promise<void>,unregister?:Promise<void>}>} */
+  const registrations = new Map();
+  let stopping = false;
+  const extensions = createChannelExtensions({reservedCommands:BUILTIN_COMMANDS.map(item=>item.name),now:()=>clock.now(),changed:refreshCommandMenus});
+  function refreshCommandMenus() {
+    for (const [id, owned] of registrations) {
+      if (!owned.active || !owned.adapter.setCommandMenu) continue;
+      owned.menu = owned.menu.catch(()=>undefined).then(async () => {
+        if (registrations.get(id) !== owned || !owned.active) return;
+        await owned.adapter.setCommandMenu?.(commands.list());
+      }).catch(error=>logger.warn('通道 '+id+' 命令菜单同步失败：'+String(error)));
+    }
+  }
+  /** @param {InboundEvent} event */
+  function isAuthorized(event) { return adapterFor(event.channel) !== undefined && ownerPolicy.authorized(event,event.userId); }
+  /** @param {import('./entry-settings.js').EntryRoute} route @param {string} [owner] */
+  function authorizeOutbound(route,owner) { return adapterFor(route.channel) !== undefined && ownerPolicy.authorized(route,owner); }
+
 
   /**
    * @param {string} channel
@@ -221,19 +249,20 @@ export function apply(ctx, rawConfig = {}) {
 
   /** @param {string} channel @returns {import('./protocol.js').ChannelAdapter | undefined} */
   function adapterFor(channel) {
-    return adapters.get(channel);
+    return registrations.get(channel)?.active ? adapters.get(channel) : undefined;
   }
 
   /**
    * 当前生效的默认通知路由（供 outbound 用）。状态文件优先于环境变量；
    * 通道还没注册适配器时也照样返回——出站会自己降级成"发不出去"并留痕。
-   * @returns {{ routeKey: string, route: import('./notify.js').NotifyRoute, stores: ChannelStores } | undefined}
+   * @returns {{ routeKey: string, route: import('./notify.js').NotifyRoute, stores: ChannelStores, owner?:string } | undefined}
    */
   function resolveNotify() {
     const effective = notify.effective();
     if (effective.mode !== 'on' || effective.route === undefined) return undefined;
     const route = effective.route;
-    return { routeKey: routeKeyOf(route), route, stores: storeFor(route.channel) };
+    const origin = allRoutes().find(item=>routeKeyOf(item.route)===routeKeyOf(route));
+    return { routeKey:routeKeyOf(route), route, stores:storeFor(route.channel), owner:origin?.entry.userId };
   }
 
   /** @param {string} sessionId */
@@ -256,7 +285,8 @@ export function apply(ctx, rawConfig = {}) {
   };
 
   const outbound = createOutbound({ config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
-    resolveNotify, entryPolicy, resolveOrigin, storeFor, scheduleRoutes: scheduleRouteLookup });
+    resolveNotify, entryPolicy, resolveOrigin, storeFor, scheduleRoutes: scheduleRouteLookup,
+    resolveExtensionRoute:extensions.resolveOutbound, authorize:authorizeOutbound });
   const profileDir = ctx.get('profileContext')?.dir ?? config.channelsDir;
   const agentSettings = createAgentSettings({
     path: join(profileDir, 'assistant-agent-settings.json'), rawAgents: rawConfig.agents,
@@ -282,7 +312,7 @@ export function apply(ctx, rawConfig = {}) {
     dir: config.channelsDir, timeoutMs: () => agentSettings.read().taskTimeoutMs, ctx, logger,
     authorized: (task) => agentRouting.enabled && (config.owners[task.route.channel] ?? []).includes(task.owner),
     isReachable: async (task) => (await adapterFor(task.route.channel)?.probe())?.ok === true,
-    send: (task, text) => outbound.sendDirect(task.route, text, { throws: true }),
+    send: (task, text) => outbound.sendDirect(task.route, text, { throws: true, owner:task.owner }),
     prepareWorkspace: (role) => roleWorkspaces.prepare(role, config.workspaceDir),
     attachWorkspace: (id, role, cwd) => roleWorkspaces.record(id, role, cwd)
   });
@@ -316,6 +346,19 @@ export function apply(ctx, rawConfig = {}) {
     roleOf: (roleId) => agentRouting.roles.get(roleId),
     send: (chat, text) => outbound.sendDirect(/** @type {any} */ (chat), text)
   });
+
+  // 内置解析器先占首位；M3b 迁入 assistant-tasks 时沿用相同三态契约。
+  extensions.registerOutboundRouteResolver({id:'channel-core.schedule-routes',order:-1000,resolve(context) {
+    if (context.source !== 'schedule') return {status:'not-applicable'};
+    for (const id of context.scheduleIds) {
+      const record = scheduleRoutes?.routeOf(id);
+      if (!record?.channel || !record.account || !record.chatId) continue;
+      if (!record.owner || !ownerPolicy.authorized({channel:record.channel,account:record.account},record.owner)) return {status:'denied',reason:'schedule-owner-denied'};
+      return {status:'resolved',route:{channel:record.channel,account:record.account,chatId:record.chatId,owner:record.owner,
+        ...(record.threadId === undefined ? {} : {threadId:record.threadId})}};
+    }
+    return {status:'not-applicable'};
+  }});
 
   /**
    * 建任务时实时捕获物理入口。
@@ -534,6 +577,7 @@ export function apply(ctx, rawConfig = {}) {
   );
 
   const commands = createCommands({
+    extensions,isAuthorized,
     logger,
     audit,
     state,
@@ -567,11 +611,18 @@ export function apply(ctx, rawConfig = {}) {
     notify
   });
   const inbound = createInbound({
-    config,
+    config, isAuthorized, transformInbound:extensions.transformInbound,
     nativeReplies: {
       open: (event, queued, options) => {
         const reply = adapterFor(event.channel)?.openReply?.(event, queued, options);
-        return reply === undefined ? undefined : { ...reply, presentation: options };
+        if (reply === undefined) return undefined;
+        const adapter = adapterFor(event.channel);
+        const allowed = () => adapterFor(event.channel) === adapter && isAuthorized(event);
+        return { ...reply, presentation:options,
+          update:(text,stage)=>{if(allowed())reply.update(text,stage);},
+          finish:async text=>{if(!allowed())throw new Error('原生回复入口已撤销');return await reply.finish(text);},
+          cancel:async text=>{if(allowed())await reply.cancel(text);}
+        };
       },
       track: outbound.trackReply,
       take: outbound.takeReply
@@ -828,50 +879,64 @@ export function apply(ctx, rawConfig = {}) {
    * @returns {import('./protocol.js').ChannelHost}
    */
   function registerAdapter(adapter) {
-    if (typeof adapter?.id !== 'string' || adapter.id.trim() === '') throw new TypeError('channel-core: adapter.id 必须是非空字符串');
-    if (adapters.has(adapter.id)) throw new Error(`channel-core: 通道 ${adapter.id} 已经注册过`);
+    if (stopping) throw new Error('channel-core 已停止');
+    if (typeof adapter?.id !== 'string' || !adapter.id.trim()) throw new TypeError('channel-core: adapter.id 必须是非空字符串');
+    if (registrations.has(adapter.id)) throw new Error(`channel-core: 通道 ${adapter.id} 已经注册过`);
+    const account = adapter.account ?? 'default';
+    if (typeof account !== 'string' || !account.trim()) throw new Error('adapter.account 必须非空');
+    const policy = ownerPolicy.register(adapter.id,account,adapter.owners);
     const store = storeFor(adapter.id);
-    adapters.set(adapter.id, adapter);
-    audit.record('adapter-registered', { channel: adapter.id });
+    const owned = {adapter,active:true,menu:Promise.resolve(),unregister:/** @type {Promise<void>|undefined} */(undefined)};
+    registrations.set(adapter.id,owned);
+    adapters.set(adapter.id,adapter);
+    const active = () => registrations.get(adapter.id) === owned && owned.active;
+    audit.record('adapter-registered',{channel:adapter.id,account});
     logger.info(`通道 ${adapter.id} 已注册`);
-
     /** @type {import('./protocol.js').ChannelHost} */
     const host = {
-      ingest: (event, options) => serializeEntry(event, () => inbound.ingest(event, options)),
-      cursor: { get: () => store.cursor.get() },
-      advanceCursor: async (next) => await store.cursor.advance(next),
-      reportPoll: (ts) => {
-        state.recordPoll(ts);
-        heartbeat.update({ lastPoll: ts });
+      ingest:async (event,options) => {
+        if (!active() || event.channel !== adapter.id || event.account !== account) return {status:'denied',detail:'adapter-unavailable'};
+        return await serializeEntry(event,()=>active() ? inbound.ingest(event,options) : Promise.resolve({status:'denied',detail:'adapter-unavailable'}));
       },
-      reportError: (error) => {
-        state.recordError(error);
-        heartbeat.update({ lastError: state.lastError });
-        audit.record('adapter-error', { channel: adapter.id, error: error instanceof Error ? error.message : String(error) });
+      cursor:{get:()=>store.cursor.get()},
+      advanceCursor:async next => active() ? await store.cursor.advance(next) : {advanced:false},
+      reportPoll:ts=>{if(active()){state.recordPoll(ts);heartbeat.update({lastPoll:ts});}},
+      reportError:error=>{if(active()){state.recordError(error);heartbeat.update({lastError:state.lastError});audit.record('adapter-error',{channel:adapter.id,error:String(error)});}},
+      reportHealth:detail=>{if(active()){heartbeat.report(adapter.id,detail);if(typeof detail?.ok==='boolean'){state.lastGetMeOk=detail.ok;heartbeat.update({lastGetMeOk:detail.ok});}}},
+      saveAttachment:async input=>{if(!active())throw new Error('通道已注销');return await saveAttachment(adapter.id,input);},
+      inboxDir:join(config.workspaceDir,'inbox'),stats:()=>({inFlight:state.inFlightCount,queueDepth:pacer.totalDepth}),
+      log:{info:message=>logger.info(`[${adapter.id}] ${message}`),warn:message=>logger.warn(`[${adapter.id}] ${message}`)},
+      async updateOwners(owners) {
+        if (!active()) throw new Error('通道已注销');
+        policy.update(owners);
+        audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});
+        await outbound.revokeUnauthorized();
       },
-      reportHealth: (detail) => {
-        heartbeat.report(adapter.id, detail);
-        if (typeof detail?.ok === 'boolean') {
-          state.lastGetMeOk = detail.ok;
-          heartbeat.update({ lastGetMeOk: detail.ok });
-        }
-      },
-      saveAttachment: async (input) => await saveAttachment(adapter.id, input),
-      inboxDir: join(config.workspaceDir, 'inbox'),
-      stats: () => ({ inFlight: state.inFlightCount, queueDepth: pacer.totalDepth }),
-      log: { info: (message) => logger.info(`[${adapter.id}] ${message}`), warn: (message) => logger.warn(`[${adapter.id}] ${message}`) }
-    };
-
-    // 恢复必须等适配器注册后做：否则没有出站通道，中断提示发不出去。
-    void (async () => {
-      try {
-        await outbound.recoverInterrupted(adapter.id);
-        await questions.expireStale(store);
-        await notifyIdentityChange(adapter.id);
-        await upgrade.reportPostRestart(adapter.id);
-      } catch (error) {
-        logger.warn(`通道 ${adapter.id} 的启动对账失败：${String(error)}`);
+      unregister() {
+        if (owned.unregister) return owned.unregister;
+        owned.active = false;
+        owned.unregister = (async()=>{
+          try { await outbound.revokeUnauthorized('adapter-unregistered'); }
+          finally { await adapter.stop(); }
+          if (registrations.get(adapter.id) !== owned) return;
+          registrations.delete(adapter.id); adapters.delete(adapter.id); policy.dispose();
+          heartbeat.report(adapter.id,{ok:false,state:'unregistered'});
+          audit.record('adapter-unregistered',{channel:adapter.id,account});
+        })();
+        return owned.unregister;
       }
+    };
+    refreshCommandMenus();
+    void (async()=>{
+      try {
+        if (!active()) return;
+        await outbound.recoverInterrupted(adapter.id);
+        if (!active()) return;
+        await questions.expireStale(store);
+        if (!active()) return;
+        await notifyIdentityChange(adapter.id);
+        if (active()) await upgrade.reportPostRestart(adapter.id);
+      } catch(error) {logger.warn(`通道 ${adapter.id} 的启动对账失败：${String(error)}`);}
     })();
     return host;
   }
@@ -1007,6 +1072,21 @@ export function apply(ctx, rawConfig = {}) {
     version: VERSION,
     config,
     registerAdapter,
+    registerCommand:extensions.registerCommand,
+    registerCallback:extensions.registerCallback,
+    createCallback:extensions.createCallback,
+    registerInboundTransform:extensions.registerInboundTransform,
+    /** @param {import('./extensions.js').OutboundRouteResolverSpec} spec */
+    registerOutboundRouteResolver(spec) {
+      if ((spec.order ?? 0) < 0) throw new Error('外部出站解析器 order 必须非负');
+      return extensions.registerOutboundRouteResolver(spec);
+    },
+    /** @param {string} sessionId @param {{history?:boolean}} [options] */
+    resolveMessageBinding(sessionId,{history=false}={}) {
+      const found = history ? resolveOrigin(sessionId) : resolveRoute(sessionId);
+      return found === undefined ? undefined : readonlyCopy({routeKey:found.routeKey,route:found.route,entry:found.entry});
+    },
+    listMessageBindings:()=>readonlyCopy(allRoutes().map(({routeKey,route,entry})=>({routeKey,route,entry}))),
     /** @param {string} sessionId */
     memoryScope(sessionId) {
       const task = tasks.findChild(sessionId);
@@ -1066,7 +1146,10 @@ export function apply(ctx, rawConfig = {}) {
     void roleWorkspaces.retry().catch(() => logger.warn('会话工作区补挂失败'));
   }, 15_000).unref();
   teardownResources = async () => {
+    stopping = true;
+    for (const owned of registrations.values()) owned.active = false;
     clearInterval(workspaceRetry);
+    extensions.dispose();
     upgrade.dispose();
     approvals.dispose();
     questions.dispose();

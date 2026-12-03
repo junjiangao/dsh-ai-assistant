@@ -1,0 +1,94 @@
+# 消息通道扩展契约（M1b）
+
+基线：DSH `0.2.3-alpha.3`；2026-12-02 实现 M1b。扩展通过 `channelCore` 服务接入，服务端依赖限于 Node.js 内建模块及本仓库包。接口类型位于 `packages/channel-core/src/extensions.js`，并从包入口提供 JSDoc 类型别名。
+
+## 注册与清理
+
+| 接口 | 参数与结果 |
+| --- | --- |
+| `registerCommand(spec)` | `name`、`description`、`handler(context)`；可选 `input`、`permission`、`hidden`。返回幂等 disposer |
+| `registerCallback(prefix, handler)` | 注册按钮处理器；返回 disposer，注销时同时撤销该注册的待处理票据 |
+| `createCallback(spec)` | 根据 `prefix`、`routeKey`、`actor` 和可选的 `payload`、`ttlMs`、`permission` 签发一次性回调数据 |
+| `registerInboundTransform(spec)` | `id`、`transform(input, context)`、可选整数 `order`。返回 disposer |
+| `registerOutboundRouteResolver(spec)` | `id`、同步 `resolve(context)`、可选非负整数 `order`。返回 disposer |
+| `resolveMessageBinding(sessionId, { history? })` | 查询当前绑定；`history: true` 包含历史来源。只返回深度只读的 `routeKey`、`route`、`entry` |
+| `listMessageBindings()` | 深度只读绑定列表；不暴露状态库或可写对象 |
+
+同类 ID 或命令名冲突时注册直接失败。注册时复制并冻结定义；注销只删除自己持有的注册，旧 disposer 不会删除同名后继注册。调用方使用 `ctx.effect` 将 disposer 归属插件作用域。Cordis 会并发执行多个 disposer，不能依赖它们的先后完成顺序。
+
+```js
+export const inject = ['channelCore'];
+export function apply(ctx) {
+  const core = ctx.get('channelCore');
+  ctx.effect(() => core.registerCallback('example:', () => '操作已完成。'), 'example callback');
+  ctx.effect(() => core.registerCommand({
+    name: 'example', description: '执行示例操作', permission: 'owner',
+    async handler(command) {
+      const data = command.createCallback('example:', { action: 'confirm' });
+      await command.reply('确认执行？', [[{ label: '确认', data }]]);
+    }
+  }), 'example command');
+}
+```
+
+## 命令与菜单
+
+名称为 `[a-z][a-z0-9_]{0,31}`，描述为 3–256 字符；内置命令及 `/start` 别名不可覆盖。处理器返回字符串时核心代发回复，返回 `void` 时可自行调用上下文的 `reply`。上下文包含只读事件、命令参数、物理入口、角色对应的 `routeKey` 及可选的 `sessionId`，不提供可写状态库。
+
+| `permission` | 含义 |
+| --- | --- |
+| `any`（默认） | 已通过入口 owner 门禁的用户 |
+| `entry` | 入口展示设置管理者：私聊 owner、单 owner 群或显式入口管理员 |
+| `notify` | 单 owner 入口或显式入口管理员 |
+| `owner` | 与升级操作相同的管理谓词：私聊 owner，或有管理权限的群 owner |
+
+所有命令先执行 owner 校验并记录统一 `command` 审计，再分派处理器。`hidden` 命令不出现在 `/help` 和菜单。命令注册与注销会串行刷新支持 `setCommandMenu` 的适配器；队列执行前核对注册所有权，已注销适配器不再同步。Telegram 保留 default、all_private_chats、all_group_chats 三种 scope，群菜单排除私聊 `/topic`。
+
+## 回调票据
+
+扩展回调只接受核心签发的短票据。前缀必须为小写字母开头、以 `:` 结尾的 ASCII 名称，长度不超过 30；系统保留 `q:`、`a:`、`ap:`、旧提问编码，以及现有 `im-think:`、`im-select:`、`im-upgrade:` 处理器的前缀。M2a 抽离运维桥时再释放升级前缀。
+
+命令上下文的 `createCallback(prefix, payload?, ttlMs?)` 自动绑定当前物理账号、聊天、Topic、角色路由、操作者与命令权限。默认 TTL 为 300 秒，可设置为 1ms–24 小时；最多保留 1024 个待处理票据，过期项先回收。数据最长 46 字节，满足 Telegram 的 64 字节限制。payload 为深度只读副本。
+
+认领时重新校验 owner、命令权限、入口、操作者与 TTL，验证通过后先删除票据再执行处理器。重复点击、旧注册票据及过期票据不执行处理器。ACK 与 `callback` 审计由核心统一负责；处理器通过上下文 `reply` 回复或直接返回字符串。调用顶层 `core.createCallback` 时由调用方显式指定入口、操作者和所需权限；消息命令优先使用命令上下文方法。
+
+## 入站转换
+
+普通消息依次经过收据去重、owner 校验、命令/问答等拦截、角色路由和附件准备，再执行转换，最后调用 DSH `prompt`。既有 STT 暂时先于扩展转换执行，M2b 再迁入独立能力包。带附件的 `/plan` 使用同一转换入口。重复收据、未授权事件和已被命令处理的输入不进入普通消息转换。
+
+转换器按 `order` 从小到大执行，同值保持注册顺序。`input` 包含只读 `text` 和附件快照，`context` 包含深度只读的完整归一化事件，以及 `requestId` 和可选的 `sessionId`。身份、路由、收据键与请求 ID 不通过可写引用暴露。
+
+转换返回值只允许以下字段，不支持替换身份、路径或附件文件标识：
+
+```js
+{ text: '加工后的正文', transcripts: [{ index: 0, text: '转写文本', error: '可选降级说明' }] }
+```
+
+`transcripts` 只能更新已存在的 voice/audio 附件。转换异常或返回值不符合契约时返回入站 `failed`，不推进收据与游标，不提交模型。预期可以降级的能力（例如 STT）应自行捕获异常并返回转写错误说明。提交前再次核对 owner，覆盖下载与转换期间发生的撤销。
+
+## 出站解析
+
+解析器必须同步返回三态之一；异步 Promise、异常及无效返回值均按拒投处理：
+
+```js
+{ status: 'resolved', route: { channel, account, chatId, threadId, owner } }
+{ status: 'not-applicable' }
+{ status: 'denied', reason: '说明' }
+```
+
+`threadId` 可省略，其他目标字段必须非空。核心重新校验目标账号与 owner，并自行取得状态库。解析上下文包括 `sessionId`、`source`（`schedule` 或非调度的 `user`）和只读 `scheduleIds`；`source: 'user'` 本身不保证存在 IM 绑定，需通过绑定查询确认来源。
+
+当前顺序是内置 schedule-routes 解析器（保留 order -1000）、外部解析器、既有会话来源、默认通知。后两项仅按既有规则用于调度回合。`not-applicable` 继续，`denied` 或异常立即结束，不能回落到其他入口。M3b 将内置调度解析器迁入任务包。调度来源分类及 `(routeKey, sessionId, turn)` 投递隔离留在核心，解析器注销不改变 unattended 分类，不消耗日常用户回合的在途名额。
+
+传输调用前重新检查目标、owner 和当前适配器，覆盖限速排队期间的撤销；已有草稿、终稿、附件和企微原生回复沿用同一授权边界。
+
+## 适配器 owners 与注销
+
+一个适配器 ID 绑定一个账号，`adapter.account` 默认为 `default`；host 拒绝其他账号或其他通道 ID 的入站。现有 TG / 企微适配器均已声明账号。
+
+- 核心 `owners[id]` 键存在时始终优先，包括显式 `[]`；键缺少时采纳 `adapter.owners`，两者不做并集。
+- Telegram 自报 `TELEGRAM_OWNER_ID`，企微自报实例 `allowedUsers`。传输层自己的白名单仍独立生效。
+- `host.updateOwners(list)` 更新适配器的内存声明并撤销不再授权的在途投递；核心显式配置不被该方法覆盖，持久配置仍由所属插件维护。
+- `host.unregister()` 同步停止接收新入站，再等待适配器停止与清理；重复调用返回同一个 Promise。成功后允许同 ID 重新注册，旧 host 不再推进游标、写附件或汇报新实例状态。清理或停止失败时保留 ID 占位，防止另一个实例争用未确认释放的资源。
+
+M1b 的注销原语尚未包含 M4b 的有界 drain、独立 stop 超时、完整 epoch/tombstone 与隔离态恢复，不能据此宣称已完成任意在途任务下的无损热重载。代码升级仍走受管重启。

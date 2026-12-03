@@ -11,6 +11,8 @@ import { canonicalWorkspacePath } from './workspace.js';
  * 2. 收据先落盘、游标后落盘：崩溃在两者之间时，重投会命中收据而不会二次提交。
  *
  * @param {object} deps
+ * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
+ * @param {ReturnType<import('./extensions.js').createChannelExtensions>['transformInbound']} [deps.transformInbound]
  * @param {import('./config.js').CoreConfig} deps.config
  * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined,
  * track:(sessionId:string,requestId:string,reply:import('./protocol.js').NativeReply)=>void,
@@ -35,12 +37,12 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
  * @param {(route: import('./protocol.js').ChatRef & { channel: string, account: string }) => Promise<unknown> | undefined} [deps.typing] 提前打一次「正在输入」（失败只记日志，不影响入站；返回 undefined 表示适配器不支持）
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
- * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean> }} deps.commands
+ * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean>, handleExtensionCallback?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @param {(input: { path: string, kind: string }) => Promise<{ text?: string, error?: string }>} [deps.transcribe] 语音转写（未配置时不传）
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
+export function createInbound({ config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, transcribe, typing }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -124,7 +126,7 @@ export function createInbound({ config, nativeReplies, claimGroup, admitPlatform
 
     // 2. 授权：越权**不回消息**（避免探测），只留审计。
     const owners = config.owners[event.channel] ?? [];
-    if (!owners.includes(event.userId)) {
+    if (!(isAuthorized ? isAuthorized(event) : owners.includes(event.userId))) {
       audit.record('denied', { channel: event.channel, userId: event.userId, chatId: event.chatId, rawId: event.rawId });
       logger.warn(`channel-core: 拒绝非白名单用户 ${event.channel}:${event.userId}`);
       return await settle(event, 'denied');
@@ -162,7 +164,11 @@ export function createInbound({ config, nativeReplies, claimGroup, admitPlatform
       if (command.name === 'plan' && event.attachments?.length && command.args !== 'off' && stores.routes.get(rk)) {
         await prepareAttachments?.(event);
         await transcribeVoice(event);
-        command.args = (composeContent({ ...event, text: command.args }, config.maxPromptChars, undefined) ?? [])
+        const planEvent = { ...event, text:command.args };
+        try { await transformInbound?.(planEvent, {requestId:`${event.channel}:${event.rawId}`,sessionId:stores.routes.get(rk)?.sessionId}); }
+        catch (error) { return {status:'failed',error}; }
+        if (isAuthorized && !isAuthorized(event)) return await settle(event, 'denied');
+        command.args = (composeContent(planEvent, config.maxPromptChars, undefined) ?? [])
           .map(({ text }) => text).join('\n');
       }
       const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
@@ -173,6 +179,11 @@ export function createInbound({ config, nativeReplies, claimGroup, admitPlatform
       return await settle(event, 'command', { detail: 'unknown-command' });
     }
     if (promptMode !== undefined && command !== undefined) event.text = command.args;
+
+    if (event.callback !== undefined && !selected?.invalid &&
+        await commands.handleExtensionCallback?.(event, { route, routeKey:rk, stores, role:selected?.role })) {
+      return await settle(event, 'command', {detail:'extension-callback'});
+    }
 
     if (event.callback !== undefined && !selected?.invalid &&
         await commands.handleChoice?.(event, { route, routeKey: rk, stores, role: selected?.role })) {
@@ -254,6 +265,12 @@ export function createInbound({ config, nativeReplies, claimGroup, admitPlatform
       // 角色和入口都确认以后才下载附件，避免被拒的消息落盘或触发转写。
       await prepareAttachments?.(event);
       await transcribeVoice(event);
+      try { await transformInbound?.(event, {requestId,sessionId}); }
+      catch (error) {
+        audit.record('inbound-failed', {channel:event.channel,rawId:event.rawId,stage:'transform',error:messageOf(error)});
+        return {status:'failed',sessionId,error};
+      }
+      if (isAuthorized && !isAuthorized(event)) return await settle(event, 'denied');
 
       // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
       const content = composeContent(event, config.maxPromptChars, createdNow ? event.topic?.name : undefined);
