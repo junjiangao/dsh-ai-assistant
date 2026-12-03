@@ -156,7 +156,7 @@ export function makeSandbox(options = {}) {
   // ── 仓库副本 ──────────────────────────────────────────────────────────────
   mkdirSync(join(repo, 'deploy', 'bin'), { recursive: true });
   const realDeploy = join(import.meta.dirname, '..', '..');
-  for (const file of ['upgrade.sh', 'upgrade-lib.mjs']) cpSync(join(realDeploy, file), join(repo, 'deploy', file));
+  for (const file of ['upgrade.sh', 'upgrade-lib.mjs', 'local-packages.mjs']) cpSync(join(realDeploy, file), join(repo, 'deploy', file));
   chmodSync(join(repo, 'deploy', 'upgrade.sh'), 0o755);
   const bundleDir = join(repo, 'packages', 'assistant-bundle');
   json(join(bundleDir, 'package.json'), {

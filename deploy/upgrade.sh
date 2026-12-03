@@ -255,6 +255,9 @@ if ! profile_out="$(lib profile --home "$ASSISTANT_HOME")"; then
 fi
 PROTOCOL="$(kv "$profile_out" protocol)"
 PROFILE_TARGET="$(kv "$profile_out" target)"
+PROFILE_BUNDLE="$(kv "$profile_out" bundle)"
+PROFILE_BUNDLE="${PROFILE_BUNDLE:-assistant-bundle}"
+case "$PROFILE_BUNDLE" in assistant-bundle|assistant-core-bundle) ;; *) die "未知组合包 $PROFILE_BUNDLE" ;; esac
 case "$PROTOCOL" in
   link|file) ;;
   *) die "无法确定 profile 的安装模式（protocol=$PROTOCOL）" ;;
@@ -280,9 +283,9 @@ fi
 
 # link 模式的仓库就是运行中的代码：预检阶段确认它与 profile 声明的目标一致。
 if [ "$PROTOCOL" = "link" ]; then
-  repo_bundle="$(realpath -m -- "$REPO_ROOT/packages/assistant-bundle" 2>/dev/null || printf '%s' "$REPO_ROOT/packages/assistant-bundle")"
+  repo_bundle="$(realpath -m -- "$REPO_ROOT/packages/$PROFILE_BUNDLE" 2>/dev/null || printf '%s' "$REPO_ROOT/packages/$PROFILE_BUNDLE")"
   target_real="$(realpath -m -- "$PROFILE_TARGET" 2>/dev/null || printf '%s' "$PROFILE_TARGET")"
-  [ "$repo_bundle" = "$target_real" ] || die "profile 的 link: 目标 $PROFILE_TARGET 不是当前仓库的 packages/assistant-bundle：请先在当前仓库跑 deploy/install.sh --link 收敛"
+  [ "$repo_bundle" = "$target_real" ] || die "profile 的 link: 目标 $PROFILE_TARGET 不是当前仓库的 packages/$PROFILE_BUNDLE：请先在当前仓库跑 deploy/install.sh --link 收敛"
 fi
 
 # ── 2. 源码模式：停服务前完成校验、worktree 与构建 ────────────────────────────

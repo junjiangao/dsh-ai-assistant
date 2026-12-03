@@ -252,3 +252,23 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 - **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
 - **Telegram 卡片缺失**：确认受管服务已读取真实的 `TELEGRAM_BOT_TOKEN`，修改后重启服务。使用占位值的默认 Profile 不会启动 Telegram。
 - **企业微信实例已连接但收不到消息**：先检查实例 `allowedUsers`，再检查 `channel-core.config.owners` 是否有同名覆盖；显式空覆盖仍会拒收。连接状态只反映传输。
+
+## 双组合与单包插件
+
+`dsh-assistant install --bundle core` 安装纯 Web 组合；`--bundle full` 是默认全功能组合。脚本模式为 `deploy/install.sh --bundle core --local`。未显式传类型时，已有 core 实例继续使用 core，首次安装默认 full。两种组合都由 runtime 持有同样的守护锁、心跳和看门狗；生产使用 `file:` 快照，`--link` 仅用于开发。
+
+基础层为 `[dsh-base, dsh-web-app, assistant-core-bundle]`，全功能再加 `assistant-bundle`。DSH 不自动激活间接 npm 依赖；基础组合统一声明稳定可选槽位，未安装的包保持 disabled，不导入其模块。独立能力层只启用对应槽位，通道层也启用唯一的 `channel-core`。全功能与单包同时选中不会重复插入行。基础组合依赖闭包不包含通道包。
+
+在仓库根目录、正确实例的 `DSH_HOME` 环境中添加：
+
+```sh
+dsh plugin --profile assistant add "file:$PWD/packages/channel-telegram"
+dsh plugin --profile assistant add "file:$PWD/packages/channel-wecom"
+dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
+```
+
+可独立添加 roles、memory、tasks、stt、ops-bridge、channel-core、Telegram 与企微；包目录均位于 `packages/`。先有 `assistant-core-bundle` 基础层，再添加能力层。管理单个通道优先启停其插件行；关闭完整组合内的一项能力不能只移除该包的独立 bundle，因为完整组合仍会启用它。运行期启停的前置条件和状态验收见热卸载说明。
+
+安装器递归检查本地 `file:` / `link:` 依赖，循环、包名冲突或源清单缺失会在 Profile 包管理操作前失败。`--link` 按依赖顺序显式连接全部本地包；生产安装仍用快照。升级新鲜度检查从每个父包的实际解析作用域查找子包，能检测多层漏装与陈旧副本。Profile 排序器去除完整组合已提供的重复能力层并保留用户额外 bundle。
+
+旧实例按 ID 覆盖的配置不需改写；安装预检会拒绝用户补丁再次 `insert` 保留 ID，需将该段改为普通 ID 覆盖。Profile 内角色设置、入口偏好与实例业务台账保持原路径。升级 checkpoint 与离线回滚仍由 Rust CLI 负责，本次没有扩大业务台账的回滚范围。

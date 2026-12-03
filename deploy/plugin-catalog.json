@@ -1,0 +1,106 @@
+{
+  "daemonDisabled": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')",
+  "always": [
+    "assistant-runtime",
+    "assistant-startup",
+    "assistant-model-fallback",
+    "assistant-roles",
+    "assistant-memory"
+  ],
+  "slots": [
+    {
+      "id": "assistant-runtime",
+      "name": "@junjiangao/assistant-runtime"
+    },
+    {
+      "id": "channel-telegram-doctor",
+      "name": "@junjiangao/channel-telegram/doctor",
+      "disabled": {
+        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
+      }
+    },
+    {
+      "id": "channel-wecom-doctor",
+      "name": "@junjiangao/channel-wecom/doctor",
+      "disabled": {
+        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
+      }
+    },
+    {
+      "id": "assistant-startup",
+      "name": "@junjiangao/assistant-startup"
+    },
+    {
+      "id": "assistant-model-fallback",
+      "name": "@junjiangao/assistant-startup/model-fallback"
+    },
+    {
+      "id": "assistant-roles",
+      "name": "@junjiangao/assistant-roles"
+    },
+    {
+      "id": "assistant-memory",
+      "name": "@junjiangao/assistant-memory"
+    },
+    {
+      "id": "assistant-tasks",
+      "name": "@junjiangao/assistant-tasks",
+      "disabled": {
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      }
+    },
+    {
+      "id": "channel-core",
+      "name": "@junjiangao/channel-core",
+      "inject": [
+        "assistantStartup"
+      ],
+      "disabled": {
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      },
+      "config": {
+        "owners": {
+          "telegram": {
+            "__jsExpr": "(process.env.TELEGRAM_OWNER_ID ?? '0').split(',').map((value) => value.trim()).filter((value) => value !== '')"
+          },
+          "wecom": {
+            "__jsExpr": "((process.env.DSH_WECOM_INSTANCES ?? '').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '')).split(',').map((value) => value.trim()).filter((value) => value !== '')"
+          }
+        }
+      }
+    },
+    {
+      "id": "assistant-stt",
+      "name": "@junjiangao/assistant-stt"
+    },
+    {
+      "id": "assistant-ops-bridge",
+      "name": "@junjiangao/assistant-ops-bridge",
+      "disabled": {
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      }
+    },
+    {
+      "id": "channel-telegram",
+      "name": "@junjiangao/channel-telegram",
+      "inject": [
+        "assistantStartup",
+        "channelCore"
+      ],
+      "disabled": {
+        "__jsExpr": "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
+      }
+    },
+    {
+      "id": "channel-wecom",
+      "name": "@junjiangao/channel-wecom",
+      "inject": [
+        "assistantStartup",
+        "channelCore"
+      ],
+      "disabled": {
+        "__jsExpr": "((process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
+      }
+    }
+  ]
+}

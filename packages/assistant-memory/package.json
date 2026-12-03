@@ -10,7 +10,8 @@
     ".": "./src/index.js"
   },
   "files": [
-    "src/"
+    "src/",
+    "cordis.patch.yml"
   ],
   "engines": {
     "node": ">=22.18.0"
@@ -20,5 +21,10 @@
   },
   "dependencies": {
     "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

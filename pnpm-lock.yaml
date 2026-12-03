@@ -23,27 +23,18 @@ importers:
 
   packages/assistant-bundle:
     dependencies:
-      '@junjiangao/assistant-memory':
-        specifier: file:../assistant-memory
-        version: link:../assistant-memory
-      '@junjiangao/assistant-ops-bridge':
-        specifier: file:../assistant-ops-bridge
-        version: link:../assistant-ops-bridge
-      '@junjiangao/assistant-roles':
-        specifier: file:../assistant-roles
-        version: link:../assistant-roles
-      '@junjiangao/assistant-runtime':
-        specifier: file:../assistant-runtime
-        version: link:../assistant-runtime
-      '@junjiangao/assistant-startup':
-        specifier: file:../assistant-startup
-        version: link:../assistant-startup
-      '@junjiangao/assistant-stt':
-        specifier: file:../assistant-stt
-        version: link:../assistant-stt
+      '@junjiangao/assistant-core-bundle':
+        specifier: file:../assistant-core-bundle
+        version: link:../assistant-core-bundle
       '@junjiangao/assistant-tasks':
         specifier: file:../assistant-tasks
         version: link:../assistant-tasks
+      '@junjiangao/assistant-stt':
+        specifier: file:../assistant-stt
+        version: link:../assistant-stt
+      '@junjiangao/assistant-ops-bridge':
+        specifier: file:../assistant-ops-bridge
+        version: link:../assistant-ops-bridge
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core
@@ -53,6 +44,21 @@ importers:
       '@junjiangao/channel-wecom':
         specifier: file:../channel-wecom
         version: link:../channel-wecom
+
+  packages/assistant-core-bundle:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
+      '@junjiangao/assistant-startup':
+        specifier: file:../assistant-startup
+        version: link:../assistant-startup
+      '@junjiangao/assistant-roles':
+        specifier: file:../assistant-roles
+        version: link:../assistant-roles
+      '@junjiangao/assistant-memory':
+        specifier: file:../assistant-memory
+        version: link:../assistant-memory
 
   packages/assistant-memory:
     dependencies:

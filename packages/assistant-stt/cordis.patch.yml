@@ -1,0 +1,4 @@
+# 由 deploy/plugin-bundles.mjs 根据唯一槽位目录生成；修改 deploy/plugin-catalog.json 后重新生成。
+# 在 assistant-core-bundle 之后启用，用户 Profile 覆盖最后应用。
+- id: assistant-stt
+  disabled: false

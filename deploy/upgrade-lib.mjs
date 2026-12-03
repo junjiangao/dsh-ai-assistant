@@ -9,6 +9,7 @@
  * 输出约定（CLI）：成功时向 stdout 打 key<TAB>value 行，失败时打错误信息到 stderr 并返回非零。
  * shell 只做 while IFS=$'\t' read -r k v 的机械解析，不解析 JSON。
  */
+import { localPackageClosure } from './local-packages.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -870,17 +871,18 @@ export function verifySourceBuild({ releaseDir, baseline }) {
 /**
  * 读取已部署 profile 的 assistant-bundle 协议（决定安装模式是否保持）。
  * @param {{ home: string }} input
- * @returns {{ protocol: 'link'|'file', target: string, manifest: string }}
+ * @returns {{ protocol: 'link'|'file', target: string, manifest: string, bundle:string }}
  */
 export function profileBundleProtocol({ home }) {
   const profileDir = join(home, 'profiles', 'assistant');
   const manifestPath = join(profileDir, 'package.json');
   const manifest = readJson(manifestPath);
   if (manifest === undefined) fail('读不到 ' + manifestPath + '（还没装过？先跑 deploy/install.sh）');
-  const spec = manifest?.dependencies?.[BUNDLE_NAME];
+  const bundle=manifest?.dependencies?.[BUNDLE_NAME] ? 'assistant-bundle':'assistant-core-bundle';
+  const spec = manifest?.dependencies?.[BUNDLE_NAME] ?? manifest?.dependencies?.['@junjiangao/assistant-core-bundle'];
   if (typeof spec !== 'string') fail(manifestPath + ' 里没有依赖 ' + BUNDLE_NAME + '（缺失说明 profile 结构已被改坏）');
-  if (spec.startsWith('link:')) return { protocol: 'link', target: resolve(profileDir, spec.slice('link:'.length)), manifest: manifestPath };
-  if (spec.startsWith('file:')) return { protocol: 'file', target: resolve(profileDir, spec.slice('file:'.length)), manifest: manifestPath };
+  if (spec.startsWith('link:')) return { protocol: 'link', target: resolve(profileDir, spec.slice('link:'.length)), manifest: manifestPath, bundle };
+  if (spec.startsWith('file:')) return { protocol: 'file', target: resolve(profileDir, spec.slice('file:'.length)), manifest: manifestPath, bundle };
   fail(['profile 里 ' + BUNDLE_NAME + ' 的协议不受支持：' + spec,
     '只接受 link:（开发）或 file:（生产快照）；其它协议请手工改成这两者之一再升级。'].join('\n'));
 }
@@ -995,33 +997,18 @@ function requireSourceManifest(name, source) {
  */
 export function bundleFreshness({ home, repoRoot }) {
   const profileDir = join(home, 'profiles', 'assistant');
-  const sourceDir = join(repoRoot, 'packages', 'assistant-bundle');
-  const installed = join(profileDir, 'node_modules', BUNDLE_NAME);
+  const profile=readJson(join(profileDir,'package.json'));
+  const name=profile?.dependencies?.['@junjiangao/assistant-core-bundle'] && !profile?.dependencies?.[BUNDLE_NAME] ? '@junjiangao/assistant-core-bundle':BUNDLE_NAME;
+  const sourceDir=join(repoRoot,'packages',name.split('/')[1]);
+  const installed=join(profileDir,'node_modules',name);
   const empty = { missing: [], extra: [], changed: [], absent: [], packages: [] };
   if (pathPresence(sourceDir) === 'absent') {
     fail('仓库里找不到 ' + sourceDir + '：--repo 指错了，或这份 checkout 不完整');
   }
   // 先校验仓库侧清单：它坏了就没法定义"正确内容"，这时连 missing 都不能给（否则会拿坏清单去重装）。
-  const sourceBundleManifest = readJsonStrict(join(sourceDir, 'package.json'));
-  if (sourceBundleManifest === undefined) fail(sourceDir + ' 里没有 package.json，无法判断快照该有哪些本地依赖');
-  /** @type {string[]} */
-  const packages = [BUNDLE_NAME];
-  /**
-   * 本地依赖（file:/link: 声明）→ 源包目录。源包按声明相对 **bundle 源目录** 解析，
-   * 不再假设仓库里的包目录名等于包名。
-   * @type {{ name: string, source: string }[]}
-   */
-  const localDeps = [];
-  for (const [name, spec] of Object.entries(sourceBundleManifest?.dependencies ?? {})) {
-    const text = String(spec);
-    if (!/^(file|link):/u.test(text)) continue;
-    const source = resolve(sourceDir, text.replace(/^(file|link):/u, ''));
-    // 必须在任何 missing / absent 提前返回之前把仓库侧验完：半个 checkout 会让
-    // "装出来的和仓库不一样"看起来像快照陈旧，从而去移走真实 Profile 的 node_modules。
-    requireSourceManifest(name, source);
-    localDeps.push({ name, source });
-    packages.push(name);
-  }
+  const closure=localPackageClosure(sourceDir);
+  if(closure.root!==name)throw new Error('组合包清单名称不匹配：'+sourceDir);
+  const packages=closure.packages.map(row=>row.name);
   // 仓库侧全部可读之后才允许给出 missing/absent 结论；读不动就是错误，不是陈旧。
   if (pathPresence(installed) === 'absent') return { state: 'missing', ...empty };
 
@@ -1033,28 +1020,30 @@ export function bundleFreshness({ home, repoRoot }) {
   const changed = [];
   /** @type {string[]} */
   const absent = [];
-  for (const { name, source } of [{ name: BUNDLE_NAME, source: sourceDir }, ...localDeps]) {
-    // 从**已安装 bundle 自己的解析作用域**找依赖：pnpm 把它放在 <bundle>/node_modules（或
-    // 虚拟 store 里），profile 顶层的 node_modules 不一定有；直接从 profile 顶层找会漏判。
-    const target = name === BUNDLE_NAME ? installed : resolvePackageDir(installed, name);
-    if (target === undefined) {
-      // 声明了却没装出来 ⇒ 快照是半装的。这是**明确认得**的陈旧形态（resolved 后没落盘），
-      // 交给 upgrade.sh 走冷重建；绝不能当成 fresh 放过去。
-      absent.push(name);
-      continue;
+  const sources=new Map(closure.packages.map(row=>[row.name,row]));
+  const checked=new Set();
+  /** @param {string} name @param {string} target */
+  function compare(name,target) {
+    const key=name+'\0'+realpathOrResolve(target);if(checked.has(key))return;checked.add(key);
+    const source=sources.get(name);if(!source)throw new Error('本地依赖图缺少 '+name);
+    const diff=compareTrees(source.source,target);
+    for(const file of diff.missing)missing.push(name+'/'+file);
+    for(const file of diff.extra)extra.push(name+'/'+file);
+    for(const file of diff.changed)changed.push(name+'/'+file);
+    for(const child of source.dependencies) {
+      const dependency=resolvePackageDir(target,child);
+      if(!dependency){absent.push(child);continue;}
+      compare(child,dependency);
     }
-    const diff = compareTrees(source, target);
-    for (const file of diff.missing) missing.push(name + '/' + file);
-    for (const file of diff.extra) extra.push(name + '/' + file);
-    for (const file of diff.changed) changed.push(name + '/' + file);
   }
+  compare(closure.root,installed);
   const clean = missing.length === 0 && extra.length === 0 && changed.length === 0 && absent.length === 0;
   return {
     state: clean ? 'fresh' : (absent.length > 0 && missing.length === 0 && changed.length === 0 && extra.length === 0 ? 'missing' : 'stale'),
     missing: missing.slice(0, 20),
     extra: extra.slice(0, 20),
     changed: changed.slice(0, 20),
-    absent: absent.slice(0, 20),
+    absent: [...new Set(absent)].slice(0, 20),
     packages: packages.slice(0, 20)
   };
 }
@@ -1331,13 +1320,15 @@ export function checkWritable({ path }) {
  * @returns {{ clean: 'yes'|'no', status: string, tracked: 'yes'|'no' }}
  */
 export function presetCleanInGit({ repoRoot, relative = 'packages/assistant-bundle/generated/preset-standard.patch.yml' }) {
-  const status = run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repoRoot, 'status', '--porcelain', '--untracked-files=all', '--', relative]);
+  const core='packages/assistant-core-bundle/generated/preset-standard.patch.yml';
+  const paths=[relative,...(relative==='packages/assistant-bundle/generated/preset-standard.patch.yml' && existsSync(join(repoRoot,core)) ? [core]:[])];
+  const status = run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repoRoot, 'status', '--porcelain', '--untracked-files=all', '--', ...paths]);
   if (!status.ok) fail('git status 失败（无法判断生成的 preset 是否被本地手改）：' + status.err);
-  const tracked = run('git', ['-C', repoRoot, 'ls-files', '--', relative]);
+  const tracked = run('git', ['-C', repoRoot, 'ls-files', '--', ...paths]);
   return {
     clean: status.out === '' ? 'yes' : 'no',
     status: status.out.split('\n').slice(0, 10).join(' | '),
-    tracked: tracked.ok && tracked.out !== '' ? 'yes' : 'no'
+    tracked: tracked.ok && paths.every(path=>tracked.out.split('\n').includes(path)) ? 'yes' : 'no'
   };
 }
 

@@ -12,7 +12,8 @@
     "./schedule-routes": "./src/schedule-routes.js"
   },
   "files": [
-    "src/"
+    "src/",
+    "cordis.patch.yml"
   ],
   "engines": {
     "node": ">=22.18.0"
@@ -23,5 +24,10 @@
   "dependencies": {
     "@junjiangao/assistant-roles": "file:../assistant-roles",
     "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

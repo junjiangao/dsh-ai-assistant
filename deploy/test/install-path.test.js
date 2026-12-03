@@ -32,6 +32,10 @@ function runInstallInSandbox(options) {
 
     copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(repo, 'deploy', 'install.sh'));
     chmodSync(join(repo, 'deploy', 'install.sh'), 0o755);
+    for(const file of ['local-packages.mjs','profile-bundles.mjs'])copyFileSync(join(REPO_ROOT,'deploy',file),join(repo,'deploy',file));
+    writeFileSync(join(repo,'deploy/profile-preflight.mjs'),'// preflight is independently tested\n');
+    mkdirSync(join(repo,'packages/assistant-runtime/src'),{recursive:true});
+    copyFileSync(join(REPO_ROOT,'packages/assistant-runtime/src/state-files.js'),join(repo,'packages/assistant-runtime/src/state-files.js'));
     copyFileSync(
       join(REPO_ROOT, 'deploy', 'systemd', 'dsh-assistant.service.in'),
       join(repo, 'deploy', 'systemd', 'dsh-assistant.service.in')

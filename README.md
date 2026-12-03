@@ -20,7 +20,7 @@
 ## 环境要求
 
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
-- **运行时**：Node.js >= 22.18、pnpm（项目固定为 `10.18.3`）
+- **运行时**：Node.js >= 22.18、pnpm >= 12（npm 安装来源同样要求 >= 12）
 - **运维 CLI 构建**：Rust >= 1.74
 - **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.3`（安装脚本会校验本机 DSH 版本与项目基线一致）
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
@@ -44,6 +44,7 @@ dsh-assistant install
 
 | 场景 | 用法 |
 |---|---|
+| 纯 Web、角色与记忆 | `dsh-assistant install --bundle core` |
 | 默认（从 GitHub 安装/更新） | `dsh-assistant install` |
 | 用当前 checkout | 在 checkout 内运行 `dsh-assistant install --local`，或用 `dsh-assistant --repo <目录> install --local` |
 | 跳过仓库同步并复用已有缓存 | `dsh-assistant install --offline`。所需包应已缓存，见[安装选项](docs/install.md#常用安装选项速查) |
@@ -52,6 +53,19 @@ dsh-assistant install
 
 > `dsh-assistant upgrade` 使用 CLI 选中的本地 checkout，通常是数据根下的 `repo` 缓存。要升级到指定代码版本，先选好对应的 checkout，再运行升级。
 > 缓存目录由安装器维护（会被强制对齐到远端 ref），不要在里面改代码；删除它会让单元的 `ExecStartPre` 找不到脚本，重跑一次安装即可恢复。
+
+### 组合与独立能力
+
+默认 `--bundle full` 提供全部消息与运维能力；`--bundle core` 只安装 Web、身份、记忆、角色和进程守护。已有最小组合在升级或恢复时保留类型。个人助手设置页按实际启用能力展示页签。
+
+在已安装的基础组合上可直接添加能力包，例如在仓库根目录执行：
+
+```sh
+dsh plugin --profile assistant add "file:$PWD/packages/channel-telegram"
+dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
+```
+
+DSH 的数据根须指向该助理实例（`DSH_HOME`）。独立包交付 `dsh.bundle.patch`；Telegram 会同时启用唯一的通道核心槽位。基础组合统一插入稳定行，附加包只覆盖启用状态，既有 Profile 中按 ID 的配置继续最后生效。第三方新通道可使用自己的唯一行并复用 `channel-core` 槽位。详见[安装指南](docs/install.md)。已加载 JS 代码的版本升级仍使用受管重启。
 
 ### 2. 配置环境变量
 
