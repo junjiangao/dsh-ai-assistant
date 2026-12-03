@@ -26,7 +26,6 @@ import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
 import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
-import { createUpgradeManager } from './upgrade.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
 import { createScheduleRoutes, listAllSchedules } from './schedule-routes.js';
@@ -180,9 +179,20 @@ export function apply(ctx, rawConfig = {}) {
   const stores = new Map();
   /** @type {Map<string, import('./protocol.js').ChannelAdapter>} */
   const adapters = new Map();
-  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,menu:Promise<void>,unregister?:Promise<void>}>} */
+  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,ready:boolean,menu:Promise<void>,unregister?:Promise<void>}>} */
   const registrations = new Map();
   let stopping = false;
+  /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
+  const adapterReadyListeners = new Set();
+  /** @param {{listener:(id:string)=>void|Promise<unknown>}} owned @param {string} id */
+  function dispatchAdapterReady(owned,id) {
+    const adapterRegistration=registrations.get(id);
+    if (!adapterReadyListeners.has(owned) || !adapterRegistration?.active || !adapterRegistration.ready) return;
+    void Promise.resolve().then(()=>{
+      if (adapterReadyListeners.has(owned) && registrations.get(id) === adapterRegistration && adapterRegistration.active) return owned.listener(id);
+    }).catch(error=>logger.warn('通道就绪回调失败：'+String(error)));
+  }
+
   const extensions = createChannelExtensions({reservedCommands:BUILTIN_COMMANDS.map(item=>item.name),now:()=>clock.now(),changed:refreshCommandMenus});
   function refreshCommandMenus() {
     for (const [id, owned] of registrations) {
@@ -547,31 +557,11 @@ export function apply(ctx, rawConfig = {}) {
     finally { if (inputQueue.get(key) === work) inputQueue.delete(key); }
   }
 
-  const upgradeOptions = typeof rawConfig.upgrade === 'object' && rawConfig.upgrade !== null && !Array.isArray(rawConfig.upgrade)
-    ? /** @type {Partial<import('./upgrade.js').UpgradeManagerOptions>} */ (rawConfig.upgrade)
-    : {};
-  const upgradeClock = upgradeOptions.clock ?? clock;
-  const upgrade = createUpgradeManager({
-    dshHome: config.dshHome,
-    runDir: config.runDir,
-    clock: upgradeClock,
-    logger,
-    audit,
-    sendDirect: outbound.sendDirect,
-    ...(upgradeOptions.runner === undefined ? {} : { runner: upgradeOptions.runner }),
-    ...(upgradeOptions.env === undefined ? {} : { env: upgradeOptions.env }),
-    ...(upgradeOptions.dshBin === undefined ? {} : { dshBin: upgradeOptions.dshBin }),
-    ...(upgradeOptions.dshAssistantBin === undefined ? {} : { dshAssistantBin: upgradeOptions.dshAssistantBin }),
-    ...(upgradeOptions.retryDelayMs === undefined ? {} : { retryDelayMs: upgradeOptions.retryDelayMs }),
-    ...(upgradeOptions.pollIntervalMs === undefined ? {} : { pollIntervalMs: upgradeOptions.pollIntervalMs }),
-    ...(upgradeOptions.maxPollAttempts === undefined ? {} : { maxPollAttempts: upgradeOptions.maxPollAttempts })
-  });
-
   /** @param {InboundEvent} event */
   const canManageNotify = (event) => config.owners[event.channel]?.length === 1 ||
     administrators.has(JSON.stringify([routeKeyOf(event), event.userId]));
   /** @param {InboundEvent} event */
-  const canManageUpgrade = (event) => (config.owners[event.channel] ?? []).includes(event.userId) && (
+  const canManageOwner = (event) => (config.owners[event.channel] ?? []).includes(event.userId) && (
     (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
     canManageNotify(event)
   );
@@ -600,9 +590,8 @@ export function apply(ctx, rawConfig = {}) {
     canManageEntry: (event) => (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
       config.owners[event.channel]?.length === 1 || administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
     canManageNotify,
-    canManageUpgrade,
-    upgrade,
-    clock: upgradeClock,
+    canManageOwner,
+    clock,
     commandsService: () => /** @type {any} */ (ctx.get('commands')),
     questions,
     approvals,
@@ -886,7 +875,7 @@ export function apply(ctx, rawConfig = {}) {
     if (typeof account !== 'string' || !account.trim()) throw new Error('adapter.account 必须非空');
     const policy = ownerPolicy.register(adapter.id,account,adapter.owners);
     const store = storeFor(adapter.id);
-    const owned = {adapter,active:true,menu:Promise.resolve(),unregister:/** @type {Promise<void>|undefined} */(undefined)};
+    const owned = {adapter,active:true,ready:false,menu:Promise.resolve(),unregister:/** @type {Promise<void>|undefined} */(undefined)};
     registrations.set(adapter.id,owned);
     adapters.set(adapter.id,adapter);
     const active = () => registrations.get(adapter.id) === owned && owned.active;
@@ -935,7 +924,10 @@ export function apply(ctx, rawConfig = {}) {
         await questions.expireStale(store);
         if (!active()) return;
         await notifyIdentityChange(adapter.id);
-        if (active()) await upgrade.reportPostRestart(adapter.id);
+        if (active()) {
+          owned.ready = true;
+          for (const registration of adapterReadyListeners) dispatchAdapterReady(registration,adapter.id);
+        }
       } catch(error) {logger.warn(`通道 ${adapter.id} 的启动对账失败：${String(error)}`);}
     })();
     return host;
@@ -1072,6 +1064,17 @@ export function apply(ctx, rawConfig = {}) {
     version: VERSION,
     config,
     registerAdapter,
+    legacyConfig:Object.freeze({...rawConfig}),
+    sendMessage:outbound.sendDirect,
+    canManageOperation:(/** @type {InboundEvent} */ event)=>isAuthorized(event) && canManageOwner(event),
+    recordAudit:(/** @type {string} */ kind,/** @type {Record<string,unknown>} */ data)=>audit.record(kind,data),
+    /** @param {(id:string)=>void|Promise<unknown>} listener */
+    onAdapterReady(listener) {
+      if (stopping) throw new Error('channel-core 已停止');
+      const owned={listener};adapterReadyListeners.add(owned);
+      for (const [id,registration] of registrations) if(registration.active && registration.ready) dispatchAdapterReady(owned,id);
+      return ()=>adapterReadyListeners.delete(owned);
+    },
     registerCommand:extensions.registerCommand,
     registerCallback:extensions.registerCallback,
     createCallback:extensions.createCallback,
@@ -1149,8 +1152,8 @@ export function apply(ctx, rawConfig = {}) {
     stopping = true;
     for (const owned of registrations.values()) owned.active = false;
     clearInterval(workspaceRetry);
+    adapterReadyListeners.clear();
     extensions.dispose();
-    upgrade.dispose();
     approvals.dispose();
     questions.dispose();
     const pendingTasks = tasks.stop();

@@ -13,6 +13,7 @@
 | `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)消费运行时模式并注册身份、执行一次性任务和聚合诊断，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
 | `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批、角色与后台任务，以及锁、心跳和看门狗。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
 | `channel-telegram` / `channel-wecom` | 分别实现 [Telegram](packages/channel-telegram/src/index.js) 和[企业微信](packages/channel-wecom/src/index.js)的传输、归一化、渲染和平台交互，通过 `channelCore.registerAdapter` 接入核心。 |
+| `assistant-ops-bridge` | [运维桥](packages/assistant-ops-bridge/src/index.js)通过扩展 API 注册 `/upgrade` 和确认回调，[管理器](packages/assistant-ops-bridge/src/manager.js)保留受限 argv 与升级状态文件契约。 |
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从通道服务获取角色或任务的可选记忆作用域。 |
 | `src/` / `deploy/` | [Rust CLI](src/main.rs)提供运维入口，[升级事务](src/upgrade_transaction.rs)负责切换、回滚和恢复。[安装脚本](deploy/install.sh)装配 Profile、实例文件与 [systemd 用户单元](deploy/systemd/dsh-assistant.service.in)，[升级脚本](deploy/upgrade.sh)负责运行时准备及 Profile 安装等步骤。 |
 

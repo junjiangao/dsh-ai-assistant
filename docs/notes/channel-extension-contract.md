@@ -46,9 +46,9 @@ export function apply(ctx) {
 
 ## 回调票据
 
-扩展回调只接受核心签发的短票据。前缀必须为小写字母开头、以 `:` 结尾的 ASCII 名称，长度不超过 30；系统保留 `q:`、`a:`、`ap:`、旧提问编码，以及现有 `im-think:`、`im-select:`、`im-upgrade:` 处理器的前缀。M2a 抽离运维桥时再释放升级前缀。
+扩展回调只接受核心签发的短票据。前缀必须为小写字母开头、以 `:` 结尾的 ASCII 名称，长度不超过 30；系统保留 `q:`、`a:`、`ap:`、旧提问编码，以及现有 `im-think:`、`im-select:` 处理器的前缀。M2a 运维桥通过注册表持有 `im-upgrade:`，禁用该插件即释放该前缀。
 
-命令上下文的 `createCallback(prefix, payload?, ttlMs?)` 自动绑定当前物理账号、聊天、Topic、角色路由、操作者与命令权限。默认 TTL 为 300 秒，可设置为 1ms–24 小时；最多保留 1024 个待处理票据，过期项先回收。数据最长 46 字节，满足 Telegram 的 64 字节限制。payload 为深度只读副本。
+命令上下文的 `createCallback(prefix, payload?, options?)` 自动绑定当前物理账号、聊天、Topic、角色路由、操作者与命令权限。options 可用数字指定 TTL，或使用 `{ ttlMs, group }`。默认 TTL 为 300 秒，可设置为 1ms–24 小时；同注册、入口、操作者下的同组按钮任一认领后，组内其他票据一并失效，适用于确认/取消。最多保留 1024 个待处理票据，过期项先回收。数据最长 46 字节，满足 Telegram 的 64 字节限制。payload 为深度只读副本。
 
 认领时重新校验 owner、命令权限、入口、操作者与 TTL，验证通过后先删除票据再执行处理器。重复点击、旧注册票据及过期票据不执行处理器。ACK 与 `callback` 审计由核心统一负责；处理器通过上下文 `reply` 回复或直接返回字符串。调用顶层 `core.createCallback` 时由调用方显式指定入口、操作者和所需权限；消息命令优先使用命令上下文方法。
 
@@ -81,6 +81,12 @@ export function apply(ctx) {
 当前顺序是内置 schedule-routes 解析器（保留 order -1000）、外部解析器、既有会话来源、默认通知。后两项仅按既有规则用于调度回合。`not-applicable` 继续，`denied` 或异常立即结束，不能回落到其他入口。M3b 将内置调度解析器迁入任务包。调度来源分类及 `(routeKey, sessionId, turn)` 投递隔离留在核心，解析器注销不改变 unattended 分类，不消耗日常用户回合的在途名额。
 
 传输调用前重新检查目标、owner 和当前适配器，覆盖限速排队期间的撤销；已有草稿、终稿、附件和企微原生回复沿用同一授权边界。
+
+## 能力插件接线（M2a）
+
+`sendMessage(chat, text, options?)` 使用同一出站授权与限速；传入 `options.owner` 可明确关联发起者。`recordAudit(kind, data)` 写入既有审计日志。`canManageOperation(event)` 重用 owner 管理谓词。
+
+`onAdapterReady(listener)` 返回 disposer，会对已完成启动对账的适配器回放一次，并监听后续就绪事件；通知执行前核对订阅与适配器注册所有权。用于能力插件在不引用具体通道的情况下处理重启回报。`legacyConfig` 是旧核心 row 的配置兼容视图，独立能力 row 的显式配置优先；它不代表能力实现仍归核心。
 
 ## 适配器 owners 与注销
 

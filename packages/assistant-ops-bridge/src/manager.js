@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
+import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
 /** 10 分钟内有效：超过后视为过期升级通知，启动时自动清理而不重发陈旧消息。 */
 export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
@@ -47,10 +47,10 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
  * @typedef {object} UpgradeManagerOptions
  * @property {string} dshHome
  * @property {string} runDir
- * @property {import('./util.js').Clock} clock
+ * @property {{now:()=>number}} clock
  * @property {{ info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} logger
- * @property {import('./audit.js').AuditLog} audit
- * @property {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean }) => Promise<{ messageId?: string }>} sendDirect
+ * @property {{record:(kind:string,data:Record<string,unknown>)=>void}} audit
+ * @property {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, owner?:string }) => Promise<{ messageId?: string }>} sendDirect
  * @property {CommandRunner} [runner]
  * @property {NodeJS.ProcessEnv} [env]
  * @property {string} [dshBin]
@@ -348,7 +348,7 @@ export function createUpgradeManager(options) {
     if (notice === undefined || notice.chat.channel !== channel) return false;
 
     if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
-      logger.warn(`channel-core: 升级通知已过期（unit=${notice.unitName}），已自动清理`);
+      logger.warn(`assistant-ops-bridge: 升级通知已过期（unit=${notice.unitName}），已自动清理`);
       removeFileQuietly(noticePath);
       return false;
     }
@@ -364,7 +364,7 @@ export function createUpgradeManager(options) {
         let attempts = 0;
         while ((unitState === 'active' || unitState === 'activating') && attempts < maxPollAttempts && !disposed) {
           if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
-            logger.warn(`channel-core: 等待升级结果超时（unit=${notice.unitName}），已清理通知`);
+            logger.warn(`assistant-ops-bridge: 等待升级结果超时（unit=${notice.unitName}），已清理通知`);
             removeFileQuietly(noticePath);
             return false;
           }
@@ -385,7 +385,7 @@ export function createUpgradeManager(options) {
         ? formatResultReport(result, notice.logPath)
         : formatFallbackPostRestart(notice);
 
-      const delivered = await deliverWithRetry(notice.chat, text);
+      const delivered = await deliverWithRetry(notice.chat, text, notice.requestedBy);
       if (!delivered) return false;
 
       removeFileQuietly(noticePath);
@@ -397,7 +397,7 @@ export function createUpgradeManager(options) {
       });
       return true;
     } catch (error) {
-      logger.warn(`channel-core: 启动后升级回报异常：${messageOf(error)}`);
+      logger.warn(`assistant-ops-bridge: 启动后升级回报异常：${messageOf(error)}`);
       return false;
     } finally {
       reportingUnits.delete(notice.unitName);
@@ -412,15 +412,16 @@ export function createUpgradeManager(options) {
   /**
    * @param {{ channel: string, chatId: string, threadId?: string }} chat
    * @param {string} text
+   * @param {string} owner
    * @returns {Promise<boolean>}
    */
-  async function deliverWithRetry(chat, text) {
+  async function deliverWithRetry(chat, text, owner) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        await sendDirect(chat, text, { throws: true });
+        await sendDirect(chat, text, { throws: true, owner });
         return true;
       } catch (error) {
-        logger.warn(`channel-core: 升级结果回推失败（第 ${attempt + 1} 次）：${messageOf(error)}`);
+        logger.warn(`assistant-ops-bridge: 升级结果回推失败（第 ${attempt + 1} 次）：${messageOf(error)}`);
         if (attempt === 0 && !disposed) await sleep(retryDelayMs);
       }
     }

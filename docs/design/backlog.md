@@ -4,9 +4,9 @@
 
 ## 当前主线（已批准实施）
 
-### 插件化架构演进（M1a / M1b 已完成，下一阶段 M2a）
+### 插件化架构演进（M1a / M1b / M2a 已完成，下一阶段 M2b）
 
-2026-12-02 已完成 M1a：启动器解除全部通道包依赖，模式与诊断注册表归属 `assistant-runtime`，Telegram / 企微以独立 doctor row 注册探针。M1b 同日完成四类扩展点、回调票据、只读绑定查询、统一 owner 策略与适配器注销原语；接口见 [消息通道扩展契约](../notes/channel-extension-contract.md)。M2–M4 尚未实施。
+2026-12-02 已完成 M1a：启动器解除全部通道包依赖，模式与诊断注册表归属 `assistant-runtime`，Telegram / 企微以独立 doctor row 注册探针。M1b 同日完成四类扩展点、回调票据、只读绑定查询、统一 owner 策略与适配器注销原语；接口见 [消息通道扩展契约](../notes/channel-extension-contract.md)。M2a 已抽离运维桥并保留升级状态文件兼容；M2b–M4 尚未实施。
 
 基于 DeepSeek Harness 的四层插件模型，按 M1a–M4b 渐进建立最小 `assistant-runtime`（含独立 `doctor` 探针引导）、`channel-core` 扩展点（命令/回调/入站转换/出站路由解析/`owners` 契约）、剥离运维桥与 STT、抽离中性 `assistant-roles` 与 `assistant-tasks`（统一承接后台任务与 `schedule-routes`），并在 M4 支持单包即插件、纯 Web / 全功能双组合、递归依赖闭包与通道热卸载/热重载。详见 [插件化架构演进设计与实施计划](plugin-architecture-plan.md)。
 

@@ -64,6 +64,14 @@ describe('扩展注册所有权', () => {
     assert.equal(r.claimCallback(current,'entry','7',()=>true).status,'claimed');
   });
 
+  it('同组确认和取消只允许执行一个选择',()=>{
+    const r=registry();r.registerCallback('sample:',()=>{});
+    const run=r.createCallback({prefix:'sample:',routeKey:'entry',actor:'7',group:'decision',payload:{action:'run'}});
+    const cancel=r.createCallback({prefix:'sample:',routeKey:'entry',actor:'7',group:'decision',payload:{action:'cancel'}});
+    assert.equal(r.claimCallback(cancel,'entry','7',()=>true).status,'claimed');
+    assert.equal(r.claimCallback(run,'entry','7',()=>true).status,'expired');
+  });
+
   it('出站解析三态有序执行，明确拒投或异常终止后续解析', () => {
     const r=registry(),ctx={sessionId:'session',source:'schedule',scheduleIds:['task']};
     let later=0;

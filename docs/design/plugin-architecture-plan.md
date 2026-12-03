@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1a、M1b 已落地，后续按 M2a → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1a、M1b、M2a 已落地，后续按 M2b → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -279,7 +279,9 @@ flowchart TB
 
 ## 6. 分阶段实施计划（M1a → M4b）
 
-每个子阶段独立可评审、独立可回退；验证默认按影响范围运行定向测试与类型/语法检查，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围时执行。
+每个子阶段独立可评审、独立可回退；按用户要求逐阶段提交 PR，后续依赖阶段基于前一阶段分支继续。状态“已完成”表示实现与本阶段验证完成，不表示所有 PR 已合入主线。M1b 见 [PR #7](https://github.com/junjiangao/dsh-ai-assistant/pull/7)。
+
+验证默认按影响范围运行定向测试与类型/语法检查，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围时执行。
 
 ### 实施进度（2026-12-02）
 
@@ -287,7 +289,8 @@ flowchart TB
 | --- | --- | --- |
 | M1a | 已完成 | 中立运行时、模式解析、诊断注册表和独立通道探针；启动器零通道包依赖 |
 | M1b | 已完成 | 命令、回调票据、入站转换、三态出站解析及只读绑定查询；统一 owner 策略与适配器注销原语 |
-| M2a / M2b | 下一阶段 | 基于扩展点抽离运维桥和 STT |
+| M2a | 已完成 | 独立运维桥注册命令与确认票据，保留升级状态文件及重启回报 |
+| M2b | 下一阶段 | 基于扩展点抽离 STT |
 | M3a / M3b | 待实施 | 完整迁移守护底座、角色、任务与调度路由 |
 | M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
 
@@ -316,6 +319,8 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 - **验收**：单测覆盖命令注册/反注册/冲突/`any` 权限门禁、回调前缀保护、转换器不可篡改身份字段、`owners` 显式空拒绝、同 `adapter.id` 注销再注册。
 
 ### M2a：剥离 `assistant-ops-bridge`
+
+**状态：已完成。** `manager.js` 保留原升级事务文件契约，插件通过命令、分组回调票据及适配器就绪订阅接入；核心不再依赖升级管理器。
 - **范围**：将 `packages/channel-core/src/upgrade.js` 迁移为 `packages/assistant-ops-bridge/`，通过 `registerCommand({ name: 'upgrade', ... })`、`registerCallback('im-upgrade:', ...)` 与启动回报钩子接入，保留受限 `argv` 子进程调用与 `upgrade-notice.json`/`upgrade-result.json` 文件契约。
 - **数据变化**：无。
 - **验收**：`channel-core` 零 `systemd-run` 引用；禁用 `assistant-ops-bridge` 后其余通道与单测照常通过；`/upgrade check|status|run` 回归通过。
