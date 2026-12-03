@@ -1,6 +1,6 @@
 # 插件化架构演进设计与实施计划
 
-> 状态：**已批准实施；M1a、M1b、M2a 已落地，后续按 M2b → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
+> 状态：**已批准实施；M1–M2 已落地，后续按 M3a → M4b 推进**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
 
@@ -290,8 +290,9 @@ flowchart TB
 | M1a | 已完成 | 中立运行时、模式解析、诊断注册表和独立通道探针；启动器零通道包依赖 |
 | M1b | 已完成 | 命令、回调票据、入站转换、三态出站解析及只读绑定查询；统一 owner 策略与适配器注销原语 |
 | M2a | 已完成 | 独立运维桥注册命令与确认票据，保留升级状态文件及重启回报 |
-| M2b | 下一阶段 | 基于扩展点抽离 STT |
-| M3a / M3b | 待实施 | 完整迁移守护底座、角色、任务与调度路由 |
+| M2b | 已完成 | 独立 STT 转换、无核心依赖的诊断与可选状态提供者 |
+| M3a | 下一阶段 | 完整迁移守护底座并抽离中性角色服务 |
+| M3b | 待实施 | 抽离任务与调度路由 |
 | M4a / M4b | 待实施 | 单包插件、双组合、递归依赖闭包和通道热卸载 |
 
 M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理函数、原子 JSON 写入与只读 PID/心跳读取到 `assistant-runtime`。`channel-core` 保留原导出兼容层；角色会话业务、`JsonStore` 类、锁与心跳写入、看门狗及审计生命周期仍留待 M3a，既有业务文件路径与 schema 不变。默认全功能 bundle 显式依赖 runtime，兼容现有安装器的同级依赖扫描；递归闭包和独立包自动激活仍属 M4a。
@@ -326,6 +327,8 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 - **验收**：`channel-core` 零 `systemd-run` 引用；禁用 `assistant-ops-bridge` 后其余通道与单测照常通过；`/upgrade check|status|run` 回归通过。
 
 ### M2b：剥离 `assistant-stt`
+
+**状态：已完成。** 核心仅保留通用附件转写字段的组装；独立插件通过转换注册表接入，doctor 可在没有通道核心时加载。M2a 见 [PR #8](https://github.com/junjiangao/dsh-ai-assistant/pull/8)。
 - **范围**：将 `packages/channel-core/src/stt.js` 迁移为 `packages/assistant-stt/`，通过 `registerInboundTransform` 与 `assistantRuntime.registerDoctorCheck` 接入。
 - **数据变化**：无。
 - **验收**：`channel-core` 零 STT 代码；禁用 `assistant-stt` 后语音附件按原约定透传不报错；转写与失败降级回归通过。

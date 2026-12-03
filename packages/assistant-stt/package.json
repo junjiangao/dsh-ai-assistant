@@ -1,0 +1,25 @@
+{
+  "name": "@junjiangao/assistant-stt",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "可选语音转写能力：HTTP、本地命令、入站转换及诊断",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./transcriber": "./src/transcriber.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  }
+}

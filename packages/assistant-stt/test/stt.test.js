@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { createTranscriber, DEFAULT_STT_MODEL, parseTranscript, resolveSttConfig, splitCommand } from '../src/stt.js';
+import { createTranscriber, DEFAULT_STT_MODEL, parseTranscript, resolveSttConfig, splitCommand } from '../src/transcriber.js';
 
 /** @param {string} bytes @returns {string} */
 function audioFile(bytes = 'OggS-fake-voice') {

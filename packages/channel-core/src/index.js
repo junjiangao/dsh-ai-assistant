@@ -24,7 +24,6 @@ import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
-import { createTranscriber } from './stt.js';
 import { createTasks } from './tasks.js';
 import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
 import { startWatchdog } from './watchdog.js';
@@ -163,7 +162,7 @@ export function apply(ctx, rawConfig = {}) {
   const audit = new AuditLog({ dir: config.auditDir, logger });
   const pacer = new ChatPacer({ ...config.rate, clock });
 
-  // ── 默认通知路由与语音转写（设计文档 §7.6 / §7.7）──────────────────────────
+  // ── 默认通知路由（设计文档 §7.6）──────────────────────────
   // 通知路由的状态文件放在 channels/ 根下：它是跨通道的默认值，不属于某一个通道。
   const notify = new NotifySettings({
     path: join(config.channelsDir, 'notify.json'),
@@ -173,7 +172,6 @@ export function apply(ctx, rawConfig = {}) {
   });
   const notifyLoad = notify.load();
   if (notifyLoad.recovered) logger.warn('channel-core: 通知路由状态文件损坏，已隔离并从环境变量/未设置继续');
-  const transcriber = createTranscriber({ config: config.stt, logger });
 
   /** @type {Map<string, ChannelStores>} */
   const stores = new Map();
@@ -184,6 +182,8 @@ export function apply(ctx, rawConfig = {}) {
   let stopping = false;
   /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
   const adapterReadyListeners = new Set();
+  /** @type {Map<string,{label:string,read:()=>string}>} */
+  const statusProviders = new Map();
   /** @param {{listener:(id:string)=>void|Promise<unknown>}} owned @param {string} id */
   function dispatchAdapterReady(owned,id) {
     const adapterRegistration=registrations.get(id);
@@ -647,9 +647,7 @@ export function apply(ctx, rawConfig = {}) {
     questions,
     approvals,
     commands,
-    transcribe: transcriber.enabled
-      ? async (/** @type {{ path: string, kind: string }} */ input) => await transcriber.transcribe({ path: input.path })
-      : undefined
+
   });
 
   // ── 事件接线：必须 global，否则会被 agent/session 作用域过滤掉 ──────────────
@@ -884,6 +882,7 @@ export function apply(ctx, rawConfig = {}) {
     /** @type {import('./protocol.js').ChannelHost} */
     const host = {
       ingest:async (event,options) => {
+        await ctx.get('loader')?.await?.();
         if (!active() || event.channel !== adapter.id || event.account !== account) return {status:'denied',detail:'adapter-unavailable'};
         return await serializeEntry(event,()=>active() ? inbound.ingest(event,options) : Promise.resolve({status:'denied',detail:'adapter-unavailable'}));
       },
@@ -1036,7 +1035,7 @@ export function apply(ctx, rawConfig = {}) {
     const routes = allRoutes();
     const proxy = process.env.https_proxy ?? process.env.HTTPS_PROXY ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
     const currentSession = routeKeyValue === undefined ? undefined : [...stores.values()].map((store) => store.routes.get(routeKeyValue)?.sessionId).find((value) => value !== undefined);
-    return {
+    const result = {
       版本: `channel-core ${VERSION} / DSH_HOME=${config.dshHome}`,
       进程: `pid ${process.pid}，已运行 ${Math.round((clock.now() - heartbeatSnapshot.startedAt) / 1000)}s`,
       通道: channels,
@@ -1047,7 +1046,6 @@ export function apply(ctx, rawConfig = {}) {
       队列深度: pacer.totalDepth,
       未投递: state.droppedCount,
       通知路由: describeNotify(notify.effective()),
-      语音转写: transcriber.enabled ? transcriber.mode : '未启用',
       看门狗: describeWatchdog(config.watchdog, watchdog),
 
       待答提问: questions.activeCount(),
@@ -1056,6 +1054,14 @@ export function apply(ctx, rawConfig = {}) {
       定时任务: scheduleCount,
       最近错误: state.lastError ?? '—'
     };
+    /** @type {Record<string,unknown>} */
+    const report = {...result};
+    for(const provider of statusProviders.values()) {
+      if (Object.hasOwn(report,provider.label)) continue;
+      try { report[provider.label]=provider.read(); }
+      catch { report[provider.label]='状态不可用'; }
+    }
+    return report;
   }
 
   // 心跳与看门狗的启动顺序见下面 disposer 之后（先看门狗、后心跳）。
@@ -1064,6 +1070,13 @@ export function apply(ctx, rawConfig = {}) {
     version: VERSION,
     config,
     registerAdapter,
+    /** @param {{id:string,label:string,read:()=>string}} spec */
+    registerStatusProvider(spec) {
+      if(stopping || typeof spec.id!=='string' || !spec.id.trim() || typeof spec.label!=='string' || !spec.label.trim() || typeof spec.read!=='function')throw new Error('状态提供者需要 id、label 和 read');
+      if(statusProviders.has(spec.id) || [...statusProviders.values()].some(item=>item.label===spec.label))throw new Error('状态提供者重复注册：'+spec.id);
+      const owned=Object.freeze({...spec});statusProviders.set(spec.id,owned);
+      return ()=>{if(statusProviders.get(spec.id)===owned)statusProviders.delete(spec.id);};
+    },
     legacyConfig:Object.freeze({...rawConfig}),
     sendMessage:outbound.sendDirect,
     canManageOperation:(/** @type {InboundEvent} */ event)=>isAuthorized(event) && canManageOwner(event),
@@ -1152,6 +1165,7 @@ export function apply(ctx, rawConfig = {}) {
     stopping = true;
     for (const owned of registrations.values()) owned.active = false;
     clearInterval(workspaceRetry);
+    statusProviders.clear();
     adapterReadyListeners.clear();
     extensions.dispose();
     approvals.dispose();
