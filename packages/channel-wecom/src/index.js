@@ -143,8 +143,16 @@ function mountInstance(ctx, config, streaming, msgFormat) {
       : (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: config.instance, account: config.account })
   });
 
+  let closing=false;
+  /** @type {ReturnType<typeof createInboundServer>|undefined} */
+  let server;
+  /** @type {Promise<any>} */
+  let initialization=Promise.resolve();
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
-  const adapter = { ...transportAdapter, owners:config.allowedUsers, entryDefaults: () => {
+  const adapter = { ...transportAdapter,
+    pause:()=>{closing=true;transportAdapter.pause();return server?.stop();},
+    stop:async()=>{closing=true;transportAdapter.pause();await initialization.catch(()=>{});await server?.stop();await transportAdapter.stop();},
+    owners:config.allowedUsers, entryDefaults: () => {
     const current = streaming();
     return { streaming: bot !== undefined, status: bot !== undefined,
       selected: { reply: current.mode === 'off' ? 'final' : current.mode, progress: current.showThinking ? 'on' : 'off' },
@@ -164,11 +172,13 @@ function mountInstance(ctx, config, streaming, msgFormat) {
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
+  ctx.effect(()=>async()=>{if(host.unregister)await host.unregister();else await adapter.stop();},'channel-wecom: lifecycle');
+  try {
 
   // 入站服务：只有真实模式才需要（占位符靠轮询 inbox.jsonl）。
   // 注意顺序（reviewer #2 最终收口）：这里只**创建**（不监听），监听放到启动恢复成功之后。
   // 如果 epoch 落盘或收件箱加载失败，HTTP 入口根本不会打开，也就不可能对回调回 200。
-  const server = config.mode !== 'wecom' && config.mode !== 'bridge'
+  server = config.mode !== 'wecom' && config.mode !== 'bridge'
     ? undefined
     : createInboundServer({
       mode: /** @type {'wecom'|'bridge'} */ (config.mode),
@@ -177,47 +187,26 @@ function mountInstance(ctx, config, streaming, msgFormat) {
       // 返回即表示已落盘；未就绪/失败都会抛给 server 变成 5xx，让平台重试。
       accept: (payload) => transportAdapter.accept(payload)
     });
-  if (server !== undefined) {
-    ctx.effect(() => async () => {
-      await server.stop();
-    }, 'channel-wecom: inbound server');
-  }
-
-  void (async () => {
-    try {
-      await adapter.start(host);
-    } catch (error) {
-      ctx.logger.error('channel-wecom: 通道启动失败（未开放入站回调）：' + (error instanceof Error ? error.message : String(error)));
-      setHealth({ ok: false, state: 'error', detail: '通道启动失败' + wecomErrorDetail(error) });
-      await host.unregister?.().catch((/** @type {unknown} */ failure)=>logger.warn('注销失败：'+String(failure)));
-      return;
-    }
-    if (bot !== undefined) {
-      bot.start(transportAdapter.accept, (status) => {
-        host.reportHealth(status);
-        setHealth({
-          ok: status.ok === true,
-          state: status.ok === true ? 'connected' : 'disconnected',
-          detail: status.detail
-        });
-        if (status.ok) logger.info(status.detail);
-        else logger.warn(status.detail);
-      });
-    }
-    if (server === undefined) {
-      // 占位符模式没有入站服务：适配器起来就算就绪（bot 模式的结论由长连接回调给出）。
-      if (bot === undefined) setHealth({ ok: true, state: 'ready', detail: '本地模拟传输已就绪' });
-      return;
-    }
-    try {
-      const address = await server.start();
-      setHealth({ ok: true, state: 'listening', detail: '入站回调服务已就绪' });
-      ctx.logger.info('channel-wecom: 入站回调监听 http://' + address.host + ':' + String(address.port) + address.path + '（仅 loopback；公网入口由反代/隧道提供）');
-    } catch (error) {
-      ctx.logger.error('channel-wecom: 入站回调启动失败：' + (error instanceof Error ? error.message : String(error)));
-      setHealth({ ok: false, state: 'error', detail: '入站回调启动失败' + wecomErrorDetail(error) });
-    }
-  })();
+  let stage='通道';
+  const initialize=async()=>{
+    await adapter.start(host);
+    if(closing)return;
+    if(bot)bot.start(transportAdapter.accept,status=>{
+      if(closing)return;
+      host.reportHealth(status);setHealth({ok:status.ok===true,state:status.ok ? 'connected':'disconnected',detail:status.detail});
+    });
+    if(!server){if(!bot)setHealth({ok:true,state:'ready',detail:'本地模拟传输已就绪'});return;}
+    stage='入站回调';
+    const address=await server.start();
+    if(closing){await server.stop();return;}
+    setHealth({ok:true,state:'listening',detail:'入站回调服务已就绪'});
+    ctx.logger.info('channel-wecom: 入站回调监听 http://'+address.host+':'+address.port+address.path);
+  };
+  initialization=host.withLease ? host.withLease(initialize):initialize();
+  void initialization.catch(error=>{
+    if(!closing){ctx.logger.error('channel-wecom: 通道启动失败：'+String(error));setHealth({ok:false,state:'error',detail:stage+'启动失败'+wecomErrorDetail(error)});}
+    void host.unregister?.().catch((/** @type {unknown} */ failure)=>logger.warn('注销失败：'+String(failure)));
+  });
 
   ctx.logger.info('channel-wecom: 实例=' + config.instance + '；传输=' + config.mode
     + (config.mode === 'simulated' ? '（占位符，' + config.simulateDir + '）' : '')
@@ -228,13 +217,9 @@ function mountInstance(ctx, config, streaming, msgFormat) {
     logger.warn('owner 白名单为空（owners[' + config.instance + ']），该实例会拒绝所有入站消息');
   }
 
-  ctx.effect(() => async () => {
-    if (typeof host.unregister === 'function') await host.unregister();
-    else await adapter.stop();
-  }, 'channel-wecom: adapter');
-
   // 交给 apply 聚合到控制台状态接口：每个实例把自己的配置与实时健康状态报上去。
   return { config, getHealth: () => health };
+  } catch(error){void host.unregister?.().catch(()=>{});throw error;}
 }
 
 /**

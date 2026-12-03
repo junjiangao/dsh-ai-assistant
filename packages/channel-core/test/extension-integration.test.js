@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { apply } from '../src/index.js';
+import { apply } from './support/apply-core.js';
 import { createFakeAdapter,createFakeDsh } from './support/fake-dsh.js';
 import { inboundEvent } from './support/core.js';
 import { eventually,settle } from './support/wait.js';
@@ -103,7 +103,7 @@ it('适配器注销后允许同 ID 重新注册，旧 host 不推进游标、不
   const first=host.unregister();assert.equal(host.unregister(),first);await first;
   const next=core.registerAdapter({...transport.adapter,owners:['7']});
   await host.unregister();
-  assert.equal((await host.ingest(inboundEvent({nextCursor:999999}))).status,'denied');
+  assert.equal((await host.ingest(inboundEvent({nextCursor:999999}))).status,'failed');
   assert.notEqual(next.cursor.get(),999999);
   assert.equal((await next.ingest(inboundEvent())).status,'accepted');
   await next.unregister();

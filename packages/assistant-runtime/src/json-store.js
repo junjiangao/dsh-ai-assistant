@@ -29,12 +29,15 @@ export class JsonStore {
   #chain = Promise.resolve();
   /** @type {boolean} */
   #loaded = false;
+  /** @type {(()=>void)|undefined} */
+  #guard;
 
   /**
-   * @param {{ path: string, initial: () => unknown, logger?: LoggerLike }} options
+   * @param {{ path: string, initial: () => unknown, logger?: LoggerLike, guard?:()=>void }} options
    */
-  constructor({ path, initial, logger }) {
+  constructor({ path, initial, logger, guard }) {
     this.path = path;
+    this.#guard=guard;
     this.#initial = initial;
     this.#logger = logger;
     this.#data = initial();
@@ -86,6 +89,7 @@ export class JsonStore {
    */
   async update(mutate) {
     const run = this.#chain.then(async () => {
+      this.#guard?.();
       const result = mutate(this.#data);
       await this.#write();
       return result;

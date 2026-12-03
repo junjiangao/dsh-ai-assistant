@@ -138,7 +138,8 @@ export function createSimulatedTransport({ dir }) {
 export function createWecomTransport({ config, fetchImpl, clock = { now: () => Date.now() }, logger,
   msgFormat = () => config.msgFormat }) {
   // 未显式传入 fetchImpl 时按配置决定：有代理走代理，没有代理就是原来的全局 fetch。
-  const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
+  const requests = stoppableFetch(fetchImpl ?? createProxyFetch(config.proxy));
+  const doFetch = requests.fetch;
   const base = config.apiBase.replace(/\/$/u, '');
   /** @type {{ token: string, expiresAt: number } | undefined} */
   let cached;
@@ -224,6 +225,7 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
 
   return {
     id: 'wecom',
+    stop: requests.stop,
     async sendMessage({ chatId, text }) {
       // 每次发送都重新读取格式：Web 控制台切换后不需要重启进程或重建传输。
       // markdown 不支持表格/代码块，渲染层仍按纯文本生成正文，这里只换 msgtype。
@@ -297,7 +299,8 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
  * @returns {WecomTransport}
  */
 export function createBridgeTransport({ config, fetchImpl }) {
-  const doFetch = fetchImpl ?? createProxyFetch(config.proxy);
+  const requests = stoppableFetch(fetchImpl ?? createProxyFetch(config.proxy));
+  const doFetch = requests.fetch;
   const sendUrl = config.bridge.sendUrl;
   const headers = {
     'content-type': 'application/json',
@@ -326,6 +329,7 @@ export function createBridgeTransport({ config, fetchImpl }) {
 
   return {
     id: 'bridge',
+    stop: requests.stop,
     async sendMessage({ chatId, text }) {
       const result = await post({ kind: 'text', chatId, text });
       return { message_id: String(result?.id ?? 'bridge-' + String(Date.now())) };
@@ -367,6 +371,20 @@ export function createBridgeTransport({ config, fetchImpl }) {
       } finally {
         clearTimeout(timer);
       }
+    }
+  };
+}
+
+/** Bound every request, including downloads and probes, to this transport instance.
+ * @param {typeof fetch} fetcher */
+function stoppableFetch(fetcher) {
+  const lifetime=new AbortController();
+  return {
+    stop:()=>lifetime.abort(),
+    /** @type {typeof fetch} */
+    fetch:async(input,init={})=>{
+      lifetime.signal.throwIfAborted();
+      return await fetcher(input,{...init,signal:AbortSignal.any([lifetime.signal,...(init.signal ? [init.signal]:[])])});
     }
   };
 }

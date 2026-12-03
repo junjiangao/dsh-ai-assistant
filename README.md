@@ -16,6 +16,7 @@
 | **定时推送与指令** | 支持将独立定时任务的产出推送至指定聊天，提供 `/status`、`/usage`、`/retry`、`/notify` 等快捷命令。 |
 | **语音消息转写** | 可选接入兼容的外部转写接口或本地命令，自动转写语音内容并保留原始附件。 |
 | **常驻与自愈** | 单一 systemd 用户服务托管，内置进程健康监测与异常自动恢复机制。 |
+| **独立插件与通道热重载** | 支持纯 Web / 全功能组合；原生插件行启停和配置重载按通道排空，超时封口并隔离停止失败的实例，其他通道及 Web 继续运行。代码升级仍使用受管重启。详见[安装指南](docs/install.md#通道热启停与配置重载)。 |
 
 ## 环境要求
 
@@ -239,6 +240,8 @@ cargo test --locked  # Rust CLI 转发与备份恢复回归
 pnpm test            # 仅运行单元测试
 pnpm typecheck       # TypeScript 类型检查
 pnpm check:preset    # 核对 preset 快照
+# 可选：真实 DSH HMR 回归，安装树中需有 node_modules/@deepseek-ai
+DSH_INSTALL_ROOT=/path/to/dsh-install node --test packages/channel-core/test/host-hmr.test.js
 ```
 
 > 自动化测试基于本地模拟宿主运行；真实通道、模型调用与 systemd 托管场景需在目标环境中单独验收。

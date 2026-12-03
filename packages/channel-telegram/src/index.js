@@ -1,3 +1,4 @@
+import { assertOperationActive } from '@junjiangao/assistant-runtime/operation-scope';
 import { join } from 'node:path';
 import { createTelegramAdapter } from './adapter.js';
 import { resolveTelegramConfig } from './config.js';
@@ -61,9 +62,11 @@ export function apply(ctx, rawConfig = {}) {
     owners:(process.env.TELEGRAM_OWNER_ID ?? '').split(',').map(value=>value.trim()).filter(Boolean),
     async setCommandMenu(commands) {
       const count = await transportAdapter.setCommandMenu(commands);
+      assertOperationActive();
       if (typeof transport.setMyCommands === 'function') {
         const menu = commands.map(item=>({command:item.name,description:item.description}));
         await transport.setMyCommands({commands:menu,scope:{type:'all_private_chats'}});
+        assertOperationActive();
         await transport.setMyCommands({commands:menu.filter(item=>item.command !== 'topic'),scope:{type:'all_group_chats'}});
       }
       return count;
@@ -76,27 +79,31 @@ export function apply(ctx, rawConfig = {}) {
 
   const channelCore = ctx.get('channelCore');
   const host = channelCore.registerAdapter(adapter);
-  registerTelegramSettingsOverview(ctx, config, settings, replies, {
-    read: transportAdapter.topicOverview,
-    async create({ chatId, name, requestId }) {
-      if (!(channelCore.config.owners.telegram ?? []).includes(chatId)) throw new Error('需要已授权的私聊 owner');
-      const message = await transportAdapter.command?.({ channel: 'telegram', account: config.account, chatId, userId: chatId,
-        rawId: 'web-' + requestId, kind: 'message', chatType: 'private', text: '/topic new ' + name, nextCursor: 0, receivedAt: Date.now() });
-      if (!message) throw new Error('话题服务尚未就绪');
-      return message;
-    }
-  });
-  ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
-  if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
-
-  adapter.start(host).catch(async error=>{
-    ctx.logger.error('channel-telegram: 轮询启动失败：'+String(error));
-    await host.unregister?.().catch((/** @type {unknown} */ failure)=>ctx.logger.warn('channel-telegram: 注销失败：'+String(failure)));
-  });
-
   // 菜单由核心在注册 / 注销命令时串行同步，保留 Telegram 的各 scope。
   ctx.effect(() => async () => {
     if (typeof host.unregister === 'function') await host.unregister();
     else await transportAdapter.stop();
   }, 'channel-telegram: poll loop');
+  registerTelegramSettingsOverview(ctx, config, settings, replies, {
+    read: transportAdapter.topicOverview,
+    async create({ chatId, name, requestId }) {
+      const create=async()=>{
+        if (!(channelCore.config.owners.telegram ?? []).includes(chatId)) throw new Error('需要已授权的私聊 owner');
+        const message = await transportAdapter.command?.({ channel: 'telegram', account: config.account, chatId, userId: chatId,
+          rawId: 'web-' + requestId, kind: 'message', chatType: 'private', text: '/topic new ' + name, nextCursor: 0, receivedAt: Date.now() });
+        if (!message) throw new Error('话题服务尚未就绪');
+        return message;
+      };
+      return await (host.withLease ? host.withLease(create):create());
+    }
+  });
+  ctx.logger.info(`channel-telegram: 传输=${config.transport}${config.transport === 'simulated' ? `（占位符，${config.simulateDir}）` : ''}`);
+  if (settings.topics.length > 0) ctx.logger.info(`channel-telegram: 已加载 ${settings.topics.length} 条 topic 规则（${config.settingsPath}）`);
+
+  (host.withLease ? host.withLease(()=>adapter.start(host)) : adapter.start(host)).catch(async (/** @type {unknown} */ error)=>{
+    ctx.logger.error('channel-telegram: 轮询启动失败：'+String(error));
+    await host.unregister?.().catch((/** @type {unknown} */ failure)=>ctx.logger.warn('channel-telegram: 注销失败：'+String(failure)));
+  });
+
+
 }

@@ -20,7 +20,7 @@
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从可选角色服务获取角色或任务记忆作用域。 |
 | `src/` / `deploy/` | [Rust CLI](src/main.rs)提供运维入口，[升级事务](src/upgrade_transaction.rs)负责切换、回滚和恢复。[安装脚本](deploy/install.sh)装配 Profile、实例文件与 [systemd 用户单元](deploy/systemd/dsh-assistant.service.in)，[升级脚本](deploy/upgrade.sh)负责运行时准备及 Profile 安装等步骤。 |
 
-`assistant` Profile 按 `dsh-base` → `dsh-web-app` → `assistant-bundle` 加载，实例的 Profile 补丁最后应用。daemon 在同一 DSH 进程内运行 Web、调度和启用的通道。`--once` 和 `--doctor` 保留身份与记忆装配，关闭 Web 服务、调度和通道。
+`assistant` Profile 按 `dsh-base` → `dsh-web-app` → `assistant-core-bundle` → 按需能力包 / `assistant-bundle` 加载，实例的 Profile 补丁最后应用。daemon 在同一 DSH 进程内运行 Web、调度和启用的通道。`--once` 和 `--doctor` 保留身份与记忆装配，关闭 Web 服务、调度和通道。
 
 仓库根 `AGENTS.md` 供维护本仓库的开发代理使用。[部署模板](deploy/templates/AGENTS.md.tmpl)由安装器在文件缺失时写入实例的 `$DSH_HOME/AGENTS.md`。实例数据、身份、用户配置和凭据留在各实例目录，凭据环境文件权限为 `600`。实例补丁写入对应 Profile。
 
@@ -29,7 +29,7 @@
 | 修改范围 | 入口文档 |
 | --- | --- |
 | 通道、会话、事件、审批和调度 | [DSH 接口契约](docs/notes/dsh-api-contract.md) §3–7、§13–14、§17，以及 [Profile 设计](docs/design/v4-定稿与实施计划.md) §7。 |
-| 插件化扩展点与适配器注销 | [消息通道扩展契约](docs/notes/channel-extension-contract.md)和[重构计划](docs/design/plugin-architecture-plan.md) §4.3–4.4；M1b 注销原语不等同于 M4b 完整热卸载。 |
+| 插件化扩展点与适配器注销 | [消息通道扩展契约](docs/notes/channel-extension-contract.md)和[重构计划](docs/design/plugin-architecture-plan.md) §4.3–4.4，M4b 生命周期协议与超时封口。 |
 | 通道适配器、入站回调和平台降级 | [ChannelAdapter 契约](packages/channel-core/src/protocol.js)、DSH 接口契约 §18 和[消息通道设计](docs/design/reliable-upgrade-and-messaging.md)。 |
 | 工具、动态提示词、角色委派和 Web 设置 | DSH 接口契约 §16、§20–21 和[角色与后台任务设计](docs/design/agent-delegation.md)。 |
 | Bundle、preset 或宿主版本 | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)顶部说明、[生成器](deploy/gen-preset.mjs)的替换次数与引用校验，以及 DSH 接口契约 §2、§9、§15。 |

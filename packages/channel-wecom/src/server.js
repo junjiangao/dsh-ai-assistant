@@ -255,28 +255,32 @@ export function createInboundServer({ mode, config, accept, logger }) {
     void handleWecomPost(req, res, url.searchParams);
   });
 
+  /** @type {Promise<{host:string,port:number,path:string}>|undefined} */
+  let starting;
+  /** @type {Promise<void>|undefined} */
+  let closing;
+  let stopped=false;
   return {
     async start() {
-      await new Promise((resolve, reject) => {
-        server?.once('error', reject);
-        server?.listen(config.port, config.host, () => {
-          server?.off('error', reject);
-          const address = server?.address();
-          if (address !== null && typeof address === 'object') boundPort = address.port;
-          resolve(undefined);
+      if(stopped)throw new Error('入站回调监听已停止');
+      return starting ??= (async()=>{
+        const listener=server;
+        if(!listener)throw new Error('入站回调监听不可用');
+        await new Promise((resolve,reject)=>{
+          listener.once('error',reject);
+          listener.listen(config.port,config.host,()=>{listener.off('error',reject);const address=listener.address();if(address && typeof address==='object')boundPort=address.port;resolve(undefined);});
         });
-      });
-      return { host: config.host, port: boundPort, path: config.path };
+        return {host:config.host,port:boundPort,path:config.path};
+      })();
     },
-    async stop() {
-      if (server === undefined) return;
-      await new Promise((resolve) => {
-        server?.close(() => resolve(undefined));
-        // 客户端（包括本机反代/桥接）可能保持 keep-alive：不等它们自己超时，
-        // 否则"退出进程"会被一条空闲连接卡住。
-        server?.closeAllConnections?.();
-      });
-      server = undefined;
+    stop() {
+      stopped=true;
+      return closing ??= (async()=>{
+        await starting?.catch(()=>{});
+        const listener=server;if(!listener)return;
+        if(listener.listening)await new Promise(resolve=>{listener.close(()=>resolve(undefined));listener.closeAllConnections?.();});
+        server=undefined;
+      })();
     },
     url() {
       return 'http://' + config.host + ':' + String(boundPort) + config.path;

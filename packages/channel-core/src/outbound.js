@@ -41,6 +41,9 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * 重复的 `turn/end`（重投、恢复）不会产生第二条终稿。
  *
  * @param {object} deps
+ * @param {(channel:string,sessionId:string)=>boolean} [deps.admitDelivery]
+ * @param {(sessionId:string)=>boolean} [deps.sessionAllowed]
+ * @param {(sessionId:string)=>void} [deps.sealSession]
  * @param {(context:import('./extensions.js').ResolverContext)=>import('./extensions.js').RouteResolution} [deps.resolveExtensionRoute]
  * @param {(route:import('./entry-settings.js').EntryRoute,owner?:string)=>boolean} [deps.authorize]
  * @param {import('./config.js').CoreConfig} deps.config
@@ -59,7 +62,7 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  *   会话来源回溯：活跃路由之外还覆盖 routes.json 的 history（`/new` 之后的旧会话）
  * @param {(channel: string) => import('./stores.js').ChannelStores} [deps.storeFor] 按通道取状态库（定时任务路由用）
  */
-export function createOutbound({ config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor }) {
+export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,sealSession=()=>{},config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor }) {
   /**
    * 以 `(routeKey, sessionId, turn)` 为键。
    *
@@ -107,6 +110,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
   /** @param {{agent?:{id?:string},message?:{source?:{rpcId?:string,kind?:string}},turn?:number}} payload */
   function onInputClaim({ agent, message, turn }) {
     const sessionId = agent?.id;
+    if(sessionId && !sessionAllowed(sessionId))return;
     const requestId = message?.source?.rpcId;
     if (message?.source?.kind !== 'user' || typeof sessionId !== 'string' ||
         typeof requestId !== 'string' || typeof turn !== 'number') return;
@@ -145,7 +149,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
 
   /** @param {string|undefined} sessionId */
   function waitForReplyInput(sessionId) {
-    if (sessionId === undefined) return;
+    if (sessionId === undefined || !sessionAllowed(sessionId)) return;
     const resolved = resolveRoute(sessionId);
     if (resolved === undefined) return;
     const delivery = latestOf(resolved.routeKey, sessionId);
@@ -274,6 +278,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
   }
   /** @param {Delivery} delivery */
   function canDeliver(delivery) {
+    if(delivery.sealed || !sessionAllowed(delivery.sessionId) || delivery.adapterRef && adapterFor(delivery.channel)!==delivery.adapterRef)return false;
     if (!authorize) return true;
     const current = resolveDelivery(delivery.sessionId);
     const owner = current?.owner ?? current?.entry?.userId;
@@ -283,7 +288,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
   }
   /** @param {Delivery} delivery */
   function deliveryAdapter(delivery) {
-    const adapter = adapterFor(delivery.channel);
+    const adapter = delivery.adapterRef ?? adapterFor(delivery.channel);
     if (!authorize) return adapter;
     return authorizedAdapter(adapter,()=>adapterFor(delivery.channel) === adapter && canDeliver(delivery));
   }
@@ -573,12 +578,15 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
    * @returns {Delivery | undefined}
    */
   function beginTurn(resolved, sessionId, turn, kind, /** @type {import('./entry-settings.js').EntryView|undefined} */ presentation = entryPolicy?.(resolved.route)) {
+    if(!sessionAllowed(sessionId))return undefined;
     const routeKey = resolved.routeKey;
     const existing = deliveries.get(keyOf(routeKey, sessionId, turn));
     if (existing !== undefined && !existing.finalized) return existing;
+    if(!admitDelivery(resolved.route.channel,sessionId))return undefined;
     /** @type {Delivery} */
     const delivery = {
       routeKey,
+      adapterRef:adapterFor(resolved.route.channel),
       owner:resolved.owner ?? resolved.entry?.userId,
       sessionId,
       channel: resolved.route.channel,
@@ -763,7 +771,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
    */
   function onAssistantStream({ agent, frame }) {
     const sessionId = agent?.id ?? agent?.session?.id;
-    if (typeof sessionId !== 'string') return;
+    if (typeof sessionId !== 'string' || !sessionAllowed(sessionId)) return;
     const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
       notePendingDrop(sessionId, frame?.turn);
@@ -825,7 +833,7 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
    */
   async function onSessionEvent(session, event) {
     const sessionId = session?.id;
-    if (typeof sessionId !== 'string') return;
+    if (typeof sessionId !== 'string' || !sessionAllowed(sessionId)) return;
 
     // 调度标记必须**在**路由判定之前更新：这一轮到底是谁发起的，只有这条用户消息说得清。
     if (event.type === 'user/message') {
@@ -1167,7 +1175,46 @@ export function createOutbound({ config, resolveExtensionRoute, authorize, clock
     heartbeat.update({inFlight:state.inFlightCount});
   }
 
+  /** Seal synchronously before awaiting storage; late platform completions cannot revive a turn.
+   * @param {string} channel @param {number} epoch */
+  async function sealChannel(channel,epoch) {
+    const writes=[];
+    const affected=new Set();
+    for(const [key,delivery] of deliveries) {
+      if(delivery.channel!==channel)continue;
+      affected.add(delivery.sessionId);sealSession(delivery.sessionId);
+      delivery.sealed=true;delivery.finalized=true;
+      if(delivery.timer)clearTimeout(delivery.timer);stopTyping(delivery);
+      deliveries.delete(key);state.clearInFlight(delivery.routeKey);
+      writes.push((async()=>{
+        const entry=await delivery.ledgerReady.catch(()=>delivery.stores.ledger.open({routeKey:delivery.routeKey,sessionId:delivery.sessionId,turn:delivery.turn,kind:delivery.kind}));
+        await delivery.stores.ledger.seal(entry.id,epoch);
+      })());
+    }
+    for(const [key,entry] of state.inFlight) {
+      if(parseRouteKey(key).channel!==channel)continue;
+      affected.add(entry.sessionId);sealSession(entry.sessionId);state.clearInFlight(key);
+      const stores=storeFor?.(channel);if(!stores)continue;
+      writes.push((async()=>{
+        const saved=entry.turn===null ? undefined:stores.ledger.findByTurn(entry.sessionId,entry.turn);
+        const record=saved ?? await stores.ledger.open({routeKey:key,sessionId:entry.sessionId,turn:entry.turn,kind:'user'});
+        await stores.ledger.seal(record.id,epoch);
+      })());
+    }
+    for(const {routeKey,route,entry,stores} of allRoutes()) {
+      if(route.channel!==channel || affected.has(entry.sessionId))continue;
+      affected.add(entry.sessionId);sealSession(entry.sessionId);
+      writes.push((async()=>{const record=await stores.ledger.open({routeKey,sessionId:entry.sessionId,turn:null,kind:'user'});await stores.ledger.seal(record.id,epoch);})());
+    }
+    for(const [key,row] of pendingReplies)if(affected.has(JSON.parse(key)[0])){clearTimeout(row.timer);pendingReplies.delete(key);}
+    await Promise.all(writes);
+    heartbeat.update({inFlight:state.inFlightCount});
+  }
+
   return {
+    sealChannel,
+    hasPendingChannel:(/** @type {string} */ id)=>[...deliveries.values()].some(row=>row.channel===id),
+    ownsSession:(/** @type {string} */ id,/** @type {string} */ session)=>[...deliveries.values()].some(row=>row.channel===id && row.sessionId===session),
     revokeUnauthorized,
     onAssistantStream,
     onSessionEvent,
@@ -1208,6 +1255,8 @@ async function draftRecord(delivery, patch) {
 /**
  * @typedef {object} Delivery
  * @property {string} routeKey
+ * @property {import('./protocol.js').ChannelAdapter} [adapterRef]
+ * @property {boolean} [sealed]
  * @property {string} sessionId
  * @property {string} [owner]
  * @property {string} channel

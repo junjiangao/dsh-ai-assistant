@@ -24,10 +24,12 @@ export class RuntimeState {
   lastGetMeOk = null;
   /** @type {Clock} */
   #clock;
+  /** @type {()=>boolean} */
+  #allowed;
 
-  /** @param {{ clock?: Clock }} [options] */
-  constructor({ clock = systemClock } = {}) {
-    this.#clock = clock;
+  /** @param {{ clock?: Clock, allowed?:()=>boolean }} [options] */
+  constructor({ clock = systemClock, allowed=()=>true } = {}) {
+    this.#clock = clock;this.#allowed=allowed;
   }
 
   /**
@@ -36,6 +38,7 @@ export class RuntimeState {
    * @returns {void}
    */
   markInFlight(routeKeyValue, sessionId) {
+    if(!this.#allowed())return;
     const entry = this.inFlight.get(routeKeyValue);
     if (entry === undefined) {
       this.inFlight.set(routeKeyValue, { sessionId, since: this.#clock.now(), turn: null, count: 1 });
@@ -51,6 +54,7 @@ export class RuntimeState {
    * @returns {boolean} 同一路由上是否还有排队的回合
    */
   consumeInFlight(routeKeyValue) {
+    if(!this.#allowed())return false;
     const entry = this.inFlight.get(routeKeyValue);
     if (entry === undefined) return false;
     entry.count -= 1;
@@ -65,12 +69,14 @@ export class RuntimeState {
    * @returns {void}
    */
   setTurn(routeKeyValue, turn) {
+    if(!this.#allowed())return;
     const entry = this.inFlight.get(routeKeyValue);
     if (entry !== undefined) entry.turn = turn;
   }
 
   /** @param {string} routeKeyValue @returns {void} */
   clearInFlight(routeKeyValue) {
+    if(!this.#allowed())return;
     this.inFlight.delete(routeKeyValue);
   }
 

@@ -25,7 +25,9 @@
     "./legacy-config": "./src/legacy-config.js",
     "./role-types": "./src/role-types.js",
     "./session-metadata": "./src/session-metadata.js",
-    "./schedule-source": "./src/schedule-source.js"
+    "./schedule-source": "./src/schedule-source.js",
+    "./channel-lifecycle": "./src/channel-lifecycle.js",
+    "./operation-scope": "./src/operation-scope.js"
   },
   "files": [
     "src/"

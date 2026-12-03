@@ -11,6 +11,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * 2. 收据先落盘、游标后落盘：崩溃在两者之间时，重投会命中收据而不会二次提交。
  *
  * @param {object} deps
+ * @param {(sessionId:string)=>boolean} [deps.sessionAllowed]
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
  * @param {ReturnType<import('./extensions.js').createChannelExtensions>['transformInbound']} [deps.transformInbound]
  * @param {import('./config.js').CoreConfig} deps.config
@@ -41,7 +42,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing }) {
+export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -226,6 +227,7 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
       const binding = stores.routes.get(rk);
       /** @type {string | undefined} */
       let sessionId = binding?.sessionId;
+      if(sessionId && !sessionAllowed(sessionId))sessionId=undefined;
       const roleCwd = roleWorkspaceDir(selected?.role);
       if (sessionId !== undefined && selected?.role !== undefined && roleCwd !== undefined && roleSessionMatches !== undefined) {
         try {
@@ -233,7 +235,7 @@ export function createInbound({ config, isAuthorized, transformInbound, nativeRe
             if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
             sessionId = undefined;
             for (const prior of stores.routes.knownSessions(rk)) {
-              if (prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
+              if (!sessionAllowed(prior) || prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
               sessionId = prior;
               await bindRoute(stores, rk, event, { sessionId: prior, cwd: canonicalWorkspacePath(roleCwd) });
               break;
