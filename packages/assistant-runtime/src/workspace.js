@@ -114,7 +114,8 @@ export function attachFailedSessionId(error) {
  *    交给 `roleWorkspaces.retry()` 补挂；
  * 3. 没有注册表或登记失败 → 回退 `create({ cwd })`、`linked: false`。
  *
- * `workspaceId` 与 `cwd` 在 DSH 0.2.3-alpha.3 中互斥，回退路径必须先把 `workspaceId` 去掉。
+ * `workspaceId` 与 `cwd` 在 DSH 0.2.3-alpha.4 中互斥（与 alpha.3 相同），回退路径必须先把
+ * `workspaceId` 去掉。
  *
  * @param {object} options
  * @param {any} options.controller `ctx.sessionController`

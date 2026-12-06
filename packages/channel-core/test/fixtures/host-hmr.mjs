@@ -57,6 +57,19 @@ try {
  const entry=[...ctx.get('loader').entries()].find(row=>row.options.id==='channel-telegram');assert.equal(entry.disabled,true);
  assert.equal(ctx.get('channelCore').version,core.version);await webReady();assert.equal(watchdog.running,true);assert.equal(readFileSync(join(home,'run/host.pid'),'utf8'),pid);
  const after=polls;await delay(100);assert.equal(polls,after,'旧轮询必须确实停止');
+ // 单个监听器抛错：Cordis 收集同步异常后抛一个 AggregateError，但**其余监听器照常执行**。
+ let throwingRan=0,countingRan=0;
+ const throwing=()=>{throwingRan+=1;throw new Error('listener boom');};
+ const counting=()=>{countingRan+=1;};
+ const offThrowing=ctx.on('dsh-assistant-hmr/probe',throwing,{global:true});
+ const offCounting=ctx.on('dsh-assistant-hmr/probe',counting,{global:true});
+ try {
+   assert.throws(()=>ctx.emit('dsh-assistant-hmr/probe'),AggregateError,'同步异常必须汇总成 AggregateError');
+ } finally {
+   offThrowing();offCounting();
+ }
+ assert.equal(throwingRan,1,'抛错的监听器本身被执行过');
+ assert.equal(countingRan,1,'抛错的监听器不能阻断其余监听器');
  wx(1,'/m4b_echo during-tg-unload');await wait(()=>wxVisible('HMR:during-tg-unload'),'other channel stays available');
  await manager.setPluginEnabled(tg.entryId,true);await ctx.get('loader').await();
  await wait(()=>core.adapterLifecycles().some(row=>row.id==='telegram' && row.epoch>first),'TG new epoch');

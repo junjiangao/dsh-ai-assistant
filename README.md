@@ -23,7 +23,7 @@
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
 - **运行时**：Node.js >= 22.18、pnpm >= 12（npm 安装来源同样要求 >= 12）
 - **运维 CLI 构建**：Rust >= 1.74
-- **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.3`（安装脚本会校验本机 DSH 版本与项目基线一致）
+- **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装脚本会校验本机 DSH 版本与项目基线一致）
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
 
 ## 快速开始
@@ -31,7 +31,7 @@
 ### 1. 安装依赖与 Profile
 
 ```sh
-pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
+pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
 cargo install --root ~/.local --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
 dsh-assistant install
 ```

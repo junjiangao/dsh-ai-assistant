@@ -48,9 +48,9 @@ function makeRunner(handler) {
 /** 典型的 dry-run 成功输出（需要更新 DSH）。 */
 const DRY_RUN_NEEDS_UPDATE = [
   'upgrade: 数据根      /tmp/dsh-home',
-  'upgrade: 项目基线    0.2.3-alpha.3',
+  'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
-  'upgrade: 当前版本    0.2.3-alpha.2（需要安装 0.2.3-alpha.3）',
+  'upgrade: 当前版本    0.2.3-alpha.2（需要安装 0.2.3-alpha.4）',
   'upgrade: 服务状态    运行中',
   'upgrade: preset 校验 通过（Git 校验）',
   'upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor'
@@ -59,9 +59,9 @@ const DRY_RUN_NEEDS_UPDATE = [
 /** 典型的 dry-run 成功输出（已匹配基线）。 */
 const DRY_RUN_MATCHED = [
   'upgrade: 数据根      /tmp/dsh-home',
-  'upgrade: 项目基线    0.2.3-alpha.3',
+  'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
-  'upgrade: 当前版本    0.2.3-alpha.3（已匹配，跳过 DSH 包安装）',
+  'upgrade: 当前版本    0.2.3-alpha.4（已匹配，跳过 DSH 包安装）',
   'upgrade: 服务状态    运行中',
   'upgrade: preset 校验 通过（Git + 生成器校验）',
   'upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor'
@@ -156,7 +156,7 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
       const sent = core.adapter.outbox.at(-1);
       assert.ok(sent);
       assert.match(sent.text, /当前 DSH 版本：0\.2\.3-alpha\.2/u);
-      assert.match(sent.text, /目标基线版本：0\.2\.3-alpha\.3/u);
+      assert.match(sent.text, /目标基线版本：0\.2\.3-alpha\.4/u);
       assert.match(sent.text, /需要更新/u);
       assert.match(sent.text, /预检结论：通过/u);
       assert.ok(Array.isArray(sent.buttons) && sent.buttons.length === 1);
@@ -173,7 +173,7 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
 
   it('企微通道不附带按钮，提示用户发送 /upgrade run', async () => {
     const { runner } = makeRunner((command, args) => {
-      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.3\n' };
+      if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.4\n' };
       if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_MATCHED };
       return { code: 1 };
     });
@@ -485,7 +485,7 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
         requestedBy: '7',
         startedAt: now,
         fromDshVersion: '0.2.3-alpha.2',
-        targetBaseline: '0.2.3-alpha.3',
+        targetBaseline: '0.2.3-alpha.4',
         unitName: 'dsh-assistant-upgrade-test',
         logPath
       });
@@ -500,13 +500,13 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
         status: 'committed',
         finishedAt: 1_700_000_030_000,
         fromDshVersion: '0.2.3-alpha.2',
-        toDshVersion: '0.2.3-alpha.3',
+        toDshVersion: '0.2.3-alpha.4',
         summary: '升级提交并通过自检',
         logPath
       });
       await core.host.ingest(inboundEvent({ rawId: 'st-2', text: '/upgrade status' }));
       assert.match(core.adapter.lastText(), /✅ 升级完成/u);
-      assert.match(core.adapter.lastText(), /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.3/u);
+      assert.match(core.adapter.lastText(), /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.4/u);
       assert.match(core.adapter.lastText(), /升级提交并通过自检/u);
     } finally {
       await core.fake.dispose();
@@ -526,7 +526,7 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
       requestedBy: '7',
       startedAt: now - 30_000,
       fromDshVersion: '0.2.3-alpha.2',
-      targetBaseline: '0.2.3-alpha.3',
+      targetBaseline: '0.2.3-alpha.4',
       unitName: 'dsh-assistant-upgrade-post',
       logPath: join(fake.home, 'logs', 'upgrade-post.log')
     });
@@ -534,8 +534,8 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
       status: 'committed',
       finishedAt: now - 5_000,
       fromDshVersion: '0.2.3-alpha.2',
-      toDshVersion: '0.2.3-alpha.3',
-      summary: '已切换到 0.2.3-alpha.3 并通过 doctor 自检',
+      toDshVersion: '0.2.3-alpha.4',
+      summary: '已切换到 0.2.3-alpha.4 并通过 doctor 自检',
       logPath: join(fake.home, 'logs', 'upgrade-post.log')
     });
 
@@ -555,8 +555,8 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
       assert.equal(msg.chatId, '42');
       assert.equal(msg.threadId, '7');
       assert.match(msg.text, /✅ 升级完成/u);
-      assert.match(msg.text, /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.3/u);
-      assert.match(msg.text, /已切换到 0\.2\.3-alpha\.3/u);
+      assert.match(msg.text, /0\.2\.3-alpha\.2 → 0\.2\.3-alpha\.4/u);
+      assert.match(msg.text, /已切换到 0\.2\.3-alpha\.4/u);
       await eventually(() => !existsSync(noticePath), { label: 'notice removed' });
     } finally {
       await fake.dispose();

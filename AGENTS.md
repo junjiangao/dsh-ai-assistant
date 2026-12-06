@@ -2,7 +2,7 @@
 
 本仓库为 DeepSeek Harness（DSH）提供 `assistant` Profile。DSH 提供模型、工具、会话、调度、权限和 Web 控制台。本项目负责助理身份、长期记忆、IM 通道、消息治理和 Linux 部署运维。
 
-宿主基线为 DSH `0.2.3-alpha.3`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 Node.js 22.18+、ESM 与 JSDoc，pnpm 版本见 [package.json](package.json)。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
+宿主基线为 DSH `0.2.3-alpha.4`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 Node.js 22.18+、ESM 与 JSDoc，pnpm 版本见 [package.json](package.json)。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
 
 ## 架构与源码入口
 
@@ -54,4 +54,4 @@
 
 ## Herdr 协作
 
-使用 Herdr 协作时，`architect` 负责统筹、设计、任务边界、验收标准、任务下发与最终复核收口，下发任务后**不监听或轮询执行进度**；`worker` 负责实现、文档更新、约定范围内的验证及授权的远程部署验收；`reviewer` 负责独立审查 diff、契约一致性与边界风险，不重复运行 `worker` 已附带的全量测试与语法/类型检查，仅针对具体疑点做最小定向核查。`worker` 与 `reviewer` 完成任务后须主动向 `architect` 上报结果，由 `architect` 复核并决定后续返工或收口。
+使用 Herdr 协作时，`architect` 负责架构设计、任务规划、任务边界、验收标准、任务下发与二次复核收口，下发任务后**不监听或轮询执行进度**；`executor` 负责实现、文档更新、整体与全量测试验证及授权的实机部署验收；`reviewer` 负责独立只读审查代码与方案，不承担架构设计任务，不重复运行 `executor` 已附带的全量测试与语法/类型检查，仅针对具体疑点做最小定向核查。`executor` 完成实施与全量验证、`reviewer` 完成只读审查后，均须主动向 `architect` 上报结果与结论，由 `architect` 复核决策后续返工或收口。

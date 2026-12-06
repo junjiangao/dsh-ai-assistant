@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgentRouting } from '../src/agent-routing.js';
 import { createAgentSettings } from '../src/agent-settings.js';
-import { createAgentSettingsHandler } from '../src/agent-settings-web.js';
+import { createAgentSettingsHandler, registerAgentSettings } from '../src/agent-settings-web.js';
 
 test('个人助手设置独立保存角色和任务期限，重启沿用 Profile 覆盖值', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
@@ -56,9 +56,9 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   const handler = createAgentSettingsHandler({
     webServer: { protocol: 'http:' }, settings,
     agentPresets: () => ({ async list() { return [{ id: 'standard', name: '标准' }]; } }),
-    sessionController: { async modelCatalog() {
+    modelController: () => ({ async catalog() {
       return { groups: [{ id: 'provider', models: [{ id: 'model', reasoning: { efforts: [{ id: 'low' }] } }] }] };
-    } },
+    } }),
     logger: { warn() {} }
   });
   const server = createServer((request, response) => void handler(request, response, { principal: { kind: 'owner' } }));
@@ -124,4 +124,80 @@ test('绑定按入口精确度匹配，覆盖与角色引用使用当前配置�
   const restored = settings.save({ section: 'bindings', revision: cleared.bindingRevision, bindings: null });
   assert.deepEqual(restored.bindings, [instance, group, general]);
   assert.equal(restored.bindingOverrides, false);
+});
+
+/** 只实现 registerAgentSettings 用到的面的假 Cordis 上下文：服务属性取当前注册表，注入按当下可用性结算。 */
+function createRegistrationCtx(services) {
+  /** @type {Array<{ label: string, dispose: () => void }>} */
+  const effects = [];
+  const effect = (/** @type {() => any} */ factory, /** @type {string} */ label) => {
+    const produced = factory();
+    const dispose = typeof produced === 'function' ? produced : () => {};
+    effects.push({ label, dispose });
+    return dispose;
+  };
+  const child = {
+    get: (/** @type {string} */ name) => services.get(name),
+    effect,
+    logger: { warn() {} },
+    get webServer() { return services.get('webServer'); }
+  };
+  return {
+    effects,
+    ctx: {
+      get: child.get,
+      effect,
+      logger: child.logger,
+      inject: (/** @type {string[]} */ names, /** @type {(child: any) => void} */ callback) => {
+        if (names.every((name) => services.has(name))) callback(child);
+      }
+    }
+  };
+}
+
+/** @param {(request: any, response: any) => void} handler */
+async function serve(t, handler) {
+  const server = createServer((request, response) => void handler(request, response));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return 'http://127.0.0.1:' + server.address().port + '/assistant-settings/agent';
+}
+
+test('角色设置接口惰性取模型目录：Web 先就绪、模型服务后挂载仍能返回目录', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = createAgentSettings({ path: join(dir, 'settings.json'), rawAgents: undefined, taskTimeoutMs: 1800000, workspaceDir: dir });
+  /** @type {any[]} */
+  const routes = [];
+  const services = new Map([['webServer', { protocol: 'http:', register(spec) { routes.push(spec); return () => {}; } }]]);
+  const { ctx } = createRegistrationCtx(services);
+  registerAgentSettings(ctx, settings);
+  assert.equal(routes.length, 1, '模型服务尚未挂载时也要注册路由');
+  services.set('modelController', { async catalog() {
+    return { groups: [{ id: 'provider', name: 'Provider', models: [{ id: 'model', name: 'Model' }] }] };
+  } });
+  const endpoint = await serve(t, (request, response) => void routes[0].handler(request, response, { principal: { kind: 'owner' } }));
+  const body = await (await fetch(endpoint)).json();
+  assert.deepEqual(body.groups, [{ id: 'provider', name: 'Provider', models: [{ id: 'model', name: 'Model', efforts: [] }] }]);
+});
+
+test('模型目录服务缺位时角色设置接口降级：GET 给 null，PUT 给 503', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = createAgentSettings({ path: join(dir, 'settings.json'), rawAgents: undefined, taskTimeoutMs: 1800000, workspaceDir: dir });
+  const handler = createAgentSettingsHandler({
+    webServer: { protocol: 'http:' }, settings,
+    agentPresets: () => ({ async list() { return []; } }),
+    modelController: () => undefined,
+    logger: { warn() {} }
+  });
+  const endpoint = await serve(t, (request, response) => void handler(request, response, { principal: { kind: 'owner' } }));
+  const before = await (await fetch(endpoint)).json();
+  assert.equal(before.groups, null);
+  const response = await fetch(endpoint, {
+    method: 'PUT', headers: { Origin: endpoint.slice(0, endpoint.length - '/assistant-settings/agent'.length), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section: 'roles', revision: before.roleRevision, roles: [{ id: 'default', model: { provider: 'provider', model: 'model' } }] })
+  });
+  assert.equal(response.status, 503);
+  await response.json();
 });

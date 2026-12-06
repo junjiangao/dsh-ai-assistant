@@ -57,6 +57,22 @@ test('已经输出或明确指定其他调用用途时保留原失败', async ()
   assert.deepEqual(attempts, ['primary', 'primary']);
 });
 
+test('上下文超限回退，而请求体被 413 拒绝时不重试', async () => {
+  // alpha.4 的 mapStopReason 先用溢出判定：请求文本/用量判定为上下文超限时给 CONTEXT_WINDOW_EXCEEDED，
+  // 因此"提示词过长"这类 413/400 仍按可回退处理；纯粹的请求体量拒绝是 INVALID_REQUEST，重发不会成功。
+  const overflow = fixture({
+    primary: [failed('CONTEXT_WINDOW_EXCEEDED')], secondary: [delta, completed]
+  });
+  assert.deepEqual(await overflow.run(), [delta, { type: 'finish', reason: { kind: 'stop' } }]);
+  assert.deepEqual(overflow.attempts, ['primary', 'secondary']);
+
+  const rejected = fixture({
+    primary: [failed('INVALID_REQUEST')], secondary: [completed]
+  });
+  assert.deepEqual(await rejected.run(), [failed('INVALID_REQUEST')]);
+  assert.deepEqual(rejected.attempts, ['primary']);
+});
+
 test('回退状态只记录对应会话和主模型的成功请求，主模型恢复后清除记录', async () => {
   let middleware;
   let service;

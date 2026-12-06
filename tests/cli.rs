@@ -874,7 +874,7 @@ fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
 
     // 准备目标数据根 + 假 dsh
     fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
-    fixture.file("bin/dsh", "#!/bin/sh\necho '0.2.3-alpha.3'\n");
+    fixture.file("bin/dsh", "#!/bin/sh\necho '0.2.3-alpha.4'\n");
     fs::set_permissions(
         fixture.0.join("bin/dsh"),
         fs::Permissions::from_mode(0o755),
@@ -899,8 +899,8 @@ fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
     )
     .unwrap();
     assert_eq!(result_json["status"], "committed");
-    assert_eq!(result_json["fromDshVersion"], "0.2.3-alpha.3");
-    assert_eq!(result_json["toDshVersion"], "0.2.3-alpha.3");
+    assert_eq!(result_json["fromDshVersion"], "0.2.3-alpha.4");
+    assert_eq!(result_json["toDshVersion"], "0.2.3-alpha.4");
     assert_eq!(result_json["logPath"], "/tmp/test-upgrade.log");
     assert!(result_json["finishedAt"].as_u64().unwrap_or(0) > 0);
     assert!(!result_json["summary"].as_str().unwrap_or("").is_empty());

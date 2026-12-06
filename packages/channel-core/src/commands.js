@@ -83,9 +83,9 @@ export function parseCommand(text, additional = () => false) {
  *   cancel: (request: { sessionId: string }) => { accepted: boolean },
  *   resolveAgent: (sessionId: string) => Promise<{ agent?: any, error?: any }>,
  *   list?: (request: any, signal: AbortSignal) => Promise<{ items?: any[] }>,
- *   selectModel?: (request: any) => Promise<{ selected?: any }>,
- *   modelCatalog?: () => Promise<any>
+ *   selectModel?: (request: any) => Promise<{ selected?: any }>
  * }} deps.sessionController
+ * @param {() => any} [deps.modelController] 宿主的模型目录服务（惰性取值）；缺失时 /model 只报组合不支持
  * @param {() => any} deps.agentPresets
  * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} [deps.agentRouting]
  * @param {(id:string, role:import('@junjiangao/assistant-runtime/role-types').AssistantRole, actualCwd?:string) => Promise<boolean>} [deps.roleSessionMatches]
@@ -110,10 +110,22 @@ export function parseCommand(text, additional = () => false) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][],owner?:string}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, modelController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
-    state, sessionController, workspaceDir, createRoleSession, roleSessionMatches });
+    state, sessionController, modelController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
+  /**
+   * 宿主的模型目录服务。惰性取值：注入顺序不保证 `modelController` 先于本插件就绪；
+   * 组合里没有模型目录时返回 undefined，调用方各自降级。
+   * @returns {any}
+   */
+  const modelService = () => modelController?.();
+  /** @returns {Promise<any>} */
+  async function modelCatalog() {
+    const service = modelService();
+    if (typeof service?.catalog !== 'function') return undefined;
+    return await service.catalog();
+  }
   /** @type {Map<string,{shown:string[],expires:number}>} */
   const recentSessionLists = new Map();
   /** @type {Map<string,{key:string,userId:string,expires:number,level:string,model:string}>} */
@@ -225,8 +237,9 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           await reply(await resumeSession(event, context));
           return { handled: true };
         case 'model': {
-          const text = event.command.args === '' ? await modelStatusText(context.stores.routes.get(context.routeKey)) : await controls.model(event, context);
-          const catalog = event.command.args === '' ? await sessionController.modelCatalog?.() : undefined;
+          // 无参 /model 只取一次目录：同一份快照既生成文本也给按钮，避免两次读取不一致。
+          const catalog = event.command.args === '' ? await modelCatalog() : undefined;
+          const text = event.command.args === '' ? await modelStatusText(context.stores.routes.get(context.routeKey), catalog) : await controls.model(event, context);
           const offered = (catalog?.groups ?? []).flatMap((/** @type {any} */ group) => (group.models ?? []).map((/** @type {any} */ model) => ({ label: group.id + '/' + model.id, args: group.id + '/' + model.id })));
           await reply(text, pickerButtons(event, context, 'model', offered));
           return { handled: true };
@@ -544,9 +557,10 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
 
   /**
    * @param {import('./stores.js').RouteEntry | undefined} binding
+   * @param {any} catalog 由调用方取一次的模型目录；undefined 表示组合里没有模型目录服务
    * @returns {Promise<string>}
    */
-  async function modelStatusText(binding) {
+  async function modelStatusText(binding, catalog) {
     const lines = [];
     if (binding !== undefined) {
       const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
@@ -557,11 +571,10 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
         if (backup) lines.push('最近成功请求回退 · ' + selectionLabel(backup));
       }
     }
-    if (typeof sessionController.modelCatalog !== 'function') {
+    if (catalog === undefined) {
       lines.push('当前组合不支持模型目录。');
       return lines.join('\n');
     }
-    const catalog = await sessionController.modelCatalog();
     if (catalog?.default !== undefined) {
       lines.push(`部署默认：${catalog.default.provider}/${catalog.default.model}${catalog.default.reasoningEffort === undefined ? '' : `（effort ${catalog.default.reasoningEffort}）`}`);
     }

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
 /**
- * DSH 0.2.3-alpha.3 spawn changes the live cwd but persists the parent's cwd in
- * the child header. Cross-workspace tasks create a native Agent with the
- * destination header before driving it, so DSH can validate workspace membership.
+ * DSH 0.2.3-alpha.4（与 alpha.3 相同）：spawn 只更新子代理的**活动** cwd，持久化页头
+ * 仍继承父会话的 cwd，原生 workspaceRegistry.attachSession 会校验页头。
+ * 因此跨工作区任务改用原生 agents.create 显式写入 meta.cwd 再驱动，
+ * 同目录任务才继续走 spawn。
  * @param {{agents:any,parent:any,task:import('./tasks.js').Task,cwd:string,prompt:string,signal:AbortSignal}} options
  * @returns {Promise<import('./tasks.js').TaskActivation>}
  */

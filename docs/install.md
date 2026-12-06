@@ -43,7 +43,7 @@
 - **Node.js 运行时**：Node.js 22.18+。
 - **包管理器**：pnpm 与 npm 两种安装来源都支持，两者都只要求**最低主版本 ≥ 12**（当前基线 pnpm 12.x / npm 12.x）。仓库不在 `package.json` 里写死具体补丁号，依赖版本由 `pnpm-lock.yaml`（本仓库）与 Profile 自己的锁文件锁定，并用 `pnpm install --frozen-lockfile` 校验；升级到任意 12+ 版本都不需要改仓库配置。pnpm < 12 在非交互无 TTY 时会 abort 掉需要重建的 `node_modules`（`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`），升级预检会明确告警。
 - **代理与 registry**：`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（含小写变体）与 `npm_config_registry` 原样透传给 pnpm/npm 子进程。升级预检只展示 URL 的**协议与主机端口**（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不输出；无法解析的值只显示 `已设置（已隐藏）`，`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时才原样展示。
-- **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.3`
+- **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.4`
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
 
 ---
@@ -55,7 +55,7 @@
 1. **安装 DSH 基线版本**：
 
    ```sh
-   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
+   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
    ```
 
 2. **安装 `dsh-assistant` CLI**（标准安装目录为 `~/.local/bin`，与二进制分发一致；可直接从 GitHub 编译安装，或在本地源码目录执行 `cargo install --root ~/.local --path . --locked`）：
@@ -79,7 +79,7 @@
 1. **安装 DSH 基线版本**：
 
    ```sh
-   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3
+   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
    ```
 
 2. **克隆仓库并安装**：
@@ -246,7 +246,7 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 ## 6. 常见问题与排错
 
-- **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.3` 后重新运行安装即可。
+- **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
 - **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
 - **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
@@ -275,7 +275,7 @@ dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
 
 ## 通道热启停与配置重载
 
-DSH `0.2.3-alpha.3` 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中启停 `channel-telegram` 或 `channel-wecom` 行，以及重载通道配置；企微插件行包含全部启用实例，每个实例按自己的适配器 ID 独立排空。只改配置文件而宿主未执行 HMR reconcile 时不会自动生效；无 HMR 的启动方式需要重启服务。验收应检查运行期插件行和 `/status` 生命周期状态、轮询/连接释放及重装后的收发，不能只看 `dsh plugin add` 返回成功。
+DSH `0.2.3-alpha.4` 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中启停 `channel-telegram` 或 `channel-wecom` 行，以及重载通道配置；企微插件行包含全部启用实例，每个实例按自己的适配器 ID 独立排空。只改配置文件而宿主未执行 HMR reconcile 时不会自动生效；无 HMR 的启动方式需要重启服务。验收应检查运行期插件行和 `/status` 生命周期状态、轮询/连接释放及重装后的收发，不能只看 `dsh plugin add` 返回成功。
 
 停用先拒绝新输入并暂停轮询/回调消费，然后等待已受理消息与终稿。核心 row 可配置等待时间，默认如下（实例 Profile 补丁中的 `config` 是整段覆盖，需保留原有其他核心配置）：
 

@@ -15,12 +15,13 @@ import { selectionLabel } from './session-controls.js';
  * @param {(event:Event)=>boolean} options.canManageEntry
  * @param {import('./runtime.js').RuntimeState} options.state
  * @param {any} options.sessionController
+ * @param {()=>any} [options.modelController] 宿主模型目录服务（惰性取值）；缺失时 /model <名称> 报不可用
  * @param {string} options.workspaceDir
  * @param {(request:any,role?:import('@junjiangao/assistant-runtime/role-types').AssistantRole)=>Promise<{sessionId:string,cwd?:string,agentPreset?:string}>} [options.createRoleSession]
  * @param {(id:string,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole)=>Promise<boolean>} [options.roleSessionMatches]
  */
 export function createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry, state,
-  sessionController, workspaceDir, createRoleSession, roleSessionMatches }) {
+  sessionController, modelController, workspaceDir, createRoleSession, roleSessionMatches }) {
   /** @param {Binding} context @param {string} id */
   async function busy(context, id) {
     return state.inFlight.has(context.routeKey) || await sessionControls.running(id) || state.inFlight.has(context.routeKey);
@@ -67,7 +68,7 @@ export function createImControls({ sessionControls, entrySettings, entryPolicy, 
       const [target, effort, extra] = event.command.args.split(/\s+/u).filter(Boolean);
       if (!target || extra !== undefined) return '用法：/model <模型> [档位]。单独调档用 /think。';
       /** @type {Selection[]} */
-      const options = ((await sessionController.modelCatalog?.())?.groups ?? []).flatMap(
+      const options = ((await modelController?.()?.catalog?.())?.groups ?? []).flatMap(
         (/** @type {any} */ group) => (group.models ?? []).map((/** @type {any} */ model) => ({ provider: group.id, model: model.id })));
       const exact = options.find((item) => item.provider + '/' + item.model === target);
       const matches = options.filter((item) => item.model === target);

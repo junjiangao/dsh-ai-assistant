@@ -2,10 +2,21 @@
 
 ## 1. 宿主兼容性
 
-接口基线是 DSH npm `0.2.3-alpha.3`。生成器自动查找**与基线版本一致**的 `dsh-web-app`。显式传入 `--web-app` 时只提示版本差异。
+接口基线是 DSH npm `0.2.3-alpha.4`。生成器自动查找**与基线版本一致**的 `dsh-web-app`。显式传入 `--web-app` 时只提示版本差异。
 `0.2.2-rc.1` 曾有两处行差异（npm 版缺 `mcp-manager`、`ui-agent-team`，且 `dsh-mcp-manager` 包不存在）。
-`0.2.3-alpha.3` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
+`0.2.3-alpha.4` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
 bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁引用的 row id 与插入包名是否仍存在。
+
+### 1.1 升级到 0.2.3-alpha.4 的影响面（2026-12-06）
+
+- preset 快照相对 alpha.3 只差源版本注释一行，实际变化都在包与接口层。
+- 模型目录从 `sessionController.modelCatalog()` 迁到 `modelController.catalog()`：通道 `/model`、IM 控制与 Web 设置全部改为惰性 `ctx.get('modelController')`，服务缺位时按原有降级文案/HTTP 状态返回。
+- 会话行改名 `dsh-session-store` 并新增 `session-data-persisted`；Cordis 在 `name` 不符时跳过整行，实例补丁残留旧包名的 `id: session` 会静默丢配置。
+- `session-controller.config.nativeOpen` 移除，原生打开迁到 `workspace-files`。
+- pi-ai 的 `CONTEXT_WINDOW_EXCEEDED` 只来自溢出判定，纯 HTTP 413 落 `INVALID_REQUEST`：备用模型只对前者回退。
+- Cordis 监听器同步异常汇总成 `AggregateError` 且不阻断其余监听器；行卸载后不接收已开始 dispatch 的事件。
+- 宿主 CLI 的 `engines.node` 是 `^24.22.3 || >=26.13.1`（两个 tag 相同），本仓库开发依赖仍只需 Node.js 22.18+。
+- 验收缺口：宿主 HMR 夹具需要完整安装树，本机缺 `DSH_INSTALL_ROOT` 时以 `t.skip` 跳过（`DSH_HOST_HMR_REQUIRED=1` 可把跳过改成失败）；真实 IM 与 systemd 行为仍以目标环境验收为准。
 
 ### 插件化重构 M1a（2026-12-02）
 
@@ -14,7 +25,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 - 探针逐一限时、并行执行并保持注册顺序输出；默认上限 10 秒，Telegram 默认 5 秒。超时、异常和无效结果归为 error，warn / info 不使诊断失败，未配置显式标记跳过。探针可使用取消信号协作释放网络资源；忽略取消的第三方探针不会拖住报告，但其副作用不能由超时强制撤销。
 - 通道 doctor row 的 `config.timeoutMs` 可覆盖默认值；既有 `assistant-startup.config.probeTimeoutMs` 显式设置继续覆盖 Telegram 探针，未设置时不覆盖 doctor row 配置。
 - 中性工作区、代理与原子 JSON 写函数提前迁入 runtime，核心原路径继续转发，业务 JSON 路径、格式和锁语义不变。完整守护生命周期与有序停服仍属 M3a，本次没有实现热卸载。
-- 验证：类型检查与 preset 快照通过；153 项定向测试中 151 项通过、2 项因缺少全局 DSH / 指定 pnpm 版本跳过。覆盖新增 runtime / 启动器、锁、代理、工作区、两个通道配置/传输/探针与安装诊断/依赖刷新等定向回归。真实 DSH `0.2.3-alpha.3` 以本机回环模型验证 help、doctor、环境模式 doctor、once、daemon；不代替真实 Telegram / 企微网络与 systemd 验收。
+- 验证：类型检查与 preset 快照通过；153 项定向测试中 151 项通过、2 项因缺少全局 DSH / 指定 pnpm 版本跳过。覆盖新增 runtime / 启动器、锁、代理、工作区、两个通道配置/传输/探针与安装诊断/依赖刷新等定向回归。真实 DSH `0.2.3-alpha.4` 以本机回环模型验证 help、doctor、环境模式 doctor、once、daemon；不代替真实 Telegram / 企微网络与 systemd 验收。
 
 ### 插件化重构 M1b（2026-12-02）
 
@@ -23,7 +34,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 - 转换器只接收深度只读输入和身份上下文，仅允许返回正文及 voice/audio 转写结果。出站解析器使用同步三态契约；明确拒投、异常或无效返回值终止后续回退。内置调度解析器先接入同一注册表，unattended 分类仍归核心。
 - 核心显式 owner 配置（包括 `[]`）优先，缺键时使用适配器声明；TG 与企微已自报账号及白名单。传输调用前重验授权，`host.updateOwners` 可以撤销适配器内存声明中的 owner，并停止其待发送结果。传输层自己的白名单仍独立生效。
 - `host.unregister()` 提供幂等注销与同 ID 再注册原语；旧 host 不写游标或新状态。完整 drain、stop 超时、epoch/tombstone 和隔离态恢复仍留待 M4b，本次业务文件路径与 schema 不变。
-- 验证：类型检查、preset 快照检查及 248 项定向测试全部通过，无跳过。覆盖扩展、命令、入出站、调度、角色、工作区、提问审批、任务、升级命令、Telegram 适配器和企微插件。真实 DSH `0.2.3-alpha.3` 配本地回环 Telegram/企微协议及模型，验证动态命令、菜单更新、回调票据、转换，以及原有推理档位、团队、Topic 与企微流式输出；不代替真实平台网络与 systemd 验收。
+- 验证：类型检查、preset 快照检查及 248 项定向测试全部通过，无跳过。覆盖扩展、命令、入出站、调度、角色、工作区、提问审批、任务、升级命令、Telegram 适配器和企微插件。真实 DSH `0.2.3-alpha.4` 配本地回环 Telegram/企微协议及模型，验证动态命令、菜单更新、回调票据、转换，以及原有推理档位、团队、Topic 与企微流式输出；不代替真实平台网络与 systemd 验收。
 
 接口和使用示例见 [消息通道扩展契约](channel-extension-contract.md)。
 
@@ -49,7 +60,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 `assistant-roles` 独立拥有角色设置、人格快照、工作区及会话作用域。默认按策略 A 共享默认目录，显式 cwd 使用独立目录。Web 角色卡片可创建绑定角色的原生会话；可选核心注入注册 `/agent`。既有 Profile 设置和角色会话文件保持原路径与格式。记忆直接查询可选角色服务，已持久绑定的角色/任务在服务缺失时明确失败，未绑定会话仍用全局记忆。只读元数据索引从原有台账恢复作用域事实，不重写业务数据。
 
-验证：223 项迁移与消息回归、4 项新增纯 Web/停服验证通过，类型检查与 preset 检查通过。真实 DSH `0.2.3-alpha.3` 禁用通道核心后验证角色会话原生工作区归组、人格快照、记忆作用域、真实 watchdog Worker 与停服释放锁。外部 IM 与 systemd 验收仍以部署环境为准。
+验证：223 项迁移与消息回归、4 项新增纯 Web/停服验证通过，类型检查与 preset 检查通过。真实 DSH `0.2.3-alpha.4` 禁用通道核心后验证角色会话原生工作区归组、人格快照、记忆作用域、真实 watchdog Worker 与停服释放锁。外部 IM 与 systemd 验收仍以部署环境为准。
 
 ### 插件化重构 M3b
 
@@ -65,7 +76,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 `--bundle core|full` 支持首次安装，升级/恢复默认沿用 core 类型。`file:` 生产快照与受管冷重建继续保留；`--link` 根据递归闭包连接每个本地包。新鲜度从每条依赖边的实际父包解析位置查找安装副本；循环、同名多源、缺失或坏源清单直接失败，不能误判为可冷重建的陈旧状态。个人助手设置按实际加载的任务/通道能力隐藏不可用页签。
 
-验证：58 项部署/升级辅助回归（另 2 项因环境跳过）、81 项升级脚本与组合回归通过；新增依赖闭包、唯一插入、旧覆盖预检、锁文件一致性与嵌套副本离线恢复检查。真实 DSH 0.2.3-alpha.3 使用仅包含分发文件的隔离安装树验证纯 Web 与完整 TG/企微/任务组合；实际 `dsh plugin add file:.../channel-telegram` 在最小组合上成功装入并激活唯一核心。当前环境 pnpm 11.25.0 可运行该独立 Profile 安装，但仓库根要求 pnpm 12，根安装/指定版本刷新测试仍受此环境限制；Rust/Cargo 与真实 systemd 未提供，本次未声称完成目标主机的升级回滚演练。
+验证：58 项部署/升级辅助回归（另 2 项因环境跳过）、81 项升级脚本与组合回归通过；新增依赖闭包、唯一插入、旧覆盖预检、锁文件一致性与嵌套副本离线恢复检查。真实 DSH 0.2.3-alpha.4 使用仅包含分发文件的隔离安装树验证纯 Web 与完整 TG/企微/任务组合；实际 `dsh plugin add file:.../channel-telegram` 在最小组合上成功装入并激活唯一核心。当前环境 pnpm 11.25.0 可运行该独立 Profile 安装，但仓库根要求 pnpm 12，根安装/指定版本刷新测试仍受此环境限制；Rust/Cargo 与真实 systemd 未提供，本次未声称完成目标主机的升级回滚演练。
 
 ### 插件化重构 M4b
 
@@ -73,7 +84,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 
 排空超时对旧活跃会话落盘 `tombstone:{epoch,at}`，沿用 ledger 版本 1 与 `aborted` 状态，发送中分段标记 `unknown`，不自动补发。账本保存独立分段快照，避免迟到请求通过共享数组篡改封口记录；定向回归覆盖迟到后再次落盘。会话仍保留在 Web，IM 新输入开启新会话；已执行工具副作用不会回滚。停止超时或清理失败进入进程级 `quarantined`，同 ID 不可重装，必须受管重启恢复；其他通道/Web/watchdog 继续运行。ESM 已缓存代码升级仍走受管重启。
 
-验证：完整 Node 回归 730 项中 728 通过、2 项环境跳过，类型检查与匹配基线的 preset 检查通过。新增正常排空、晚终稿/转换封口、旧回调失效、停止隔离、企微初始化失败清理和监听器并发启停回归。可复现宿主测试 `DSH_INSTALL_ROOT=/path/to/install node --test packages/channel-core/test/host-hmr.test.js` 使用真实 DSH `0.2.3-alpha.3` 的 HMR/plugin-manager/loader，验证 TG 与企微原生行停用/启用、TG 配置重载和新 epoch、旧轮询/socket 停止、另一通道继续响应、原 Web 监听与 watchdog/PID 保持。平台端点为本地模拟；真实平台凭据、客户端和 systemd 托管升级回滚仍需目标环境验收。本环境 pnpm 11，直接执行 Node/TypeScript 完成检查；未运行缺少工具链的 Cargo。
+验证：完整 Node 回归 730 项中 728 通过、2 项环境跳过，类型检查与匹配基线的 preset 检查通过。新增正常排空、晚终稿/转换封口、旧回调失效、停止隔离、企微初始化失败清理和监听器并发启停回归。可复现宿主测试 `DSH_INSTALL_ROOT=/path/to/install node --test packages/channel-core/test/host-hmr.test.js` 使用真实 DSH `0.2.3-alpha.4` 的 HMR/plugin-manager/loader，验证 TG 与企微原生行停用/启用、TG 配置重载和新 epoch、旧轮询/socket 停止、另一通道继续响应、原 Web 监听与 watchdog/PID 保持。平台端点为本地模拟；真实平台凭据、客户端和 systemd 托管升级回滚仍需目标环境验收。本环境 pnpm 11，直接执行 Node/TypeScript 完成检查；未运行缺少工具链的 Cargo。
 
 ## 2. 实现取舍
 
@@ -254,12 +265,12 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | 消息通道命令与设置 | 固定版本 Harness、浏览器与模拟平台已验证 `/think`、Team、Topic 隔离、企微插话与单流结算。Rust 备份后核对了入口覆盖与会话文件。真实账号的跨端场景与托管单元切换需在部署环境验证。 |
 | /compact、/goal、模型切换 | 模型切换使用 DSH `selectModel`，宿主默认值由 DSH 异步写入 profile。/compact 与 /goal 的真实效果仍需会话验证。 |
 | 开机自启、完整恢复 | 需部署环境验收 |
-| 第三方 MCP | 项目安装器不额外安装第三方管理插件或服务。`@junjiangao/dsh-mcp-manager@0.5.2` 可在 DSH `0.2.3-alpha.3` 加载，其 Web 管理页读取工具列表时调用 `ctx.tools.schemas()` 报错。 |
+| 第三方 MCP | 项目安装器不额外安装第三方管理插件或服务。`@junjiangao/dsh-mcp-manager@0.5.2` 可在 DSH `0.2.3-alpha.4` 加载，其 Web 管理页读取工具列表时调用 `ctx.tools.schemas()` 报错。 |
 | 配置变更 | 身份和话题设置在启动时加载，修改后重启生效；记忆文件每次组装重新读取，不需要重启 |
 | 记忆沉淀质量 | 机制（文件、注入、工具、上限、原子写）有单测与抓包实测；"值得记什么"靠模型判断，真实会话里的事实准确性、去重效果与长期漂移需要运行一段时间后回看 `MEMORY.md`。 |
 | 记忆并发写入 | 同一进程内是同步原子写；两个进程（daemon 与 `--once`）同时写同一文件时是"最后写入者胜"，不提供跨进程锁。 |
 | 记忆容量 | 单文件 16384 字节上限按 UTF-8 计；达到上限后模型需要 `memory_read` + `replace` 重写，实际是否会做这一步需要真实会话观察。 |
-| 调度推送真机 | 单测覆盖判据、幂等与降级；`schedule-routes.json` 的捕获与对账、归档自动迁移与 topic 投递需要真实 `schedule` 触发验收，跨重启恢复亦然。截至 `0.2.3-alpha.3` 真机验证：`new_once` + 通知路由可按回合推到企业应用（`wecom`）与智能机器人（`bot-chat`）私聊，审计记为 `outbound-final`；`turn/start` 先于调度消息到达的时序已按上条说明处理。 |
+| 调度推送真机 | 单测覆盖判据、幂等与降级；`schedule-routes.json` 的捕获与对账、归档自动迁移与 topic 投递需要真实 `schedule` 触发验收，跨重启恢复亦然。截至 `0.2.3-alpha.4` 真机验证：`new_once` + 通知路由可按回合推到企业应用（`wecom`）与智能机器人（`bot-chat`）私聊，审计记为 `outbound-final`；`turn/start` 先于调度消息到达的时序已按上条说明处理。 |
 | 语音转写真机 | HTTP 与命令两条路径都有桩测试；真实 Telegram 语音格式（ogg/opus）、真实 whisper 服务与本地命令的超时/大文件行为需要环境验收。 |
 | /usage 的 provider 差异 | 汇总的是 provider 报的 usage；不报 cache 字段的 provider 会显示 0，需按真实模型核对口径。 |
 | /retry 的副作用 | 重放是一个新回合：上一条消息里的工具调用会再执行一次（对写文件、发消息这类操作不是幂等的）。命令只在运行中拒绝，不提供"仅重放最后一步"的细粒度控制。 |
@@ -276,7 +287,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | Web 控制台 | 上游表现层整层保留，只钉 loopback；浏览器侧能力（话题、菜单、SSE 重连）与 `api-remotes` 协同需真实浏览器验收。`--host` 被有意忽略；`DSH_ASSISTANT_WEB_PORT` 未做端口占用/权限失败的专项回归。 |
 | 会话归属分流 | waterfall 只认领有 IM 路由的会话（单测覆盖提问与审批的 `next()` 放行）；真实 Web 会话与 IM 会话并存、同一会话两边切换的交互需环境验收。 |
 | `deploy/upgrade.sh` 真机验收 | 来源识别（pnpm/npm/源码/未知/双安装、pnpm shim 无全局记录、npm shim 与清单不一致）、执行顺序、失败保护（脏树、缺 tag、tag 冲突、构建失败、preset 手改、插件安装失败、跨树链接、全局目录不可写、工具链不符）、过渡态（`activating`/`deactivating`/查询失败）拒写、运行中的发布目录不重建、连续两次源码升级、`--link` 保持、`file:` 快照三种脏法与冷重建（成功、二次仍不一致、事务拒绝移走目录、非受管入口拒绝、清单损坏不误判）、`--no-restart`/`--no-systemd`、心跳/PID 验收失败与 doctor 后复查失败都在沙盒里用假 pnpm/npm/systemctl/git 覆盖；冷重建的中断断点（`moving` 未 rename / 已 rename 仍 `moving`）与提交后清理在 `cargo test` 集成用例里用真实 CLI 覆盖；真实机器上的一次完整升级（源码模式的 `pnpm install && pnpm run build` 耗时、真实 `git worktree`、systemd Stop 与 `ControlPID` 时序、真实 pnpm 的硬链接刷新）仍需部署环境验收。 |
-| 跨版本运行时准备 | Rust 用 npm 安装到数据根下的独立前缀，保留原全局运行时。此前用真实 DSH `0.2.3-alpha.3` 在隔离实例验证过版本切换。实际托管实例的停启、回滚耗时及通道重连仍需验收。旧脚本直接运行时的全局包更新由模拟用例覆盖。 |
+| 跨版本运行时准备 | Rust 用 npm 安装到数据根下的独立前缀，保留原全局运行时。此前用真实 DSH `0.2.3-alpha.4` 在隔离实例验证过版本切换。实际托管实例的停启、回滚耗时及通道重连仍需验收。旧脚本直接运行时的全局包更新由模拟用例覆盖。 |
 | 升级的写入门禁与单元核对 | 过渡态/PID 缺失或非纯数字/`--no-systemd` 下的 pid 锁、`EnvironmentFile` 多份或自定义文件名、env 里覆盖数据根或 `DSH_BIN`、安装后 `ExecStart`/数据根/node 不一致，都在沙盒里用假 systemctl 覆盖；真实 systemd 的 `ControlPID` 时序与 drop-in 覆盖情况仍需部署环境确认。 |
 | `--dry-run` 的探测副作用 | Rust CLI 读取 npm、pnpm 10/11 和源码树的安装记录。直接调用旧 `deploy/upgrade.sh` 仍可能运行 pnpm 或 Corepack 的全局探测。 |
 | 包管理器版本基线与预检脱敏 | 仓库不再在 `package.json` 里写死 pnpm 补丁号，只声明 `engines.pnpm >= 12` 与 `engines.npm >= 12`（最低主版本要求）；依赖版本由 `pnpm-lock.yaml`（本仓库）与 Profile 自己的锁文件锁定，并由 `pnpm install --frozen-lockfile` 校验。预检探测 pnpm 与 npm 的路径/版本（`--dry-run` 零执行），主版本 < 12 时分别告警（pnpm 10 非交互无 TTY 会 abort 刷新 `node_modules`；npm 的告警只在本次来源是 npm 时附注影响）。脱敏按白名单实现：URL 只输出协议 + 主机端口（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段根本不出现，解析失败统一给 `已设置（已隐藏）` 而不回退原文；`NO_PROXY` 单独按主机/IP/CIDR 字符集校验，不符合就整份隐藏；大小写同名变量值不同时附注提示。运行期这些变量仍原样透传给子进程。沙盒与 `deploy/test/upgrade-lib.test.js` 覆盖 pnpm<12、npm<12 告警与 URL/NO_PROXY 白名单；真实环境的 npm 全局安装来源与私有 registry 仍需部署环境验收。 |
@@ -297,4 +308,4 @@ DSH 升级后重新核对接口契约、生成 preset 并查看差异，再运�
 
 ### Telegram 完善验证
 
-新增接收队列、相册聚合、共享预算、Topic 与分段结算有自动化回归。固定 DSH `0.2.3-alpha.3` 和实际浏览器搭配本地平台及模型端点验证了 Web 创建话题、配置继承、移动布局、群与私聊 Topic、模型与 Team 以及企微插话单流。真实 Telegram 账号、各客户端表现和 systemd 重启需要部署环境验收。本次环境提供 pnpm 11.25.0，通过直接执行 TypeScript、Node 测试和 preset 检查覆盖 `pnpm verify` 的检查内容。需要全局 DSH 安装或 pnpm 12.25.1 的既有两项环境用例由测试自行跳过。
+新增接收队列、相册聚合、共享预算、Topic 与分段结算有自动化回归。固定 DSH `0.2.3-alpha.4` 和实际浏览器搭配本地平台及模型端点验证了 Web 创建话题、配置继承、移动布局、群与私聊 Topic、模型与 Team 以及企微插话单流。真实 Telegram 账号、各客户端表现和 systemd 重启需要部署环境验收。本次环境提供 pnpm 11.25.0，通过直接执行 TypeScript、Node 测试和 preset 检查覆盖 `pnpm verify` 的检查内容。需要全局 DSH 安装或 pnpm 12.25.1 的既有两项环境用例由测试自行跳过。

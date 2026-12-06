@@ -234,6 +234,23 @@ describe('命令面', () => {
     });
   });
 
+  it('/model 在模型目录服务缺位时优雅降级，后挂载即可恢复', async () => {
+    await withCore(async (core) => {
+      await bindAndFinish(core);
+      const modelController = core.fake.modelController;
+      // 组合里没有 modelController（或尚未挂载）时，无参与带参数两个入口都不崩。
+      core.fake.services.delete('modelController');
+      await core.host.ingest(inboundEvent({ rawId: 'm-9', text: '/model' }));
+      assert.match(core.adapter.lastText(), /当前组合不支持模型目录。/u);
+      await core.host.ingest(inboundEvent({ rawId: 'm-10', text: '/model provider-a/model-b' }));
+      assert.match(core.adapter.lastText(), /模型不可用，发送 \/model 查看列表。/u);
+      // 服务后挂载：惰性 getter 让下一次 /model 立即读到目录。
+      core.fake.ctx.provide('modelController', modelController);
+      await core.host.ingest(inboundEvent({ rawId: 'm-11', text: '/model' }));
+      assert.match(core.adapter.lastText(), /部署默认：provider-a\/model-a/u);
+    });
+  });
+
   it('/compact 与 /goal 转发给 DSH 命令服务', async () => {
     await withCore(async (core) => {
       const sessionId = await bindAndFinish(core);

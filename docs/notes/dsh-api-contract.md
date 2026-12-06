@@ -1,8 +1,8 @@
-# DSH 接口契约（本项目实际依赖的部分，基线 0.2.3-alpha.3）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.2.3-alpha.4）
 
 > 本文只记录**本项目代码实际调用**的接口，以及从随包源码核对到的事实。关键条给出源码位置；升级 DSH 后按当前设计 §9.7 重新核对。
 > 正文源码行号采集自 `0.2.2-rc.1`；升到 `0.2.3-alpha.2` 时复核了 preset 新增行的插件包是否存在、两处构建的行清单是否一致（§11.1）；
-> 升到 `0.2.3-alpha.3` 时新增 §15（Web 表现层与启动审计），行号取自桌面随包构建（`app.asar.unpacked/dsh`），定位以符号名为准。
+> 升到 `0.2.3-alpha.4` 时新增 §15（Web 表现层与启动审计），行号取自桌面随包构建（`app.asar.unpacked/dsh`），定位以符号名为准。
 > `$DSH_NM` 表示当前 DSH 安装树下的 `node_modules/@deepseek-ai`；以下源码位置均相对于该目录。
 
 ## 1. 插件（Cordis row）形态
@@ -188,7 +188,7 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 | `list(_request, signal)` | `{ items: SessionSummary[] }` | 不 resume、不建会话 |
 | SessionSummary | `{ sessionId, updatedAt, agentAvailable, formatStatus, running, blank, cwd?, origin?, parentSessionId?, projections? }` | **没有 title，也没有 agentPreset**（`summaryFor` `:2733-2747`；`listFields` `:2922-2928`） |
 | `selectModel({ sessionId, provider, model, reasoningEffort? })` | `{ selected }` | 会 resume 会话；成功后**同时** `agentDefaultModel.saveSelection`，即改默认模型（`:704-728`） |
-| `modelCatalog()` | `{ default, routableProviders, groups, failures }`；group = `{ id, name, models: [{ id, name, reasoning?, badge? }] }` | 不需要会话，按 provider 隔离失败（`:455-520`，服务方法 `:3942-3950`） |
+| `modelCatalog()` | `{ default, routableProviders, groups, failures }`；group = `{ id, name, models: [{ id, name, reasoning?, badge? }] }` | 不需要会话，按 provider 隔离失败（`:455-520`，服务方法 `:3942-3950`）。**0.2.3-alpha.4 起移除**，改用 `modelController.catalog()`（见 §23.1） |
 | `resolveAgent(sessionId)` | `{ agent } \| { error }` | 冷会话会被 resume（`:3882-3884`） |
 | `agent.model.current()` | `{ provider, model, reasoningEffort? }` 或 `undefined` | 未选择时回落到会话头的路由（`dsh-agent/lib/index.js:191-200`） |
 | `agent.model.select(selection)` + `ctx.sessions.flush(agent.session)` | 会话模型事件、持久化确认 | IM 的 `/model` 与 `/think` 使用会话级接口。在等待写盘后确认目标选择 |
@@ -250,7 +250,7 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
 与 Web 控制台共存时，认领范围按会话归属划分：`api-remotes` 只接管带 carrier（浏览器会话）的请求（§15.4），
 本项目只接管本通道路由表里的会话，其余一律 `next()`。
 
-## 15. Web 表现层与启动审计（按 0.2.3-alpha.3 核对）
+## 15. Web 表现层与启动审计（按 0.2.3-alpha.4 核对）
 
 ### 15.1 Patch 合并语义（决定"覆盖行怎么写"）
 
@@ -291,7 +291,7 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
 - `dsh-user-questions` 触发 `user-questions/request` 时对所有带 `Agent` 的会话均会传入 `scopeTarget(agent, agent)`；`api-remotes` 只认 `carrierKeyOf(this)`，因此 IM 会话同样会命中先注册的 `api-remotes` 监听器并被转入浏览器队列挂起。
   ⇒ 本项目的 `approval/request` 与 `user-questions/request` 必须以 `{ global: true, prepend: true }` 注册在 waterfall 最前：本通道路由表内的会话由 `channel-core` 优先认领，其余（Web 控制台）会话立即 `next()` 放行给 `api-remotes`。
 
-## 16. 工具与提示词注册契约（0.2.3-alpha.3 核对，assistant-memory 的实现依据）
+## 16. 工具与提示词注册契约（0.2.3-alpha.4 核对，assistant-memory 的实现依据）
 
 ### 16.1 `ctx.tools.register(tool)`
 
@@ -323,11 +323,11 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
 
 `agent-loop` 在每个 step 的 `preStep` 重新 `systemPrompt.assemble(...)`（`dsh-agent-loop/lib/index.js:714`），再用 `assembly.systemUpdates(session, renderedSections, retry)`（`:867`）与已提交状态比对，只把**变化过的 section** 以 `system/message` 下发，文本形如 `The following replaces the earlier instructions from <section>.`。
 
-实测（本机 0.2.3-alpha.3，假 provider 抓包）：模型在一步里调用 `memory_update` 后，**同一回合的下一步**请求里就出现了这条替换消息，内容包含刚写入的事实。
+实测（本机 0.2.3-alpha.4，假 provider 抓包）：模型在一步里调用 `memory_update` 后，**同一回合的下一步**请求里就出现了这条替换消息，内容包含刚写入的事实。
 
 ⇒ 记忆 section 用函数式 `text` 是正确做法；若在 `apply` 时读一次文件注册静态文本，则只有重启后才会更新。
 
-## 17. 定时推送、用量与语音（0.2.3-alpha.3 核对）
+## 17. 定时推送、用量与语音（0.2.3-alpha.4 核对）
 
 ### 17.1 调度投递的标识特征
 
@@ -351,7 +351,7 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
   路径写回 `attachment.path`；下载失败只记日志，不挡这条消息。
 - ⇒ 转写只需要读 `attachment.path`；core 在授权与落盘之后跑 STT，失败只降级。
 
-## 18. 企业微信回调与通道能力声明（0.2.3-alpha.3 实测）
+## 18. 企业微信回调与通道能力声明（0.2.3-alpha.4 实测）
 
 ### 18.1 `ChannelAdapter.capabilities`（本项目新增的契约扩展）
 
@@ -441,7 +441,7 @@ M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allo
 
 ### 18.3b 智能机器人原生回复流
 
-`sessionController.prompt` 将 `requestId` 持久化为 `message.source.rpcId`。DSH 0.2.3-alpha.3 的 `agent/inbox/claimed` 全局事件携带 `{agent,message,turn}`，队列输入每回合领取一条。用实例原始 `req_id`、Session 和 `rpcId` 关联回复流。被取消的队列输入由 `agent/inbox/discarded` 结算。终帧发送前更新投递账本，回执不确定时保留待核对结果。
+`sessionController.prompt` 将 `requestId` 持久化为 `message.source.rpcId`。DSH 0.2.3-alpha.4 的 `agent/inbox/claimed` 全局事件携带 `{agent,message,turn}`，队列输入每回合领取一条。用实例原始 `req_id`、Session 和 `rpcId` 关联回复流。被取消的队列输入由 `agent/inbox/discarded` 结算。终帧发送前更新投递账本，回执不确定时保留待核对结果。
 
 智能机器人回复帧使用同一 `stream.id`，`finish=true` 结算。流式内容按 UTF-8 字节切分，在现有实例消息字节限制内工作。已有推送、短号及交付物通过各自的路径处理。企业微信真实私聊、群聊频控、超时降级与折叠思考以实机验收为准。 [企业微信 Node.js SDK](https://github.com/WecomTeam/aibot-node-sdk)
 
@@ -533,7 +533,7 @@ M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allo
   刷新过（多选还在进行）就保留，用户可以继续用同一短号选择/提交。
 - 待办只在内存：重启后旧短号失效——core 侧的审批/提问本来也会超时失效，语义一致。
 
-## 19. 存活自证：单主服务 + 进程内 Worker 看门狗（0.2.3-alpha.3）
+## 19. 存活自证：单主服务 + 进程内 Worker 看门狗（0.2.3-alpha.4）
 
 ### 19.1 为什么不是 systemd health timer
 
@@ -584,7 +584,7 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 
 `$DSH_HOME/run/heartbeat.json` 保留，只作为 `--doctor` 与运维观测数据，不再驱动任何定时重启。
 
-## 20. 后台委派（0.2.3-alpha.3）
+## 20. 后台委派（0.2.3-alpha.4）
 
 - `ctx.get('subagents').startActivation(spec)` 的 `spawn` 后端支持预留 `childId`。参数包括 live `parent`、`prompt`、`signal` 和可选的 `cwd`、`agentPreset`、`agentOptions`。未指定 `cwd` 时，宿主解析父会话的实际工作目录。
 - `spawn` 的 `cwd` 会更新子代理的活动工作目录，但 `childSessionMeta` 从父会话继承持久化页头的 `cwd`。原生 `workspaceRegistry.attachSession` 校验持久化页头。跨工作区的角色任务使用 `ctx.agents.create` 写入目标 `meta.cwd`、父会话和委派来源，再由 Agent 的 `followup`、`steer`、`whenIdle` 和 handle 的 `dispose` 管理本次运行。同目录继续使用 `spawn`。
@@ -592,14 +592,14 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 - `signal` 管理启动阶段；已获 activation 后用 `dispose()` 请求停止。宿主会等本地子代理 idle，保存最终状态并释放 activation。应用等待结算后才释放任务占用的调度名额。
 - 补充消息调用 `sendMessage(parent, childId, blocks, { signal })`，第四个参数必填。请求接受前可由信号取消。
 
-来源：`@deepseek-ai/dsh-subagent@0.2.3-alpha.3/lib/index.js` 的 `startActivation`、`startLocalNamed`、`resolveDirectory`、`finishDisposal`、`notifySettlement` 和 `sendMessage`。
+来源：`@deepseek-ai/dsh-subagent@0.2.3-alpha.4/lib/index.js` 的 `startActivation`、`startLocalNamed`、`resolveDirectory`、`finishDisposal`、`notifySettlement` 和 `sendMessage`。
 
-## 21. 个人助手 Web 设置（0.2.3-alpha.3）
+## 21. 个人助手 Web 设置（0.2.3-alpha.4）
 
 - `dsh-client-ui-settings-general` 声明 `settings.section`，注册项通过 `id`、`order` 和 `label` 显示在原生设置导航。浏览器入口继续由 `assistant-startup` 的 `dsh.client` 投递。
 - Host 用 `webServer.register({ kind: 'exact', path, auth: 'required', handler })` 注册设置路由。处理器还要求 `peer.principal.kind === 'owner'`，写入验证同源请求。
 - `ctx.get('profileContext').dir` 是当前 Profile 的目录。角色与任务期限独立落盘，由通道层热更新。直接编辑 `channel-core` 的普通 Loader 配置会触发插件生命周期，因而备用模型继续用 `configEditor.edit`，角色策略变更走通道层的原子状态文件。
-- `agentPresets.list()` 提供预设 ID 与显示名。模型目录由 `sessionController.modelCatalog()` 提供，推理强度来自 `groups[].models[].reasoning.efforts`。
+- `agentPresets.list()` 提供预设 ID 与显示名。模型目录由 `modelController.catalog()` 提供（见 §23.1），推理强度来自 `groups[].models[].reasoning.efforts`。
 
 
 ## 22. Telegram 接收与分段结算
@@ -611,3 +611,34 @@ Telegram `receiver-<botId>.json` 负责接收游标与尚未提交的更新，co
 终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递，保持原回合语义。旧版可继续读取原账本字段。
 
 `ChannelHost.saveAttachment` 接受 `bytes` 或可信适配器的 `sourcePath`，源文件通过独占复制保存到收件箱并设为 0600。Telegram 下载在应用上限内流式写入临时文件，完成复制后清理。
+
+## 23. 0.2.3-alpha.4 兼容要点（本项目实际依赖的部分）
+
+### 23.1 模型目录改由 `modelController.catalog()` 提供
+
+`sessionController.modelCatalog()` 在 0.2.3-alpha.4 移除。目录改由独立服务 `modelController`（命名空间 `models`，`Remote catalog()`）提供，返回同一形状：
+
+| 字段 | 含义 |
+|---|---|
+| `default` | 部署默认路由 `{ provider, model, reasoningEffort? }` |
+| `routableProviders` | 当前可路由的 provider ID 列表 |
+| `groups` | `[{ id, name, models: [{ id, name, reasoning?, badge? }] }]`，只保留 `models` 非空的 provider |
+| `failures` | 单个 provider 失败原因，按 provider 隔离 |
+
+适配要点：`modelController` 与 `sessionController` 的注入顺序不保证，读取必须惰性（`ctx.get('modelController')` 包成 getter，或用 `ctx.inject?.(['webServer','configEditor','modelController'], ...)`）。服务缺位时通道层 `/model` 回复“当前组合不支持模型目录。”，Web 设置侧 GET 返回 `groups: null`、PUT 返回 503，不抛到请求线程之外。
+
+### 23.2 `dsh-session-store` 与 `session-data-persisted`
+
+基线中会话行的包名从 `@deepseek-ai/dsh-session` 改为 `@deepseek-ai/dsh-session-store`，并新增 `@deepseek-ai/dsh-session-data-persisted` 行。Cordis 的行覆盖在 `name` 与目标 entry 不一致时会**告警并整行跳过**，因此实例补丁里仍写旧包名的 `id: session` 不会报错，只会让该行的自定义项静默丢失；照抄旧模板禁用 `session-data-persisted` 则会让会话不再落盘。升级实例时应删掉旧的 `name`（改由宿主解析）并保留 `session-data-persisted` 启用。
+
+### 23.3 `session-controller` 的 `config.nativeOpen` 已移除
+
+原生工作区打开迁到 `workspace-files`。实例补丁里残留 `nativeOpen` 不生效，需按新行改写。
+
+### 23.4 pi-ai 错误分类：溢出与请求体过大是两件事
+
+`CONTEXT_WINDOW_EXCEEDED` 只由用量比较（`isContextOverflow`）或错误文本（`isContextWindowExceededError`）产生，并且该判定先于状态码分类生效；纯 HTTP 413（请求体过大）落 `INVALID_REQUEST`。因此备用模型回退只把 `CONTEXT_WINDOW_EXCEEDED` 当作可重试，纯 413 原样返回失败。
+
+### 23.5 Cordis 监听器异常与行卸载语义
+
+同步监听器抛错时 Cordis 收集后抛一个 `AggregateError`，其余监听器照常执行；卸载中的行不再接收已开始 dispatch 的事件。通道 seal 阶段按通道撤销回调票据、提问与审批（未结算提问按 `ASK_ABORTED` 结算），未绑定本通道的会话事件必须经 `next()` 交还宿主。

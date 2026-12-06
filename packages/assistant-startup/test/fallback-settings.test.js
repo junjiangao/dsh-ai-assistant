@@ -19,8 +19,8 @@ test('Web 保存备用顺序后更新 profile，过期草稿保留已保存内�
   const handler = createFallbackSettingsHandler({
     webServer: { protocol: 'http:' },
     configEditor,
-    sessionController: {
-      async modelCatalog() {
+    modelController: {
+      async catalog() {
         return { default: first, groups: [first, second].map(({ provider, model }) => ({ id: provider, models: [{ id: model }] })) };
       }
     },

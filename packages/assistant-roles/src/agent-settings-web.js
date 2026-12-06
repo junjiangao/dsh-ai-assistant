@@ -72,9 +72,16 @@ async function loadPresets(agentPresets) {
   return rows.map((/** @type {Choice} */ row) => ({ id: row.id, name: row.name ?? row.id }));
 }
 
-/** @param {any} sessionController @returns {Promise<ModelGroup[]>} */
-async function loadModels(sessionController) {
-  const { groups } = await sessionController.modelCatalog();
+/**
+ * 模型目录来自宿主的 `modelController` 服务。服务缺位时抛错，
+ * 由 GET 的 `Promise.allSettled` 与 PUT 的 catch 分别降级成 `groups: null` 与 503。
+ * @param {()=>any} modelController 惰性取值，避免 Web 与模型服务的注入顺序竞态
+ * @returns {Promise<ModelGroup[]>}
+ */
+async function loadModels(modelController) {
+  const controller = modelController?.();
+  if (typeof controller?.catalog !== 'function') throw new Error('模型目录不可用');
+  const { groups } = await controller.catalog();
   return groups.map((/** @type {any} */ group) => ({
     id: group.id, name: group.name,
     models: group.models.map((/** @type {any} */ model) => ({
@@ -93,8 +100,8 @@ function changedReferences(before, after) {
   };
 }
 
-/** @param {{webServer:{protocol:string}, settings:AgentSettings, agentPresets:()=>any, sessionController:any, details?:()=>Record<string,unknown>, logger:{warn:(text:string)=>void}}} deps */
-export function createAgentSettingsHandler({ webServer, settings, agentPresets, sessionController, details, logger }) {
+/** @param {{webServer:{protocol:string}, settings:AgentSettings, agentPresets:()=>any, modelController:()=>any, details?:()=>Record<string,unknown>, logger:{warn:(text:string)=>void}}} deps */
+export function createAgentSettingsHandler({ webServer, settings, agentPresets, modelController, details, logger }) {
   /**
    * @param {import('node:http').IncomingMessage} request
    * @param {import('node:http').ServerResponse} response
@@ -103,7 +110,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
   return async function handle(request, response, peer) {
     if (peer?.principal?.kind !== 'owner') return send(response, 403, { error: '需要宿主所有者权限' });
     if (request.method === 'GET') {
-      const [presets, models] = await Promise.allSettled([loadPresets(agentPresets), loadModels(sessionController)]);
+      const [presets, models] = await Promise.allSettled([loadPresets(agentPresets), loadModels(modelController)]);
       return send(response, 200, {
         ...settings.read(),
         ...details?.(),
@@ -138,7 +145,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
       try {
         const [presets, groups] = await Promise.all([
           changed.presets.length ? loadPresets(agentPresets) : [],
-          changed.models.length ? loadModels(sessionController) : []
+          changed.models.length ? loadModels(modelController) : []
         ]);
         for (const role of changed.presets) {
           if (!presets.some(({ id }) => id === role.preset)) {
@@ -174,7 +181,8 @@ export function registerAgentSettings(ctx, settings, details) {
       kind: 'exact', path: PATH, auth: 'required',
       handler: createAgentSettingsHandler({
         webServer: child.webServer, settings, details, agentPresets: () => child.get('agentPresets'),
-        sessionController: child.get('sessionController'), logger: child.logger
+        // 惰性 getter：webServer 先就绪、modelController 后挂载时仍能取到目录。
+        modelController: () => child.get('modelController'), logger: child.logger
       })
     }), 'assistant-roles: agent settings');
   });

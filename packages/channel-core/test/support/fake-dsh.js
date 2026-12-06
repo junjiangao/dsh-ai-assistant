@@ -324,14 +324,6 @@ export function createFakeDsh({ dshHome } = {}) {
       currentModels.set(request.sessionId, selected);
       modelSelections.push({ sessionId: request.sessionId, ...selected });
       return { selected: { ...selected } };
-    },
-    async modelCatalog() {
-      return {
-        default: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
-        routableProviders: ['provider-a'],
-        groups: [{ id: 'provider-a', name: 'Provider A', models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }, { id: 'vendor/model-b', name: 'Vendor B' }] }],
-        failures: []
-      };
     }
   };
 
@@ -357,6 +349,19 @@ export function createFakeDsh({ dshHome } = {}) {
     }
   });
   services.set('sessionController', sessionController);
+  // 宿主把模型目录挂在独立的 `modelController` 服务上（`catalog()`），不再走 sessionController。
+  /** @type {{ catalog: () => Promise<any> }} */
+  const modelController = {
+    async catalog() {
+      return {
+        default: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
+        routableProviders: ['provider-a'],
+        groups: [{ id: 'provider-a', name: 'Provider A', models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }, { id: 'vendor/model-b', name: 'Vendor B' }] }],
+        failures: []
+      };
+    }
+  };
+  services.set('modelController', modelController);
   services.set('sessions', sessionsService);
   services.set('agents', {
     /** @param {string} sessionId */
@@ -576,6 +581,7 @@ export function createFakeDsh({ dshHome } = {}) {
     agents,
     services,
     sessionController,
+    modelController,
     /** @param {Error} error */
     failNextPrompt(error) {
       nextPromptError = error;

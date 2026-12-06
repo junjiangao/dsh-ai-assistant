@@ -344,6 +344,8 @@ export function apply(ctx, rawConfig = {}) {
     state,
     workspaceDir: config.workspaceDir,
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
+    // 模型目录由宿主的 modelController 提供；惰性取值，组合里没有它时 /model 逐项降级。
+    modelController: () => ctx.get('modelController'),
     agentPresets: () => /** @type {any} */ (ctx.get('agentPresets')),
     agentRouting,
     createRoleSession: createForRole,

@@ -48,8 +48,8 @@ async function readUpdate(request) {
   return { revision: body.revision, routes };
 }
 
-/** @param {{webServer:any,configEditor:any,sessionController:any,logger:any}} services */
-export function createFallbackSettingsHandler({ webServer, configEditor, sessionController, logger }) {
+/** @param {{webServer:any,configEditor:any,modelController:any,logger:any}} services */
+export function createFallbackSettingsHandler({ webServer, configEditor, modelController, logger }) {
   /**
    * @param {import('node:http').IncomingMessage} request
    * @param {import('node:http').ServerResponse} response
@@ -73,7 +73,7 @@ export function createFallbackSettingsHandler({ webServer, configEditor, session
     if (request.method === 'GET') {
       try {
         const routes = readRoutes(entry.options.config ?? {});
-        const catalog = await sessionController.modelCatalog();
+        const catalog = await modelController.catalog();
         send(response, 200, {
           revision: revisionOf(routes), routes, primary: catalog.default,
           groups: catalog.groups.map((/** @type {any} */ group) => ({
@@ -107,7 +107,7 @@ export function createFallbackSettingsHandler({ webServer, configEditor, session
       !stored.some((existing) => existing.provider === route.provider && existing.model === route.model));
     if (added.length > 0) {
       try {
-        const catalog = await sessionController.modelCatalog();
+        const catalog = await modelController.catalog();
         if (added.some((route) => !catalog.groups.some((/** @type {any} */ group) =>
           group.id === route.provider && group.models.some((/** @type {any} */ model) => model.id === route.model)))) {
           send(response, 400, { error: '新增的备用模型已不在模型目录中，请重新载入' });
@@ -137,12 +137,12 @@ export function createFallbackSettingsHandler({ webServer, configEditor, session
 
 /** @param {any} ctx */
 export function registerFallbackSettings(ctx) {
-  ctx.inject?.(['webServer', 'configEditor', 'sessionController'], (/** @type {any} */ child) => {
+  ctx.inject?.(['webServer', 'configEditor', 'modelController'], (/** @type {any} */ child) => {
     child.effect(() => child.webServer.register({
       kind: 'exact', path: PATH, auth: 'required',
       handler: createFallbackSettingsHandler({
         webServer: child.webServer, configEditor: child.configEditor,
-        sessionController: child.sessionController, logger: child.logger
+        modelController: child.modelController, logger: child.logger
       })
     }), 'assistant-startup: fallback settings');
   });
