@@ -38,12 +38,13 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(id:string, role:import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<boolean>} [deps.roleSessionMatches]
  * @param {(route:import('./protocol.js').ChatRef & {channel:string}, text:string) => Promise<unknown>} [deps.notice]
  * @param {(route: import('./protocol.js').ChatRef & { channel: string, account: string }) => Promise<unknown> | undefined} [deps.typing] 提前打一次「正在输入」（失败只记日志，不影响入站；返回 undefined 表示适配器不支持）
+ * @param {ReturnType<import('./reactions.js').createReactions>} [deps.reactions] 入站确认表情句柄（👀 → null 由句柄串行化；失败只记日志，不影响入站）
  * @param {{ tryAnswer: (event: any, route: any) => Promise<{ handled: boolean, detail?: string }> }} deps.questions
  * @param {{ parse: (text: string) => { name: string, args: string } | undefined, handle: (event: any, context: any) => Promise<{ handled: boolean }>, handleChoice?:(event:any,context:any)=>Promise<boolean>, handleExtensionCallback?:(event:any,context:any)=>Promise<boolean> }} deps.commands
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing }) {
+export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -61,6 +62,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
 
   /** 已经因为 typing 失败记过 warn 的路由（同一路由只记一次，最多 200 条）。 @type {Set<string>} */
   const typingWarned = new Set();
+
 
   /**
    * 收到消息到 `turn/start` 之间还有建会话、下载附件、排队的空窗。
@@ -237,8 +239,12 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       ? { ...display, effectiveReply: /** @type {const} */ ('final'),
         policy: { ...display.policy, progress: /** @type {const} */ ('off') } } : display;
     const reply = hasInput ? nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
+    // 与 openReply 同处打开回执句柄：句柄自己串行化"贴 👀 → 撤"，绝不参与正文投递。
+    // 门槛与 pingTyping 一致：正在跑的回合里插话不另贴一枚新的 👀。
+    const reaction = !steeringActive && hasInput ? reactions?.open(event) : undefined;
     let submitted = false;
     let trackedSession;
+    let trackedReactionSession;
     try {
       // 5. 路由：无绑定则建会话并持久化绑定（幂等：先建后绑，崩溃最多留一个空会话）。
       const binding = stores.routes.get(rk);
@@ -312,6 +318,12 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
             nativeReplies?.track(sessionId, requestId, reply);
             trackedSession = sessionId;
           }
+          // 换会话重试时把同一个句柄挪到新 sessionId：旧键必须释放，否则会挂在那里没人清。
+          if (reaction !== undefined && trackedReactionSession !== sessionId) {
+            if (trackedReactionSession !== undefined) reactions?.take(trackedReactionSession, requestId);
+            reactions?.track(sessionId, requestId, reaction, event);
+            trackedReactionSession = sessionId;
+          }
           rememberInput?.(sessionId, requestId, event);
           await sessionController.prompt({ sessionId, content, requestId, mode: inserting ? 'steer' : 'queue' }, new AbortController().signal);
           submitted = true;
@@ -364,9 +376,15 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       }
       return result;
     } finally {
-      if (!submitted && reply !== undefined) {
-        if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);
-        void reply.cancel('本次输入未能开始处理。').catch(() => undefined);
+      if (!submitted) {
+        // 没提交成功（建会话失败、角色不可用、空内容、prompt 被拒…）就把 👀 自己撤掉：
+        // 这条消息不会再走回合，没人会替它清。
+        if (trackedReactionSession !== undefined) reactions?.take(trackedReactionSession, requestId);
+        void reaction?.clear().catch(() => undefined);
+        if (reply !== undefined) {
+          if (trackedSession !== undefined) nativeReplies?.take(trackedSession, requestId);
+          void reply.cancel('本次输入未能开始处理。').catch(() => undefined);
+        }
       }
     }
   }

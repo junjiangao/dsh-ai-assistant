@@ -226,6 +226,20 @@ export function createTelegramAdapter({
   }
 
   /**
+   * 入站消息的一次性回执表情（贴 👀 / 传 null 撤销）。
+   *
+   * 刻意不进 pacer 的发送队列、也不占 token bucket：表情只是"我收到了"的提示，
+   * 不该排在终稿后面，更不能因为限速把正文投递拖住。失败原样抛给调用方处理。
+   * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
+   * @param {string} messageId
+   * @param {string|null} emoji
+   */
+  async function react(chat, messageId, emoji) {
+    if (typeof transport.setMessageReaction !== 'function') return;
+    await transport.setMessageReaction({ chatId: numericChatId(chat.chatId), messageId: Number(messageId), emoji });
+  }
+
+  /**
    * 回合进行中的“正在输入”。Telegram 侧 5 秒过期，由 core 按间隔续期。
    * @param {{ chatId: string, threadId?: string, replyTo?:string|null }} chat
    * @returns {Promise<void>}
@@ -483,7 +497,7 @@ export function createTelegramAdapter({
     typing: async (chat) => { await budget.run(chat.chatId, 'typing', () => typing(chat)); },
     preview: async (chat, draftId, text, override) => (await budget.run(chat.chatId, 'preview', () => preview(chat, draftId, text, override))) ?? true,
     splitFinal: splitMarkdown,
-    capabilities: { streaming: streaming !== 'off' }, ackCallback, probe, setCommandMenu };
+    capabilities: { streaming: streaming !== 'off' }, ackCallback, react, probe, setCommandMenu };
   return adapter;
 }
 

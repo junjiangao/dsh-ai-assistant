@@ -634,6 +634,8 @@ export function createFakeAdapter({ id = 'telegram' } = {}) {
   const acks = [];
   /** @type {Array<{ chatId: string, threadId?: string }>} */
   const typings = [];
+  /** @type {Array<{ chatId: string, messageId: string, emoji: string | null }>} */
+  const reactions = [];
   /** @type {any} */
   let host;
   let counter = 0;
@@ -690,6 +692,10 @@ export function createFakeAdapter({ id = 'telegram' } = {}) {
     async ackCallback(callbackId, text) {
       acks.push(`${callbackId}:${text ?? ''}`);
     },
+    /** @param {{ chatId: string, threadId?: string }} chat @param {string} messageId @param {string | null} emoji */
+    async react(chat, messageId, emoji) {
+      reactions.push({ chatId: chat.chatId, messageId, emoji });
+    },
     async probe() {
       return { ok: true, detail: 'fake' };
     }
@@ -700,6 +706,7 @@ export function createFakeAdapter({ id = 'telegram' } = {}) {
     outbox,
     acks,
     typings,
+    reactions,
     get host() {
       return host;
     },

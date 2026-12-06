@@ -61,8 +61,12 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * @param {(sessionId: string) => { routeKey: string, route: { channel: string, account: string, chatId: string, threadId?: string }, entry: RouteEntry, stores: import('./stores.js').ChannelStores } | undefined} [deps.resolveOrigin]
  *   会话来源回溯：活跃路由之外还覆盖 routes.json 的 history（`/new` 之后的旧会话）
  * @param {(channel: string) => import('./stores.js').ChannelStores} [deps.storeFor] 按通道取状态库（定时任务路由用）
+ * @param {ReturnType<import('./reactions.js').createReactions>} [deps.reactions]
+ *   入站回执表情句柄注册表：认领（take）、撤权清理（clearUnauthorized）、通道清理（clearChannel）
+ * @param {(event: import('./protocol.js').InboundEvent) => boolean} [deps.isAuthorized]
+ *   入站授权判定（与 inbound 同一口径）：撤权时用它筛掉还没被认领的排队句柄
  */
-export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,sealSession=()=>{},config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor }) {
+export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,sealSession=()=>{},config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, reactions, isAuthorized }) {
   /**
    * 以 `(routeKey, sessionId, turn)` 为键。
    *
@@ -110,18 +114,27 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   /** @param {{agent?:{id?:string},message?:{source?:{rpcId?:string,kind?:string}},turn?:number}} payload */
   function onInputClaim({ agent, message, turn }) {
     const sessionId = agent?.id;
-    if(sessionId && !sessionAllowed(sessionId))return;
     const requestId = message?.source?.rpcId;
     if (message?.source?.kind !== 'user' || typeof sessionId !== 'string' ||
         typeof requestId !== 'string' || typeof turn !== 'number') return;
+    // 会话已不在授权范围或路由已解绑：这一轮不会有投递去清 👀，就在这里收掉自己这枚。
+    if (!sessionAllowed(sessionId)) { clearReactions([reactionHandle(sessionId, requestId)]); return; }
     const resolved = resolveRoute(sessionId);
-    if (resolved === undefined) return;
+    if (resolved === undefined) { clearReactions([reactionHandle(sessionId, requestId)]); return; }
     const anchorKey = JSON.stringify([sessionId, requestId]);
     const anchor = inputAnchors.get(anchorKey);
     inputAnchors.delete(anchorKey);
     if (anchor !== undefined) {
       const target = deliveries.get(keyOf(resolved.routeKey, sessionId, turn)) ?? beginTurn(resolved, sessionId, turn, 'user');
       if (target && target.replyTo === undefined) target.replyTo = anchor;
+    }
+    // 认领这条输入的回执句柄：终稿、异常结束或撤销时由投递负责 clear。
+    // 同一回合可能认领多条输入（排队插话），所以是数组：不能互相覆盖，否则前面的 👀 永远没人撤。
+    const reaction = reactionHandle(sessionId, requestId);
+    if (reaction !== undefined) {
+      const target = deliveries.get(keyOf(resolved.routeKey, sessionId, turn)) ?? beginTurn(resolved, sessionId, turn, 'user');
+      if (target !== undefined && canDeliver(target)) target.reactions.push(reaction);
+      else clearReactions([reaction]);
     }
     const reply = takeReply(sessionId, requestId);
     if (reply === undefined) return;
@@ -144,6 +157,8 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   function onInputDiscard({ agent, message }) {
     if (message?.source?.kind !== 'user' || typeof agent?.id !== 'string' ||
         typeof message.source.rpcId !== 'string') return;
+    // 还没被领取就取消：按 (session, request) 直接取句柄，不依赖当前会话还能不能解析出路由。
+    clearReactions([reactionHandle(agent.id, /** @type {string} */ (message.source.rpcId))]);
     void takeReply(agent.id, message.source.rpcId)?.cancel('已取消排队中的请求。').catch(() => undefined);
   }
 
@@ -291,6 +306,37 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     const adapter = delivery.adapterRef ?? adapterFor(delivery.channel);
     if (!authorize) return adapter;
     return authorizedAdapter(adapter,()=>adapterFor(delivery.channel) === adapter && canDeliver(delivery));
+  }
+
+  /** 取走这条入站消息的回执表情句柄（认领/丢弃都由调用方决定怎么清）。 @param {string} sessionId @param {string} requestId */
+  function reactionHandle(sessionId, requestId) {
+    return reactions?.take(sessionId, requestId);
+  }
+
+  /** 清掉落单的回执表情句柄（句柄自己幂等、自己串行化）。 @param {Array<import('./reactions.js').ReactionHandle | undefined>} handles */
+  function clearReactions(handles) {
+    for (const handle of handles) void handle?.clear().catch(() => undefined);
+  }
+
+  /**
+   * 通道注销/封口前清理该通道所有回执表情：已认领的在途投递 + 还没被认领的排队句柄。
+   *
+   * 必须在 `lifecycle.stop()` 之前调用——生命周期的 stopping 阶段会拒绝该代次的 react 调用，
+   * 那时候再撤就会被挡掉，用户会一直看到一枚撤不掉的 👀。
+   * @param {string} channel
+   */
+  function clearChannelReactions(channel) {
+    /** @type {Promise<unknown>[]} */
+    const clearing = [];
+    // 全同步摘取：把该通道投递上的句柄一次 splice 走，await 之后不再按通道名二次扫描
+    // （旧代次迟到的清理不能碰到刚重注册的新代次）。
+    for (const delivery of deliveries.values()) {
+      if (delivery.channel !== channel) continue;
+      for (const handle of delivery.reactions.splice(0)) clearing.push(handle.clear());
+    }
+    // 未领取的句柄 + 关闭屏障由 reactions 同步完成，这里只等它们排空。
+    if (reactions !== undefined) clearing.push(reactions.closeChannel(channel));
+    return Promise.allSettled(clearing);
   }
 
   /**
@@ -592,6 +638,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       channel: resolved.route.channel,
       chatId: resolved.route.chatId,
       ...(resolved.route.threadId === undefined ? {} : { threadId: resolved.route.threadId }),
+      reactions: [],
       ledgerId: '',
       ledgerReady: /** @type {Promise<{ id: string }>} */ (/** @type {unknown} */ (undefined)),
       stores: resolved.stores,
@@ -1083,6 +1130,9 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       // 只有用户回合消耗一次在途标记：无人值守回合本来就没有标记，
       // 无条件清掉会把同一路由上仍在排队的用户回合一起抹掉。
       if (current.kind === 'user') state.consumeInFlight(resolved.routeKey);
+      // 终稿完成、异常结束或抛错都在这里收口：撤掉入站那条消息的 👀。
+      clearReactions(current.reactions);
+      current.reactions.length = 0;
       // 一次调度投递只推一轮：之后同一会话若在 Web 里继续聊，不该再进 IM。
       // （人类输入本来就会清标记，这里是调度自身多步回合的兜底。）
       if (isScheduled(sessionId)) scheduledSessions.delete(sessionId);
@@ -1170,10 +1220,23 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       if (delivery.timer) clearTimeout(delivery.timer);
       stopTyping(delivery);
       deliveries.delete(key);
+      clearReactions(delivery.reactions);delivery.reactions.length=0;
       if (delivery.kind === 'user') state.consumeInFlight(delivery.routeKey);
       const entry = await delivery.ledgerReady;
       await delivery.stores.ledger.abandon(entry.id,reason);
     }
+    // 整条投递仍授权、但发起输入的人已被撤权（多 owner 群：7 建会话、8 提交）：逐条清掉那些回执。
+    for (const delivery of deliveries.values()) {
+      if (delivery.finalized) continue;
+      for (let index = delivery.reactions.length - 1; index >= 0; index -= 1) {
+        const handle = delivery.reactions[index];
+        if (handle.authorized()) continue;
+        clearReactions([handle]);
+        delivery.reactions.splice(index, 1);
+      }
+    }
+    // 还没被认领的排队输入也要清：它们不会再有任何投递替它们撤 👀。
+    if (reactions !== undefined && isAuthorized !== undefined) await reactions.clearUnauthorized(isAuthorized);
     heartbeat.update({inFlight:state.inFlightCount});
   }
 
@@ -1187,6 +1250,8 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       affected.add(delivery.sessionId);sealSession(delivery.sessionId);
       delivery.sealed=true;delivery.finalized=true;
       if(delivery.timer)clearTimeout(delivery.timer);stopTyping(delivery);
+      // 撤销 owner / 解绑通道时也要把还在飞的 👀 收掉：句柄绑定了原 chat 与适配器代次。
+      clearReactions(delivery.reactions);delivery.reactions.length = 0;
       deliveries.delete(key);state.clearInFlight(delivery.routeKey);
       writes.push((async()=>{
         const entry=await delivery.ledgerReady.catch(()=>delivery.stores.ledger.open({routeKey:delivery.routeKey,sessionId:delivery.sessionId,turn:delivery.turn,kind:delivery.kind}));
@@ -1215,6 +1280,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
 
   return {
     sealChannel,
+    clearChannelReactions,
     hasPendingChannel:(/** @type {string} */ id)=>[...deliveries.values()].some(row=>row.channel===id),
     ownsSession:(/** @type {string} */ id,/** @type {string} */ session)=>[...deliveries.values()].some(row=>row.channel===id && row.sessionId===session),
     revokeUnauthorized,
@@ -1268,6 +1334,7 @@ async function draftRecord(delivery, patch) {
  * @property {Promise<{ id: string }>} ledgerReady
  * @property {import('./stores.js').ChannelStores} stores
  * @property {number} turn
+ * @property {import('./reactions.js').ReactionHandle[]} reactions 认领到的回执表情句柄（同一回合多条输入各一枚；终稿/异常/撤销时全部 clear）
  * @property {number} currentStep 本回合最近一个 `start` 帧的步号；`chunk` 帧不带 step 时归位到它
  * @property {'user'|'unattended'} kind
  * @property {string | null} messageId

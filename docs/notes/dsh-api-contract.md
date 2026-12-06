@@ -445,6 +445,8 @@ M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allo
 
 智能机器人回复帧使用同一 `stream.id`，`finish=true` 结算。流式内容按 UTF-8 字节切分，在现有实例消息字节限制内工作。已有推送、短号及交付物通过各自的路径处理。企业微信真实私聊、群聊频控、超时降级与折叠思考以实机验收为准。 [企业微信 Node.js SDK](https://github.com/WecomTeam/aibot-node-sdk)
 
+被动回复（`aibot_respond_msg`）只能用原始 `req_id`，且只在收到消息后的 **5 秒**窗口内有效。因此终稿满足以下任一条件时必须改走主动发送（`aibot_send_msg`）：流式已关闭（`mode: 'off'`），或已超过首帧窗口。`mode: 'off'` 还要保证**所有分段**都走主动发送的同一条 per-chat 串行队列——首段若留在被动通道，会与后续分段分属两条路径，出现"后一段先到、前一段不显示"。`aibot_send_msg` 的 markdown 上限是 4096 字节，所以 bot 模式的 `maxTextBytes` 默认 4096（自建应用与桥接仍为 2048），显式配置优先。
+
 ### 18.4 桥接协议（`bridge` 模式）
 
 - 入站：`POST <path>`（默认 `/bridge/inbound`），JSON 形状
@@ -609,6 +611,41 @@ timer 才被看见；而且要额外维护一个 timer 单元，以及一套独�
 Telegram `receiver-<botId>.json` 负责接收游标与尚未提交的更新，core 的 `offset.json` 保留执行游标兼容性。`bot-identity.json` 记录首个迁移 Bot 和当前 Bot，轮换同一 Bot 的 Token 复用原状态，更换 Bot 时使用新的接收文件与请求命名空间。接收和回合请求的幂等键各自持久化。
 
 终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递，保持原回合语义。旧版可继续读取原账本字段。
+
+通道可以可选实现 `react(chat, messageId, emoji)`，core 用一次性句柄（`reactions.js`）驱动：入站确定要提交模型时贴一次 👀，随后由终稿、异常结束、排队取消、通道撤销或"根本没提交成功"（建会话失败、角色不可用、空内容、prompt 被拒）任一路径撤掉。
+
+句柄的关键约束：
+- 贴与撤挂在**同一条 promise 链**上，因此平台看到的顺序永远是 👀 → null；`clear()` 幂等。
+- 真正发请求前再验一次入口授权：撤权后才轮到执行的那条，既不会补贴 👀，也不会多发一个 null（从未添加过就不撤）。
+- 打开时就把 chat / messageId 与**发起这枚 👀 的适配器代次**绑定下来，所以路由解绑、owner 撤销之后仍能清理这枚已经发出的表情（只清自己发的那一枚）。
+- 独立于 pacer 队列、令牌桶与正文投递；贴失败只按路由记一次 warn，撤失败静默（平台会自己过期）。
+- 纯内存实现，不落盘；注册表与 inputAnchors 同样有界。
+
+清理路径必须覆盖"已认领"和"未领取"两种状态：
+
+| 触发 | 已认领（挂在投递上） | 未领取（还在注册表里） |
+|---|---|---|
+| 回合终稿 / 异常结束 | `delivery.reactions` 逐个 clear | — |
+| 排队请求被取消 / 认领时无授权路由 | 认领即 clear | `take` 后 clear |
+| 入口 owner 撤销（`revokeUnauthorized`） | 删除投递时 clear；投递仍授权时按句柄的 `authorized()` 逐条清（多 owner 群里 7 建会话、8 被撤权） | `clearUnauthorized(isAuthorized)` |
+| 通道注销 / 核心 teardown（`stopChannel`） | `clearChannelReactions(channel)` | `closeChannel(channel)` |
+
+一个回合可能认领多条输入（排队插话），所以投递上是**数组**：覆盖语义会让前面的 👀 永远没人撤。
+
+停服顺序（`index.js` 的 `stopChannel`，显式 `unregister` 与核心 teardown 共用）：
+
+1. `entry.closing = true`（该代次的 `host.ingest` 直接返回 `failed/adapter-closing`）+ 触发 `pauseOnce()`（每个代次只调一次 `adapter.pause`，与 drain 共用同一个 Promise，**不 await**：卡住也由 drain 期限兜底），不再受理新入站；
+2. 同步调用 `outbound.clearChannelReactions(channel)`；它自己同步摘走已认领的旧句柄，并在内部同步调用 `reactions.closeChannel(channel)`（先把该通道标记为关闭，新句柄不再创建、尚未发出的 👀 不再发，再清空**活跃句柄集合**——已认领 + 排队 + 尚在入站准备中——与未领取句柄），最后返回一个 `Promise.allSettled` 的聚合 Promise；
+3. `stopChannel` 只对这个返回值做 `Promise.race([..., delay(300)])` 等待——正在飞的添加会先落地，再由同一条链补撤 null；
+4. 最后才 `lifecycle.stop()` 封口。
+
+同一进程内重新 `registerAdapter` 同名通道（HMR / 重装）时必须调 `reactions.reopenChannel(channel)` 解掉关闭标记，否则新代次永远贴不出 👀。
+
+顺序不能反：draining/stopping 之后该代次的 react 一律被拒，那时候再撤只会被静默吞掉。`sealChannel` 里保留同一次幂等清理兜底。
+
+清理屏障必须**同步建立**：`reactions.closeChannel` / `outbound.clearChannelReactions` 在返回 Promise 之前就把关闭标记加上、把该通道的旧句柄从活跃集合、认领表与投递数组里**摘走**（摘一次就清空）。await 之后绝不能再按通道名扫一遍表——旧代次迟到的清理会碰到刚重注册的同名新代次，把新消息的 👀 撤掉。
+
+Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 
 发送失败时通道用 `error.published` 声明平台的投递判定：`'no'` 表示平台明确没收到（带合法 JSON 的 4xx 回执、本地前置校验、限流），账本记为 `pending` 允许安全重发；`'unknown'` 表示可能已经落库，账本记为 `unknown` 交人工核对。有效判定只算一次：显式 `published` 最高优先，缺字段时按旧字段推断——`retryAfterMs` 与幂等编辑（`part.editId`）视为 `'no'`，遗留 `telegramCode` 只有 `400 <= code < 500` 视为 `'no'`，`0`/5xx/非数值以及网络超时一律 `'unknown'`。
 

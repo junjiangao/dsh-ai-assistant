@@ -145,6 +145,14 @@ export function createSimulatedTransport({ dir }) {
     },
 
     /**
+     * 表情回执：贴/撤都记一条，离线时能核对是否真的发过。
+     * @param {{ chatId: number, messageId: number, emoji?: string|null }} request
+     */
+    async setMessageReaction({ chatId, messageId, emoji }) {
+      append({ kind: 'reaction', chatId, messageId, emoji: emoji === undefined || emoji === '' ? null : emoji });
+    },
+
+    /**
      * 占位符把"发文件"记成一条带本地路径的事件，便于离线核对交付物确实被投递。
      * @param {{ chatId: number, threadId?: number, path: string, caption?: string }} request
      * @returns {Promise<{ message_id: number }>}
@@ -339,6 +347,17 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     /** @param {{ callbackId: string, text?: string }} request */
     async answerCallbackQuery({ callbackId, text }) {
       await call('answerCallbackQuery', { callback_query_id: callbackId, ...(text === undefined ? {} : { text }) });
+    },
+    /**
+     * 消息表情回执：emoji 为空/ null 时传空数组撤掉，其余按 Bot API 的 emoji reaction 形状。
+     * @param {{ chatId: number, messageId: number, emoji?: string|null }} request
+     */
+    async setMessageReaction({ chatId, messageId, emoji }) {
+      await call('setMessageReaction', {
+        chat_id: chatId,
+        message_id: messageId,
+        reaction: emoji === undefined || emoji === null || emoji === '' ? [] : [{ type: 'emoji', emoji }]
+      });
     },
     /**
      * 文件走 multipart（Bot API 的 sendDocument 不接受 JSON 里的本地路径）。

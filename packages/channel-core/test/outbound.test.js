@@ -8,6 +8,7 @@ import { resolveCoreConfig } from '../src/config.js';
 import { Heartbeat } from '../src/heartbeat.js';
 import { createOutbound } from '../src/outbound.js';
 import { ChatPacer } from '../src/rate-limit.js';
+import { createReactions } from '../src/reactions.js';
 import { RuntimeState } from '../src/runtime.js';
 import { ChannelStores } from '../src/stores.js';
 import { parseRouteKey } from '../src/util.js';
@@ -17,7 +18,7 @@ import { eventually, settle } from './support/wait.js';
 /**
  * 直接装配出站编排（不启动整个插件），时间与 sleep 完全可控。
  */
-async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy, logger } = {}) {
+async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy, logger, sessionAllowed, authorize, isAuthorized } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-outbound-'));
   const channelDir = join(dir, 'channels', 'telegram');
   const clock = { now: () => now };
@@ -35,6 +36,12 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
   const heartbeat = new Heartbeat({ path: join(dir, 'run', 'heartbeat.json'), clock });
   const audit = new AuditLog({ dir: join(dir, 'audit') });
   const pacer = new ChatPacer({ perMinute: 6000, burst: 100, clock, sleep: async () => {} });
+  /** @type {Array<[string, string, string|null]>} */
+  const reacted = [];
+  adapter.adapter.react = async (/** @type {any} */ chat, /** @type {string} */ messageId, /** @type {string|null} */ emoji) => {
+    reacted.push([chat.chatId, messageId, emoji]);
+  };
+  const reactions = createReactions({ adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined), warn: () => {} });
 
   const resolveRoute = (sessionId) => {
     const found = stores.routes.bySession(sessionId);
@@ -53,7 +60,10 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
     pacer,
     resolveRoute,
     adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined),
-    allRoutes, entryPolicy
+    allRoutes, entryPolicy, reactions,
+    ...(sessionAllowed === undefined ? {} : { sessionAllowed }),
+    ...(authorize === undefined ? {} : { authorize }),
+    ...(isAuthorized === undefined ? {} : { isAuthorized })
   });
 
   /** @param {string} sessionId @param {any} event */
@@ -68,6 +78,8 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
     stores,
     adapter,
     outbound,
+    reactions,
+    reacted,
     state,
     config,
     logger,
@@ -83,6 +95,22 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
     },
     sessionEvent
   };
+}
+
+/** 构造一条带平台消息 id 的入站事件（回执表情需要 telegram.messageId）。 */
+function inboundEventFor(messageId, requestId) {
+  return /** @type {any} */ ({
+    channel: 'telegram', account: 'default', rawId: requestId, userId: '7', chatId: '42',
+    kind: 'message', text: '你好', telegram: { messageId }, nextCursor: 1, receivedAt: 1000
+  });
+}
+
+/** 模拟入站→出站的一次认领：登记句柄 + 记住输入 + onInputClaim。 */
+function claim(h, sessionId, requestId, messageId, turn) {
+  const event = inboundEventFor(messageId, requestId);
+  h.reactions.track(sessionId, requestId, /** @type {any} */ (h.reactions.open(event)), event);
+  h.outbound.rememberInput(sessionId, requestId, event);
+  h.outbound.onInputClaim({ agent: { id: sessionId }, message: { source: { rpcId: requestId, kind: 'user' } }, turn });
 }
 
 describe('出站编排', () => {
@@ -310,6 +338,82 @@ describe('出站编排', () => {
     assert.equal(h.adapter.outbox.at(-1)?.messageId, 'm-existing');
     assert.match(h.adapter.lastText(), /进程重启时中断/u);
     assert.equal(h.stores.ledger.all()[0].state, 'aborted');
+  });
+
+
+  it('终稿后撤掉入站消息的 👀，撤表情失败也不影响终稿', async () => {
+    const h = await harness();
+    h.adapter.adapter.react = async (chat, messageId, emoji) => {
+      h.reacted.push([chat.chatId, messageId, emoji]);
+      if (emoji === null) throw new Error('reaction unavailable');
+    };
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    claim(h, 'session-1', 'req-1', '99', 1);
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.start();
+    h.delta('答');
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await eventually(() => h.reacted.length === 2, '撤 👀');
+    assert.deepEqual(h.reacted, [['42', '99', '👀'], ['42', '99', null]]);
+    assert.equal(h.stores.ledger.findByTurn('session-1', 1).state, 'final', '撤表情失败不能影响终稿');
+  });
+
+  it('延迟登记 + 排队取消：平台看到的是 👀 → null，绝不倒序', async () => {
+    const h = await harness();
+    const event = inboundEventFor('100', 'req-2');
+    h.reactions.track('session-1', 'req-2', /** @type {any} */ (h.reactions.open(event)), event);
+    h.outbound.rememberInput('session-1', 'req-2', event);
+    await eventually(() => h.reacted.length === 1, '贴 👀');
+    // 👀 已经发出去了，取消必须排在它后面。
+    h.outbound.onInputDiscard({ agent: { id: 'session-1' }, message: { source: { rpcId: 'req-2', kind: 'user' } } });
+    await eventually(() => h.reacted.length === 2, '撤 👀');
+    assert.deepEqual(h.reacted.map(([, , emoji]) => emoji), ['👀', null]);
+  });
+
+  it('路由已解绑或会话不再授权时，认领也要把 👀 收掉', async () => {
+    const h = await harness();
+    const event = inboundEventFor('101', 'req-3');
+    h.reactions.track('session-2', 'req-3', /** @type {any} */ (h.reactions.open(event)), event);
+    await eventually(() => h.reacted.length === 1, '贴 👀');
+    // session-2 从没绑定过路由：认领会在这里短路，但表情必须清掉。
+    h.outbound.onInputClaim({ agent: { id: 'session-2' }, message: { source: { rpcId: 'req-3', kind: 'user' } }, turn: 1 });
+    await eventually(() => h.reacted.length === 2, '撤 👀');
+    assert.deepEqual(h.reacted, [['42', '101', '👀'], ['42', '101', null]]);
+    assert.equal(h.reactions.take('session-2', 'req-3'), undefined, '句柄不能留在注册表里');
+  });
+
+  it('revokeUnauthorized 同时清掉已认领与未领取的回执', async () => {
+    let allowed = true;
+    const h = await harness({ authorize: () => allowed, isAuthorized: (event) => allowed && event.userId === '7' });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    // 已认领：挂在在途投递上。
+    claim(h, 'session-1', 'req-a', '201', 1);
+    // 未领取：还排在队列里，没有投递会替它清。
+    const queued = inboundEventFor('202', 'req-b');
+    h.reactions.track('session-1', 'req-b', /** @type {any} */ (h.reactions.open(queued)), queued);
+    h.outbound.rememberInput('session-1', 'req-b', queued);
+    await eventually(() => h.reacted.length === 2, '两条都贴了 👀');
+    allowed = false;
+    await h.outbound.revokeUnauthorized();
+    await eventually(() => h.reacted.length === 4, '两条都撤了');
+    assert.deepEqual(h.reacted.filter(([, , emoji]) => emoji === null).map(([, id]) => id).sort(), ['201', '202']);
+    assert.equal(h.outbound.activeDeliveries, 0, '撤权后投递也要清掉');
+    assert.equal(h.reactions.size(), 0, '未领取的句柄不能留在注册表里');
+  });
+
+  it('同一回合多条输入的 👀 全部撤掉，不互相覆盖', async () => {
+    const h = await harness();
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    for (const [index, messageId] of ['301', '302', '303'].entries()) claim(h, 'session-1', `req-m${index}`, messageId, 1);
+    await eventually(() => h.reacted.length === 3, '三条都贴了 👀');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.start();
+    h.delta('答');
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await eventually(() => h.reacted.length === 6, '三条都撤了');
+    for (const messageId of ['301', '302', '303']) {
+      assert.deepEqual(h.reacted.filter(([, id]) => id === messageId).map(([, , emoji]) => emoji), ['👀', null], messageId);
+    }
   });
 
   it('用户回合发“正在输入”，回合结束就停；无人值守不发', async () => {

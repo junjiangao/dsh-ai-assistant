@@ -184,6 +184,23 @@ describe('渲染', () => {
 });
 
 describe('占位符传输', () => {
+
+  it('占位符传输记录贴/撤表情到 outbox', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tg-sim-reaction-'));
+    try {
+      const transport = createSimulatedTransport({ dir });
+      await transport.setMessageReaction({ chatId: 42, messageId: 7, emoji: '👀' });
+      await transport.setMessageReaction({ chatId: 42, messageId: 7, emoji: null });
+      const lines = readFileSync(join(dir, 'outbox.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(lines.map(({ kind, chatId, messageId, emoji }) => [kind, chatId, messageId, emoji]), [
+        ['reaction', 42, 7, '👀'],
+        ['reaction', 42, 7, null]
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('从 inbox.jsonl 读脚本消息，update_id 与行号一致', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tg-sim-'));
     mkdirSync(dir, { recursive: true });
@@ -275,6 +292,22 @@ describe('HTTP 传输（stub fetch）', () => {
     };
     return { impl, calls };
   }
+
+
+  it('setMessageReaction：emoji 传 emoji reaction，空值传空数组撤掉', async () => {
+    const { impl, calls } = stubFetch(async () => ({ ok: true, result: true }));
+    const transport = createHttpTransport({ token: '123:abc', fetchImpl: impl });
+    await transport.setMessageReaction({ chatId: 42, messageId: 7, emoji: '👀' });
+    assert.match(calls[0].url, /\/setMessageReaction$/u);
+    assert.equal(calls[0].body.chat_id, 42);
+    assert.equal(calls[0].body.message_id, 7);
+    assert.deepEqual(calls[0].body.reaction, [{ type: 'emoji', emoji: '👀' }]);
+
+    await transport.setMessageReaction({ chatId: 42, messageId: 7, emoji: null });
+    assert.deepEqual(calls[1].body.reaction, []);
+    await transport.setMessageReaction({ chatId: 42, messageId: 7, emoji: '' });
+    assert.deepEqual(calls[2].body.reaction, []);
+  });
 
   it('getUpdates 带上 offset/timeout，sendMessage 带 chat_id 与 reply_markup', async () => {
     const { impl, calls } = stubFetch(async (url) => {

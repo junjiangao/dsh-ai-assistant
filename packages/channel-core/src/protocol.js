@@ -96,6 +96,8 @@
  * @property {() => boolean} [showProgress] 每回合开始时读取，只控制工具进度状态行与工具结果摘要；「正在输入」由 typing 独立负责
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”（入站受理时先打一次，回合中按 typingIntervalMs 续期）；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
+ * @property {(chat: ChatRef, messageId: string, emoji: string|null) => Promise<void>} [react]
+ *   给入站消息贴一次性表情回执（受理时贴 👀，终稿/取消时传 null 撤掉）；不支持或调用失败时 core 静默跳过
  * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
  * @property {(chat:ChatRef,files:Array<{path:string,caption?:string}>)=>Promise<{messageId:string,messageIds:string[]}>} [sendAlbum]
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe

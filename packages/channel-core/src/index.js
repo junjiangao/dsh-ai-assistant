@@ -16,7 +16,9 @@ import { createInbound } from './inbound.js';
 import { isAlive, LockHeldError, PidLock } from './lock.js';
 import { readJsonIfExists, writeJsonAtomicSync } from './json-store.js';
 import { NotifySettings } from './notify.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createOutbound } from './outbound.js';
+import { createReactions } from './reactions.js';
 import { createQuestions } from './questions.js';
 import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
@@ -141,8 +143,29 @@ export function apply(ctx, rawConfig = {}) {
   const stores = new Map();
   /** @type {Map<string, import('./protocol.js').ChannelAdapter>} */
   const adapters = new Map();
-  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,ready:boolean,menu:Promise<void>,lifecycle:import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle,unregister?:Promise<void>}>} */
+  /** @type {Map<string,{adapter:import('./protocol.js').ChannelAdapter,active:boolean,closing:boolean,ready:boolean,menu:Promise<void>,lifecycle:import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle,pause:()=>Promise<unknown>,stopping?:Promise<void>}>} */
   const registrations = new Map();
+  /**
+   * 显式注销与核心整体 teardown 共用的停服入口。
+   *
+   * 顺序不能反：lifecycle.stop() 会先进 draining/stopping，之后该代次的 react 一律被拒，
+   * 那时候再撤 👀 只会被静默吞掉，用户永远看到一枚撤不掉的眼睛。所以
+   * 1) 先停收新入站（ingest 拒绝）并关掉该代次新贴表情；
+   * 2) 在有界窗口内等已认领 / 排队 / 准备中的回执清完（正在飞的添加结束后会补撤 null）；
+   * 3) 最后才封口，代次隔离照旧由 lifecycle 负责。
+   * @param {{adapter:import('./protocol.js').ChannelAdapter,closing:boolean,lifecycle:import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle,pause:()=>Promise<unknown>,stopping?:Promise<void>}} entry
+   */
+  function stopChannel(entry) {
+    return entry.stopping ??= (async()=>{
+      // 同步的三步：停收新入站 → 触发（不 await）pause → 同步建立关闭屏障并摘走旧句柄。
+      // pause 卡住也不能拖住注销：它的等待预算由 lifecycle.stop() 的 drain 期限负责兜底。
+      entry.closing = true;
+      void entry.pause?.().catch(()=>undefined);
+      const clearing = outbound.clearChannelReactions(entry.adapter.id);
+      await Promise.race([clearing,delay(300)]);
+      await entry.lifecycle.stop();
+    })();
+  }
   let stopping = false;
   /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
   const adapterReadyListeners = new Set();
@@ -247,8 +270,10 @@ export function apply(ctx, rawConfig = {}) {
 
   const sessionAllowed=(/** @type {string} */ id)=>!runtime.channels.sessionSealed(id);
   const admitDelivery=(/** @type {string} */ channel,/** @type {string} */ id)=>{const owned=registrations.get(channel);return owned?.lifecycle.phase==='active' || owned?.lifecycle.phase==='draining' && [...state.inFlight.values()].some(row=>row.sessionId===id);};
+  // 回执表情句柄：与 nativeReplies 同一套 open / track / take 生命周期。
+  const reactionHandles = createReactions({ adapterFor, isAuthorized, warn: logger.warn });
   const outbound = createOutbound({ admitDelivery,sessionAllowed,sealSession:runtime.channels.sealSession,config, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes,
-    resolveNotify, entryPolicy, resolveOrigin, storeFor,
+    resolveNotify, entryPolicy, resolveOrigin, storeFor, reactions: reactionHandles, isAuthorized,
     resolveExtensionRoute:extensions.resolveOutbound, authorize:authorizeOutbound });
   const roleService=()=>ctx.get('assistantRoles');
   /** @type {import('@junjiangao/assistant-runtime/role-types').AssistantRoleRouting} */
@@ -401,6 +426,8 @@ export function apply(ctx, rawConfig = {}) {
       const adapter = adapterFor(route.channel);
       return typeof adapter?.typing === 'function' ? adapter.typing(route) : undefined;
     },
+    // 入站确认表情：句柄负责"贴一次 → 撤一次"的顺序与幂等，终稿/取消由 outbound 清理。
+    reactions: reactionHandles,
     clock,
     logger,
     audit,
@@ -458,13 +485,16 @@ export function apply(ctx, rawConfig = {}) {
     if(typeof account!=='string' || !account.trim())throw new Error('adapter.account 必须非空');
     const store=storeFor(adapter.id);
     const policy=ownerPolicy.register(adapter.id,account,adapter.owners);
+    /** 同一代次只调一次 adapter.pause()：drain 与注销入口共用同一个 Promise。 @type {Promise<unknown>|undefined} */
+    let pausing;
+    const pauseOnce = () => (pausing ??= Promise.resolve().then(()=>adapter.pause?.()));
     /** @type {import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelLifecycle} */
     let lifecycle;
     try {
       lifecycle=runtime.channels.mount(adapter.id,{
         drainTimeoutMs:config.adapterDrainTimeoutMs,stopTimeoutMs:config.adapterStopTimeoutMs,
         pending:()=>outbound.hasPendingChannel(adapter.id) || [...state.inFlight.keys()].some(key=>parseRouteKey(key).channel===adapter.id),
-        pause:()=>adapter.pause?.(),
+        pause:pauseOnce,
         seal:async(/** @type {boolean} */ timedOut,/** @type {number} */ epoch)=>{
           owned.active=false;
           extensions.revokeChannel(adapter.id);approvals.revokeChannel(adapter.id);questions.revokeChannel(adapter.id);
@@ -485,9 +515,11 @@ export function apply(ctx, rawConfig = {}) {
         changed:(/** @type {import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelSnapshot} */ snapshot)=>{heartbeat.report(adapter.id,{ok:snapshot.phase==='active',...snapshot});heartbeat.write();}
       });
     } catch(error){policy.dispose();throw error;}
-    const owned={adapter,active:true,ready:false,menu:Promise.resolve(),lifecycle,unregister:/** @type {Promise<void>|undefined} */(undefined)};
+    const owned={adapter,active:true,closing:false,ready:false,menu:Promise.resolve(),lifecycle,pause:pauseOnce,stopping:/** @type {Promise<void>|undefined} */(undefined)};
     registrations.set(adapter.id,owned);
-    const sending=new Set(['send','edit','typing','preview','sendDocument','sendAlbum','ackCallback']);
+    // 同一进程内注销后重新注册（HMR / 重装）：解掉上一次停服留下的关闭标记，回执表情恢复受理。
+    reactionHandles.reopenChannel(adapter.id);
+    const sending=new Set(['send','edit','typing','preview','sendDocument','sendAlbum','ackCallback','react']);
     const bound=new Proxy(/** @type {ChannelAdapter} */({}),{get(_target,key){
       const value=Reflect.get(adapter,key,adapter);
       if(typeof value!=='function')return value;
@@ -502,6 +534,8 @@ export function apply(ctx, rawConfig = {}) {
       withLease:action=>lifecycle.run(action),
       ingest:async(event,options)=>{
         if(event.channel!==adapter.id || event.account!==account)return {status:'denied',detail:'adapter-identity-mismatch'};
+        // 停服已开始：新入站一律不受理（不建会话、不排队、也不再贴新的 👀）。
+        if(owned.closing)return {status:'failed',detail:'adapter-closing'};
         try {return await lifecycle.run(async()=>{
           await ctx.get('loader')?.await?.();lifecycle.assertValid();
           return await serializeEntry(event,async()=>{lifecycle.assertValid();return await inbound.ingest(event,options);});
@@ -519,7 +553,7 @@ export function apply(ctx, rawConfig = {}) {
       inboxDir:join(config.workspaceDir,'inbox'),stats:()=>({inFlight:state.inFlightCount,queueDepth:pacer.totalDepth}),
       log:{info:message=>logger.info('['+adapter.id+'] '+message),warn:message=>logger.warn('['+adapter.id+'] '+message)},
       async updateOwners(owners){if(!active())throw new Error('通道已注销');assertOperationActive();policy.update(owners);audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});await outbound.revokeUnauthorized();},
-      unregister(){return owned.unregister ??= lifecycle.stop();}
+      unregister(){return stopChannel(owned);}
     };
     refreshCommandMenus();
     void lifecycle.run(async()=>{
@@ -762,7 +796,7 @@ export function apply(ctx, rawConfig = {}) {
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
   teardownResources = async () => {
     stopping = true;
-    await Promise.allSettled([...registrations.values()].map(owned=>owned.lifecycle.stop()));
+    await Promise.allSettled([...registrations.values()].map(owned=>stopChannel(owned)));
     statusProviders.clear();adapterReadyListeners.clear();extensions.dispose();approvals.dispose();questions.dispose();
     outbound.dispose();
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));

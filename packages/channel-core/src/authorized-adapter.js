@@ -6,7 +6,7 @@
  */
 export function authorizedAdapter(adapter, allowed) {
   if (!adapter) return undefined;
-  const sending = new Set(['send', 'edit', 'typing', 'preview', 'sendDocument', 'sendAlbum']);
+  const sending = new Set(['send', 'edit', 'typing', 'preview', 'sendDocument', 'sendAlbum', 'react']);
   // 使用独立目标，兼容 frozen 对象和带私有字段的 class 适配器。
   return new Proxy(/** @type {import('./protocol.js').ChannelAdapter} */ ({}), {
     get(_target, property) {
