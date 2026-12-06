@@ -47,8 +47,10 @@ function json(path, value) {
  * @param {boolean} [options.native] 模拟 Rust 受管事务（提供 DSH_ASSISTANT_UPGRADE_TRANSACTION/PROBE）
  * @param {'fresh'|'old'|'wrongpid'} [options.heartbeat]
  * @param {{ active: string, subState: string, mainPid?: number, controlPid?: number }} [options.unitState]
- * @param {string} [options.pnpmVersion] 假 pnpm 的 --version（默认 10.18.3，用于验证 < 12 告警）
+ * @param {string} [options.pnpmVersion] 假 pnpm 的 --version（默认 12.25.1，助理侧要求 major >= 12）
+ * @param {string} [options.sourcePnpmVersion] 源码构建那份 pnpm 的 --version（默认同 pnpmVersion）
  * @param {string} [options.npmVersion] 假 npm 的 --version（默认 12.2.3）
+ * @param {boolean} [options.npmGlobal] 额外造一份 npm 全局安装（默认只给 kind='npm'）
  * @param {Record<string, string>} [options.flags] FAKE_* 开关（见假命令实现）
  * @param {Record<string, string|number>} [options.source] 源码树的假 git 状态
  */
@@ -113,7 +115,10 @@ export function makeSandbox(options = {}) {
     + refreshSnapshots
     + '  fi\n'
     + 'fi\n';
-  writeFileSync(join(state, 'pnpm-version'), (options.pnpmVersion ?? '10.18.3') + '\n');
+  const pnpmVersion = options.pnpmVersion ?? '12.25.1';
+  writeFileSync(join(state, 'pnpm-version'), (options.pnpmVersion ?? '12.25.1') + '\n');
+  // 源码构建那份 pnpm（source 角色）默认与助理侧同版本；需要"助理侧 12 + 源码 11"两套时单独给。
+  writeFileSync(join(state, 'source-pnpm-version'), (options.sourcePnpmVersion ?? pnpmVersion) + '\n');
   writeFileSync(join(state, 'npm-version'), (options.npmVersion ?? '12.2.3') + '\n');
 
   // pnpm 全局：shim 是脚本（带 cmd-shim-target），包与 dsh-web-app/dsh-base 同作用域。
@@ -128,11 +133,16 @@ export function makeSandbox(options = {}) {
     + pluginBranch + 'exit 0\n');
 
   // npm 全局：bin/dsh 是指向包内 bin.js 的符号链接。
-  mkdirSync(join(npmPrefix, 'bin'), { recursive: true });
-  dshPackage(npmPkg);
-  bundlePackage(npmScope, '@deepseek-ai/dsh-web-app');
-  bundlePackage(npmScope, '@deepseek-ai/dsh-base');
-  symlinkSync(join(npmPkg, 'lib', 'bin.js'), join(npmPrefix, 'bin', 'dsh'));
+  // 默认只在 npm 安装来源的沙盒里建：pnpm 安装不会在 npm 全局里留一份，两边都有会让预检
+  // 判定成"双安装冲突"（那是真实存在的歧义，沙盒不该凭空造出来）。需要"双安装"场景时用
+  // npmGlobal: true 显式造出来。
+  if (kind === 'npm' || options.npmGlobal === true) {
+    mkdirSync(join(npmPrefix, 'bin'), { recursive: true });
+    dshPackage(npmPkg);
+    bundlePackage(npmScope, '@deepseek-ai/dsh-web-app');
+    bundlePackage(npmScope, '@deepseek-ai/dsh-base');
+    symlinkSync(join(npmPkg, 'lib', 'bin.js'), join(npmPrefix, 'bin', 'dsh'));
+  }
 
   // 源码树替身：.git 目录 + apps/cli 声明 bin.dsh。
   const sourceTreeInit = (dir) => {
@@ -140,7 +150,7 @@ export function makeSandbox(options = {}) {
     json(join(dir, 'package.json'), {
       private: true,
       engines: { node: options.enginesNode ?? '>=22.18.0' },
-      packageManager: 'pnpm@' + (options.packageManagerVersion ?? '10.18.3')
+      packageManager: 'pnpm@' + (options.packageManagerVersion ?? pnpmVersion)
     });
     json(join(dir, 'apps', 'cli', 'package.json'), { name: '@deepseek-ai/dsh', version: BASELINE, bin: { dsh: 'lib/bin.js' } });
     mkdirSync(join(dir, 'apps', 'cli', 'lib'), { recursive: true });
@@ -172,11 +182,21 @@ export function makeSandbox(options = {}) {
   writeFileSync(join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: "9.0"\n');
 
   // gen-preset stub：--check 期间可以模拟"有人把服务拉起来了"，用来验证 file: 二次 add 前的门禁。
+  // 真实仓库里 gen-preset 要 import js-yaml：默认视为已装好，避免每个用例都触发"补依赖"；
+  // 缺依赖时的行为由专门用例（移走这个目录）覆盖。
+  json(join(repo, 'node_modules', 'js-yaml', 'package.json'), { name: 'js-yaml', version: '0.0.0', main: 'index.js' });
+  writeFileSync(join(repo, 'node_modules', 'js-yaml', 'index.js'), 'export default {};\n');
   writeFileSync(join(repo, 'deploy', 'gen-preset.mjs'),
-    "import { writeFileSync } from 'node:fs';\n"
+    "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';\n"
     + "const BASELINE_VERSION = '" + BASELINE + "';\n"
     + 'const args = process.argv.slice(2);\n'
+    // 真实生成器 import js-yaml：这里同样按"仓库根有没有 node_modules/js-yaml"决定成败，
+    // 让"全新 checkout 里 plan 拿不到 webapp"在沙盒里也能复现。
+    + "const hasYaml = existsSync(new URL('../node_modules/js-yaml/package.json', import.meta.url));\n"
+    + "if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, 'gen-preset ' + args.join(' ') + String.fromCharCode(10));\n"
     + 'if (args.includes("--print-web-app")) {\n'
+    + '  if (!hasYaml && process.env.FAKE_YAML_REQUIRED === "1") { process.stderr.write("Error [ERR_MODULE_NOT_FOUND]: Cannot find package js-yaml" + String.fromCharCode(10)); process.exit(1); }\n'
+    + '  if (process.env.FAKE_PRINT_WEBAPP_FAIL === "1") { process.stderr.write("生成器真实报错：dsh-web-app 结构不匹配" + String.fromCharCode(10)); process.exit(1); }\n'
     + '  const idx = args.indexOf("--dsh-bin");\n'
     + '  const bin = idx >= 0 ? String(args[idx + 1]) : String(process.env.DSH_BIN || "");\n'
     + '  process.stdout.write((bin.includes("/global/npm/") ? process.env.FAKE_NPM_WEBAPP : process.env.FAKE_WEBAPP) + "\\n");\n'
@@ -229,10 +249,13 @@ export function makeSandbox(options = {}) {
     + '      "$FAKE_NODE" -e \'const fs=require("fs");const p=process.argv[1];const m=JSON.parse(fs.readFileSync(p,"utf8"));m.version=process.argv[2];fs.writeFileSync(p,JSON.stringify(m,null,2)+"\\n")\' "$pkg/package.json" "$ver"\n'
     + '    done ;;\n';
 
+  // 同一个脚本同时充当两份 pnpm：按 argv[0] 选版本文件（pnpm-source = 源码构建角色）。
   script(join(bin, 'pnpm'),
-    'printf "pnpm %s (cwd=%s)\\n" "$*" "$PWD" >> "$FAKE_LOG"\n'
+    'pfx="$(basename "$0")"\n'
+    + 'vfile="pnpm-version"; [ "$pfx" = "pnpm-source" ] && vfile="source-pnpm-version"\n'
+    + 'printf "%s %s (cwd=%s) manage=%s\n" "$pfx" "$*" "$PWD" "${npm_config_manage_package_manager_versions:-unset}" >> "$FAKE_LOG"\n'
     + 'case "${1:-}" in\n'
-    + '  --version|-v) cat \'' + state + '/pnpm-version\' ;;\n'
+    + '  --version|-v) cat "$FAKE_STATE/$vfile" ;;\n'
     + '  bin) echo "' + pnpmBinDir + '" ;;\n'
     + '  root) echo "' + pnpmRoot + '" ;;\n'
     + '  list) printf \'%s\\n\' "{\\"dependencies\\":{\\"@deepseek-ai/dsh\\":{\\"version\\":\\"$(cat \'' + state + '/dsh-version\')\\",\\"path\\":\\"' + pnpmPkg + '\\"}}}" ;;\n'
@@ -241,7 +264,10 @@ export function makeSandbox(options = {}) {
     + '    spec="${@: -1}"; ver="${spec##*@}"\n'
     + '    echo "$ver" > \'' + state + '/dsh-version\'\n'
     + bumpCmd([pnpmPkg, join(pnpmScope, 'dsh-web-app'), join(pnpmScope, 'dsh-base')])
-    + '  install) [ "${FAKE_FAIL_PNPM_INSTALL:-0}" = "1" ] && exit 1 ;;\n'
+    + '  install)\n'
+    + '    [ "${FAKE_FAIL_PNPM_INSTALL:-0}" = "1" ] && exit 1\n'
+    // 真实 pnpm install 会把 js-yaml 装上：沙盒里补一份，好让"补依赖后生成器可用"成立。
+    + '    mkdir -p node_modules/js-yaml && echo "{}" > node_modules/js-yaml/package.json && echo "export default {};" > node_modules/js-yaml/index.js ;;\n'
     + '  run)\n'
     + '    [ "${FAKE_FAIL_BUILD:-0}" = "1" ] && { echo "build failed" >&2; exit 1; }\n'
     + '    if [ "${2:-}" = "build" ]; then\n'
@@ -252,6 +278,9 @@ export function makeSandbox(options = {}) {
     + '    fi ;;\n'
     + 'esac\n'
     + 'exit 0\n');
+
+  // 源码构建角色的 pnpm：同一份脚本，argv[0] 决定读哪个版本文件。
+  cpSync(join(bin, 'pnpm'), join(fixture, 'pnpm-source'));
 
   script(join(bin, 'npm'),
     'printf "npm %s (cwd=%s)\\n" "$*" "$PWD" >> "$FAKE_LOG"\n'
@@ -342,7 +371,7 @@ export function makeSandbox(options = {}) {
   writeFileSync(join(fixture, 'manifest'), JSON.stringify({ name: '@deepseek-ai/dsh', version: gitFixture.manifestVersion ?? BASELINE }) + '\n');
   writeFileSync(join(fixture, 'rootmanifest'), JSON.stringify({
     engines: { node: options.enginesNode ?? '>=22.18.0' },
-    packageManager: 'pnpm@' + (options.packageManagerVersion ?? '10.18.3')
+    packageManager: 'pnpm@' + (options.packageManagerVersion ?? pnpmVersion)
   }) + '\n');
   cpSync(sourceDir, join(fixture, 'tree'), { recursive: true });
 

@@ -589,7 +589,8 @@ fn write_dsh(fixture: &Fixture, path: &str) {
 }
 
 fn prepare_upgrade_checkout(fixture: &Fixture) {
-    for script in ["upgrade.sh", "upgrade-lib.mjs"] {
+    // upgrade-lib.mjs 顶层 import ./local-packages.mjs：少了它，dry-run 里连 pid 锁都读不出来。
+    for script in ["upgrade.sh", "upgrade-lib.mjs", "local-packages.mjs"] {
         fixture.file(
             &format!("repo/deploy/{script}"),
             &fs::read_to_string(
@@ -1668,15 +1669,26 @@ rm -rf "$DSH_ASSISTANT_UPGRADE_TRANSACTION/previous-profile"
 exit 1
 "#,
     );
+    write_executable(
+        &fixture,
+        "bin/global-dsh",
+        "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n",
+    );
     let head = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
     let outcome = fixture
         .cli()
+        // 全局安装上有一个无关版本：回滚都失败时绝不能把它写成"已恢复到的版本"。
+        .env("DSH_BIN", fixture.0.join("bin/global-dsh"))
         .args(["upgrade", "--maintenance"])
         .output()
         .unwrap();
     assert!(!outcome.status.success());
     let result = read_upgrade_result(&fixture);
     assert_eq!(result["status"], "failed");
+    assert_eq!(
+        result["toDshVersion"], "",
+        "回滚失败时状态未定，不写版本（更不盲探 DSH_BIN/PATH）"
+    );
     assert_eq!(result["fromAppCommit"], head.as_str());
     assert_eq!(result["toAppCommit"], head.as_str());
     assert_eq!(
@@ -1979,4 +1991,244 @@ exit 1
     let rolled_back = read_upgrade_result(&fixture);
     assert_eq!(rolled_back["status"], "rolled_back");
     assert_eq!(rolled_back["effectiveAppCommit"], commit_b.as_str());
+}
+
+/// 目标运行时（隔离暂存/源码产物）与 DSH_BIN 不是同一份时：结果文件必须写核实过的目标版本与路径。
+///
+/// 实测场景：受管升级把 0.2.3-alpha.4 装进 <home>/dsh-releases，而 DSH_BIN/PATH 上仍是全局安装的
+/// 0.2.3-alpha.3。提交时盲探 DSH_BIN 会把 toDshVersion 写成旧版本（"升级完成"却说没升级）。
+#[test]
+fn commit_records_the_verified_target_runtime_instead_of_dsh_bin() {
+    let fixture = app_commit_fixture("app-commit-target-runtime", "");
+    write_executable(&fixture, "bin/old-dsh", "#!/bin/sh\nprintf '0.2.3-alpha.3\\n'\n");
+    write_executable(
+        &fixture,
+        "bin/target-dsh",
+        "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n",
+    );
+    let target = fixture.0.join("bin/target-dsh");
+    fixture.file(
+        "deploy/upgrade.sh",
+        &format!(
+            r#"
+set -eu
+export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "{target}" --target-dsh-version 0.2.3-alpha.4
+"#,
+            target = target.display()
+        ),
+    );
+    let outcome = fixture
+        .cli()
+        // DSH_BIN 指向旧的那一份：提交若盲探它，toDshVersion 就会写成 0.2.3-alpha.3。
+        .env("DSH_BIN", fixture.0.join("bin/old-dsh"))
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert_success(outcome);
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "committed");
+    assert_eq!(
+        result["fromDshVersion"], "0.2.3-alpha.3",
+        "from 取预检核实过的当前版本"
+    );
+    assert_eq!(
+        result["toDshVersion"], "0.2.3-alpha.4",
+        "to 必须是 commit 时核实过的目标运行时版本，不能跟着 DSH_BIN 走"
+    );
+    assert_eq!(
+        result["effectiveDshBin"].as_str().map(Path::new),
+        Some(target.as_path()),
+        "结果要能复现当时实际跑的是哪份 dsh"
+    );
+}
+
+/// stage_runtime 的假 npm：只把 --prefix 目录建成一棵带 bin/dsh 的发布树（真 npm 网络安装的替身）。
+fn write_stage_npm(fixture: &Fixture) {
+    write_executable(
+        fixture,
+        "fakebin/npm",
+        r#"#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then shift; prefix="$1"; fi
+  shift
+done
+mkdir -p "$prefix/bin"
+cat > "$prefix/bin/dsh" <<'EOF'
+#!/bin/sh
+printf '0.2.3-alpha.4\n'
+EOF
+chmod +x "$prefix/bin/dsh"
+"#,
+    );
+}
+
+fn releases(fixture: &Fixture) -> Vec<PathBuf> {
+    match fs::read_dir(fixture.0.join("assistant data/dsh-releases")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 包管理器路径的真实顺序是 stage_runtime → checkpoint：暂存必须在停服之前完成，所以 stage_runtime
+/// 跑的时候 state.json 还不存在。它必须自己建 staging 记录，checkpoint 必须把 stagedRuntime 带过去。
+#[test]
+fn staged_runtime_before_checkpoint_reaches_the_commit() {
+    let fixture = app_commit_fixture(
+        "upgrade-stage-before-checkpoint",
+        r#"
+set -eu
+export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
+staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$staged" --target-dsh-version "$("$staged" --version | tr -d '[:space:]')"
+"#,
+    );
+    write_stage_npm(&fixture);
+    let path = format!(
+        "{}:{}",
+        fixture.0.join("fakebin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let outcome = fixture
+        .cli()
+        .env("PATH", path)
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert_success(outcome);
+    let staged = releases(&fixture);
+    assert_eq!(staged.len(), 1, "暂存的运行时必须留在发布目录里");
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "committed");
+    assert_eq!(result["fromDshVersion"], "0.2.3-alpha.3");
+    assert_eq!(result["toDshVersion"], "0.2.3-alpha.4");
+    assert_eq!(
+        result["effectiveDshBin"].as_str().map(Path::new),
+        Some(staged[0].join("bin/dsh").as_path()),
+        "生效运行时就是本次暂存出来的那一份"
+    );
+    assert!(
+        !fixture
+            .0
+            .join("assistant data/run/upgrade-transaction")
+            .exists(),
+        "提交后不留事务目录"
+    );
+}
+
+/// 只有 stage_runtime 落过盘就失败（还没 checkpoint）：回滚必须删掉本轮新建的那一份隔离运行时，
+/// 否则每次失败都往 dsh-releases 里漏一份完整 dsh。
+#[test]
+fn failed_upgrade_after_stage_runtime_cleans_the_new_release() {
+    let fixture = app_commit_fixture(
+        "upgrade-stage-only-rollback",
+        r#"
+set -eu
+export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
+staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
+printf '%s' "$staged" > "$PWD/staged-path"
+printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
+exit 1
+"#,
+    );
+    write_stage_npm(&fixture);
+    let path = format!(
+        "{}:{}",
+        fixture.0.join("fakebin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let outcome = fixture
+        .cli()
+        .env("PATH", path)
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    let staged = fs::read_to_string(fixture.0.join("staged-path")).unwrap();
+    assert!(
+        !staged.is_empty(),
+        "stage_runtime 必须成功（否则这条用例没验证到清理）"
+    );
+    assert!(
+        !Path::new(&staged).exists(),
+        "回滚后本次新建的隔离运行时必须被清理"
+    );
+    assert!(
+        releases(&fixture).is_empty(),
+        "dsh-releases 里不该留下本轮残留"
+    );
+    // 只有 staging 记录时 Profile 从未被碰过：回滚不该去"恢复"一份不存在的快照。
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .0
+                .join("assistant data/profiles/assistant/package.json")
+        )
+        .unwrap(),
+        "broken",
+        "没有 previous-profile 快照时，回滚不覆盖 Profile"
+    );
+    assert!(
+        !fixture
+            .0
+            .join("assistant data/run/upgrade-transaction")
+            .exists(),
+        "回滚后不留事务目录"
+    );
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "rolled_back");
+}
+
+/// stage_runtime 先写 staging 记录、checkpoint 整段覆盖 state.json：stagedRuntime 必须带过去，
+/// 否则 checkpoint 之后失败的回滚不知道要清哪一份，dsh-releases 里就留下一整份 dsh。
+#[test]
+fn rollback_after_checkpoint_still_knows_the_staged_runtime() {
+    let fixture = app_commit_fixture(
+        "upgrade-stage-checkpoint-rollback",
+        r#"
+set -eu
+export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
+staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
+printf '%s' "$staged" > "$PWD/staged-path"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
+exit 1
+"#,
+    );
+    write_stage_npm(&fixture);
+    let path = format!(
+        "{}:{}",
+        fixture.0.join("fakebin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let outcome = fixture
+        .cli()
+        .env("PATH", path)
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert!(!outcome.status.success());
+    let staged = fs::read_to_string(fixture.0.join("staged-path")).unwrap();
+    assert!(!staged.is_empty(), "stage_runtime 必须成功");
+    assert!(
+        !Path::new(&staged).exists(),
+        "checkpoint 之后失败：回滚照样要清理本轮新建的隔离运行时"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .0
+                .join("assistant data/profiles/assistant/package.json")
+        )
+        .unwrap(),
+        "previous-profile",
+        "Profile 必须恢复到升级前"
+    );
+    let result = read_upgrade_result(&fixture);
+    assert_eq!(result["status"], "rolled_back");
 }

@@ -642,13 +642,17 @@ export function readTagToolchain({ sourceDir, tag }) {
 
 /**
  * 核对本机工具链是否满足目标 tag 的要求。
- * @param {{ sourceDir: string, tag: string }} input
+ *
+ * pnpm 必须用"源码构建那一份"（pnpm-binding 解析出来的 source 角色）来核对：
+ * PATH 上的 pnpm 属于助理侧（>= 12），与目标 tag 声明的 11.x 不是一个角色，
+ * 拿它比较只会把"角色没拆开"当成版本冲突。
+ * @param {{ sourceDir: string, tag: string, pnpmBin?: string }} input
  * @returns {{ node: string, packageManager: string, nodeVersion: string, pnpmVersion: string }}
  */
-export function verifyToolchain({ sourceDir, tag }) {
+export function verifyToolchain({ sourceDir, tag, pnpmBin = 'pnpm' }) {
   const required = readTagToolchain({ sourceDir, tag });
   const nodeVersion = process.versions.node;
-  const pnpm = run('pnpm', ['--version']);
+  const pnpm = run(pnpmBin, ['--version'], { env: { ...process.env, ...pnpmRoleEnv(PNPM_ROLES.source) } });
   const pnpmVersion = pnpm.ok ? pnpm.out.split('\n').at(-1)?.trim() ?? '' : '';
   // engines 可能是复合范围（例如 "^24.22.3 || >=26.13.1"），按范围判定而不是只认 ">=x.y.z"。
   const engines = required.node.trim();
@@ -676,6 +680,125 @@ export function verifyToolchain({ sourceDir, tag }) {
     }
   }
   return { node: required.node, packageManager: required.packageManager, nodeVersion, pnpmVersion };
+}
+
+/**
+ * 升级里有两个 pnpm 角色，版本要求互不相容，不能共用一个 PATH 版本：
+ *   source    —— DSH 源码构建：必须精确等于目标 tag 的 packageManager（例如 11.28.5），
+ *                并且要用 manage-package-manager-versions=true 让构建尊重源码树自己的声明；
+ *   assistant —— 助理仓库依赖与 Profile 刷新：要求 major >= 12，且必须 manage=false
+ *                （否则 pnpm 会为了"尊重 packageManager"去下载另一个版本，离线/无 TTY 时直接失败）。
+ */
+export const PNPM_ROLES = /** @type {{ source: 'source', assistant: 'assistant' }} */ ({
+  source: 'source',
+  assistant: 'assistant'
+});
+/** 助理侧 pnpm 的最低大版本：< 12 在非交互无 TTY 时会 abort 掉需要重建的 node_modules。 */
+export const ASSISTANT_PNPM_MIN_MAJOR = 12;
+
+/**
+ * 角色对应的包管理器环境：大小写两份都显式给出（npm 同时读两者，只设一份等于没设）。
+ * @param {'source'|'assistant'} role
+ * @returns {Record<string, string>}
+ */
+export function pnpmRoleEnv(role) {
+  const manage = role === PNPM_ROLES.source ? 'true' : 'false';
+  return {
+    npm_config_manage_package_manager_versions: manage,
+    NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS: manage
+  };
+}
+
+/**
+ * 在指定目录用指定 pnpm 跑 `--version`，取最后一行（pnpm 会先打自己的告警再打版本）。
+ * @param {{ bin: string, cwd: string, role: 'source'|'assistant', dryRun?: boolean }} input
+ * @returns {string}
+ */
+export function pnpmVersionAt({ bin, cwd, role, dryRun = false }) {
+  if (dryRun || bin === '') return '';
+  const result = run(bin, ['--version'], { cwd, env: { ...process.env, ...pnpmRoleEnv(role) } });
+  if (!result.ok) {
+    fail(['读不到 ' + bin + ' 的 pnpm 版本（' + role + ' 角色）：', result.err || result.out].join('\n'));
+  }
+  return result.out.split('\n').at(-1)?.trim() ?? '';
+}
+
+/**
+ * 校验一个角色的 pnpm 版本：source 精确等于目标 tag 的 packageManager，assistant 要求 major >= 12。
+ * dry-run 一律不执行任何包管理器（预检承诺"只读"）。
+ * @param {{ role: 'source'|'assistant', bin: string, cwd: string, expected?: string, dryRun?: boolean }} input
+ * @returns {{ role: string, bin: string, version: string, major: string, expected: string, state: string }}
+ */
+export function verifyPnpmRole({ role, bin, cwd, expected = '', dryRun = false }) {
+  if (dryRun) return { role, bin, version: '', major: '', expected, state: 'dry-run' };
+  if (bin === '') fail('PATH 里找不到 pnpm：' + role + ' 角色无法执行');
+  const version = pnpmVersionAt({ bin, cwd, role });
+  if (version === '') fail('读不到 ' + bin + ' 的版本（' + role + ' 角色）');
+  const major = majorOf(version);
+  if (role === PNPM_ROLES.source) {
+    if (expected === '') fail('目标 tag 没有声明 packageManager（源码构建无法锁定 pnpm 版本）：' + cwd);
+    if (version !== expected) {
+      fail([
+        '本机 pnpm 版本与目标 tag 声明的不一致，拒绝用它构建发布版本：',
+        '  source pnpm = ' + version + '（' + bin + '）',
+        '  期望        = ' + expected + '（目标 tag 的 packageManager）',
+        '装匹配版本后用 DSH_SOURCE_PNPM_BIN 指向它，或把它放在 PATH 最前重跑。'
+      ].join('\n'));
+    }
+  } else if (major === '' || Number(major) < ASSISTANT_PNPM_MIN_MAJOR) {
+    fail([
+      '助理侧 pnpm 主版本不满足 >= ' + ASSISTANT_PNPM_MIN_MAJOR + '，拒绝继续（Profile 快照会刷不新）：',
+      '  ' + bin + ' --version = ' + version,
+      'pnpm 12+ 才能在没有 TTY 的维护窗口里可靠重建 node_modules；源码构建用的那一份请用 DSH_SOURCE_PNPM_BIN 单独指定。'
+    ].join('\n'));
+  }
+  return { role, bin, version, major, expected, state: 'ok' };
+}
+
+/**
+ * 一次性解析两个 pnpm 角色（升级脚本只需要一次调用）。
+ * source 角色只在给了 --source/--tag 或显式 --source-bin 时才核验，否则 state=unused。
+ * @param {{ sourceDir?: string, tag?: string, sourceBin?: string, dryRun?: boolean }} input
+ * @returns {Record<string, string>}
+ */
+export function pnpmBinding({ sourceDir = '', tag = '', sourceBin = '', dryRun = false }) {
+  const viaPath = run('sh', ['-c', 'command -v pnpm']);
+  const assistantBin = viaPath.ok ? viaPath.out : '';
+  const assistantDir = assistantBin === '' ? '' : dirname(assistantBin);
+  const assistant = verifyPnpmRole({
+    role: PNPM_ROLES.assistant,
+    bin: assistantBin,
+    cwd: tmpdir(),
+    dryRun
+  });
+  const hasSource = sourceBin !== '' || (sourceDir !== '' && tag !== '');
+  /** @type {{ role: string, bin: string, version: string, major: string, expected: string, state: string }} */
+  let source = { role: PNPM_ROLES.source, bin: '', version: '', major: '', expected: '', state: 'unused' };
+  if (hasSource) {
+    const declared = sourceDir !== '' && tag !== '' ? readTagToolchain({ sourceDir, tag }).packageManager : '';
+    const expected = declared.replace(/^pnpm@/u, '');
+    const bin = sourceBin !== '' ? realpathOrResolve(sourceBin) : assistantBin;
+    source = verifyPnpmRole({
+      role: PNPM_ROLES.source,
+      bin,
+      cwd: sourceDir !== '' ? resolve(sourceDir) : tmpdir(),
+      expected,
+      dryRun
+    });
+  }
+  return {
+    assistantbin: assistant.bin,
+    assistantbindir: assistantDir,
+    assistantversion: assistant.version,
+    assistantmajor: assistant.major,
+    assistantstate: assistant.state,
+    sourcebin: source.bin,
+    sourcebindir: source.bin === '' ? '' : dirname(source.bin),
+    sourceexpected: source.expected,
+    sourceversion: source.version,
+    sourcemajor: source.major,
+    sourcestate: source.state
+  };
 }
 
 /**
@@ -2058,7 +2181,17 @@ export function main(argv) {
     if (command === 'toolchain') {
       emit(verifyToolchain({
         sourceDir: flags.source ?? fail('缺少 --source'),
-        tag: flags.tag ?? fail('缺少 --tag')
+        tag: flags.tag ?? fail('缺少 --tag'),
+        ...(flags['pnpm-bin'] === undefined ? {} : { pnpmBin: flags['pnpm-bin'] })
+      }));
+      return 0;
+    }
+    if (command === 'pnpm-binding') {
+      emit(pnpmBinding({
+        ...(flags.source === undefined ? {} : { sourceDir: flags.source }),
+        ...(flags.tag === undefined ? {} : { tag: flags.tag }),
+        ...(flags['source-bin'] === undefined ? {} : { sourceBin: flags['source-bin'] }),
+        dryRun: flags['dry-run'] !== undefined
       }));
       return 0;
     }
@@ -2077,7 +2210,7 @@ export function main(argv) {
     }
     process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|source-verify|source-worktree|'
       + 'source-build-verify|install-tree|profile|freshness|toolinfo|unit|unit-effective|unit-state|unit-binding|unit-match|'
-      + 'env-check|writable|preset-clean|toolchain|heartbeat|pid> [--key value]\n');
+      + 'env-check|writable|preset-clean|toolchain|pnpm-binding|heartbeat|pid> [--key value]\n');
     return 2;
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');

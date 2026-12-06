@@ -181,7 +181,19 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         .status()
         .map_err(|error| format!("无法启动 deploy/install.sh：{error}"))?;
     if !status.success() {
-        return Err(format!("deploy/install.sh 重建 Profile 失败（{status}）"));
+        // 备份归档不记录助手/DSH 版本，重建用的是"当前 checkout"的基线：拿新 checkout 恢复旧备份
+        // 会被 install.sh 的版本门禁挡下，这时必须换回与备份同版本的旧 checkout。
+        // 提示里的重跑命令必须带上本次实际用的开关，否则照着跑会换一种安装模式再失败一次。
+        let no_systemd_hint = if no_systemd { " --no-systemd" } else { "" };
+        let link_hint = if link { " --link" } else { "" };
+        return Err(format!(
+            "deploy/install.sh 重建 Profile 失败（{status}）\n             提示：restore 不记录也不回放助手/DSH 版本，重建用的是当前 checkout（{}）的基线。\n             若是 DSH 版本不匹配，请换到与备份同版本的旧 checkout 重跑：\n               DSH_BIN=<旧版 dsh> dsh-assistant --repo <旧版 checkout> restore --input {} --home {}{}{}",
+            repo.display(),
+            archive.display(),
+            home.display(),
+            no_systemd_hint,
+            link_hint
+        ));
     }
 
     println!("恢复完成：{}", home.display());

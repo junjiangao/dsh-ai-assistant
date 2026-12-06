@@ -241,13 +241,22 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
    - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run` 预检，再执行 `dsh-assistant upgrade --maintenance --sync`（使用默认 `$DSH_HOME/repo` 缓存时会先同步远端代码）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
    - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；在 Telegram 点击「确认升级」按钮或在企微发送 `/upgrade run` 后，助理会通过独立的 `systemd-run --user` 单元执行升级，并在服务重启恢复后自动向原聊天回报结果。期间可用 `/upgrade status` 查看实时进度或最近结果。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
+   - **恢复旧备份要配同版本的 checkout**：备份归档不记录助手与 DSH 的版本，`restore` 用**当前 checkout** 的基线重建 Profile。升级之后想回到升级前的备份，必须换回与备份同版本的旧 checkout：
+     `DSH_BIN=<旧版 dsh> dsh-assistant --repo <旧版 checkout> restore --input <archive.tar.gz> --home <数据根>`
+     （直接用新 checkout 会因 `dsh --version` 与 `deploy/gen-preset.mjs` 的基线不一致而失败。）
+
+   **参数与安装形态的两个坑**：
+
+   - `--repo` 是**全局参数**，必须写在子命令之前：`dsh-assistant --repo <checkout> upgrade --maintenance`。写成 `dsh-assistant upgrade --repo <checkout>` 会被 `deploy/upgrade.sh` 当作未知参数直接退出。
+   - 可升级的 DSH 安装形态只有三种：`pnpm add -g` 的 pnpm 全局、`npm install -g --prefix <prefix>` 的 npm 全局、官方 deepseek-harness 源码树。用 `npm install --prefix <dir>` 装出来的 dsh 不在全局布局里，CLI 会报"无法从磁盘确认 DSH 安装来源"，请改用前三种之一。
+   - 源码升级涉及两份 pnpm：DSH 源码构建必须精确等于目标 tag 的 `packageManager`（例如 11.28.5，可用 `DSH_SOURCE_PNPM_BIN` 指向它），助理仓库与 Profile 刷新要求 `major >= 12`。两者不能共用同一个 PATH 版本，脚本会分别在停服前核验。
 
 ---
 
 ## 6. 常见问题与排错
 
 - **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
-- **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。
+- **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。升级时的 `--no-systemd` 表示完全不读也不碰 systemd（隔离演练/容器里 `systemctl` 往往连得到宿主机），此时"实例还在跑"由数据根里的 `run/host.pid` 兜底拒绝写入。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
 - **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
 - **Telegram 卡片缺失**：确认受管服务已读取真实的 `TELEGRAM_BOT_TOKEN`，修改后重启服务。使用占位值的默认 Profile 不会启动 Telegram。

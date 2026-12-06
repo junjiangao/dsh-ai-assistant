@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import {
   UpgradeError,
   bundleFreshness,
@@ -29,7 +30,8 @@ import {
   verifyEnvFileLayout,
   verifyEnvFileTargets,
   verifyInstallTree,
-  verifySourceBuild
+  verifySourceBuild,
+  pnpmBinding
 } from '../upgrade-lib.mjs';
 
 /** @param {string} [prefix] */
@@ -1141,6 +1143,137 @@ describe('预检工具链信息：pnpm 路径与实跑版本', () => {
         const calls = readFileSync(marker, 'utf8').trim().split('\n');
         assert.equal(calls.length, 2, 'PATH 一次 + profile 目录一次');
         for (const call of calls) assert.match(call, /--version\|false$/u, '必须带 manage-package-manager-versions=false');
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pnpm 双角色绑定：源码构建与助理侧互不替代', () => {
+  /** @param {string} dir @param {Record<string, unknown>} manifest @param {string} tag */
+  function gitTag(dir, manifest, tag) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest));
+    const git = /** @param {string[]} args */ (args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+    git(['init', '-q', '--initial-branch=master']);
+    git(['add', '.']);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init']);
+    git(['tag', tag]);
+  }
+
+  /**
+   * 假 pnpm：把 argv[0]/参数/manage 记进 marker，再打自己的版本。
+   * @param {string} file @param {string} version @param {string} marker
+   */
+  function fakePnpm(file, version, marker) {
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file,
+      '#!/bin/sh\n'
+      + 'printf "%s|%s|%s\\n" "$0" "$*" "${npm_config_manage_package_manager_versions:-}" >> ' + marker + '\n'
+      + 'printf "%s\\n" "' + version + '"\n');
+    chmodSync(file, 0o755);
+  }
+
+  it('PATH 上 12.25.1 + 显式源码 11.28.5：两个角色各自通过，manage 环境分开', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    const marker = join(root, 'calls');
+    try {
+      fakePnpm(join(binDir, 'pnpm'), '12.25.1', marker);
+      const sourcePnpm = join(root, 'pnpm-11');
+      fakePnpm(sourcePnpm, '11.28.5', marker);
+      const sourceDir = join(root, 'source');
+      gitTag(sourceDir, { engines: { node: '>=22.18.0' }, packageManager: 'pnpm@11.28.5' }, 'dsh-v9.9.9');
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        const bound = pnpmBinding({ sourceDir, tag: 'dsh-v9.9.9', sourceBin: sourcePnpm });
+        assert.equal(bound.assistantbin, join(binDir, 'pnpm'));
+        assert.equal(bound.assistantbindir, binDir);
+        assert.equal(bound.assistantversion, '12.25.1');
+        assert.equal(bound.assistantmajor, '12');
+        assert.equal(bound.sourcebin, sourcePnpm);
+        assert.equal(bound.sourceversion, '11.28.5');
+        assert.equal(bound.sourceexpected, '11.28.5');
+        assert.equal(bound.sourcestate, 'ok');
+        const calls = readFileSync(marker, 'utf8').trim().split('\n');
+        assert.equal(calls.length, 2, '助理侧一次 + 源码侧一次');
+        assert.match(calls[0], /\|--version\|false$/u, '助理侧必须 manage=false');
+        assert.match(calls[1], /\|--version\|true$/u, '源码侧必须 manage=true');
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('源码角色与目标 tag 的 packageManager 不一致：直接失败并给出两边版本', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    try {
+      fakePnpm(join(binDir, 'pnpm'), '12.25.1', join(root, 'calls'));
+      const sourceDir = join(root, 'source');
+      gitTag(sourceDir, { packageManager: 'pnpm@11.28.5' }, 'dsh-v9.9.9');
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        assert.throws(
+          () => pnpmBinding({ sourceDir, tag: 'dsh-v9.9.9' }),
+          (error) => {
+            assert.ok(error instanceof UpgradeError);
+            assert.match(error.message, /pnpm 版本与目标 tag 声明的不一致/u);
+            assert.match(error.message, /12\.25\.1/u);
+            assert.match(error.message, /11\.28\.5/u);
+            assert.match(error.message, /DSH_SOURCE_PNPM_BIN/u);
+            return true;
+          }
+        );
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('助理侧 pnpm 主版本 < 12：直接失败（Profile 快照会刷不新）', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    try {
+      fakePnpm(join(binDir, 'pnpm'), '11.28.5', join(root, 'calls'));
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        assert.throws(() => pnpmBinding({}), /助理侧 pnpm 主版本不满足 >= 12/u);
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('dry-run 不执行 pnpm：两个角色都只回状态', () => {
+    const root = tempDir();
+    const binDir = join(root, 'bin');
+    const marker = join(root, 'calls');
+    try {
+      fakePnpm(join(binDir, 'pnpm'), '12.25.1', marker);
+      const sourceDir = join(root, 'source');
+      gitTag(sourceDir, { packageManager: 'pnpm@11.28.5' }, 'dsh-v9.9.9');
+      const originalPath = process.env.PATH;
+      process.env.PATH = binDir + ':' + (originalPath ?? '');
+      try {
+        const bound = pnpmBinding({ sourceDir, tag: 'dsh-v9.9.9', dryRun: true });
+        assert.equal(bound.assistantstate, 'dry-run');
+        assert.equal(bound.assistantversion, '');
+        assert.equal(bound.sourcestate, 'dry-run');
+        assert.equal(bound.sourceexpected, '11.28.5');
+        assert.ok(!existsSync(marker), 'dry-run 不许执行任何 pnpm');
       } finally {
         process.env.PATH = originalPath;
       }

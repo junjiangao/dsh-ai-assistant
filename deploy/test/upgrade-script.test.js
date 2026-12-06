@@ -113,7 +113,8 @@ describe('失败保护：预检失败不碰服务', () => {
   });
 
   it('单元里的 dsh 与本次选定的一致才行（参数矛盾要报错）', () => {
-    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, unit: 'otherdsh' });
+    // unit 里指向 npm 全局那份 dsh：需要沙盒真的存在这份安装。
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, unit: 'otherdsh', npmGlobal: true });
     const result = box.runExpectFailure(['--home', box.home, '--dsh-bin', join(box.paths.pnpmBinDir, 'dsh')], FAST);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /不是同一份|无法识别 DSH_BIN 的安装来源/u);
@@ -132,7 +133,7 @@ describe('失败保护：预检失败不碰服务', () => {
   });
 
   it('pnpm 与 npm 各装一份且没有显式指定时判定为双安装冲突', () => {
-    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, unit: 'none' });
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, unit: 'none', npmGlobal: true });
     const result = box.runExpectFailure(['--home', box.home], FAST);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /双安装冲突/u);
@@ -215,13 +216,16 @@ describe('停机与 systemd 开关', () => {
     assert.match(result.stderr, /只能在服务已停止时使用/u);
   });
 
-  it('--no-systemd 与运行中的服务冲突：不去停 systemd 管着的进程', () => {
-    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true });
+  it('--no-systemd 不碰 systemd：运行中的实例靠 pid 锁拒绝写入', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, pidLock: 1 });
     const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--no-systemd'], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /传了 --no-systemd/u);
+    assert.match(result.stderr, /检测到助理进程仍在运行/u);
     assert.equal(box.logIndex('systemctl --user stop'), -1);
     assert.equal(box.logIndex('install.sh'), -1);
+    // 隔离演练里 systemctl 连得到宿主机：--no-systemd 下连探测都不该发生。
+    assert.equal(box.logIndex('systemctl --user show-environment'), -1, '不能探测 systemd 会话');
+    assert.equal(box.logIndex('systemctl --user is-active'), -1, '不能询问宿主机单元状态');
   });
 
   it('没有 systemd --user 时必须显式 --no-systemd；给了就不停也不起', () => {
@@ -483,7 +487,11 @@ describe('预检：env 路径保留、可写性、工具链、只读模式', () 
   });
 
   it('目标 tag 声明的 pnpm 版本与本机不一致：预检失败，服务未被触碰', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none', pnpmVersion: '9.0.0' });
+    // 助理侧 12.25.1 满足 major >= 12，冲突只发生在源码构建那一份与目标 tag 的 11.28.5 之间。
+    const box = sandbox({
+      kind: 'source', version: '0.0.1', running: true, unit: 'none',
+      pnpmVersion: '12.25.1', packageManagerVersion: '11.28.5'
+    });
     const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
       { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
     assert.notEqual(result.status, 0);
@@ -747,18 +755,19 @@ describe('生效单元：EnvironmentFile 布局与数据根/ExecStart 核对', (
 
 describe('P2：只读探测与工具链/Node 一致性', () => {
 
-  it('pnpm 主版本 < 12 明确告警（无 TTY 会 abort 刷新），12+ 放行', () => {
-    const old = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', pnpmVersion: '10.18.3' });
+  it('助理侧 pnpm 主版本 < 12：停服前硬失败；12+ 放行', () => {
+    const old = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', pnpmVersion: '11.28.5' });
     const oldRun = old.runExpectFailure(['--home', old.home, '--maintenance'], FAST);
-    assert.equal(oldRun.status, 0, oldRun.stderr);
-    assert.match(oldRun.stderr, /可用 pnpm 主版本是 10（< 12）/u);
-    assert.match(oldRun.stderr, /abort/u);
-    assert.match(oldRun.stderr, /engines\.pnpm/u);
+    assert.notEqual(oldRun.status, 0);
+    assert.match(oldRun.stderr, /助理侧 pnpm 主版本不满足 >= 12/u);
+    assert.match(oldRun.stderr, /Profile 快照会刷不新/u);
+    assert.equal(old.logIndex('systemctl --user stop'), -1, '必须在停服之前失败');
+    assert.equal(old.logIndex('install.sh'), -1);
 
     const current = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', pnpmVersion: '12.25.1' });
     const okRun = current.runExpectFailure(['--home', current.home, '--maintenance'], FAST);
     assert.equal(okRun.status, 0, okRun.stderr);
-    assert.match(okRun.stdout, /禁止自动切换时可用版本 12\.25\.1/u);
+    assert.match(okRun.stdout, /助理侧 pnpm\s+\S+（12\.25\.1/u);
     assert.doesNotMatch(okRun.stderr, /可用 pnpm 主版本/u);
   });
 
@@ -891,5 +900,152 @@ describe('校验 systemd 启动参数和环境文件 PATH', () => {
     assert.match(result.stderr, /生效 PATH 里找不到 node/u);
     assert.match(result.stderr, /来源：.*env/u);
     assert.equal(box.logIndex('systemctl --user start'), -1);
+  });
+});
+
+
+describe('0.2.3-alpha.4 演练暴露的问题：角色绑定、依赖就绪与提交目标', () => {
+  it('双 pnpm：助理侧 12 与源码构建 11.28.5 各用各的，互不冲突', () => {
+    const box = sandbox({
+      kind: 'source',
+      version: '9.9.9',
+      running: false,
+      unit: 'none',
+      pnpmVersion: '12.25.1',
+      packageManagerVersion: '11.28.5',
+      sourcePnpmVersion: '11.28.5'
+    });
+    const stdout = box.run(
+      ['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
+      {
+        ...FAST,
+        DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js'),
+        DSH_SOURCE_PNPM_BIN: join(box.root, 'fixture', 'pnpm-source')
+      }
+    );
+    assert.match(stdout, /源码 pnpm\s+\S*pnpm-source（11\.28\.5/u);
+    const lines = box.logLines();
+    const sourceBuild = lines.find((line) => line.startsWith('pnpm-source run build')) ?? '';
+    assert.match(sourceBuild, /manage=true/u, '源码构建必须带 manage=true');
+    assert.ok(sourceBuild.includes('cwd=' + join(box.home, 'dsh-releases')), '构建在发布 worktree 里进行');
+    const sourceInstall = lines.find((line) => line.startsWith('pnpm-source install --frozen-lockfile')) ?? '';
+    assert.match(sourceInstall, /manage=true/u);
+    // 同一轮里助理侧的仓库依赖仍走 major >= 12 那份，且必须 manage=false。
+    const repoInstall = lines.find((line) => line.startsWith('pnpm install --frozen-lockfile')) ?? '';
+    assert.match(repoInstall, /manage=false/u, '助理侧必须带 manage=false');
+    assert.ok(repoInstall.includes('cwd=' + box.repo), '助理侧在仓库根安装');
+  });
+
+  it('全新 checkout 缺 js-yaml：先用助理侧 pnpm 补依赖，再继续', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file' });
+    rmSync(join(box.repo, 'node_modules'), { recursive: true, force: true });
+    const stdout = box.run(['--home', box.home, '--maintenance'], FAST);
+    assert.match(stdout, /仓库依赖缺失（js-yaml 不可导入）/u);
+    const dep = box
+      .logLines()
+      .find((line) => line.startsWith('pnpm install --frozen-lockfile') && line.includes('cwd=' + box.repo)) ?? '';
+    assert.match(dep, /manage=false/u);
+    assert.match(stdout, /升级完成/u);
+  });
+
+  it('dry-run 缺依赖也不装：只读预检不碰包管理器', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file' });
+    rmSync(join(box.repo, 'node_modules'), { recursive: true, force: true });
+    const stdout = box.run(['--home', box.home, '--dry-run'], FAST);
+    assert.match(stdout, /\[dry-run\] 计划如上/u);
+    const pnpmWork = box.logLines().filter((line) => /^pnpm (install|add|run)/u.test(line));
+    assert.deepEqual(pnpmWork, [], 'dry-run 不得执行 pnpm 的安装/构建子命令');
+  });
+
+  it('生成器 --print-web-app 失败：真实报错原样透出，不伪装成"缺少同树 dsh-web-app"', () => {
+    const box = sandbox({
+      kind: 'pnpm',
+      version: '0.0.1',
+      running: false,
+      flags: { FAKE_PRINT_WEBAPP_FAIL: '1' }
+    });
+    const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /生成器真实报错：dsh-web-app 结构不匹配/u);
+    assert.match(result.stderr, /无法定位/u);
+    assert.equal(box.logIndex('systemctl --user start'), -1, '失败后不得拉起服务');
+  });
+
+  it('原生事务提交时带上核实过的目标运行时（不让 Rust 再盲探 DSH_BIN）', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, native: true });
+    box.run(['--home', box.home, '--maintenance'], FAST);
+    const commit = box.logLines().find((line) => line.startsWith('probe __upgrade-commit')) ?? '';
+    assert.match(commit, /--target-dsh-bin \S+/u);
+    assert.match(commit, /--target-dsh-version 9\.9\.9/u);
+  });
+
+  it('同版本全新 checkout：plan 时 WEBAPP 为空，补依赖后重新解析 WEBAPP_TARGET', () => {
+    // FAKE_YAML_REQUIRED：生成器像真实实现一样依赖 js-yaml，缺依赖时 --print-web-app 直接失败，
+    // 于是 plan 阶段拿不到 dsh-web-app（WEBAPP 为空）。补依赖之后必须重新解析，否则会拖到
+    // Profile 重装之后才在 install-tree 上失败。
+    const box = sandbox({
+      kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file',
+      flags: { FAKE_YAML_REQUIRED: '1' }
+    });
+    rmSync(join(box.repo, 'node_modules'), { recursive: true, force: true });
+    const stdout = box.run(['--home', box.home, '--maintenance'], FAST);
+    assert.match(stdout, /仓库依赖缺失（js-yaml 不可导入）/u);
+    const lines = box.logLines();
+    const install = lines.findIndex((line) => line.startsWith('pnpm install --frozen-lockfile') && line.includes('cwd=' + box.repo));
+    assert.ok(install >= 0, '必须先补齐仓库依赖');
+    const webappCalls = lines
+      .map((line, index) => ({ line, index }))
+      .filter((entry) => entry.line.startsWith('gen-preset --print-web-app'));
+    assert.equal(webappCalls.length, 2, 'plan 一次（缺 js-yaml 失败）+ 补依赖后一次（成功）');
+    assert.ok(webappCalls[0].index < install, '第一次解析发生在补依赖之前');
+    assert.ok(webappCalls[1].index > install, '补依赖之后必须重新解析 WEBAPP_TARGET');
+    assert.match(stdout, /安装后校验通过（dsh-web-app=\S+/u, 'WEBAPP_TARGET 必须真的解析出来');
+    assert.match(stdout, /升级完成/u);
+  });
+
+  it('--no-systemd 不读磁盘单元：宿主机单元的 DSH_HOME/ExecStart 不参与判定', () => {
+    // otherhome：磁盘上的单元指向另一个数据根。读它就会以"DSH_HOME 与本次 --home 不一致"失败，
+    // 隔离演练里那正是宿主机活实例的单元。
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file', unit: 'otherhome' });
+    const stdout = box.run(['--home', box.home, '--maintenance', '--no-systemd'], FAST);
+    assert.match(stdout, /升级完成/u);
+    assert.equal(box.logIndex('systemctl'), -1, '--no-systemd 下不得调用任何 systemctl');
+  });
+
+  it('跨版本 + 初始 WEBAPP 为空：dry-run 不解析旧树，执行期只在全局升级之后解析', () => {
+    // 旧树（0.0.1）里没有目标基线 9.9.9 的 dsh-web-app：拿 DSH_TARGET 去 --print-web-app 只会
+    // 拿到"版本不符"的失败。这类路径必须留给暂存运行时（受管事务）或全局升级之后的 4.2 分支。
+    const box = sandbox({
+      kind: 'pnpm', version: '0.0.1', running: false, protocol: 'file',
+      flags: { FAKE_YAML_REQUIRED: '1' }
+    });
+    rmSync(join(box.repo, 'node_modules'), { recursive: true, force: true });
+    const dry = box.run(['--home', box.home, '--dry-run'], FAST);
+    assert.match(dry, /\[dry-run\] 计划如上/u);
+    assert.doesNotMatch(dry, /无法定位/u);
+    const beforeUpgrade = box.logLines().length;
+    const dryCalls = box
+      .logLines()
+      .filter((line) => line.startsWith('gen-preset --print-web-app'));
+    assert.equal(dryCalls.length, 1, 'dry-run 只允许 plan 自己那一次：不得提前解析旧树');
+
+    const stdout = box.run(['--home', box.home, '--maintenance'], FAST);
+    assert.match(stdout, /升级完成/u);
+    const lines = box.logLines();
+    const addIdx = lines.findIndex((line) => line.includes('pnpm add -g @deepseek-ai/dsh@' + box.baseline));
+    assert.ok(addIdx >= beforeUpgrade, '本轮必须真的做了全局升级');
+    // plan 自己那一次（补依赖之前）是允许的：它只是在描述当前这份旧树。
+    const repoInstallIdx = lines.findIndex(
+      (line, index) => index >= beforeUpgrade
+        && line.startsWith('pnpm install --frozen-lockfile')
+        && line.includes('cwd=' + box.repo)
+    );
+    assert.ok(repoInstallIdx > 0 && repoInstallIdx < addIdx, '仓库依赖必须在全局升级之前补齐');
+    const calls = lines
+      .map((line, index) => ({ line, index }))
+      .filter((entry) => entry.line.startsWith('gen-preset --print-web-app'));
+    const early = calls.filter((entry) => entry.index > repoInstallIdx && entry.index < addIdx);
+    assert.deepEqual(early.map((entry) => entry.line), [], '全局升级之前不得用旧 DSH_TARGET 解析 Web App');
+    assert.ok(calls.some((entry) => entry.index > addIdx), '全局升级之后必须重新解析 WEBAPP_TARGET');
   });
 });

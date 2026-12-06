@@ -79,7 +79,7 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("web") => web::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
-        Some("__upgrade-commit") => upgrade_transaction::commit().map(|()| 0),
+        Some("__upgrade-commit") => upgrade_transaction::commit(&args[1..]).map(|()| 0),
         Some("__upgrade-start") => upgrade_transaction::start().map(|()| 0),
         Some("__upgrade-cold-rebuild-prepare") => {
             upgrade_transaction::cold_rebuild_prepare(&args[1..]).map(|()| 0)
@@ -234,6 +234,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                         &from_ver,
                         &error,
                         Some(&facts),
+                        // --sync 失败时 Profile 没被碰过：生效运行时仍是原来那份未核实的 dsh。
+                        None,
                     );
                 }
                 return Err(error);

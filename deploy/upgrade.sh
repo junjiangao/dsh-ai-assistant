@@ -21,9 +21,12 @@
 #   --dsh-bin        要升级的那一份 dsh（等价于 DSH_BIN；与检测结果矛盾时报错）
 #   --no-restart     升级后保持停机（只能在服务已停止时使用）
 #   dsh-assistant upgrade --recover [--home <dir>] 恢复中断的 Rust 升级事务
-#   --no-systemd     没有可用的 systemd --user（第一版不碰系统级 systemctl，也不提权）
+#   --no-systemd     没有可用的 systemd --user：不读也不碰 systemd（第一版不切系统级 systemctl，
+#                    也不提权）；运行中的实例靠数据根里的 run/host.pid 兜底拒绝。
 #
 # 环境变量：DSH_BIN 指定要升级的那一份 dsh（与检测结果矛盾时报错）。
+#           DSH_SOURCE_PNPM_BIN 指定源码构建用的 pnpm（默认用 PATH 上的；必须精确等于目标 tag
+#           声明的 packageManager，与助理侧要求的 major >= 12 是两个角色，不能混用）。
 # 退出码：0 成功（或 dry-run 打印完计划）；1 预检/执行/验收失败；2 用法错误。
 set -euo pipefail
 
@@ -42,6 +45,10 @@ NO_RESTART=0
 NO_SYSTEMD=0
 DSH_SOURCE_ARG="${DSH_SOURCE_DIR:-}"
 DSH_BIN_ARG="${DSH_BIN:-}"
+# 源码构建用的 pnpm（source 角色）：可以显式指定，也可以留在 PATH 上由 pnpm-binding 解析。
+SOURCE_PNPM_BIN="${DSH_SOURCE_PNPM_BIN:-}"
+# 提交事务时核实出的目标运行时版本（由 "$DSH_TARGET" --version 得到）。
+TARGET_DSH_VERSION=""
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'upgrade: %s\n' "$*" >&2; }
@@ -101,12 +108,66 @@ fi
 # 从 lib 的 key<TAB>value 输出里取一个字段（缺失时给空串）。
 kv() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; found=1} END{if(!found) print ""}'; }
 
+# 助理侧的 pnpm（仓库依赖与 Profile 刷新）：major >= 12，且必须 manage=false，
+# 否则 pnpm 会按 packageManager 去下载另一个版本（离线/无 TTY 时直接失败）。
+assistant_pnpm() {
+  local dir="$1"; shift
+  ( cd "$dir" && env npm_config_manage_package_manager_versions=false NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false \
+      "$ASSISTANT_PNPM_BIN" "$@" )
+}
+
+# 源码构建用的 pnpm：同一绝对路径 + 大小写两份 manage=true（尊重源码树自己的 packageManager）。
+source_pnpm() {
+  local dir="$1"; shift
+  ( cd "$dir" && env npm_config_manage_package_manager_versions=true NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=true \
+      "$SOURCE_PNPM_BIN" "$@" )
+}
+
+# 目标 DSH 同树的 dsh-web-app：生成器的真实报错必须原样带出来（缺依赖与结构不匹配的差别全在
+# stderr 里，统一说成"缺少同树 dsh-web-app"会把 ERR_MODULE_NOT_FOUND 藏掉）。
+resolve_webapp() {
+  local out
+  if ! out="$(gen_preset --print-web-app --dsh-bin "$1" 2>&1)"; then
+    die "无法定位 $1 同树的 dsh-web-app：
+$out"
+  fi
+  printf '%s\n' "$out" | tail -n 1
+}
+
+# 生成器依赖 js-yaml：全新 checkout（或 worktree）里直接调用会报 ERR_MODULE_NOT_FOUND。
+# 只在非 dry-run 补齐（dry-run 承诺零写盘），且必须在停服之前完成。
+ensure_repo_deps() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  if ( cd "$REPO_ROOT" && "$NODE_BIN" -e 'import("js-yaml").then(() => {}, () => process.exit(1))' ) 2>/dev/null; then
+    return 0
+  fi
+  [ -f "$REPO_ROOT/pnpm-lock.yaml" ] || return 0
+  # link 模式下仓库就是运行中的代码：停服之前绝不在这里动它的 node_modules。
+  [ "$PROTOCOL" != "link" ] \
+    || die "仓库依赖缺失（js-yaml 不可导入），且当前是 link 模式（仓库就是运行中的代码）：请先手工在 $REPO_ROOT 跑 pnpm install --frozen-lockfile"
+  say "upgrade: 仓库依赖缺失（js-yaml 不可导入）：先安装 $REPO_ROOT"
+  assistant_pnpm "$REPO_ROOT" install --frozen-lockfile \
+    || die "仓库依赖安装失败（js-yaml 仍不可导入）；升级未开始，服务未被触碰"
+}
+
+# 提交事务：把本次真实生效的目标运行时交给 Rust。它会把 --target-dsh-bin/--target-dsh-version
+# 写进 journal，结果文件里的 toDshVersion/effectiveDshBin 都来自这里——不再盲探 DSH_BIN/PATH
+# （全局 pnpm 安装与隔离运行时可以不是同一个版本）。
+commit_transaction() {
+  TARGET_DSH_VERSION="$("$DSH_TARGET" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]')"
+  "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit \
+    --target-dsh-bin "$DSH_TARGET" --target-dsh-version "$TARGET_DSH_VERSION"
+}
+
 BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
 [ -n "$BASELINE" ] || die "无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION"
 
 # ── 0. systemd 与服务状态（只读）─────────────────────────────────────────────
+# --no-systemd 是"完全不碰 systemd"：连探测都不做。隔离演练/CI 里 systemctl 往往连得到宿主机的
+# 真实会话，读它的单元（ExecStart/EnvironmentFile）会把宿主机的生产实例当成被升级对象，
+# 拿它的 dsh 去交叉校验；这种情况下"服务还在跑"由 run/host.pid 兜底拒绝。
 SYSTEMD_AVAILABLE=0
-if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+if [ "$NO_SYSTEMD" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   SYSTEMD_AVAILABLE=1
 fi
 if [ "$SYSTEMD_AVAILABLE" -eq 0 ] && [ "$NO_SYSTEMD" -eq 0 ]; then
@@ -178,14 +239,12 @@ fi
 if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_RESTART" -eq 1 ]; then
   die "--no-restart 只能在服务已停止时使用（当前 $UNIT_NAME 正在运行）"
 fi
-# --no-systemd 的语义是"完全不碰 systemd"：那就不能由我们停一个 systemd 管着的服务。
-if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_SYSTEMD" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-  die "服务正在运行，但传了 --no-systemd（我们不会去停/起 systemd 管理的服务）：先 systemctl --user stop $UNIT_NAME 再重跑"
-fi
-
 # ── 1. 只读预检 ──────────────────────────────────────────────────────────────
-plan_args=(plan --baseline "$BASELINE" --unit "$UNIT_FILE" --unit-name "$UNIT_NAME"
+# --no-systemd 时不传 --unit：库在拿不到 systemd 时会退回读磁盘单元文件，隔离演练里那可能是
+# 宿主机真实单元（ExecStart/DSH_HOME 都会污染判定）。
+plan_args=(plan --baseline "$BASELINE" --unit-name "$UNIT_NAME"
   --systemd "$([ "$SYSTEMD_AVAILABLE" -eq 1 ] && echo yes || echo no)")
+[ "$NO_SYSTEMD" -eq 0 ] && plan_args+=(--unit "$UNIT_FILE")
 [ -n "$DSH_BIN_ARG" ] && plan_args+=(--dsh-bin "$DSH_BIN_ARG")
 [ -n "$DSH_SOURCE_ARG" ] && plan_args+=(--dsh-source "$DSH_SOURCE_ARG")
 [ "$DRY_RUN" -eq 1 ] && plan_args+=(--dry-run)
@@ -211,11 +270,36 @@ SOURCETREE="$(kv "$plan_out" sourcetree)"
 SOURCETARGET="$(kv "$plan_out" sourcetarget)"
 SOURCETARGETFROM="$(kv "$plan_out" sourcetargetfrom)"
 
+# journal 里的 fromDshVersion 用预检核实过的当前版本：提交、收尾失败与残留事务补全都从
+# journal 读，不再等到那时去盲探 DSH_BIN/PATH（隔离运行时与全局安装可以不是同一个版本）。
+export DSH_ASSISTANT_UPGRADE_FROM_VERSION="$DSHVERSION"
+
 [ -n "$DSHBIN" ] || die "预检没有给出 dsh 路径"
 case "$KIND" in
   pnpm|npm|source) ;;
   *) die "未知的 DSH 安装来源：$KIND" ;;
 esac
+
+# ── 1.0 pnpm 角色绑定（停服之前完成）─────────────────────────────────────────
+# 助理侧：major >= 12，manage=false，并把确认过的目录置顶 PATH（install.sh 与 lib 的子进程
+# 都按 PATH 找 pnpm）。源码构建那份在源码分支里单独绑定。
+ASSISTANT_PNPM_BIN=""
+ASSISTANT_PNPM_BINDIR=""
+if [ "$DRY_RUN" -eq 0 ]; then
+  if ! pnpm_out="$(lib pnpm-binding)"; then
+    exit 1
+  fi
+  ASSISTANT_PNPM_BIN="$(kv "$pnpm_out" assistantbin)"
+  ASSISTANT_PNPM_BINDIR="$(kv "$pnpm_out" assistantbindir)"
+  [ -n "$ASSISTANT_PNPM_BIN" ] || die "PATH 里找不到 pnpm：助理侧无法刷新 Profile 依赖"
+  export npm_config_manage_package_manager_versions=false
+  export NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false
+  case ":$PATH:" in
+    *":$ASSISTANT_PNPM_BINDIR:"*) ;;
+    *) PATH="$ASSISTANT_PNPM_BINDIR:$PATH"; export PATH ;;
+  esac
+  say "upgrade: 助理侧 pnpm  $ASSISTANT_PNPM_BIN（$(kv "$pnpm_out" assistantversion)，要求 major >= 12，manage=false）"
+fi
 
 # 数据根：单元里生效的 DSH_HOME / ASSISTANT_HOME 必须与本次 --home 一致。
 our_home_real="$(realpath -m -- "$ASSISTANT_HOME" 2>/dev/null || printf '%s' "$ASSISTANT_HOME")"
@@ -263,6 +347,10 @@ case "$PROTOCOL" in
   *) die "无法确定 profile 的安装模式（protocol=$PROTOCOL）" ;;
 esac
 
+# 生成器要 import js-yaml：全新 checkout/worktree 里先补齐依赖，否则真实报错会被
+# 后续提示掩盖成"Cordis 结构不匹配"。
+ensure_repo_deps
+
 # 生成的 preset 是否被本地手改：用 Git 判断，与当前 DSH 版本无关（版本不匹配时同样要查）。
 if ! preset_git="$(lib preset-clean --repo "$REPO_ROOT")"; then
   exit 1
@@ -293,6 +381,16 @@ DSH_TARGET="$DSHBIN"
 WEBAPP_TARGET="$WEBAPP"
 RELEASE_DIR=""
 RELEASE_IN_USE=0
+# 全新 checkout 里 plan 运行时 js-yaml 还没装好，WEBAPP 可能是空的：ensure_repo_deps 补齐依赖后
+# 在这里重算一次，否则要等到 Profile 重装之后才发现拿不到同树 dsh-web-app。
+# 只有"同版本 + 非源码"能在这里解析：手上这份树就是目标基线，重算才有意义。
+# 其它路径一律不在这里解析（旧树里根本不存在目标基线的 dsh-web-app，硬解会拿旧树去报版本不符）：
+#  - 源码模式：目标树在第 2 步构建出来之后由构建产物给出；
+#  - 跨版本（无论是否受管事务、是否 dry-run）：受管事务由第 3 步的暂存运行时给出，
+#    其余由 4.2 全局升级完成后解析。
+if [ -z "$WEBAPP_TARGET" ] && [ "$KIND" != "source" ] && [ "$VERSIONMATCH" = "yes" ]; then
+  WEBAPP_TARGET="$(resolve_webapp "$DSH_TARGET")"
+fi
 if [ "$KIND" = "source" ]; then
   SOURCE_DIR="$SOURCETARGET"
   [ -n "$SOURCE_DIR" ] || die "源码模式的预检没有给出目标源码树"
@@ -311,9 +409,20 @@ if [ "$KIND" = "source" ]; then
     SOURCE_TAG="$(kv "$source_out" tag)"
     SOURCE_COMMIT="$(kv "$source_out" commit)"
     [ -n "$SOURCE_COMMIT" ] || die "源码校验没有给出 tag 对应的 commit"
+    # 源码构建的 pnpm（source 角色）：默认用 PATH 上的那份，可用 DSH_SOURCE_PNPM_BIN 覆盖；
+    # 两种解析都必须精确等于目标 tag 的 packageManager（与助理侧的 major >= 12 互不替代）。
+    binding_args=(pnpm-binding --source "$SOURCE_DIR" --tag "$SOURCE_TAG")
+    [ -n "$SOURCE_PNPM_BIN" ] && binding_args+=(--source-bin "$SOURCE_PNPM_BIN")
+    if ! binding_out="$(lib "${binding_args[@]}")"; then
+      exit 1
+    fi
+    SOURCE_PNPM_BIN="$(kv "$binding_out" sourcebin)"
+    SOURCE_PNPM_EXPECTED="$(kv "$binding_out" sourceexpected)"
+    [ -n "$SOURCE_PNPM_BIN" ] || die "源码构建用的 pnpm 解析失败（没有给出可执行文件）"
+    say "upgrade: 源码 pnpm    $SOURCE_PNPM_BIN（$(kv "$binding_out" sourceversion)，目标 tag 要求 $SOURCE_PNPM_EXPECTED，manage=true）"
     # 工具链锁定到目标 tag 声明的那一套（Node / pnpm），避免用错版本构建。
     say "upgrade: 核对工具链（$SOURCE_TAG 声明的 Node/pnpm）"
-    if ! toolchain_out="$(lib toolchain --source "$SOURCE_DIR" --tag "$SOURCE_TAG")"; then
+    if ! toolchain_out="$(lib toolchain --source "$SOURCE_DIR" --tag "$SOURCE_TAG" --pnpm-bin "$SOURCE_PNPM_BIN")"; then
       exit 1
     fi
     SOURCE_SHORT="${SOURCE_COMMIT:0:12}"
@@ -339,7 +448,14 @@ if [ "$KIND" = "source" ]; then
       say "upgrade: 准备发布 worktree $RELEASE_DIR（detach 到 $SOURCE_COMMIT）"
       lib "${worktree_args[@]}" >/dev/null || exit 1
       say "upgrade: 在 $RELEASE_DIR 安装依赖并构建（停服务之前完成，失败不会影响运行中的实例）"
-      ( cd "$RELEASE_DIR" && pnpm install --frozen-lockfile && pnpm run build ) \
+      # 用同一绝对路径 + 同一份 manage=true 环境：先验版本再装/构建，避免"验证用一个 pnpm、
+      # 构建用另一个"（packageManager 自动切换会悄悄换版本）。
+      release_pnpm_version="$(source_pnpm "$RELEASE_DIR" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]')"
+      [ "$release_pnpm_version" = "$SOURCE_PNPM_EXPECTED" ] \
+        || die "发布 worktree 里的 pnpm 版本是 ${release_pnpm_version:-（读不到）}，期望 $SOURCE_PNPM_EXPECTED（未开始构建，服务未被触碰）"
+      source_pnpm "$RELEASE_DIR" install --frozen-lockfile \
+        || die "源码依赖安装失败（服务未被触碰，仍在原版本运行）"
+      source_pnpm "$RELEASE_DIR" run build \
         || die "源码构建失败（服务未被触碰，仍在原版本运行）"
     fi
     if ! build_out="$(lib source-build-verify --release "$RELEASE_DIR" --baseline "$BASELINE")"; then
@@ -360,7 +476,7 @@ if [ "$NATIVE_TRANSACTION" -eq 1 ] && [ "$KIND" != "source" ] && [ "$VERSIONMATC
   DSH_TARGET="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" "$BASELINE")" \
     || die "目标 DSH 准备失败"
   [ "$("$DSH_TARGET" --version 2>/dev/null | tail -n 1)" = "$BASELINE" ] || die "隔离运行时版本与基线不一致"
-  WEBAPP_TARGET="$(gen_preset --print-web-app --dsh-bin "$DSH_TARGET")" || die "隔离运行时缺少同树 dsh-web-app"
+  WEBAPP_TARGET="$(resolve_webapp "$DSH_TARGET")"
   gen_preset --check --web-app "$WEBAPP_TARGET" || die "隔离运行时的 preset 校验失败"
 fi
 say "upgrade: 数据根      $ASSISTANT_HOME"
@@ -417,16 +533,8 @@ if toolinfo="$(lib "${toolinfo_args[@]}")"; then
   # 代理 / registry 只报告"配了什么"：lib 已抹掉 userinfo，绝不回显用户名/密码/token。
   say "upgrade: 代理        HTTP_PROXY=${tool_http_proxy:-未设置}｜HTTPS_PROXY=${tool_https_proxy:-未设置}｜NO_PROXY=${tool_no_proxy:-未设置}"
   say "upgrade: registry    ${tool_registry:-未设置}"
-  # 仓库对 pnpm 与 npm 两个安装来源都只要求大版本 >= 12（不锁补丁号）。
-  if [ -n "$tool_pnpm_path" ]; then
-    case "$tool_pnpm_major" in
-      ''|*[!0-9]*) ;;
-      *)
-        if [ "$tool_pnpm_major" -lt 12 ]; then
-          warn "可用 pnpm 主版本是 $tool_pnpm_major（< 12）：pnpm 10/11 在非交互无 TTY 时会 abort 掉需要重建的 node_modules，file: 快照可能刷不新。建议升级到 pnpm 12+（仓库 engines.pnpm 要求 >= 12；依赖版本由 pnpm-lock.yaml 锁定，不锁补丁号）"
-        fi ;;
-    esac
-  fi
+  # pnpm 的版本不再"告警放行"：助理侧 major < 12 在 1.0 的 pnpm-binding 里已经硬失败，
+  # 源码构建那一份由源码分支单独核验（精确等于目标 tag 的 packageManager）。
   if [ -n "$tool_npm_path" ]; then
     case "$tool_npm_major" in
       ''|*[!0-9]*) ;;
@@ -450,7 +558,7 @@ fi
 # ── 4. 维护窗口 ──────────────────────────────────────────────────────────────
 if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
   if [ -f "$REPO_ROOT/pnpm-lock.yaml" ] && [ "$PROTOCOL" = "file" ]; then
-    ( cd "$REPO_ROOT" && pnpm install --frozen-lockfile ) || die "切换前仓库依赖准备失败"
+    assistant_pnpm "$REPO_ROOT" install --frozen-lockfile || die "切换前仓库依赖准备失败"
   fi
   managed=no
   if [ "$SYSTEMD_AVAILABLE" -eq 1 ] && [ "$NO_SYSTEMD" -eq 0 ]; then managed=yes; fi
@@ -483,7 +591,7 @@ if [ -f "$REPO_ROOT/pnpm-lock.yaml" ] && { [ "$NATIVE_TRANSACTION" -eq 0 ] || [ 
   # 源码构建已经跑过一轮（可能几分钟）：动仓库依赖之前再确认一次服务确实停着。
   require_stopped "安装仓库依赖前"
   say "upgrade: 安装仓库依赖（pnpm install --frozen-lockfile）"
-  ( cd "$REPO_ROOT" && pnpm install --frozen-lockfile ) \
+  assistant_pnpm "$REPO_ROOT" install --frozen-lockfile \
     || die "仓库依赖安装失败；服务保持停机，修好后重跑本脚本"
 fi
 
@@ -507,9 +615,8 @@ if [ "$NATIVE_TRANSACTION" -eq 0 ] && [ "$KIND" != "source" ] && [ "$VERSIONMATC
   upgraded_version="$("$DSH_TARGET" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
   [ "$upgraded_version" = "$BASELINE" ] \
     || die "升级后 $DSH_TARGET --version 是 $upgraded_version，期望 $BASELINE；服务保持停机"
-  if ! WEBAPP_TARGET="$(gen_preset --print-web-app --dsh-bin "$DSH_TARGET")"; then
-    die "升级后仍无法定位同树的 dsh-web-app；服务保持停机"
-  fi
+  WEBAPP_TARGET="$(resolve_webapp "$DSH_TARGET")" \
+    || die "升级后仍无法定位同树的 dsh-web-app；服务保持停机（真实原因见上）"
 fi
 
 # 4.3 重装/刷新 profile（绝不传 --start：拉起由第 5 步统一负责）。
@@ -589,7 +696,7 @@ say "upgrade: 安装后校验通过（dsh-web-app=$INSTALLED_WEBAPP，dsh-base=$
 
 # ── 5. 拉起与验收 ────────────────────────────────────────────────────────────
 if [ "$NO_RESTART" -eq 1 ] || [ "$NO_SYSTEMD" -eq 1 ] || [ "$UNIT_RUNNING" -eq 0 ]; then
-  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit || exit 1; fi
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then commit_transaction || exit 1; fi
   say "upgrade: 升级完成，服务保持停机"
   say "upgrade: 需要时手动拉起：systemctl --user start $UNIT_NAME"
   exit 0
@@ -655,5 +762,5 @@ if [ "$POST_HEARTBEAT" != "ok" ]; then
   die "验收失败：doctor 跑完后心跳不再新鲜（state=${POST_HEARTBEAT:-unknown}，要求年龄<=$HEARTBEAT_MAX_AGE_MS ms）；进程可能写完首个心跳后就卡住了：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
 fi
 
-if [ "$NATIVE_TRANSACTION" -eq 1 ]; then "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit || exit 1; fi
+if [ "$NATIVE_TRANSACTION" -eq 1 ]; then commit_transaction || exit 1; fi
 say "upgrade: 完成（$BASELINE，来源 $KIND，MainPID=$MAINPID，post-check ok）"
