@@ -90,8 +90,11 @@ export function resolveInstanceNames(env = process.env) {
   return unique;
 }
 
-/** 企业微信文本消息的字节上限（官方限制 2048 字节，中文按 3 字节算）。 */
+/** 企业微信自建应用文本消息的字节上限（官方限制 2048 字节，中文按 3 字节算）。 */
 export const DEFAULT_MAX_TEXT_BYTES = 2048;
+
+/** 智能机器人的 markdown 消息上限（官方 4096 字节）：沿用 2048 会把长终稿多切一刀。 */
+export const DEFAULT_BOT_MAX_TEXT_BYTES = 4096;
 
 /**
  * @typedef {object} WecomConfig
@@ -153,7 +156,10 @@ export function resolveWecomConfig(raw = {}, env = process.env, home = homedir()
   const encodingAESKey = stringOrUndefined(raw.encodingAESKey) ?? stringOrUndefined(env.DSH_WECOM_ENCODING_AES_KEY) ?? '';
   const agentIdRaw = raw.agentId ?? env.DSH_WECOM_AGENT_ID;
   const timeoutMs = positiveInt(raw.timeoutMs ?? env.DSH_WECOM_TIMEOUT_MS, 20000, 'DSH_WECOM_TIMEOUT_MS');
-  const maxTextBytes = positiveInt(raw.maxTextBytes ?? env.DSH_WECOM_MAX_TEXT_BYTES, DEFAULT_MAX_TEXT_BYTES, 'DSH_WECOM_MAX_TEXT_BYTES');
+  // 智能机器人的 aibot_send_msg markdown 上限是 4096 字节，自建应用/桥接仍是 2048；
+  // 显式配置（raw 或环境变量）始终优先。
+  const maxTextBytes = positiveInt(raw.maxTextBytes ?? env.DSH_WECOM_MAX_TEXT_BYTES,
+    mode === 'bot' ? DEFAULT_BOT_MAX_TEXT_BYTES : DEFAULT_MAX_TEXT_BYTES, 'DSH_WECOM_MAX_TEXT_BYTES');
   const host = stringOrUndefined(raw.host) ?? stringOrUndefined(env.DSH_WECOM_HOST) ?? '127.0.0.1';
   // 端口允许 0：测试与"让内核挑一个空闲端口"都靠它。
   const port = nonNegativeInt(raw.port ?? env.DSH_WECOM_PORT, 8787, 'DSH_WECOM_PORT');

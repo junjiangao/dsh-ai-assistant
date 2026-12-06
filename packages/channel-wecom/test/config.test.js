@@ -74,6 +74,18 @@ describe('通道配置', () => {
     assert.equal(other.simulateDir, '/home/me/.dsh-assistant/channels/work/sim');
   });
 
+
+  it('maxTextBytes 默认值按模式区分：智能机器人 4096，其余 2048；显式配置优先', () => {
+    const bot = { mode: 'bot', botId: 'bot', botSecret: 'fixture', allowedUsers: ['owner'] };
+    assert.equal(resolveWecomConfig(bot, env({}), '/home/me').maxTextBytes, 4096);
+    assert.equal(resolveWecomConfig({}, env(FULL), '/home/me').maxTextBytes, 2048);
+    assert.equal(resolveWecomConfig({ mode: 'simulated', allowedUsers: ['a'] }, env({}), '/home/me').maxTextBytes, 2048);
+    assert.equal(resolveWecomConfig({ mode: 'bridge', bridgeSendUrl: 'http://127.0.0.1:9/send', allowedUsers: ['a'] }, env({}), '/home/me').maxTextBytes, 2048);
+    // 显式值（raw / 环境变量）优先于按模式的默认值。
+    assert.equal(resolveWecomConfig({ ...bot, maxTextBytes: 1024 }, env({}), '/home/me').maxTextBytes, 1024);
+    assert.equal(resolveWecomConfig(bot, env({ DSH_WECOM_MAX_TEXT_BYTES: '1500' }), '/home/me').maxTextBytes, 1500);
+  });
+
   it('Bot 思考提示默认开启，实例可覆盖全局部署值', () => {
     const raw = { mode: 'bot', botId: 'bot', botSecret: 'fixture', allowedUsers: ['owner'] };
     const shared = env({ DSH_WECOM_SHOW_THINKING: 'false', DSH_WECOM_PROD_2_SHOW_THINKING: 'true' });

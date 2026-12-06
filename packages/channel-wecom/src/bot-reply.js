@@ -125,6 +125,9 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
         finalizing = true;
         clearTimeout(refresh);
         clearTimeout(deadline);
+        // 关闭流式时所有分段都要走 aibot_send_msg 的同一条串行队列：首段若改走被动回复
+        // （aibot_respond_msg），就会与后续分段分属两条通道，出现"后一段先到、前一段不显示"。
+        if (mode === 'off') return { messageId: await proactive(text) };
         await chain;
         if (state === 'open' && active() && Date.now() < endAt) {
           try {
@@ -137,11 +140,18 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
             await seal(showThinking ? '此处的流式回复已结束。' : undefined).catch(() => undefined);
           }
         }
+        // 被动回复只在 5 秒窗口内有效：过了 firstDeadline 还拿原 req_id 发，
+        // 平台不会显示这条消息，只能改走 aibot_send_msg。
         if (state === 'new' && active()) {
-          try {
-            return { messageId: await respond({ msgtype: 'markdown', markdown: { content: text } }) };
-          } catch (error) {
-            if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+          // 只把**剩余**窗口交给被动回复：出队时若已过期，bot-transport 会按窗口拒绝，
+          // 回退到下面的 proactive，而不是拿一个过期的 req_id 静默丢消息。
+          const remaining = firstDeadline - Date.now();
+          if (remaining > 0) {
+            try {
+              return { messageId: await respond({ msgtype: 'markdown', markdown: { content: text } }, remaining) };
+            } catch (error) {
+              if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+            }
           }
         }
         return { messageId: await proactive(text) };

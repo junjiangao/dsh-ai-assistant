@@ -215,22 +215,88 @@ test('隐藏思考与进度时只用正文打开流，多次更新共用一个�
   assert.equal(frames[0].stream.id, frames[1].stream.id);
 });
 
-test('关闭提示时，超过首帧窗口的正文与进度模式均等待终稿', async () => {
-  for (const options of [
-    { mode: /** @type {const} */ ('stream'), receivedAt: Date.now() - 6000 },
-    { mode: /** @type {const} */ ('status'), receivedAt: Date.now() }
-  ]) {
-    const frames = [];
-    const reply = createBotReply({
-      ...options, showThinking: false, queued: false, maxBytes: 2048,
-      active: () => true,
-      respond: async (frame) => { frames.push(frame); return 'passive'; },
-      proactive: async () => { throw new Error('不应使用主动发送'); }
-    });
-    reply.update('', '正在分析…');
-    reply.update('部分正文', '');
-    assert.deepEqual(frames, []);
-    assert.equal((await reply.finish('终稿')).messageId, 'passive');
-    assert.deepEqual(frames, [{ msgtype: 'markdown', markdown: { content: '终稿' } }]);
-  }
+test('关闭提示时，窗口内的进度模式仍用被动回复等待终稿', async () => {
+  const frames = [];
+  const reply = createBotReply({
+    mode: 'status', receivedAt: Date.now(), showThinking: false, queued: false, maxBytes: 2048,
+    active: () => true,
+    respond: async (frame) => { frames.push(frame); return 'passive'; },
+    proactive: async () => { throw new Error('窗口内不应使用主动发送'); }
+  });
+  reply.update('', '正在分析…');
+  reply.update('部分正文', '');
+  assert.deepEqual(frames, []);
+  assert.equal((await reply.finish('终稿')).messageId, 'passive');
+  assert.deepEqual(frames, [{ msgtype: 'markdown', markdown: { content: '终稿' } }]);
+});
+
+test('被动回复只传剩余窗口，且窗口内 limit 是有限正数', async () => {
+  /** @type {Array<number|undefined>} */
+  const limits = [];
+  const receivedAt = Date.now() - 4000;
+  const reply = createBotReply({
+    mode: 'status', receivedAt, showThinking: false, queued: false, maxBytes: 2048, timing: { firstMs: 5000 },
+    active: () => true,
+    respond: async (_frame, limit) => { limits.push(limit); return 'passive'; },
+    proactive: async () => { throw new Error('窗口内不应使用主动发送'); }
+  });
+  await reply.finish('终稿');
+  assert.equal(limits.length, 1, '窗口内仍走被动回复');
+  const limit = limits[0];
+  assert.equal(typeof limit, 'number');
+  assert.ok(Number.isFinite(limit) && limit > 0, '必须传有限正数的剩余窗口');
+  assert.ok(/** @type {number} */ (limit) <= 5000, '不能超过首帧窗口');
+});
+
+test('超过首帧窗口后不再拿过期 req_id 发被动回复，改走主动发送', async () => {
+  const frames = [];
+  /** @type {string[]} */
+  const proactive = [];
+  const reply = createBotReply({
+    mode: 'stream', receivedAt: Date.now() - 6000, showThinking: false, queued: false, maxBytes: 2048,
+    active: () => true,
+    respond: async (frame) => { frames.push(frame); return 'passive'; },
+    proactive: async (text) => { proactive.push(text); return 'sent'; }
+  });
+  reply.update('', '正在分析…');
+  reply.update('部分正文', '');
+  assert.deepEqual(frames, [], '过期窗口内一条被动回复都不该发出');
+  assert.equal((await reply.finish('终稿')).messageId, 'sent');
+  assert.deepEqual(proactive, ['终稿']);
+  assert.deepEqual(frames, []);
+});
+
+test('关闭流式（mode=off）时所有分段都走主动发送的同一条串行队列，严格按顺序发出', async () => {
+  /** @type {string[]} */
+  const proactive = [];
+  /** @type {string[]} */
+  const passive = [];
+  /** @type {Promise<void>} */
+  let queue = Promise.resolve();
+  // 主动发送在同一 chat 上是串行的（与 bot-transport 的 sends 链一致）。
+  const send = async (text) => {
+    const previous = queue;
+    let release = () => {};
+    queue = new Promise((resolve) => { release = () => resolve(undefined); });
+    await previous;
+    proactive.push(text);
+    release();
+    return 'sent-' + String(proactive.length);
+  };
+  /** @type {Array<{messageId:string}>} */
+  const finished = [];
+  const make = () => createBotReply({
+    mode: 'off', receivedAt: Date.now(), showThinking: false, queued: false, maxBytes: 2048,
+    active: () => true,
+    respond: async (frame) => { passive.push(JSON.stringify(frame)); return 'passive'; },
+    proactive: async (text) => await send(text)
+  });
+  // 长终稿被拆成两段时，每段各自 finish 一次。
+  const first = make();
+  const second = make();
+  finished.push(await first.finish('第 1 段'));
+  finished.push(await second.finish('第 2 段'));
+  assert.deepEqual(proactive, ['第 1 段', '第 2 段'], '两段都要发出且顺序不变');
+  assert.deepEqual(passive, [], 'mode=off 不得走被动回复');
+  assert.deepEqual(finished.map((item) => item.messageId), ['sent-1', 'sent-2']);
 });
