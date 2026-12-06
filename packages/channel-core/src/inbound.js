@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { assertInboundEvent } from './protocol.js';
 import { routeKey, truncate } from './util.js';
 import { canonicalWorkspacePath } from './workspace.js';
@@ -86,11 +87,12 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    * @param {import('./protocol.js').InboundEvent} event
    * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
    * @param {{ sessionId?: string, detail?: string }} [extra]
+   * @param {string} [digest] 首次解析时固定的内容摘要；缺省时按当前事件重算
    * @returns {Promise<import('./protocol.js').IngestResult>}
    */
-  async function settle(event, status, extra = {}) {
+  async function settle(event, status, extra = {}, digest = contentDigest(event)) {
     const stores = storeFor(event.channel);
-    await stores.receipts.add(receiptKey(event));
+    await stores.receipts.add(receiptKey(event), digest);
     const advanced = await stores.cursor.advance(event.nextCursor);
     audit.record('inbound', {
       channel: event.channel,
@@ -114,11 +116,26 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    */
   async function ingest(raw, { prepareAttachments } = {}) {
     const event = assertInboundEvent(raw);
+    // 摘要必须在任何改写之前固定：/queue /steer 会去掉命令前缀、transformInbound 会补转写，
+    // 同一内容的平台重投回来时是原始文本，用改写后的值比对只会得到假漂移。
+    const digest = contentDigest(event);
     const stores = storeFor(event.channel);
     const key = receiptKey(event);
+    /**
+     * 收据一律写入上面的首次摘要。
+     * @param {'accepted'|'duplicate'|'denied'|'command'|'answered'} status
+     * @param {{ sessionId?: string, detail?: string }} [extra]
+     */
+    const settleEvent = (status, extra) => settle(event, status, extra, digest);
 
     // 1. 收据去重：重复投递既不二次提交，也不重复回话。
     if (stores.receipts.has(key)) {
+      // 平台重投时内容可能已经漂移（编辑过的正文、换过的附件）。仍然按首次记录处理并 ACK，
+      // 否则平台会无限重投；但这条差异必须留痕，否则"用户改过的消息"会被静默吞掉。
+      const previous = stores.receipts.digest(key);
+      if (previous !== undefined && previous !== digest) {
+        logger.warn(`channel-core: 重复事件 ${key} 的内容与首次落盘不一致（首次 ${previous}，本次 ${digest}），保留首次记录`);
+      }
       await stores.cursor.advance(event.nextCursor);
       logger.debug(`channel-core: 重复事件 ${key}，已忽略`);
       return { status: 'duplicate' };
@@ -129,17 +146,17 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     if (!(isAuthorized ? isAuthorized(event) : owners.includes(event.userId))) {
       audit.record('denied', { channel: event.channel, userId: event.userId, chatId: event.chatId, rawId: event.rawId });
       logger.warn(`channel-core: 拒绝非白名单用户 ${event.channel}:${event.userId}`);
-      return await settle(event, 'denied');
+      return await settleEvent('denied');
     }
 
-    if (admitPlatform && !(await admitPlatform(event))) return await settle(event, 'accepted', { detail: 'platform-filtered' });
-    if (event.otherBotCommand) return await settle(event, 'accepted', { detail: 'other-bot-command' });
+    if (admitPlatform && !(await admitPlatform(event))) return await settleEvent('accepted', { detail: 'platform-filtered' });
+    if (event.otherBotCommand) return await settleEvent('accepted', { detail: 'other-bot-command' });
     const command = event.command ?? commands.parse(event.text);
     if (event.callback === undefined) {
       const claim = claimGroup?.(event, command !== undefined || event.unrecognizedCommand === true);
       if (claim !== undefined) {
         audit.record('group-claim', { channel: event.channel, account: event.account, chatId: event.chatId, rawId: event.rawId, ...claim });
-        if (!claim.accepted) return await settle(event, 'accepted', { detail: 'group-not-selected' });
+        if (!claim.accepted) return await settleEvent('accepted', { detail: 'group-not-selected' });
       }
     }
 
@@ -150,7 +167,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     const platformText = await platformCommand?.(event);
     if (platformText !== undefined) {
       await notice?.(route, platformText);
-      return await settle(event, 'command', { detail: 'platform-command' });
+      return await settleEvent('command', { detail: 'platform-command' });
     }
 
     // 3. 命令拦截：不进模型上下文。
@@ -159,46 +176,46 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       (command.args !== '' || event.attachments?.length) ? command.name : undefined);
     if (command !== undefined && promptMode === undefined) {
       if (selected?.invalid && !['agent', 'help', 'display', 'input', 'whoami', 'status'].includes(command.name)) {
-        return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
+        return await rejectRole(event, route, '角色绑定引用了不存在的角色。', digest);
       }
       if (command.name === 'plan' && event.attachments?.length && command.args !== 'off' && stores.routes.get(rk)) {
         await prepareAttachments?.(event);
         const planEvent = { ...event, text:command.args };
         try { await transformInbound?.(planEvent, {requestId:`${event.channel}:${event.rawId}`,sessionId:stores.routes.get(rk)?.sessionId}); }
         catch (error) { return {status:'failed',error}; }
-        if (isAuthorized && !isAuthorized(event)) return await settle(event, 'denied');
+        if (isAuthorized && !isAuthorized(event)) return await settleEvent('denied');
         command.args = (composeContent(planEvent, config.maxPromptChars, undefined) ?? [])
           .map(({ text }) => text).join('\n');
       }
       const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
-      if (handled.handled) return await settle(event, 'command', { detail: command.name });
+      if (handled.handled) return await settleEvent('command', { detail: command.name });
     }
     if (command === undefined && event.unrecognizedCommand) {
       await notice?.(route, '未识别该命令。发 /help 查看列表。');
-      return await settle(event, 'command', { detail: 'unknown-command' });
+      return await settleEvent('command', { detail: 'unknown-command' });
     }
     if (promptMode !== undefined && command !== undefined) event.text = command.args;
 
     if (event.callback !== undefined && !selected?.invalid &&
         await commands.handleExtensionCallback?.(event, { route, routeKey:rk, stores, role:selected?.role })) {
-      return await settle(event, 'command', {detail:'extension-callback'});
+      return await settleEvent('command', {detail:'extension-callback'});
     }
 
     if (event.callback !== undefined && !selected?.invalid &&
         await commands.handleChoice?.(event, { route, routeKey: rk, stores, role: selected?.role })) {
-      return await settle(event, 'command', { detail: 'think-choice' });
+      return await settleEvent('command', { detail: 'think-choice' });
     }
 
     if (event.callback !== undefined && approvals !== undefined) {
       const handled = await approvals.handleEvent(event, { ...route, routeKey: rk, stores });
-      if (handled.handled) return await settle(event, handled.detail === 'approval-owner-mismatch' ? 'denied' : 'answered', { detail: handled.detail });
+      if (handled.handled) return await settleEvent(handled.detail === 'approval-owner-mismatch' ? 'denied' : 'answered', { detail: handled.detail });
     }
 
     // 4. 待答提问：该聊天有未答问题时，文字/按钮就是答案。
     const pending = await questions.tryAnswer(event, { route, routeKey: rk, stores, extraRouteKeys: questionScopes?.(event) });
-    if (pending.handled) return await settle(event, pending.detail === 'question-owner-mismatch' ? 'denied' : 'answered', { detail: pending.detail });
-    if (event.callback !== undefined) return await settle(event, 'accepted', { detail: 'callback-unhandled' });
-    if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。');
+    if (pending.handled) return await settleEvent(pending.detail === 'question-owner-mismatch' ? 'denied' : 'answered', { detail: pending.detail });
+    if (event.callback !== undefined) return await settleEvent('accepted', { detail: 'callback-unhandled' });
+    if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。', digest);
 
     const requestId = `${event.channel}:${event.rawId}`;
     const display = entryPolicy?.(route);
@@ -232,7 +249,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       if (sessionId !== undefined && selected?.role !== undefined && roleCwd !== undefined && roleSessionMatches !== undefined) {
         try {
           if (!(await roleSessionMatches(sessionId, selected.role))) {
-            if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。');
+            if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。', digest);
             sessionId = undefined;
             for (const prior of stores.routes.knownSessions(rk)) {
               if (!sessionAllowed(prior) || prior === binding?.sessionId || !(await roleSessionMatches(prior, selected.role))) continue;
@@ -242,7 +259,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
             }
           }
         } catch (error) {
-          if (codeOf(error) === 'role/workspace') return await rejectRole(event, route, messageOf(error));
+          if (codeOf(error) === 'role/workspace') return await rejectRole(event, route, messageOf(error), digest);
           return { status: 'failed', error };
         }
       }
@@ -251,7 +268,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       if (sessionId === undefined) {
         const created = await createSession(event.topic, selected?.role);
         if ('error' in created) {
-          if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error));
+          if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error), digest);
           state.recordError(created.error);
           audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
           return { status: 'failed', error: created.error };
@@ -269,14 +286,14 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
         audit.record('inbound-failed', {channel:event.channel,rawId:event.rawId,stage:'transform',error:messageOf(error)});
         return {status:'failed',sessionId,error};
       }
-      if (isAuthorized && !isAuthorized(event)) return await settle(event, 'denied');
+      if (isAuthorized && !isAuthorized(event)) return await settleEvent('denied');
 
       // 6. 内容清洗：截断 + 附件说明。话题名只在建会话的那一回合写进对话。
       const content = composeContent(event, config.maxPromptChars, createdNow ? event.topic?.name : undefined);
       if (content === undefined) {
         logger.warn(`channel-core: ${rk} 的空内容事件已忽略${event.mediaKind === undefined ? '' : `（${event.mediaKind}）`}`);
         // 保留无法处理的媒体类型，便于区分空消息和不支持的附件类型。
-        return await settle(event, 'accepted', {
+        return await settleEvent('accepted', {
           detail: 'empty',
           ...(event.mediaKind === undefined ? {} : { mediaKind: event.mediaKind })
         });
@@ -329,16 +346,16 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
         heartbeat.update({ inFlight: state.inFlightCount });
         state.recordError(failure);
         audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
-        if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure));
+        if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure), digest);
         if (isPermanent(failure)) {
           // 永久性拒绝（内容不合法等）：吞掉并推进，否则会无限重投。
-          return await settle(event, 'accepted', { sessionId, detail: `dropped:${codeOf(failure) ?? 'unknown'}` });
+          return await settleEvent('accepted', { sessionId, detail: `dropped:${codeOf(failure) ?? 'unknown'}` });
         }
         return { status: 'failed', sessionId, error: failure };
       }
 
       audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId, mode: inserting ? 'steer' : 'queue' });
-      const result = await settle(event, 'accepted', { sessionId });
+      const result = await settleEvent('accepted', { sessionId });
       if (inserting && reply !== undefined) {
         void reply.finish('已受理插话，结果将随当前回合回复。').catch((error) => logger.warn('企微插话回执失败：' + messageOf(error)));
       } else if (promptMode !== undefined && reply === undefined) {
@@ -354,10 +371,10 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     }
   }
 
-  /** @param {import('./protocol.js').InboundEvent} event @param {import('./protocol.js').ChatRef & {channel:string}} route @param {string} message */
-  async function rejectRole(event, route, message) {
+  /** @param {import('./protocol.js').InboundEvent} event @param {import('./protocol.js').ChatRef & {channel:string}} route @param {string} message @param {string} [digest] */
+  async function rejectRole(event, route, message, digest) {
     await notice?.(route, message);
-    return await settle(event, 'accepted', { detail: 'role-unavailable' });
+    return await settle(event, 'accepted', { detail: 'role-unavailable' }, digest);
   }
 
   /**
@@ -415,6 +432,26 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
 }
 
 /**
+ * 入站内容的轻量摘要：只覆盖用户可见的部分（正文、引用、转发来源、附件标识）。
+ *
+ * 刻意排除下载路径、转写结果、下载错误这些"处理过程产物"：同一事件重投时它们会变，
+ * 拿它们做比较只会制造假告警。平台重投但内容真的变了（编辑过的消息），这里才不同。
+ * @param {import('./protocol.js').InboundEvent} event
+ * @returns {string}
+ */
+export function contentDigest(event) {
+  const parts = [
+    event.text ?? '',
+    event.telegram?.quote ?? '',
+    event.telegram?.forwardFrom ?? '',
+    event.telegram?.replyToBot ?? '',
+    event.callback?.data ?? '',
+    ...(event.attachments ?? []).map((attachment) => [attachment.kind, attachment.name ?? '', attachment.size ?? '', attachment.fileId ?? ''].join(':'))
+  ];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+}
+
+/**
  * @param {import('./protocol.js').InboundEvent} event
  * @returns {string}
  */
@@ -447,7 +484,9 @@ function composeContent(event, maxChars, topicName) {
   }
   const topicNote = topicName === undefined || topicName.trim() === '' ? '' : `（当前话题：${topicName}）`;
   const quote = event.telegram?.quote ? '[用户引用的消息]\n' + event.telegram.quote.slice(0, 2000) + '\n[引用结束]' : '';
-  const body = [topicNote, quote, text, ...transcripts, ...notes].filter((part) => part !== '').join('\n\n');
+  // 转发来源只是上下文：一行前缀足够，不必占一整段。
+  const forward = event.telegram?.forwardFrom ? '[转发自 ' + truncate(event.telegram.forwardFrom, 200) + ']' : '';
+  const body = [topicNote, forward, quote, text, ...transcripts, ...notes].filter((part) => part !== '').join('\n\n');
   if (body.trim() === '') return undefined;
   return [{ type: 'text', text: body }];
 }

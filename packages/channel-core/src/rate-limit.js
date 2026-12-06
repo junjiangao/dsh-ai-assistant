@@ -153,6 +153,10 @@ export class ChatPacer {
         try {
           return await operation(attempt);
         } catch (error) {
+          // 带有 retryAfterMs 的错误通常意味着"平台没受理"，可以等一等再试。
+          // 但 published 'unknown' 表示结果不确定（可能已经发出去了）：自动重发会变成重复消息，
+          // 必须立刻上抛交给投递账本核对。
+          if (/** @type {any} */ (error)?.published === 'unknown') throw error;
           if (isRateLimited(error) && attempt < this.#maxRetries) {
             await this.#sleep(error.retryAfterMs,signal);
             continue;

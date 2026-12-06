@@ -108,6 +108,51 @@ describe('归一化', () => {
     assert.equal(photo.mediaKind, undefined);
   });
 
+
+  it('引用优先取局部引用文本，其次回复正文，最后回复说明文字', () => {
+    const base = { message_id: 5, from: { id: 1000 }, chat: { id: 42, type: 'private' }, text: '继续' };
+    const ctx = { channel: 'telegram', account: 'default' };
+    const partial = normalizeUpdate({ update_id: 60, message: {
+      ...base, quote: { text: '只引用中间那一句' }, reply_to_message: { text: '整条被回复的消息' }
+    } }, ctx);
+    assert.equal(partial.telegram.quote, '只引用中间那一句');
+    const replied = normalizeUpdate({ update_id: 61, message: { ...base, reply_to_message: { text: '整条被回复的消息' } } }, ctx);
+    assert.equal(replied.telegram.quote, '整条被回复的消息');
+    // 引用图片/文件时只有 caption 可读。
+    const caption = normalizeUpdate({ update_id: 62, message: { ...base, reply_to_message: { caption: '图片说明' } } }, ctx);
+    assert.equal(caption.telegram.quote, '图片说明');
+    const none = normalizeUpdate({ update_id: 63, message: base }, ctx);
+    assert.equal(none.telegram.quote, undefined);
+  });
+
+  it('text_mention 记录被点用户的 id，供群聊 mention 模式按 botId 认自己', () => {
+    const event = normalizeUpdate({ update_id: 64, message: {
+      message_id: 5,
+      from: { id: 1000 },
+      chat: { id: -42, type: 'supergroup' },
+      text: '助理 你好',
+      entities: [{ type: 'text_mention', offset: 0, length: 2, user: { id: 123, first_name: '助理' } }]
+    } }, { channel: 'telegram', account: 'default' });
+    assert.deepEqual(event.telegram.mentionIds, ['123']);
+    assert.deepEqual(event.telegram.mentions, [], '@用户名已被平台替换成纯文本');
+  });
+
+  it('转发来源覆盖 forward_origin 各类型与旧字段', () => {
+    const ctx = { channel: 'telegram', account: 'default' };
+    /** @param {any} message */
+    const forwardOf = (message) => normalizeUpdate({ update_id: 70, message: {
+      message_id: 5, from: { id: 1000 }, chat: { id: 42, type: 'private' }, text: '转发的内容', ...message
+    } }, ctx).telegram.forwardFrom;
+    assert.equal(forwardOf({ forward_origin: { type: 'user', sender_user: { id: 9, username: 'alice' } } }), '@alice');
+    assert.equal(forwardOf({ forward_origin: { type: 'hidden_user', sender_user_name: '某位用户' } }), '某位用户');
+    assert.equal(forwardOf({ forward_origin: { type: 'channel', chat: { id: -100, title: '运维频道' } } }), '运维频道');
+    assert.equal(forwardOf({ forward_origin: { type: 'chat', sender_chat: { id: -200, title: '值班群' } } }), '值班群');
+    assert.equal(forwardOf({ forward_from: { id: 9, first_name: 'Bob' } }), 'Bob');
+    assert.equal(forwardOf({ forward_sender_name: '匿名者' }), '匿名者');
+    assert.equal(forwardOf({ forward_from_chat: { id: -300, title: '旧频道' } }), '旧频道');
+    assert.equal(forwardOf({}), undefined);
+  });
+
   it('不认识的 update 只回报 unsupported + 游标', () => {
     assert.deepEqual(normalizeUpdate({ update_id: 3, edited_message: {} }, { channel: 'telegram', account: 'default' }), { unsupported: true, nextCursor: 4 });
     assert.throws(() => normalizeUpdate({ update_id: 'x' }, { channel: 'telegram', account: 'default' }), /update_id/u);
@@ -303,6 +348,170 @@ describe('HTTP 传输（stub fetch）', () => {
       assert.equal(/** @type {any} */ (error).retryAfterMs, 3000);
       return true;
     });
+  });
+
+
+  it('5xx 与读不懂的响应标 published=unknown，4xx 才标 published=no', async () => {
+    const gateway = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({ ok: false, error_code: 502, description: 'Bad Gateway' }) }) });
+    await assert.rejects(async () => await gateway.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      assert.equal(/** @type {any} */ (error).telegramCode, undefined, '5xx 不能给 telegramCode，否则会被当成明确拒绝而重发');
+      return true;
+    });
+
+    // 网关直接回 HTML：解析失败也要给出明确判定，而不是 SyntaxError。
+    const html = createHttpTransport({ token: '123:abc', fetchImpl: async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }) });
+    await assert.rejects(async () => await html.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      return true;
+    });
+
+    const rejected = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }) }) });
+    await assert.rejects(async () => await rejected.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.equal(/** @type {any} */ (error).telegramCode, 400);
+      return true;
+    });
+
+    const limited = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 429, json: async () => ({ ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 2 } }) }) });
+    await assert.rejects(async () => await limited.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.equal(/** @type {any} */ (error).retryAfterMs, 2000);
+      return true;
+    });
+  });
+
+
+  it('读不懂的响应与 HTTP 5xx 一律按回执未确认，都不给可信 telegramCode', async () => {
+    // 网关用 HTML 回 400：没有 JSON 就没有平台回执，不能当成"明确拒收"。
+    const html400 = createHttpTransport({ token: '123:abc', fetchImpl: async () => new Response('<html>bad request</html>', { status: 400 }) });
+    await assert.rejects(async () => await html400.sendMessage({ chatId: 42, text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      assert.equal(/** @type {any} */ (error).telegramCode, undefined);
+      return true;
+    });
+
+    // 网关用 502 包了一个 error_code:400 的 body：HTTP 5xx 优先，仍是未确认。
+    const wrapped = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }) }) });
+    await assert.rejects(async () => await wrapped.sendMessage({ chatId: 42, text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      assert.equal(/** @type {any} */ (error).telegramCode, undefined);
+      assert.match(/** @type {any} */ (error).message, /HTTP 502/u, 'HTTP 状态要留在错误信息里');
+      return true;
+    });
+
+    // 相册同理。
+    const dir = mkdtempSync(join(tmpdir(), 'tg-album-html-'));
+    try {
+      const a = join(dir, 'a.png');
+      const b = join(dir, 'b.png');
+      writeFileSync(a, 'x');
+      writeFileSync(b, 'x');
+      const album = createHttpTransport({ token: '123:abc', fetchImpl: async () => new Response('<html>bad request</html>', { status: 400 }) });
+      await assert.rejects(async () => await album.sendAlbum({ chatId: 42, files: [{ path: a }, { path: b }] }), (error) => {
+        assert.equal(/** @type {any} */ (error).published, 'unknown');
+        assert.equal(/** @type {any} */ (error).telegramCode, undefined);
+        return true;
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+
+  it('HTTP 5xx 里的 ok:true 与 "message is not modified" 都不是成功回执', async () => {
+    const okTrue = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({ ok: true, result: { message_id: 1 } }) }) });
+    await assert.rejects(async () => await okTrue.sendMessage({ chatId: 42, text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown', 'HTTP 5xx 的 ok:true 不可信');
+      return true;
+    });
+
+    const notModified = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message is not modified' }) }) });
+    await assert.rejects(async () => await notModified.editMessageText({ chatId: 42, messageId: 1, text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown', '网关 502 不能当成编辑成功');
+      return true;
+    });
+
+    // 真正的 4xx + not modified 仍然是 unchanged。
+    const realUnchanged = createHttpTransport({ token: '123:abc', fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message is not modified' }) }) });
+    assert.deepEqual(await realUnchanged.editMessageText({ chatId: 42, messageId: 1, text: 'x' }), { unchanged: true });
+  });
+
+  it('上传前的本地文件准备失败标 published=no，保留原系统错误', async () => {
+    const transport = createHttpTransport({ token: '123:abc', fetchImpl: async () => { throw new Error('不该发出请求'); } });
+    await assert.rejects(async () => await transport.sendMedia('photo', { chatId: 42, path: '/definitely/missing/a.png' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.match(/** @type {any} */ (error).message, /ENOENT/u);
+      return true;
+    });
+    await assert.rejects(async () => await transport.sendAlbum({ chatId: 42, files: [{ path: '/definitely/missing/a.png' }, { path: '/definitely/missing/b.png' }] }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.match(/** @type {any} */ (error).message, /ENOENT/u);
+      return true;
+    });
+  });
+  it('网络错误按"未发出也不确定"处理：published=unknown', async () => {
+    const transport = createHttpTransport({ token: '123:abc', fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+    await assert.rejects(async () => await transport.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      return true;
+    });
+  });
+
+  it('相册按后缀区分图片与视频，混排与超限都在本地拦下（published=no）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tg-album-'));
+    try {
+      const videoA = join(dir, 'a.mp4');
+      const videoB = join(dir, 'b.mov');
+      writeFileSync(videoA, 'video-bytes');
+      writeFileSync(videoB, 'video-bytes');
+      /** @type {any[]} */
+      const calls = [];
+      const impl = async (/** @type {any} */ url, /** @type {any} */ init) => {
+        calls.push({ url: String(url), body: init?.body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: [{ message_id: 1 }, { message_id: 2 }] }) };
+      };
+      const transport = createHttpTransport({ token: '123:abc', fetchImpl: impl });
+      const result = await transport.sendAlbum({ chatId: 42, files: [{ path: videoA }, { path: videoB, caption: '成片' }] });
+      assert.equal(result.length, 2);
+      const media = JSON.parse(String(calls[0].body.get('media')));
+      assert.deepEqual(media.map((/** @type {any} */ item) => item.type), ['video', 'video']);
+      assert.equal(media[0].media, 'attach://video0');
+      assert.equal(media[1].caption, '成片');
+      assert.ok(calls[0].body.get('video0') instanceof Blob);
+
+      const photo = join(dir, 'c.png');
+      writeFileSync(photo, 'png-bytes');
+      await assert.rejects(async () => await transport.sendAlbum({ chatId: 42, files: [{ path: videoA }, { path: photo }] }), (error) => {
+        assert.equal(/** @type {any} */ (error).telegramCode, 400);
+        assert.equal(/** @type {any} */ (error).published, 'no');
+        return true;
+      });
+
+      const huge = join(dir, 'd.png');
+      writeFileSync(huge, Buffer.alloc(11 * 1024 * 1024));
+      await assert.rejects(async () => await transport.sendAlbum({ chatId: 42, files: [huge, photo].map((path) => ({ path })) }), /10 MB/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('相册收到网关的 HTML 502 时不当成 400 拒绝，也不抛 SyntaxError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tg-album-502-'));
+    try {
+      const a = join(dir, 'a.png');
+      const b = join(dir, 'b.png');
+      writeFileSync(a, 'x');
+      writeFileSync(b, 'x');
+      const transport = createHttpTransport({ token: '123:abc', fetchImpl: async () => new Response('<html>bad gateway</html>', { status: 502 }) });
+      await assert.rejects(async () => await transport.sendAlbum({ chatId: 42, files: [{ path: a }, { path: b }] }), (error) => {
+        assert.equal(/** @type {any} */ (error).published, 'unknown');
+        assert.equal(/** @type {any} */ (error).telegramCode, undefined);
+        return true;
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('sendDocument 走 multipart，并复用 429 语义', async () => {

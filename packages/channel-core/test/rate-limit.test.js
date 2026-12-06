@@ -83,6 +83,19 @@ describe('ChatPacer', () => {
     assert.deepEqual(sleeps, [1500]);
   });
 
+
+  it('published unknown 时不按 retryAfterMs 重发（消息可能已经发出去了）', async () => {
+    const { clock, sleep, sleeps } = fakeClock();
+    const pacer = new ChatPacer({ perMinute: 6000, burst: 100, clock, sleep, maxRetries: 3 });
+    let attempts = 0;
+    await assert.rejects(async () => await pacer.run('a', async () => {
+      attempts += 1;
+      throw Object.assign(new Error('gateway timeout'), { retryAfterMs: 2000, published: 'unknown' });
+    }), /gateway timeout/u);
+    assert.equal(attempts, 1, '不得自动重发');
+    assert.deepEqual(sleeps, [], '不得等待后重试');
+  });
+
   it('超过重试上限时把 429 抛给调用方', async () => {
     const { clock, sleep } = fakeClock();
     const pacer = new ChatPacer({ perMinute: 6000, burst: 100, clock, sleep, maxRetries: 1 });

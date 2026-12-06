@@ -610,6 +610,14 @@ Telegram `receiver-<botId>.json` 负责接收游标与尚未提交的更新，co
 
 终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递，保持原回合语义。旧版可继续读取原账本字段。
 
+发送失败时通道用 `error.published` 声明平台的投递判定：`'no'` 表示平台明确没收到（带合法 JSON 的 4xx 回执、本地前置校验、限流），账本记为 `pending` 允许安全重发；`'unknown'` 表示可能已经落库，账本记为 `unknown` 交人工核对。有效判定只算一次：显式 `published` 最高优先，缺字段时按旧字段推断——`retryAfterMs` 与幂等编辑（`part.editId`）视为 `'no'`，遗留 `telegramCode` 只有 `400 <= code < 500` 视为 `'no'`，`0`/5xx/非数值以及网络超时一律 `'unknown'`。
+
+`'unknown'` 会阻止一切"重发式"兜底：限速器不再按 `retryAfterMs` 重试，相册不拆成单条，实体/富文本不降级成纯文本，媒体不发成文件。这些降级只在平台明确没收到时才有意义。
+
+成功回执必须同时满足 HTTP 响应 ok 与 `payload.ok === true`（HTTP 5xx 里的 `ok: true` 不可信）；`message is not modified` 只在 `'no'` 判定成立时算 `unchanged`，网关错误页里出现同一句话仍按 `'unknown'` 处理。企业微信回执的 `errcode` 必须是有限数值型（`null`/`false`/`'0'` 都不算 0），否则按未确认处理。
+
+入站重复投递按平台事件 id 判重并正常 ACK。账本/收件箱另存首次落盘的内容摘要（正文、引用、转发来源、附件标识），该摘要必须在 `/queue`、`/steer` 去前缀与入站转换之前固定；同一 id 再次到达而摘要不同时记一条 warn 并保留首次记录，旧文件没有摘要时跳过比对。
+
 `ChannelHost.saveAttachment` 接受 `bytes` 或可信适配器的 `sourcePath`，源文件通过独占复制保存到收件箱并设为 0600。Telegram 下载在应用上限内流式写入临时文件，完成复制后清理。
 
 ## 23. 0.2.3-alpha.4 兼容要点（本项目实际依赖的部分）

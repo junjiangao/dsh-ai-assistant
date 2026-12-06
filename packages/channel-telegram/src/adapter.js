@@ -84,11 +84,17 @@ export function createTelegramAdapter({
     if (event.otherBotCommand) return false;
     topics?.observe(event);
     const mentions = event.telegram?.mentions ?? [];
-    if (mentions.length && !mentions.includes(botUsername)) return false;
+    // text_mention 实体（点了人就变成纯文本）没有 @username，只能按 user id 认自己。
+    const mentionIds = event.telegram?.mentionIds ?? [];
+    const mentionsMe = mentions.includes(botUsername) || (botId !== '' && mentionIds.includes(botId));
+    // 显式点名了别人（@username 或 text_mention）就没轮到自己：all 模式也照样拒绝，
+    // 否则"@某人 这条该怎么写"会被助理抢答。
+    const namesOthers = (mentions.length > 0 || mentionIds.length > 0) && !mentionsMe;
+    if (namesOthers) return false;
     if (event.chatType === 'group' || event.chatType === 'supergroup') {
       const mode = view.source.trigger === '默认' ? groupTrigger : view.policy.trigger;
       if (mode === 'off' && event.kind !== 'callback') return false;
-      if (mode === 'mention' && event.kind !== 'callback' && event.telegram?.replyToBot !== botId && !mentions.includes(botUsername)) return false;
+      if (mode === 'mention' && event.kind !== 'callback' && event.telegram?.replyToBot !== botId && !mentionsMe) return false;
     }
     if (event.telegram?.messageId) replyAnchors.set(anchorKey(event), event.telegram.messageId);
     if (replyAnchors.size > 512) replyAnchors.delete(replyAnchors.keys().next().value ?? '');
@@ -101,6 +107,16 @@ export function createTelegramAdapter({
     return id ? { replyTo: id } : {};
   }
 
+  /**
+   * 降级（换一种发送方式重发）的前提是"平台明确没有接受这条消息"。
+   * published 'unknown' 表示结果不确定，重发会变成重复消息，必须原样上抛交给账本核对。
+   * @param {unknown} error
+   * @returns {boolean}
+   */
+  function mayRetry(error) {
+    return /** @type {any} */ (error)?.published !== 'unknown';
+  }
+
   /** @param {string} text @param {boolean} markdown @param {(content:{text:string,entities?:import('./markdown.js').Entity[]})=>Promise<any>} sendText */
   async function transmit(text, markdown, sendText) {
     const plain = { text: clampText(text) };
@@ -111,7 +127,7 @@ export function createTelegramAdapter({
     catch (error) {
       const rejected = /** @type {any} */ (error)?.telegramCode === 400 &&
         /entit|pars/iu.test(error instanceof Error ? error.message : '');
-      if (!rejected) throw error;
+      if (!rejected || !mayRetry(error)) throw error;
       return await sendText(plain);
     }
   }
@@ -137,7 +153,7 @@ export function createTelegramAdapter({
         return { messageId: String(result.message_id) };
       } catch (error) {
         const code = /** @type {any} */ (error)?.telegramCode;
-        if (code !== 400 && code !== 404) throw error;
+        if ((code !== 400 && code !== 404) || !mayRetry(error)) throw error;
       }
     }
     const result = await transmit(text, options.markdown === true, (content) => transport.sendMessage({
@@ -162,7 +178,7 @@ export function createTelegramAdapter({
         await transport.editRichMessage({ chatId: numericChatId(chat.chatId), messageId: Number(messageId), markdown: text, keyboard: inlineKeyboard(options.buttons) });
         return 'ok';
       } catch (error) {
-        if (![400, 404].includes(/** @type {any} */ (error)?.telegramCode)) throw error;
+        if (![400, 404].includes(/** @type {any} */ (error)?.telegramCode) || !mayRetry(error)) throw error;
       }
     }
     const result = await transmit(text, options.markdown === true, (content) => transport.editMessageText({
@@ -189,7 +205,7 @@ export function createTelegramAdapter({
         : ['.ogg', '.opus'].includes(extension) ? 'voice' : extension === '.gif' ? 'animation' : 'document';
     if (kind !== 'document' && typeof transport.sendMedia === 'function') {
       try { const media = await transport.sendMedia(kind, input); return { messageId: String(media.message_id) }; }
-      catch (error) { if (/** @type {any} */ (error)?.telegramCode !== 400) throw error; }
+      catch (error) { if (/** @type {any} */ (error)?.telegramCode !== 400 || !mayRetry(error)) throw error; }
     }
     const result = await transport.sendDocument({
       chatId: numericChatId(chat.chatId),
@@ -249,8 +265,16 @@ export function createTelegramAdapter({
     try {
       return await transport.sendMessageDraft({ chatId, threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0), draftId, text: clampText(text) }) === true;
     } catch (error) {
+      // 429 原样抛出，交给 core 的限速器重排队。
       if (Number.isFinite(/** @type {any} */ (error)?.retryAfterMs)) throw error;
-      logger?.warn?.('Telegram 原生草稿暂不可用，本回合改用消息编辑');
+      const code = /** @type {any} */ (error)?.telegramCode;
+      if (code !== 400 && code !== 404) {
+        // 5xx / 网络错误：草稿"能不能用"还没被平台否定，只是这一次没渲染出来。
+        // 按"本回合预览跳过"处理，绝不当成"不支持草稿"永久降级（终稿仍会正常投递）。
+        logger?.warn?.('Telegram 原生草稿这一次没渲染成功（' + (error instanceof Error ? error.message : String(error)) + '），继续尝试草稿');
+        return true;
+      }
+      logger?.warn?.('Telegram 原生草稿不被该聊天支持，本回合改用消息编辑');
       return false;
     }
   }
@@ -330,7 +354,8 @@ export function createTelegramAdapter({
           receiver = createReceiver({ path: join(stateDir, 'receiver-' + botId + '.json'),
             initialOffset: rawPrefix ? 0 : Number(current.cursor.get() ?? 0),
             ingest: async (event) => await current.ingest(event, { prepareAttachments: (accepted) => attachFiles(current, accepted) }),
-            error: (error) => current.reportError(error) });
+            error: (error) => current.reportError(error),
+            warn: (message) => logger?.warn?.(message) });
           receiver.refreshGeneration();
           receiverTimer = setInterval(() => receiver?.pump(), 100).unref();
         }
@@ -349,15 +374,23 @@ export function createTelegramAdapter({
         const acceptedEvents = [];
         const rejected = [];
         let nextOffset = offset;
+        let consumed = 0;
         for (const update of updates) {
-          if (Number.isSafeInteger(update.update_id)) nextOffset = Math.max(nextOffset, update.update_id + 1);
+          // 中止检查必须在消费任何 update 之前：先推进 offset 再 break，会让"没落盘的消息"
+          // 被标记成已消费，平台不会再投，重启后它就永久丢了。
           if (signal.aborted) break;
+          /** 这条 update 已被本轮接管（归一化入队 / 明确 unsupported / 已提交），才允许推进游标。 */
+          const consume = () => {
+            if (Number.isSafeInteger(update.update_id)) nextOffset = Math.max(nextOffset, update.update_id + 1);
+            consumed += 1;
+          };
           let event;
           try { event = (normalize ?? fallbackNormalize)(update, { channel: id, account, receivedAt: clock.now() }); }
           catch (error) {
             if (!receiver) throw error;
             rejected.push({ id: update.update_id, update, reason: '归一化失败' });
             current.reportError(error);
+            consume();
             continue;
           }
           // 记住 forum 聊天：General 的 typing 需要 message_thread_id=1，而路由里没有 threadId。
@@ -371,9 +404,10 @@ export function createTelegramAdapter({
           if (event.unsupported === true) {
             // 未识别的 update 类型：只推进游标，不写收据（丢了也不影响正确性）。
             if (!receiver) await current.advanceCursor(event.nextCursor);
+            consume();
             continue;
           }
-          if (receiver) { acceptedEvents.push(event); continue; }
+          if (receiver) { acceptedEvents.push(event); consume(); continue; }
           const result = await current.ingest(event, { prepareAttachments: (accepted) => attachFiles(current, accepted) });
           if (result.status === 'failed') {
             logger?.warn?.(`ingest 失败，退避 ${backoff}ms 后重投：${String(result.error)}`);
@@ -382,9 +416,12 @@ export function createTelegramAdapter({
             break;
           }
           backoff = initialBackoffMs;
+          consume();
         }
         if (receiver) {
-          receiver.accept(acceptedEvents, nextOffset, rejected);
+          // 一条都没消费（例如刚拿到 updates 就被信号打断）时不要 accept：
+          // accept 会把 offset 一起落盘，等于替平台认领了从未落盘的消息。
+          if (consumed > 0) receiver.accept(acceptedEvents, nextOffset, rejected);
           receiver.pump();
           current.reportHealth({ ok: true, pending: receiver.size(), botId });
         }

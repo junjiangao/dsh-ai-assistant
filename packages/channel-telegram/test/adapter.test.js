@@ -359,14 +359,63 @@ describe('原生草稿与流式模式', () => {
     assert.deepEqual(warns, [], '返回 false 表示不支持，不该刷告警');
   });
 
-  it('草稿异常（非 429）记一次 warn 后降级为编辑', async () => {
-    const transport = stubTransport({ updates: [], draft: () => { throw new Error('draft unsupported'); } });
+  it('平台明确拒绝（400/404）才判为不支持草稿，降级回编辑', async () => {
+    for (const telegramCode of [400, 404]) {
+      const transport = stubTransport({ updates: [], draft: () => { throw Object.assign(new Error('unsupported'), { telegramCode }); } });
+      /** @type {string[]} */
+      const warns = [];
+      const adapter = createTelegramAdapter({ transport, logger: { warn: (m) => warns.push(m) }, normalize: normalizeUpdate });
+      assert.equal(await adapter.preview(privateChat, 11, '半句话'), false, String(telegramCode));
+      assert.equal(warns.length, 1);
+      assert.match(warns[0], /不被该聊天支持/u);
+    }
+  });
+
+  it('5xx 与网络错误不判为"不支持草稿"：本回合跳过预览但保留流式', async () => {
+    const transport = stubTransport({ updates: [], draft: () => { throw Object.assign(new Error('bad gateway'), { published: 'unknown', telegramCode: undefined }); } });
     /** @type {string[]} */
     const warns = [];
     const adapter = createTelegramAdapter({ transport, logger: { warn: (m) => warns.push(m) }, normalize: normalizeUpdate });
-    assert.equal(await adapter.preview(privateChat, 11, '半句话'), false);
+    assert.equal(await adapter.preview(privateChat, 11, '半句话'), true, '返回 true 表示这一帧只是没渲染出来，不是平台不支持');
     assert.equal(warns.length, 1);
-    assert.match(warns[0], /原生草稿暂不可用/u);
+    assert.match(warns[0], /没渲染成功/u);
+    assert.doesNotMatch(warns[0], /不支持/u);
+    assert.equal(adapter.capabilities.streaming, true, '能力位不能被临时错误改掉');
+  });
+
+
+  it('published unknown 时不做发送降级：富文本失败直接上抛，不重发纯文本', async () => {
+    const transport = stubTransport({ updates: [] });
+    let rich = 0;
+    let messages = 0;
+    transport.sendRichMessage = async () => { rich += 1; throw Object.assign(new Error('gateway'), { telegramCode: 400, published: 'unknown' }); };
+    transport.sendMessage = async () => { messages += 1; return { message_id: 1 }; };
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    await assert.rejects(adapter.send({ chatId: '42' }, '**粗体**', { markdown: true }), /gateway/u);
+    assert.deepEqual([rich, messages], [1, 0], 'unknown 结果绝不能重发');
+  });
+
+  it('实体被拒但回执未知时不重发纯文本', async () => {
+    const transport = stubTransport({ updates: [] });
+    let attempts = 0;
+    transport.sendMessage = async () => {
+      attempts += 1;
+      throw Object.assign(new Error("Bad Request: can't parse entities"), { telegramCode: 400, published: 'unknown' });
+    };
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    await assert.rejects(adapter.send({ chatId: '42' }, '**粗体**', { markdown: true }), /parse entities/u);
+    assert.equal(attempts, 1, '实体降级也要先确认平台没收到');
+  });
+
+  it('媒体接口回执未知时不退化成文件重发', async () => {
+    const transport = stubTransport({ updates: [] });
+    let media = 0;
+    let documents = 0;
+    transport.sendMedia = async () => { media += 1; throw Object.assign(new Error('gateway'), { telegramCode: 400, published: 'unknown' }); };
+    transport.sendDocument = async () => { documents += 1; return { message_id: 9 }; };
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    await assert.rejects(adapter.sendDocument({ chatId: '42' }, { path: '/tmp/a.png' }), /gateway/u);
+    assert.deepEqual([media, documents], [1, 0]);
   });
 
   it('429（retryAfterMs）原样上抛，交给限速器而不是静默降级', async () => {

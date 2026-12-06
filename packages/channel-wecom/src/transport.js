@@ -164,11 +164,15 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
       });
       if (init.raw === true) return response;
       const text = await response.text();
-      if (!response.ok) throw new Error('channel-wecom: HTTP ' + String(response.status) + '：' + clip(text));
+      // 4xx 是平台明确拒收（可安全重发）；5xx 可能已经处理过，按"未确认"处理。
+      if (!response.ok) throw Object.assign(
+        new Error('channel-wecom: HTTP ' + String(response.status) + '：' + clip(text)),
+        { published: /** @type {'no'|'unknown'} */ (response.status >= 400 && response.status < 500 ? 'no' : 'unknown') });
       try {
         return JSON.parse(text);
       } catch {
-        throw new Error('channel-wecom: 接口返回的不是 JSON：' + clip(text));
+        // 拿到了响应但读不懂：结果未知，绝不当成"没发出去"。
+        throw Object.assign(new Error('channel-wecom: 接口返回的不是 JSON：' + clip(text)), { published: /** @type {const} */ ('unknown') });
       }
     } finally {
       clearTimeout(timer);
@@ -183,7 +187,10 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
       const url = '/cgi-bin/gettoken?corpid=' + encodeURIComponent(config.corpId) + '&corpsecret=' + encodeURIComponent(config.corpSecret);
       const result = await call(url);
       if (result?.errcode !== 0 || typeof result?.access_token !== 'string') {
-        throw new Error('channel-wecom: gettoken 失败：' + String(result?.errcode) + ' ' + String(result?.errmsg ?? ''));
+        // 取 token 失败发生在任何消息出站之前：平台明确拒绝，没发出任何东西。
+        throw Object.assign(
+          new Error('channel-wecom: gettoken 失败：' + String(result?.errcode) + ' ' + String(result?.errmsg ?? '')),
+          { published: /** @type {const} */ ('no') });
       }
       const expiresIn = typeof result.expires_in === 'number' ? result.expires_in : 7200;
       // 提前两分钟过期：宁可多取一次，也不要在时钟/网络抖动时用到刚失效的 token。
@@ -211,8 +218,13 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
         body: JSON.stringify(body),
         headers: { 'content-type': 'application/json' }
       });
-      if (result?.errcode === 0) return result;
-      const errcode = Number(result?.errcode);
+      // 回执必须是有限数值型 errcode：Number(null)/Number(false) 都会变成 0，
+      // 直接 Number() 会把"读不懂的回执"误判成发送成功。
+      if (typeof result?.errcode !== 'number' || !Number.isFinite(result.errcode)) {
+        throw Object.assign(new Error('channel-wecom: 接口回执缺少 errcode，发送结果无法确认'), { published: /** @type {const} */ ('unknown') });
+      }
+      if (result.errcode === 0) return result;
+      const errcode = result.errcode;
       if (attempt === 0 && TOKEN_ERRCODES.has(errcode)) {
         cached = undefined;
         logger?.warn?.('channel-wecom: access_token 失效（' + String(errcode) + '），已刷新后重试');
@@ -315,12 +327,15 @@ export function createBridgeTransport({ config, fetchImpl }) {
     try {
       const response = await doFetch(sendUrl, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
       const text = await response.text();
-      if (!response.ok) throw new Error('channel-wecom: 桥接进程返回 HTTP ' + String(response.status) + '：' + clip(text));
+      // 桥接进程就是"平台"的代言人：4xx 明确没发；5xx 可能已经投给企业微信，按未确认算。
+      if (!response.ok) throw Object.assign(
+        new Error('channel-wecom: 桥接进程返回 HTTP ' + String(response.status) + '：' + clip(text)),
+        { published: /** @type {'no'|'unknown'} */ (response.status >= 400 && response.status < 500 ? 'no' : 'unknown') });
       if (text.trim() === '') return {};
       try {
         return JSON.parse(text);
       } catch {
-        throw new Error('channel-wecom: 桥接进程返回的不是 JSON：' + clip(text));
+        throw Object.assign(new Error('channel-wecom: 桥接进程返回的不是 JSON：' + clip(text)), { published: /** @type {const} */ ('unknown') });
       }
     } finally {
       clearTimeout(timer);
@@ -398,7 +413,12 @@ function stoppableFetch(fetcher) {
 export function apiError(errcode, errmsg) {
   const message = 'channel-wecom: 接口错误 ' + String(errcode) + ' ' + String(errmsg ?? '');
   const error = new Error(message);
-  if (RETRYABLE_ERRCODES.has(errcode)) {
+  // 业务错误码 = 平台明确拒绝这次调用：这条消息没发出去，core 可以安全重发。
+  // 没有数值型 errcode 时不是"明确拒绝"，只能按回执未确认处理（不能标 'no' 后盲目重发）。
+  // 只接受有限数值型 errcode：null/false/'0' 之类不是平台业务码，不能标成"明确拒绝"。
+  const finite = typeof errcode === 'number' && Number.isFinite(errcode);
+  Object.assign(error, { published: /** @type {'no'|'unknown'} */ (finite ? 'no' : 'unknown') });
+  if (finite && RETRYABLE_ERRCODES.has(errcode)) {
     Object.assign(error, { code: 'WECOM_RATE_LIMITED', retryAfterMs: errcode === 45033 ? 5000 : 1000 });
   }
   return error;

@@ -198,6 +198,9 @@ export function createWecomBotTransport({
     if (frame.errcode === 0) item.resolve({ id, body: frame.body });
     else {
       const error = new Error('channel-wecom: 智能机器人接口错误 ' + String(frame.errcode));
+      // 平台用错误码明确回了"没做成"：这条消息没有发出去，core 可以安全重发。
+      // 限流（846607）另带 retryAfterMs，交给限速器重排队。
+      Object.assign(error, { published: /** @type {const} */ ('no') });
       if (frame.errcode === 846607) Object.assign(error, { code: 'WECOM_RATE_LIMITED', retryAfterMs: 2000 });
       item.reject(error);
     }

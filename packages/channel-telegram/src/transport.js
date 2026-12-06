@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { readFile, rm, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
 
 /**
@@ -21,6 +21,10 @@ import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
  * - `getMe()` → `{ username, can_read_all_group_messages? }`
  *
  * 429 约定：抛出的错误带 `retryAfterMs`（core 的限速器按这个字段重排队，不需要 import 类型）。
+ *
+ * 投递判定约定（与 dsh-im 的 PlatformError 语义对齐）：抛出的错误带 `published`：
+ * - `'no'`：平台明确没有接收（4xx 拒绝、本地前置校验、限流）→ core 可以安全重发；
+ * - `'unknown'`：5xx、网络/超时、非 JSON 响应 → 可能已经落库，绝不盲目重发。
  */
 
 /** @typedef {ReturnType<typeof createSimulatedTransport>} Transport */
@@ -229,7 +233,8 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
       return await resolvedFetch(url, { ...init, signal:AbortSignal.any([lifetime.signal,...(init.signal ? [init.signal]:[])]),redirect: 'error' });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(cleanErrorText(detail));
+      // 网络中断/超时：请求可能已经到达平台，按"结果未确认"处理。
+      throw Object.assign(new Error(cleanErrorText(detail)), { published: /** @type {const} */ ('unknown') });
     }
   }
 
@@ -247,20 +252,30 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
       body: JSON.stringify(params),
       signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout])
     });
+    // undefined 表示"没解析出 JSON"（HTML 网关页、空响应），必须与合法 JSON 区分：
+    // 读不懂的响应不是平台回执，不能当成"明确拒绝"。
     /** @type {any} */
-    const payload = await response.json().catch(() => ({}));
-    if (payload.ok === true) return payload.result;
-    const code = payload.error_code ?? response.status;
-    const description = cleanErrorText(String(payload.description ?? `HTTP ${response.status}`));
-    if (code === 429) {
+    const payload = await response.json().catch(() => undefined);
+    // 成功回执必须同时满足 HTTP ok 与 payload.ok：HTTP 5xx 里的 ok:true 不可信。
+    if (response.ok && payload?.ok === true) return payload.result;
+    const receipt = classifyReceipt(Number(response.status), payload);
+    const description = cleanErrorText(String(payload?.description ?? `HTTP ${response.status}`));
+    if (receipt.rejected && receipt.code === 429) {
       const retryAfter = Number(payload.parameters?.retry_after ?? 1);
       const error = new Error(`Telegram 限速：${description}`);
       /** @type {any} */ (error).retryAfterMs = Math.max(0, retryAfter * 1000);
+      /** @type {any} */ (error).published = 'no';
       throw error;
     }
-    if (description.includes('message is not modified')) return { unchanged: true };
-    const error = new Error(`Telegram ${method} 失败（${code}）：${description}`);
-    /** @type {any} */ (error).telegramCode = payload.ok === false || (response.status >= 400 && response.status < 500) ? code : undefined;
+    // "没有变化"也是平台回执，只有明确拒收（HTTP < 500 + 合法 JSON 4xx）时才成立；
+    // 网关 502 恰好带这句话时仍按未确认处理，不能当成编辑成功。
+    if (receipt.rejected && description.includes('message is not modified')) return { unchanged: true };
+    const label = String(receipt.code ?? receipt.status);
+    // 平台码与 HTTP 状态不一致时（例如网关用 502 包了 error_code 400）把两者都留下，方便诊断。
+    const note = receipt.code !== undefined && receipt.code !== receipt.status ? `（HTTP ${String(receipt.status)}）` : '';
+    const error = new Error(`Telegram ${method} 失败（${label}）：${description}${note}`);
+    /** @type {any} */ (error).telegramCode = receipt.rejected ? receipt.code : undefined;
+    /** @type {any} */ (error).published = receipt.published;
     throw error;
   }
 
@@ -337,24 +352,41 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     async sendMedia(kind, input) { return await uploadMedia(kind, input); },
     /** @param {{chatId:number,threadId?:number,files:Array<{path:string,caption?:string}>}} input */
     async sendAlbum({ chatId, threadId, files }) {
-      if (files.length < 2 || files.length > 10) throw Object.assign(new Error('相册需要 2 到 10 张图片'), { telegramCode: 400 });
+      // 本地前置校验：明确没有发出任何请求 → published 'no'（core 可以安全降级/重发）。
+      if (files.length < 2 || files.length > 10) throw Object.assign(new Error('相册需要 2 到 10 个媒体文件'), { telegramCode: 400, published: /** @type {const} */ ('no') });
+      // 相册只能同一种媒体：按后缀区分图片/视频；混排交给 core 降级成逐个发送。
+      const kind = files.map((file) => albumKindOf(file.path)).includes('video') ? 'video' : 'photo';
+      if (files.some((file) => albumKindOf(file.path) !== kind)) {
+        throw Object.assign(new Error('相册不能混排图片与视频，已改为逐个发送'), { telegramCode: 400, published: /** @type {const} */ ('no') });
+      }
+      const limit = kind === 'video' ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
       const form = new FormData();
       form.append('chat_id', String(chatId));
       if (threadId !== undefined) form.append('message_thread_id', String(threadId));
       const media = [];
       for (const [index, file] of files.entries()) {
-        if ((await stat(file.path)).size > 10 * 1024 * 1024) throw Object.assign(new Error('相册图片超过 10 MB'), { telegramCode: 400 });
-        const field = 'photo' + index;
-        const bytes = await readFile(file.path);
+        if ((await localSize(file.path)) > limit) {
+          throw Object.assign(new Error(`相册${kind === 'video' ? '视频超过 50 MB' : '图片超过 10 MB'}`), { telegramCode: 400, published: /** @type {const} */ ('no') });
+        }
+        const field = kind + index;
+        const bytes = await localBytes(file.path);
         form.append(field, new Blob([bytes]), basename(file.path));
-        media.push({ type: 'photo', media: 'attach://' + field, ...(file.caption ? { caption: file.caption.slice(0, 1024) } : {}) });
+        media.push({ type: kind, media: 'attach://' + field, ...(file.caption ? { caption: file.caption.slice(0, 1024) } : {}) });
       }
       form.append('media', JSON.stringify(media));
       const response = await fetchTelegram(`${apiBase}/bot${token}/sendMediaGroup`, { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
-      const payload = /** @type {any} */ (await response.json());
-      if (payload.ok === true) return payload.result;
-      if (payload.error_code === 429) throw Object.assign(new Error('Telegram 相册限流'), { retryAfterMs: Math.max(1000, Number(payload.parameters?.retry_after ?? 1) * 1000) });
-      throw Object.assign(new Error('Telegram 相册发送未确认'), { telegramCode: payload.ok === false ? payload.error_code : undefined });
+      // 502/504 之类的网关错误体不是 JSON：兜住解析失败，别把它变成 SyntaxError。
+      const payload = /** @type {any} */ (await response.json().catch(() => undefined));
+      if (response.ok && payload?.ok === true) return payload.result;
+      const receipt = classifyReceipt(Number(response.status), payload);
+      if (receipt.rejected && receipt.code === 429) {
+        throw Object.assign(new Error('Telegram 相册限流'), {
+          retryAfterMs: Math.max(1000, Number(payload.parameters?.retry_after ?? 1) * 1000),
+          published: /** @type {const} */ ('no')
+        });
+      }
+      throw Object.assign(new Error(`Telegram 相册发送失败（${String(receipt.code ?? receipt.status)}）`),
+        receipt.rejected ? { telegramCode: receipt.code, published: /** @type {const} */ ('no') } : { published: /** @type {const} */ ('unknown') });
     },
     /** @param {{fileId:string}} request */
     async downloadFile({ fileId }) {
@@ -403,12 +435,13 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
 
   /** @param {'photo'|'video'|'audio'|'voice'|'animation'|'document'} kind @param {{chatId:number,threadId?:number,path:string,caption?:string}} input */
   async function uploadMedia(kind, { chatId, threadId, path, caption }) {
-      if ((await stat(path)).size > 50 * 1024 * 1024) {
+      if ((await localSize(path)) > 50 * 1024 * 1024) {
         const error = new Error('文件超过 50 MB 上传限制');
         /** @type {any} */ (error).telegramCode = 400;
+        /** @type {any} */ (error).published = 'no';
         throw error;
       }
-      const bytes = await readFile(path);
+      const bytes = await localBytes(path);
       // Node 的 FormData/Blob 类型定义在 @types/node 里与 DOM 的构造签名不完全一致，
       // 这里只依赖运行时行为（undici 实现），类型上用 any 收口。
       const FormDataCtor = /** @type {any} */ (globalThis).FormData;
@@ -423,19 +456,66 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
         signal: AbortSignal.timeout(timeoutMs)
       });
       /** @type {any} */
-      const payload = await response.json().catch(() => ({}));
-      if (payload.ok === true) return payload.result;
-      const description = cleanErrorText(String(payload.description ?? ''));
-      if (payload.error_code === 429) {
+      const payload = await response.json().catch(() => undefined);
+      if (response.ok && payload?.ok === true) return payload.result;
+      const receipt = classifyReceipt(Number(response.status), payload);
+      const description = cleanErrorText(String(payload?.description ?? ''));
+      if (receipt.rejected && receipt.code === 429) {
         const retryAfter = Number(payload.parameters?.retry_after ?? 1);
         const error = new Error(`Telegram 限速：${description}`);
         /** @type {any} */ (error).retryAfterMs = Math.max(0, retryAfter * 1000);
+        /** @type {any} */ (error).published = 'no';
         throw error;
       }
-      const error = new Error(`Telegram 媒体发送失败（${String(payload.error_code ?? response.status)}）：${description}`);
-      /** @type {any} */ (error).telegramCode = payload.ok === false || (response.status >= 400 && response.status < 500) ? payload.error_code ?? response.status : undefined;
+      const error = new Error(`Telegram 媒体发送失败（${String(receipt.code ?? receipt.status)}）：${description}`);
+      /** @type {any} */ (error).telegramCode = receipt.rejected ? receipt.code : undefined;
+      /** @type {any} */ (error).published = receipt.published;
       throw error;
   }
+}
+
+/**
+ * 上传前的本地准备失败（文件不存在、权限、读盘错误）意味着一个字节都没发出去：
+ * 带上 published 'no'，保留原始系统错误与诊断信息，让 core 可以安全重发/降级。
+ * @param {unknown} error
+ * @returns {Error}
+ */
+function asLocalFailure(error) {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  return /** @type {any} */ (Object.assign(failure, { published: 'no' }));
+}
+
+/** @param {string} path @returns {Promise<number>} */
+async function localSize(path) {
+  try { return (await stat(path)).size; } catch (error) { throw asLocalFailure(error); }
+}
+
+/** @param {string} path @returns {Promise<Buffer>} */
+async function localBytes(path) {
+  try { return await readFile(path); } catch (error) { throw asLocalFailure(error); }
+}
+
+/**
+ * 平台回执判定：只有"HTTP < 500 + 合法 JSON + payload.ok === false + 400..499"才是平台
+ * **明确拒收**（published 'no'，可以安全重发）。其余——5xx、HTML/网关错误页、读不懂的
+ * 响应——都可能已经落库，一律按 'unknown' 处理，且不赋可信的 telegramCode。
+ * @param {number} status HTTP 状态码
+ * @param {any} payload 解析成功的 JSON；解析失败传 undefined
+ * @returns {{code:number|undefined,status:number,rejected:boolean,published:'no'|'unknown'}}
+ */
+function classifyReceipt(status, payload) {
+  const parsed = payload !== undefined && payload !== null && typeof payload === 'object';
+  const platformCode = parsed && Number.isFinite(Number(payload.error_code)) ? Number(payload.error_code) : undefined;
+  const code = platformCode ?? (Number.isFinite(status) && status >= 400 ? status : undefined);
+  const rejected = parsed && payload.ok === false && status < 500
+    && code !== undefined && code >= 400 && code < 500;
+  return { code, status, rejected, published: rejected ? 'no' : 'unknown' };
+}
+
+/** 视频相册的后缀（其余按图片处理，与单条 media 的上传类型判断保持一致）。 @param {string} path */
+function albumKindOf(path) {
+  const extension = extname(path).toLowerCase();
+  return extension === '.mp4' || extension === '.mov' ? 'video' : 'photo';
 }
 
 /**

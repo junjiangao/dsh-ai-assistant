@@ -74,7 +74,8 @@ async function readBoundedFile(path) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size < 1 || stat.size > MAX_BYTES) {
-      throw new Error('channel-wecom: 只能上传 1 字节至 50 MiB 的普通文件');
+      // 本地前置校验：一个字节都没发出去，core 可以安全重发/降级。
+      throw Object.assign(new Error('channel-wecom: 只能上传 1 字节至 50 MiB 的普通文件'), { published: /** @type {const} */ ('no') });
     }
     const bytes = Buffer.allocUnsafe(stat.size);
     for (let offset = 0; offset < bytes.length;) {

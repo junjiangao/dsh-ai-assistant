@@ -146,6 +146,99 @@ describe('企业微信传输', () => {
     });
   });
 
+
+  it('出站错误的发布判定：业务拒绝标 published=no，5xx 与读不懂的响应标 unknown', async () => {
+    const rejected = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: fakeApi({ onSend: () => ({ errcode: 81013, errmsg: 'user & party & tag all invalid' }) }).fetchImpl });
+    await assert.rejects(async () => await rejected.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no', '平台明确拒绝就是没发出去，可以安全重发');
+      return true;
+    });
+
+    const limited = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: fakeApi({ onSend: () => ({ errcode: 45009, errmsg: 'api freq out of limit' }) }).fetchImpl });
+    await assert.rejects(async () => await limited.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      return true;
+    });
+
+    const calls = [];
+    /** @type {any} */
+    const serverError = async (/** @type {any} */ input) => {
+      calls.push(String(input));
+      if (String(input).includes('/gettoken')) return json({ errcode: 0, access_token: 'T', expires_in: 7200 });
+      return new Response('<html>502</html>', { status: 502 });
+    };
+    const failing = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: serverError });
+    await assert.rejects(async () => await failing.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown', '5xx 可能已经投给企业微信');
+      return true;
+    });
+    assert.ok(calls.length >= 2);
+  });
+
+
+  it('回执不是有限数值 errcode 时不算"明确拒绝"：POST 返回 {} 标 unknown', async () => {
+    /** @type {any} */
+    const emptyBody = async (/** @type {any} */ input) => {
+      if (String(input).includes('/gettoken')) return json({ errcode: 0, access_token: 'T', expires_in: 7200 });
+      return json({});
+    };
+    const transport = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: emptyBody });
+    await assert.rejects(async () => await transport.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown', '读不懂的回执不能标成没发出去');
+      return true;
+    });
+
+    const bridgeConfig = resolveWecomConfig({ mode: 'bridge', bridgeSendUrl: 'http://127.0.0.1:9/send' }, WECOM_ENV, '/tmp');
+    // 桥接通道对空回执的既有语义是"已转发"，这里只锁定不误判为没发出去。
+    const bridge = createBridgeTransport({ config: bridgeConfig, fetchImpl: async () => new Response('{}', { status: 200 }) });
+    const sent = await bridge.sendMessage({ chatId: 'zhangsan', text: 'x' });
+    assert.match(sent.message_id, /^bridge-/u);
+  });
+
+
+  it('errcode 不是有限数值时既不算成功也不算明确拒绝', async () => {
+    for (const errcode of [null, false, undefined, '0']) {
+      /** @type {any} */
+      const reply = async (/** @type {any} */ input) => String(input).includes('/gettoken')
+        ? json({ errcode: 0, access_token: 'T', expires_in: 7200 })
+        : json({ errcode });
+      const transport = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: reply });
+      await assert.rejects(async () => await transport.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+        assert.equal(/** @type {any} */ (error).published, 'unknown', 'errcode=' + String(errcode));
+        return true;
+      });
+    }
+  });
+
+  it('HTTP 5xx 一律按回执未确认，不能被 body 里的业务错误码覆盖', async () => {
+    /** @type {any} */
+    const failing = async (/** @type {any} */ input) => {
+      if (String(input).includes('/gettoken')) return json({ errcode: 0, access_token: 'T', expires_in: 7200 });
+      return json({ errcode: 81013, errmsg: 'user invalid' }, 502);
+    };
+    const transport = createWecomTransport({ config: resolveWecomConfig({}, WECOM_ENV, '/home/me'), fetchImpl: failing });
+    await assert.rejects(async () => await transport.sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      return true;
+    });
+  });
+
+  it('桥接传输同样区分 4xx 与 5xx 的发布判定', async () => {
+    const config = resolveWecomConfig({ mode: 'bridge', bridgeSendUrl: 'http://127.0.0.1:9/send' }, WECOM_ENV, '/tmp');
+    const withStatus = (/** @type {number} */ status) => createBridgeTransport({
+      config,
+      fetchImpl: async () => new Response('bridge says ' + String(status), { status })
+    });
+    await assert.rejects(async () => await withStatus(400).sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      return true;
+    });
+    await assert.rejects(async () => await withStatus(503).sendMessage({ chatId: 'zhangsan', text: 'x' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'unknown');
+      return true;
+    });
+  });
+
   it('发送文件：先 media/upload 再 file 消息', async () => {
     const api = fakeApi();
     const dir = mkdtempSync(join(tmpdir(), 'wecom-file-'));

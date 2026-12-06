@@ -14,6 +14,137 @@ test('Markdown 终稿使用 UTF-16 entities，原样保留未知标签及未闭�
   assert.equal(result.entities[0].offset, 3);
 });
 
+test('连续 > 行合并成一个 blockquote 实体，||剧透|| 输出 spoiler', () => {
+  const result = renderMarkdown('开头\n> 第一行\n> 第二行 **重点**\n> ||秘密||\n结尾');
+  assert.equal(result.text, '开头\n第一行\n第二行 重点\n秘密\n结尾');
+  const quote = result.entities.find((entity) => entity.type === 'blockquote');
+  assert.ok(quote, '必须合成一个引用块');
+  assert.equal(result.text.slice(quote.offset, quote.offset + quote.length), '第一行\n第二行 重点\n秘密');
+  assert.deepEqual(result.entities.filter((entity) => entity.type !== 'blockquote').map(({ type }) => type), ['bold', 'spoiler']);
+  const inner = result.entities.find((entity) => entity.type === 'bold');
+  assert.equal(result.text.slice(inner.offset, inner.offset + inner.length), '重点');
+  assert.equal(result.entities.find((entity) => entity.type === 'spoiler').type, 'spoiler');
+});
+
+
+test('引用行内的长 spoiler 跨段后仍是"引用 + spoiler"，不留孤立前缀', () => {
+  const secret = '机密内容'.repeat(75);
+  const source = '> ||' + secret + '||';
+  const chunks = splitMarkdown(source, 200);
+  assert.ok(chunks.length > 1, '需要分段');
+  for (const text of chunks) {
+    assert.doesNotMatch(text.trim(), /^>\s*$/u, '不能产生孤立的引用前缀：' + JSON.stringify(text));
+    const result = renderMarkdown(text);
+    assert.ok(!result.text.includes('||'), '不能残留未成对定界符：' + text);
+    const quote = result.entities.find((entity) => entity.type === 'blockquote');
+    const spoiler = result.entities.find((entity) => entity.type === 'spoiler');
+    assert.ok(quote !== undefined, '每段都要有引用块：' + text);
+    assert.ok(spoiler !== undefined, '每段都要有 spoiler：' + text);
+    assert.ok(spoiler.offset >= quote.offset);
+  }
+  assert.equal(chunks.map((text) => renderMarkdown(text).text).join('').replace(/\s+/gu, ''),
+    renderMarkdown(source).text.replace(/\s+/gu, ''), '拼接内容必须完整');
+});
+
+test('嵌套实体按外层上下文降级：spoiler 内行内代码、引用内链接都只保留文字', () => {
+  const spoiler = renderMarkdown('||`npm test`||');
+  assert.equal(spoiler.text, 'npm test');
+  assert.deepEqual(spoiler.entities.map((entity) => entity.type), ['spoiler'], 'code 不能嵌在 spoiler 里');
+
+  const quoted = renderMarkdown('> 见 [文档](https://example.com) 与 `npm test`');
+  assert.equal(quoted.text, '见 文档 与 npm test');
+  assert.deepEqual(quoted.entities.map((entity) => entity.type), ['blockquote'], '链接与行内代码都不能嵌进引用块');
+  // 引用外两者都照常保留实体。
+  assert.deepEqual(renderMarkdown('[文档](https://example.com)').entities.map((entity) => entity.type), ['text_link']);
+});
+test('引用块被分段切开时每段都是独立合法的引用块', () => {
+  const source = Array.from({ length: 40 }, (_, index) => '> 第' + String(index) + '行引用内容').join('\n');
+  const chunks = splitMarkdown(source, 80);
+  assert.ok(chunks.length > 1, '需要产生分段才有意义');
+  for (const text of chunks) {
+    const result = renderMarkdown(text);
+    assert.ok(text.length <= 80);
+    for (const entity of result.entities) {
+      assert.ok(entity.offset >= 0 && entity.offset + entity.length <= result.text.length, '实体不能越界');
+      if (entity.type === 'blockquote') assert.ok(entity.length > 0);
+    }
+  }
+});
+
+
+test('长 spoiler 分段后每段都带 || 定界符，任何一段都不会明文露出', () => {
+  const secret = '机密内容'.repeat(30);
+  const source = '前言 ' + '||' + secret + '||' + ' 结尾';
+  const chunks = splitMarkdown(source, 60);
+  assert.ok(chunks.length > 2, '需要产生多段');
+  for (const text of chunks) {
+    assert.ok(text.length <= 60, '每段都在上限内');
+    const result = renderMarkdown(text);
+    assert.ok(!result.text.includes('||'), '不能残留未成对的定界符：' + text);
+    if (result.text.includes('机密')) assert.ok(result.entities.some((entity) => entity.type === 'spoiler'), '含隐藏内容的分段必须有 spoiler 实体');
+  }
+  // 拼起来仍是原文（切块只加定界符，不改字）
+  const joined = chunks.map((text) => renderMarkdown(text).text).join('');
+  assert.equal(joined.replace(/\s+/gu, ''), renderMarkdown(source).text.replace(/\s+/gu, ''));
+});
+
+test('长引用行分段后每段都保留 blockquote', () => {
+  const source = '> ' + '引用内容'.repeat(30);
+  const chunks = splitMarkdown(source, 50);
+  assert.ok(chunks.length > 2);
+  for (const text of chunks) {
+    assert.ok(text.length <= 50);
+    const result = renderMarkdown(text);
+    assert.ok(result.entities.some((entity) => entity.type === 'blockquote'), '每段都要有引用块：' + text);
+    assert.ok(!result.text.startsWith('>'), '引用前缀必须被解析掉：' + text);
+  }
+  assert.equal(chunks.map((text) => renderMarkdown(text).text).join('').replace(/\s+/gu, ''),
+    renderMarkdown(source).text.replace(/\s+/gu, ''), '分段不得吞字');
+});
+
+test('spoiler 内的行内样式不留字面星号，引用内的行内代码降级为纯文本', () => {
+  const spoiler = renderMarkdown('||**机密**||');
+  assert.equal(spoiler.text, '机密', '不得出现字面星号');
+  assert.deepEqual(spoiler.entities.map((entity) => entity.type), ['bold', 'spoiler']);
+  assert.equal(spoiler.entities[1].length, 2);
+
+  const quoted = renderMarkdown('> 跑 `npm test` 校验');
+  assert.equal(quoted.text, '跑 npm test 校验');
+  assert.deepEqual(quoted.entities.map((entity) => entity.type), ['blockquote'], '引用内不再叠 code 实体');
+  // 引用外的行内代码照常保留实体。
+  assert.deepEqual(renderMarkdown('跑 `npm test` 校验').entities.map((entity) => entity.type), ['code']);
+});
+
+test('超长单行行内代码分段后每段都在上限内，且不丢尾部内容', () => {
+  const source = '`' + 'x'.repeat(4292) + 'END' + '`';
+  const chunks = splitMarkdown(source, 4080);
+  for (const text of chunks) {
+    assert.ok(text.length <= 4080, '每段都必须在上限内（超限会被 clampText 静默截断）：实际 ' + String(text.length));
+  }
+  assert.ok(chunks.length > 1, '需要分段');
+  for (const text of chunks) {
+    const result = renderMarkdown(text);
+    assert.ok(!result.text.includes('`'), '不能残留失衡的反引号：' + text.slice(0, 20) + '…');
+  }
+  assert.ok(chunks.map((text) => renderMarkdown(text).text).join('').includes('END'), '尾部内容不得丢失');
+});
+
+test('长行内代码里的字面 || 不被当成 spoiler，内容逐字保留', () => {
+  const body = 'if(a || ' + 'x'.repeat(4150) + ' || b) END';
+  const source = '`' + body + '`';
+  const chunks = splitMarkdown(source, 4080);
+  for (const text of chunks) {
+    assert.ok(text.length <= 4080, '每段都必须在上限内：实际 ' + String(text.length));
+  }
+  assert.ok(chunks.length > 1, '需要分段');
+  const rendered = chunks.map((text) => renderMarkdown(text));
+  assert.equal(rendered.map((result) => result.text).join(''), body, '正文必须与原代码逐字相等');
+  for (const result of rendered) {
+    assert.deepEqual([...new Set(result.entities.map((entity) => entity.type))], ['code'], '只能有 code 实体，不能出现 spoiler');
+    assert.ok(!result.text.includes('`'), '不能残留反引号');
+  }
+  assert.equal((body.match(/\|\|/gu) ?? []).length, 2);
+});
 test('长代码块分段后每段都带语言与代码实体', () => {
   const fence = '`'.repeat(3);
   const source = fence + 'rust\n' + '😀println!("hello");\n'.repeat(60) + fence;

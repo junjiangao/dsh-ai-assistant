@@ -107,15 +107,29 @@ export class ChannelStores {
         return data.entries.some(([existing]) => existing === key);
       },
       /**
-       * 记录一条收据；已存在时返回 false。
+       * 首次落盘时的内容摘要；旧记录（没有第三项）返回 undefined，比对时跳过。
        * @param {string} key
+       * @returns {string | undefined}
+       */
+      digest(key) {
+        const data = /** @type {{entries: unknown[][]}} */ (self.#receiptStore.data);
+        const entry = data.entries.find(([existing]) => existing === key);
+        return typeof entry?.[2] === 'string' ? entry[2] : undefined;
+      },
+      /**
+       * 记录一条收据；已存在时返回 false。
+       *
+       * 第三项是内容摘要：平台重投时用来识别"同一条 id、内容却变了"。
+       * 旧文件里只有 `[key, ts]`，读出来时 digest 缺失就跳过比对——格式保持向后兼容。
+       * @param {string} key
+       * @param {string} [digest]
        * @returns {Promise<boolean>}
        */
-      async add(key) {
+      async add(key, digest) {
         return await self.#receiptStore.update((data) => {
-          const entries = /** @type {[string, number][]} */ (data.entries);
+          const entries = /** @type {[string, number, string?][]} */ (data.entries);
           if (entries.some(([existing]) => existing === key)) return false;
-          entries.push([key, self.#clock.now()]);
+          entries.push(digest === undefined ? [key, self.#clock.now()] : [key, self.#clock.now(), digest]);
           const overflow = entries.length - self.#receiptLimit;
           if (overflow > 0) entries.splice(0, overflow);
           return true;

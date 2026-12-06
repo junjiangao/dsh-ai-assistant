@@ -19,21 +19,44 @@ export async function deliverSegments({ segments, save, send }) {
       part.status = 'sent';
       delete part.error;
     } catch (error) {
-      const code = /** @type {any} */ (error)?.telegramCode;
-      if (part.kind === 'album' && code === 400 && part.files) {
+      const failure = /** @type {any} */ (error);
+      const code = failure?.telegramCode;
+      const limited = Number.isFinite(failure?.retryAfterMs);
+      // 投递结果只有两种可判定状态：'no'（平台明确没发出去，可以安全重发）与
+      // 'unknown'（可能已经落库，必须人工核对后再续发）。
+      //
+      // 有效判定必须**只算一次**：显式 published 最高优先（'unknown' 不能被限流重试、
+      // 相册拆分或发送降级绕过）；没有该字段时按旧字段推断，向后兼容：
+      //  - retryAfterMs：限流，平台明确拒收 → 'no'；
+      //  - part.editId：编辑同一个 message id 是幂等的，重试不会重复发消息 → 'no'；
+      //  - 遗留 telegramCode：只有 400..499 是"明确拒绝"；0/5xx/非数值一律按未确认。
+      const explicit = failure?.published;
+      const state = explicit === 'no' || explicit === 'unknown' ? explicit
+        : limited ? 'no'
+          : part.editId !== undefined ? 'no'
+            : isRejectedCode(code) ? 'no' : 'unknown';
+      // 相册拆分也是重发：只有平台明确没收到时才允许把相册拆成单条。
+      if (part.kind === 'album' && state === 'no' && code === 400 && part.files) {
         const index = segments.indexOf(part);
         segments.splice(index, 1, ...part.files.map((file) => ({ kind: /** @type {const} */ ('file'), path: file.path, caption: file.caption, status: /** @type {const} */ ('pending') })));
         await save();
         return await deliverSegments({ segments, save, send });
       }
-      const limited = Number.isFinite(/** @type {any} */ (error)?.retryAfterMs);
-      part.status = code !== undefined || limited || part.editId ? 'pending' : 'unknown';
-      part.error = limited ? '平台限流' : code === undefined ? '平台回执未确认' : '平台拒绝 · ' + code;
+      part.status = state === 'no' ? 'pending' : 'unknown';
+      part.error = limited ? '平台限流'
+        : state === 'unknown' ? '平台回执未确认'
+          : code === undefined ? '平台拒绝（未发布）' : '平台拒绝 · ' + code;
       await save();
       throw error;
     }
     await save();
   }
+}
+
+/** 遗留字段 `telegramCode` 只有在 400..499 时才代表"平台明确拒绝"。 @param {unknown} code */
+function isRejectedCode(code) {
+  const value = Number(code);
+  return Number.isFinite(value) && value >= 400 && value < 500;
 }
 
 /** @param {import('./protocol.js').ChannelAdapter} adapter @param {import('./protocol.js').ChatRef} chat

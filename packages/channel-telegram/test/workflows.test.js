@@ -104,6 +104,14 @@ test('group mention mode accepts a mention or reply and keeps a separate dedicat
   assert.equal(await adapter.admit(event(1, '-42', { chatType: 'supergroup', telegram: { mentions: ['my_bot'] } }), view), true);
   assert.equal(await adapter.admit(event(2, '-42', { chatType: 'supergroup', telegram: { replyToBot: '123' } }), view), true);
   assert.equal(await adapter.admit(event(3, '-42', { chatType: 'supergroup' }), view), false);
+  // text_mention（点了人变成纯文本）没有 @username，只能按 user id 认自己。
+  assert.equal(await adapter.admit(event(5, '-42', { chatType: 'supergroup', telegram: { mentions: [], mentionIds: ['123'] } }), view), true);
+  assert.equal(await adapter.admit(event(6, '-42', { chatType: 'supergroup', telegram: { mentions: [], mentionIds: ['999'] } }), view), false);
+  // all 模式也照样过滤"显式点名了别人"的消息：否则助理会抢答别人的问题。
+  const allView = { policy: { trigger: 'all' }, source: { trigger: '入口覆盖' } };
+  assert.equal(await adapter.admit(event(7, '-42', { chatType: 'supergroup', telegram: { mentions: ['someone_else'] } }), allView), false);
+  assert.equal(await adapter.admit(event(8, '-42', { chatType: 'supergroup', telegram: { mentions: [], mentionIds: ['999'] } }), allView), false);
+  assert.equal(await adapter.admit(event(9, '-42', { chatType: 'supergroup', telegram: { mentions: ['my_bot', 'someone_else'] } }), allView), true);
   assert.equal(await adapter.admit(event(4, '-42', { chatType: 'supergroup' }), { policy: { trigger: 'all' }, source: { trigger: '入口覆盖' } }), true);
   assert.equal(threadForSend('1', true), 1);
   assert.equal(threadForSend('1'), undefined);

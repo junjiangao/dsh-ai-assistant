@@ -43,7 +43,7 @@
  * @property {boolean} [otherBotCommand] 目标是其他机器人
  * @property {{ id: string, data: string }} [callback] 按钮回传
  * @property {AttachmentRef[]} [attachments]
- * @property {{messageId?:string, replyToBot?:string, mentions?:string[], senderBot?:boolean, quote?:string, topicName?:string, mediaGroupId?:string}} [telegram]
+ * @property {{messageId?:string, replyToBot?:string, mentions?:string[], mentionIds?:string[], senderBot?:boolean, quote?:string, forwardFrom?:string, topicName?:string, mediaGroupId?:string}} [telegram]
  * @property {string} [mediaKind] 适配器识别出的、无法转成文本或附件的消息类型（贴纸/位置/投票/服务消息…），仅用于诊断
  * @property {number | string} nextCursor 处理成功后应推进到的游标
  * @property {number} receivedAt 毫秒时间戳

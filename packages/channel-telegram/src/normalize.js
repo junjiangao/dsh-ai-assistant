@@ -47,6 +47,52 @@ export function threadForAction(threadId) {
  */
 
 /**
+ * 引用文本：Bot API 7.0+ 的局部引用（`message.quote`）优先，
+ * 其次整条被回复消息的正文，最后是它的说明文字——引用图片/文件时才是唯一可读的部分。
+ * @param {any} message
+ * @returns {string | undefined}
+ */
+function quotedTextOf(message) {
+  const partial = message?.quote?.text;
+  if (typeof partial === 'string' && partial.trim() !== '') return partial.slice(0, 2000);
+  const replied = message?.reply_to_message;
+  if (typeof replied?.text === 'string' && replied.text.trim() !== '') return replied.text.slice(0, 2000);
+  if (typeof replied?.caption === 'string' && replied.caption.trim() !== '') return replied.caption.slice(0, 2000);
+  return undefined;
+}
+
+/** @param {{ username?: string, first_name?: string, last_name?: string } | undefined} user @returns {string | undefined} */
+function displayNameOf(user) {
+  if (typeof user?.username === 'string' && user.username !== '') return '@' + user.username;
+  const name = [user?.first_name, user?.last_name].filter((part) => typeof part === 'string' && part !== '').join(' ').trim();
+  return name === '' ? undefined : name;
+}
+
+/**
+ * 转发来源的可读标签（Bot API 7.0 的 `forward_origin`，兼容旧的 forwarding 字段）。
+ *
+ * 隐藏转发者只能给名字；频道/群转发给标题，没有标题再退到 @username。
+ * @param {any} message
+ * @returns {string | undefined}
+ */
+function forwardFromOf(message) {
+  const origin = message?.forward_origin;
+  if (origin !== undefined && origin !== null) {
+    if (origin.type === 'user') return displayNameOf(origin.sender_user);
+    if (origin.type === 'hidden_user') return typeof origin.sender_user_name === 'string' && origin.sender_user_name !== '' ? origin.sender_user_name : undefined;
+    if (origin.type === 'chat') return origin.sender_chat?.title ?? displayNameOf(origin.sender_chat);
+    if (origin.type === 'channel') return origin.chat?.title ?? displayNameOf(origin.chat);
+    return undefined;
+  }
+  const legacyUser = displayNameOf(message?.forward_from);
+  if (legacyUser !== undefined) return legacyUser;
+  if (typeof message?.forward_sender_name === 'string' && message.forward_sender_name !== '') return message.forward_sender_name;
+  const legacyChat = message?.forward_from_chat;
+  if (legacyChat !== undefined && legacyChat !== null) return legacyChat.title ?? displayNameOf(legacyChat);
+  return undefined;
+}
+
+/**
  * 一条 Telegram 消息里的附件描述（不含字节；下载由适配器完成）。
  * @param {any} message
  * @returns {NormalizedAttachment[]}
@@ -122,6 +168,11 @@ export function normalizeUpdate(update, { channel, account, receivedAt = Date.no
     const chatType = typeof message.chat?.type === 'string' ? message.chat.type : undefined;
     const attachments = attachmentsOf(message);
     const mediaKind = text === '' && attachments.length === 0 ? mediaKindOf(message) : undefined;
+    const mentionIds = (message.entities ?? message.caption_entities ?? [])
+      .filter((/** @type {any} */ entity) => entity.type === 'text_mention' && entity.user?.id !== undefined)
+      .map((/** @type {any} */ entity) => String(entity.user.id));
+    const quote = quotedTextOf(message);
+    const forwardFrom = forwardFromOf(message);
     /** @type {import('@junjiangao/channel-core').InboundEvent} */
     const event = {
       channel,
@@ -140,7 +191,10 @@ export function normalizeUpdate(update, { channel, account, receivedAt = Date.no
         senderBot: message.from?.is_bot === true,
         mentions: (message.entities ?? message.caption_entities ?? []).filter((/** @type {any} */ entity) => entity.type === 'mention' || entity.type === 'bot_command')
           .map((/** @type {any} */ entity) => text.slice(entity.offset, entity.offset + entity.length)).flatMap((/** @type {string} */ value) => value.match(/@[a-zA-Z0-9_]+/gu) ?? []).map((/** @type {string} */ value) => value.slice(1).toLowerCase()),
-        ...(message.reply_to_message?.text ? { quote: message.reply_to_message.text.slice(0, 2000) } : {}) },
+        // text_mention 的 @用户名已被平台替换成纯文本，只剩 user id 能认出"点的是谁"。
+        ...(mentionIds.length === 0 ? {} : { mentionIds }),
+        ...(quote === undefined ? {} : { quote }),
+        ...(forwardFrom === undefined ? {} : { forwardFrom }) },
       text,
       ...((message.entities ?? message.caption_entities)?.some((/** @type {any} */ entity) =>
         entity?.type === 'bot_command' && entity.offset === 0) ? { unrecognizedCommand: true } : {}),

@@ -57,6 +57,8 @@ export const VERSION = '0.1.0';
 
 // 供配套工具（doctor）复用的原语：锁的语义必须只有一份实现。
 export { isAlive, LockHeldError, PidLock, writeJsonAtomicSync };
+// 入站内容摘要：适配器（如 telegram receiver）与 core 必须用同一份定义，否则重投比对会永远不相等。
+export { contentDigest } from './inbound.js';
 // 工作区绑定是跨包共用的原语（`--once` 也要按宿主的 workspaceId 建会话），只实现一份。
 export { ASSISTANT_WORKSPACE_TITLE, attachFailedSessionId, createSessionInWorkspace, ensureWorkspace } from './workspace.js';
 export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, maskProxyUrl, parseProxyUrl } from './proxy.js';

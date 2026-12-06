@@ -212,7 +212,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           if (event.command.args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId);
           else if (!['', 'status'].includes(event.command.args)) { await reply('用法 · /delivery [status|retry]'); return { handled: true }; }
           const pending = context.stores.ledger.all().filter((entry) => entry.sessionId === binding.sessionId && entry.routeKey === context.routeKey && entry.segments && entry.state === 'open');
-          await reply(pending.length ? pending.map((entry) => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => (index + 1) + ' · ' + part.kind + ' · ' + part.status + (part.error ? ' · ' + part.error : '')).join('\n')).join('\n\n') + '\n/delivery retry 续发可确认的待发分段。unknown 需核对 Telegram 记录。' : '当前没有待续发的终稿。');
+          await reply(pending.length ? pending.map((entry) => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => (index + 1) + ' · ' + part.kind + ' · ' + part.status + (part.error ? ' · ' + part.error : '')).join('\n')).join('\n\n') + '\n/delivery retry 续发可确认的待发分段。unknown 表示平台回执未确认，需到该聊天的消息记录里核对后再续发。' : '当前没有待续发的终稿。');
           return { handled: true };
         }
         case 'topic':

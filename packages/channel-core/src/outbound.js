@@ -1000,7 +1000,9 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
             ? { kind: /** @type {const} */ ('file'), path: file.path, caption: file.description, status: /** @type {const} */ ('pending') }
             : { kind: /** @type {const} */ ('text'), text: '📎 交付物：\n- ' + file.path, status: /** @type {const} */ ('pending') })
         ];
-        if (adapter.sendAlbum && current.deliverables.length > 1 && current.deliverables.every((file) => /\.(jpe?g|png|webp)$/iu.test(file.path))) {
+        // 相册只能装同一种媒体：图片与视频各自成组，图片+视频混排（或含其它类型）仍逐件发送。
+        const mediaKinds = current.deliverables.map((file) => /\.(jpe?g|png|webp)$/iu.test(file.path) ? 'photo' : /\.(mp4|mov)$/iu.test(file.path) ? 'video' : 'file');
+        if (adapter.sendAlbum && current.deliverables.length > 1 && mediaKinds[0] !== 'file' && mediaKinds.every((kind) => kind === mediaKinds[0])) {
           segments.splice(chunks.length);
           for (let offset = 0; offset < current.deliverables.length; offset += 10) {
             const files = current.deliverables.slice(offset, offset + 10).map((file) => ({ path: file.path, caption: file.description }));

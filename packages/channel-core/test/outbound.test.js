@@ -257,6 +257,39 @@ describe('出站编排', () => {
     assert.equal(documents[0].chat.chatId, '42');
   });
 
+
+  it('同类视频与同类图片各自成相册，图片+视频混排仍逐件发送', async () => {
+    /** @param {Array<{ path: string, description?: string }>} files */
+    const run = async (files) => {
+      const h = await harness();
+      /** @type {any[][]} */
+      const albums = [];
+      /** @type {any[]} */
+      const documents = [];
+      h.adapter.adapter.sendAlbum = async (_chat, media) => { albums.push(media); return { messageId: 'album-1' }; };
+      h.adapter.adapter.sendDocument = async (_chat, input) => { documents.push(input); return { messageId: 'doc-' + String(documents.length) }; };
+      h.state.markInFlight('telegram:default:42:', 'session-1');
+      await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+      await h.sessionEvent('session-1', { type: 'deliverables/presented', data: { turn: 1, callId: 'c1', files } });
+      const session = { id: 'session-1', events: /** @type {any[]} */ ([]), seq: 0, snapshotEvents: () => session.events };
+      await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      return { albums, documents };
+    };
+
+    const videos = await run([{ path: '/tmp/a.mp4' }, { path: '/tmp/b.mov' }]);
+    assert.equal(videos.albums.length, 1, '同类视频要成相册');
+    assert.deepEqual(videos.albums[0].map((file) => file.path), ['/tmp/a.mp4', '/tmp/b.mov']);
+    assert.equal(videos.documents.length, 0);
+
+    const photos = await run([{ path: '/tmp/a.png' }, { path: '/tmp/b.webp' }]);
+    assert.equal(photos.albums.length, 1, '同类图片仍成相册');
+    assert.equal(photos.documents.length, 0);
+
+    const mixed = await run([{ path: '/tmp/a.png' }, { path: '/tmp/b.mp4' }]);
+    assert.equal(mixed.albums.length, 0, '图片+视频混排不得装进一个相册');
+    assert.deepEqual(mixed.documents.map((file) => file.path), ['/tmp/a.png', '/tmp/b.mp4']);
+  });
+
   it('通道不支持附件时，交付物退化为文字路径', async () => {
     const h = await harness();
     h.state.markInFlight('telegram:default:42:', 'session-1');

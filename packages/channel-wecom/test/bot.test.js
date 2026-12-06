@@ -55,6 +55,38 @@ test('智能机器人以订阅和发送回执结算，只有授权用户能进�
   }
 });
 
+
+test('智能机器人回执错误码是明确的"没发出去"，限流另带 retryAfterMs', async () => {
+  let ws;
+  class Socket extends EventTarget {
+    constructor() { super(); ws = this; }
+    send(text) {
+      const frame = JSON.parse(text);
+      const errcode = frame.body?.msgtype === undefined ? 0 : 846607;
+      queueMicrotask(() => this.receive({ headers: frame.headers, errcode }));
+    }
+    receive(data) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+    close() {}
+  }
+  const config = resolveWecomConfig({}, {
+    DSH_WECOM_MODE: 'bot', DSH_WECOM_BOT_ID: 'example', DSH_WECOM_BOT_SECRET: 'test-key',
+    DSH_WECOM_ALLOWED_USERS: 'owner'
+  });
+  const transport = createWecomBotTransport({ config, WebSocketImpl: Socket });
+  try {
+    transport.start(async () => {}, () => {});
+    ws.dispatchEvent(new Event('open'));
+    await setImmediate();
+    await assert.rejects(transport.sendMessage({ chatId: 'owner', text: '状态正常' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.equal(/** @type {any} */ (error).code, 'WECOM_RATE_LIMITED');
+      assert.equal(/** @type {any} */ (error).retryAfterMs, 2000);
+      return true;
+    });
+  } finally {
+    transport.stop();
+  }
+});
 test('智能机器人媒体回调解密，分片上传完成后发送文件回执', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'wecom-media-'));
   t.after(() => rm(root, { recursive: true, force: true }));
