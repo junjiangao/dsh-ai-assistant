@@ -47,9 +47,15 @@ jobs:
 
       - name: Install baseline DSH for preset verification
         run: |
+          mkdir -p "$HOME/.local/share/pnpm/bin"
+          export PNPM_HOME="$HOME/.local/share/pnpm"
+          export PATH="$PNPM_HOME/bin:$PATH"
+          echo "PNPM_HOME=$PNPM_HOME" >> "$GITHUB_ENV"
+          echo "$PNPM_HOME/bin" >> "$GITHUB_PATH"
           BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" deploy/gen-preset.mjs | head -n 1)"
           echo "DSH_BASELINE=$BASELINE" >> "$GITHUB_ENV"
           pnpm add -g "@deepseek-ai/dsh@$BASELINE"
+          dsh --version
 
       - name: Run JS typecheck, tests, and preset check
         run: pnpm verify
