@@ -435,8 +435,8 @@ if [ "$SCENARIO" = doctor ]; then exit 14; fi
 }
 
 #[test]
-fn upgrade_dry_run_reads_npm_pnpm_and_source_without_running_them() {
-    for layout in ["npm", "pnpm10", "pnpm11", "source"] {
+fn upgrade_dry_run_reads_npm_and_pnpm_without_running_them() {
+    for layout in ["npm", "pnpm10", "pnpm11"] {
         let fixture = Fixture::new(layout);
         prepare_upgrade_checkout(&fixture);
         let home = fixture.0.join("user");
@@ -479,7 +479,7 @@ fn upgrade_dry_run_reads_npm_pnpm_and_source_without_running_them() {
                 );
                 ("pnpm/dsh", "pnpm")
             }
-            "pnpm11" => {
+            _ => {
                 let pkg = "shared store/v11/links/@deepseek-ai/dsh/1.0.0/hash/node_modules/@deepseek-ai/dsh";
                 write_dsh(&fixture, pkg);
                 fixture.file(
@@ -505,26 +505,6 @@ fn upgrade_dry_run_reads_npm_pnpm_and_source_without_running_them() {
                     ),
                 );
                 ("pnpm/bin/dsh", "pnpm")
-            }
-            _ => {
-                write_dsh(&fixture, "source/apps/cli");
-                let checkout = fixture.0.join("source");
-                init_git(&checkout);
-                run_git(
-                    &checkout,
-                    &[
-                        "remote",
-                        "add",
-                        "origin",
-                        "https://github.com/deepseek-ai/deepseek-harness",
-                    ],
-                );
-                run_git(
-                    &checkout,
-                    &["update-ref", "refs/remotes/origin/master", "HEAD"],
-                );
-                run_git(&checkout, &["tag", "dsh-v1.0.0"]);
-                ("source/apps/cli/lib/bin.js", "source")
             }
         };
 
@@ -2045,190 +2025,213 @@ printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
     );
 }
 
-/// stage_runtime 的假 npm：只把 --prefix 目录建成一棵带 bin/dsh 的发布树（真 npm 网络安装的替身）。
-fn write_stage_npm(fixture: &Fixture) {
-    write_executable(
-        fixture,
-        "fakebin/npm",
+/// channel / pin / unpin 控制更新通道与锁定跳过逻辑。
+#[test]
+fn channel_pin_and_unpin_control_upgrade_skipping() {
+    let fixture = app_commit_fixture(
+        "channel-pin-skip",
+        r#"
+set -eu
+touch "$ASSISTANT_HOME/upgrade-ran"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$PWD/dsh" --target-dsh-version 0.2.3-alpha.4
+"#,
+    );
+    // 默认 stable，切换为 dev 再检查 status
+    let set_dev = fixture
+        .cli()
+        .args(["channel", "set", "dev"])
+        .output()
+        .unwrap();
+    assert_success(set_dev);
+    let status = fixture.cli().args(["channel", "status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_success(status);
+    assert!(status_out.contains("更新通道：dev"), "{status_out}");
+
+    // 锁定版本后 upgrade 直接跳过，不执行 deploy/upgrade.sh
+    let pin = fixture
+        .cli()
+        .args(["pin", "v2026.12.07"])
+        .output()
+        .unwrap();
+    assert_success(pin);
+    let skipped = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    let skipped_out = String::from_utf8_lossy(&skipped.stdout).into_owned();
+    assert_success(skipped);
+    assert!(skipped_out.contains("跳过升级"), "{skipped_out}");
+    assert!(
+        !fixture.0.join("assistant data/upgrade-ran").exists(),
+        "锁定版本时不得执行升级脚本"
+    );
+
+    // 解除锁定后 upgrade 正常执行
+    let unpin = fixture.cli().args(["unpin"]).output().unwrap();
+    assert_success(unpin);
+    let ran = fixture
+        .cli()
+        .args(["upgrade", "--maintenance"])
+        .output()
+        .unwrap();
+    assert_success(ran);
+    assert!(
+        fixture.0.join("assistant data/upgrade-ran").exists(),
+        "解除锁定后必须正常执行升级"
+    );
+}
+
+/// 稳定版 Release 升级：先校验 DSH 版本门禁（不匹配则拒绝，不覆盖本地 repo），
+/// 匹配时校验 tarball sha256 并解压替换后执行升级。
+#[test]
+fn upgrade_stable_release_checks_dsh_gate_and_verifies_tarball() {
+    let fixture = Fixture::new("stable-release-upgrade");
+    let home = fixture.0.join("assistant data");
+    fs::create_dir_all(home.join("profiles/assistant")).unwrap();
+    fs::write(home.join("profiles/assistant/package.json"), "old").unwrap();
+
+    // 构建一份模拟的稳定版源码压缩包
+    let pkg_root = fixture.0.join("release-src/dsh-ai-assistant-v2026.12.07");
+    fs::create_dir_all(pkg_root.join("deploy/bin")).unwrap();
+    fs::write(
+        pkg_root.join("deploy/install.sh"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("deploy/bin/doctor.sh"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("deploy/upgrade-lib.mjs"),
+        "process.stdout.write('state\\tgone\\n');\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("deploy/upgrade.sh"),
         r#"#!/bin/sh
-prefix=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--prefix" ]; then shift; prefix="$1"; fi
-  shift
-done
-mkdir -p "$prefix/bin"
-cat > "$prefix/bin/dsh" <<'EOF'
-#!/bin/sh
-printf '0.2.3-alpha.4\n'
-EOF
-chmod +x "$prefix/bin/dsh"
+set -eu
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$REPO_DIR" "$ASSISTANT_HOME" "$REPO_DIR/unit" no no 3
+printf 'from-release-v2026.12.07' > "$ASSISTANT_HOME/profiles/assistant/package.json"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$DSH_BIN" --target-dsh-version 0.2.3-alpha.4
 "#,
-    );
-}
-
-fn releases(fixture: &Fixture) -> Vec<PathBuf> {
-    match fs::read_dir(fixture.0.join("assistant data/dsh-releases")) {
-        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
-        Err(_) => Vec::new(),
+    )
+    .unwrap();
+    for rel in ["deploy/install.sh", "deploy/bin/doctor.sh", "deploy/upgrade.sh"] {
+        let mut perms = fs::metadata(pkg_root.join(rel)).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(pkg_root.join(rel), perms).unwrap();
     }
-}
-
-/// 包管理器路径的真实顺序是 stage_runtime → checkpoint：暂存必须在停服之前完成，所以 stage_runtime
-/// 跑的时候 state.json 还不存在。它必须自己建 staging 记录，checkpoint 必须把 stagedRuntime 带过去。
-#[test]
-fn staged_runtime_before_checkpoint_reaches_the_commit() {
-    let fixture = app_commit_fixture(
-        "upgrade-stage-before-checkpoint",
-        r#"
-set -eu
-export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
-staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$staged" --target-dsh-version "$("$staged" --version | tr -d '[:space:]')"
-"#,
-    );
-    write_stage_npm(&fixture);
-    let path = format!(
-        "{}:{}",
-        fixture.0.join("fakebin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let outcome = fixture
-        .cli()
-        .env("PATH", path)
-        .args(["upgrade", "--maintenance"])
-        .output()
+    let tarball = fixture.0.join("dsh-ai-assistant-v2026.12.07.tar.gz");
+    let tar_status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tarball)
+        .args(["-C"])
+        .arg(fixture.0.join("release-src"))
+        .arg("dsh-ai-assistant-v2026.12.07")
+        .status()
         .unwrap();
-    assert_success(outcome);
-    let staged = releases(&fixture);
-    assert_eq!(staged.len(), 1, "暂存的运行时必须留在发布目录里");
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "committed");
-    assert_eq!(result["fromDshVersion"], "0.2.3-alpha.3");
-    assert_eq!(result["toDshVersion"], "0.2.3-alpha.4");
-    assert_eq!(
-        result["effectiveDshBin"].as_str().map(Path::new),
-        Some(staged[0].join("bin/dsh").as_path()),
-        "生效运行时就是本次暂存出来的那一份"
-    );
-    assert!(
-        !fixture
-            .0
-            .join("assistant data/run/upgrade-transaction")
-            .exists(),
-        "提交后不留事务目录"
-    );
-}
+    assert!(tar_status.success());
 
-/// 只有 stage_runtime 落过盘就失败（还没 checkpoint）：回滚必须删掉本轮新建的那一份隔离运行时，
-/// 否则每次失败都往 dsh-releases 里漏一份完整 dsh。
-#[test]
-fn failed_upgrade_after_stage_runtime_cleans_the_new_release() {
-    let fixture = app_commit_fixture(
-        "upgrade-stage-only-rollback",
-        r#"
-set -eu
-export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
-staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
-printf '%s' "$staged" > "$PWD/staged-path"
-printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
-exit 1
-"#,
-    );
-    write_stage_npm(&fixture);
-    let path = format!(
-        "{}:{}",
-        fixture.0.join("fakebin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let outcome = fixture
+    let sha_out = Command::new("sha256sum").arg(&tarball).output().unwrap();
+    let sha = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let manifest_path = fixture.0.join("release-manifest.json");
+    fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "schemaVersion": 1,
+  "version": "v2026.12.07",
+  "commit": "1111111111111111111111111111111111111111",
+  "dshBaseline": "0.2.3-alpha.4",
+  "dshChannel": "alpha",
+  "engines": {{ "node": "^24.22.3 || >=26.13.1" }},
+  "tarball": {{
+    "name": "dsh-ai-assistant-v2026.12.07.tar.gz",
+    "sha256": "{sha}"
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let release_json_path = fixture.0.join("release.json");
+    fs::write(
+        &release_json_path,
+        format!(
+            r#"{{
+  "tag_name": "v2026.12.07",
+  "assets": [
+    {{
+      "name": "release-manifest.json",
+      "browser_download_url": "file://{}"
+    }},
+    {{
+      "name": "dsh-ai-assistant-v2026.12.07.tar.gz",
+      "browser_download_url": "file://{}"
+    }}
+  ]
+}}"#,
+            manifest_path.display(),
+            tarball.display()
+        ),
+    )
+    .unwrap();
+
+    // 1) DSH 版本不匹配 + --no-upgrade-dsh：必须被门禁拦截，不解压 repo
+    write_executable(&fixture, "bin/dsh-old", "#!/bin/sh\nprintf '0.2.3-alpha.3\\n'\n");
+    let blocked = fixture
         .cli()
-        .env("PATH", path)
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    let staged = fs::read_to_string(fixture.0.join("staged-path")).unwrap();
-    assert!(
-        !staged.is_empty(),
-        "stage_runtime 必须成功（否则这条用例没验证到清理）"
-    );
-    assert!(
-        !Path::new(&staged).exists(),
-        "回滚后本次新建的隔离运行时必须被清理"
-    );
-    assert!(
-        releases(&fixture).is_empty(),
-        "dsh-releases 里不该留下本轮残留"
-    );
-    // 只有 staging 记录时 Profile 从未被碰过：回滚不该去"恢复"一份不存在的快照。
-    assert_eq!(
-        fs::read_to_string(
-            fixture
-                .0
-                .join("assistant data/profiles/assistant/package.json")
+        .env(
+            "DSH_ASSISTANT_RELEASE_API_URL",
+            format!("file://{}", release_json_path.display()),
         )
-        .unwrap(),
-        "broken",
-        "没有 previous-profile 快照时，回滚不覆盖 Profile"
-    );
-    assert!(
-        !fixture
-            .0
-            .join("assistant data/run/upgrade-transaction")
-            .exists(),
-        "回滚后不留事务目录"
-    );
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "rolled_back");
-}
-
-/// stage_runtime 先写 staging 记录、checkpoint 整段覆盖 state.json：stagedRuntime 必须带过去，
-/// 否则 checkpoint 之后失败的回滚不知道要清哪一份，dsh-releases 里就留下一整份 dsh。
-#[test]
-fn rollback_after_checkpoint_still_knows_the_staged_runtime() {
-    let fixture = app_commit_fixture(
-        "upgrade-stage-checkpoint-rollback",
-        r#"
-set -eu
-export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
-staged="$("$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-stage-runtime "$ASSISTANT_HOME" 0.2.3-alpha.4)"
-printf '%s' "$staged" > "$PWD/staged-path"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
-exit 1
-"#,
-    );
-    write_stage_npm(&fixture);
-    let path = format!(
-        "{}:{}",
-        fixture.0.join("fakebin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let outcome = fixture
-        .cli()
-        .env("PATH", path)
-        .args(["upgrade", "--maintenance"])
+        .env("DSH_BIN", fixture.0.join("bin/dsh-old"))
+        .args(["upgrade", "--sync", "--no-upgrade-dsh", "--maintenance"])
         .output()
         .unwrap();
-    assert!(!outcome.status.success());
-    let staged = fs::read_to_string(fixture.0.join("staged-path")).unwrap();
-    assert!(!staged.is_empty(), "stage_runtime 必须成功");
+    assert!(!blocked.status.success(), "DSH 不匹配时必须拒绝升级");
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
     assert!(
-        !Path::new(&staged).exists(),
-        "checkpoint 之后失败：回滚照样要清理本轮新建的隔离运行时"
+        blocked_err.contains("DSH 版本门禁未通过"),
+        "{blocked_err}"
     );
-    assert_eq!(
-        fs::read_to_string(
-            fixture
-                .0
-                .join("assistant data/profiles/assistant/package.json")
+    assert!(
+        !home.join("repo").exists(),
+        "门禁未通过时不得下载或解压稳定版压缩包"
+    );
+
+    // 2) DSH 版本匹配：校验 sha256、解压并提交升级，channel.json 记录版本号
+    write_executable(&fixture, "bin/dsh-new", "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n");
+    let ok = fixture
+        .cli()
+        .env(
+            "DSH_ASSISTANT_RELEASE_API_URL",
+            format!("file://{}", release_json_path.display()),
         )
-        .unwrap(),
-        "previous-profile",
-        "Profile 必须恢复到升级前"
+        .env("DSH_BIN", fixture.0.join("bin/dsh-new"))
+        .args(["upgrade", "--sync", "--maintenance"])
+        .output()
+        .unwrap();
+    assert_success(ok);
+    assert_eq!(
+        fs::read_to_string(home.join("profiles/assistant/package.json")).unwrap(),
+        "from-release-v2026.12.07"
     );
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "rolled_back");
+    let channel_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join("run/channel.json")).unwrap()).unwrap();
+    assert_eq!(channel_json["currentVersion"], "v2026.12.07");
+    assert_eq!(
+        channel_json["currentCommit"],
+        "1111111111111111111111111111111111111111"
+    );
 }

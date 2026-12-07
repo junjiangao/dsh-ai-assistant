@@ -249,6 +249,10 @@ fi
 
 # ── 0.1 基线核对：安装、校验、运行必须是同一份 DSH ──────────────────────────────
 # 基线只写在 gen-preset.mjs 一处，这里读出来，避免两处版本号漂移。
+if [ -f "$REPO_ROOT/deploy/upgrade-lib.mjs" ]; then
+  "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" node-check --dsh-bin "$DSH_BIN" --repo "$REPO_ROOT" >/dev/null \
+    || exit 1
+fi
 BASELINE_VERSION="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
 [ -n "$BASELINE_VERSION" ] || { echo "install: 无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION" >&2; exit 1; }
 DSH_VERSION="$("$DSH_BIN" --version 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"

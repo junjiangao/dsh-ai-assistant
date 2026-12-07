@@ -6,7 +6,9 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 | 命令 | 当前职责 |
 | --- | --- |
 | `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。`doctor` 同时核对 `heartbeat.json` 新鲜度及已加载 systemd 单元的有效 `PATH`（含 `node`、`pnpm`、`~/.local/bin`）。 |
-| `upgrade` | Rust 探测安装来源、可选 `--sync` 同步 `$DSH_HOME/repo` 缓存、管理升级锁和回滚点、停启服务，在独立前缀准备目标运行时，并在事务结束时原子写入 `$DSH_HOME/run/upgrade-result.json`。部署脚本负责 Profile 刷新与运行验收。 |
+| `upgrade` | Rust 探测宿主机 npm 12 / pnpm 12 全局 DSH、检查版本锁定（`pin`）、前置校验目标 `dshBaseline` 门禁、可选 `--sync` / `--to <tag>` 拉取稳定版压缩包或同步开发分支、管理升级锁和回滚点、停启服务，并在事务结束时原子写入 `$DSH_HOME/run/upgrade-result.json`。部署脚本负责按原包管理器升级全局 DSH（npm 12 自动附带 `--allow-scripts`）、Profile 刷新与运行验收；传 `--no-upgrade-dsh` 时仅做严格版本门禁而不自动升 DSH。 |
+| `channel [status\|set <stable\|dev>]` | 查看或切换更新通道（持久化在 `$DSH_HOME/run/channel.json`）；CLI 安装默认 `stable`（拉取 GitHub Release 稳定版压缩包），可切换 `dev` 追踪 `main` 分支。 |
+| `pin [<版本>\|--current]` / `unpin` | 锁定或解除当前实例版本锁定；锁定后 `dsh-assistant upgrade` 默认跳过升级（显式 `--to <版本>` 除外）。 |
 | `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 下载 GitHub Release 校验 `--version` 后原子替换，或 `--from-source` 通过 `cargo install --locked` 编译安装）。 |
 | `service status\|start\|stop\|restart\|enable\|disable` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
 | `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`，输出 `healthy` / `degraded` / `down`（`healthy` 返回 0，其余返回 1）。 |
@@ -21,14 +23,13 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 
 ## 升级探测
 
-从 `dsh-assistant upgrade` 进入时，Rust 根据 npm 全局前缀、pnpm 全局 shim 与依赖清单、或 DSH 源码 checkout 识别安装。
-pnpm 10 的共享全局项目和 pnpm 11 的独立安装代次都通过 shim 与清单里的 bin 入口相互确认。
+从 `dsh-assistant upgrade` 进入时，Rust 根据宿主机 npm 全局前缀或 pnpm 全局 shim 与依赖清单识别安装（不再支持 DSH 源码构建模式，也不再在 `dsh-releases/` 创建私有 npm DSH 副本）。
+pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 与清单里的 bin 入口相互确认。
 探测读取 `PNPM_HOME` 以及环境变量或用户配置中的绝对全局目录和 bin 路径。
 从 PATH 探测且发现 npm、pnpm 两份全局安装时，需要明确指定 `--dsh-bin`。
 
-`--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。源码校验只读本地 Git，继续检查目标 tag 与 preset。
-正式升级核对 `dsh --version`。受管的 npm/pnpm 跨版本升级通过 npm 把目标 DSH 安装在数据根下的独立发布前缀。
-直接运行 `deploy/upgrade.sh` 使用原有兼容路径，其 dry-run 仍可能调用 pnpm。
+`--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。
+正式升级先核对 Node.js 版本（对齐 DSH `engines.node`）与 `dsh --version`，检查 `@deepseek-ai/dsh@alpha` 通道信息；若本地 DSH 与项目锁定基线不一致，在维护窗口内先按宿主机原包管理器（pnpm 12 或 npm 12，npm 12 自动附带所需 `--allow-scripts`）升级全局 DSH 并严格复核版本与 `dsh-web-app` preset，未通过则直接中止，绝不进入本项目 Profile 更新。传 `--no-upgrade-dsh` 时禁止自动升级 DSH，版本不匹配直接拒绝。
 
 运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口；传入 `--sync [--repo-url <url>] [--ref <ref>]` 时，仅当目标仓库是 `$DSH_HOME/repo` 缓存才拉取远端更新，避免覆盖本地开发 checkout。目标运行时准备后再停止旧服务，保存 Profile 和用户单元，校验新的启动进程、心跳与 doctor。失败时恢复旧配置并拉起升级前运行的实例。异常中断后可用 `dsh-assistant upgrade --recover --home <数据根>` 恢复。停启前会核对生效单元的文件和数据根是否对应本次事务，发现其他部署占用单元时保留恢复点。回滚点只覆盖本次管理的 Profile 与单元，历史会话和通道账本持续使用原数据根。`link:` 模式的代码仍指向部署 checkout。
 

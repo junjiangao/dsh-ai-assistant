@@ -40,10 +40,10 @@
 
 - **操作系统**：Linux（支持 `systemd --user`；容器或无 systemd 环境可用 `--no-systemd`）
 - **基础工具**：`bash`、`git`、`tar`（GNU tar，用于备份/恢复）
-- **Node.js 运行时**：Node.js 22.18+。
-- **包管理器**：pnpm 与 npm 两种安装来源都支持，两者都只要求**最低主版本 ≥ 12**（当前基线 pnpm 12.x / npm 12.x）。仓库不在 `package.json` 里写死具体补丁号，依赖版本由 `pnpm-lock.yaml`（本仓库）与 Profile 自己的锁文件锁定，并用 `pnpm install --frozen-lockfile` 校验；升级到任意 12+ 版本都不需要改仓库配置。pnpm < 12 在非交互无 TTY 时会 abort 掉需要重建的 `node_modules`（`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`），升级预检会明确告警。
+- **Node.js 运行时**：跟随当前 `@deepseek-ai/dsh` 基线的 `engines.node` 要求（`0.2.3-alpha.4` 要求 `^24.22.3 || >=26.13.1`），安装与升级预检会自动校验。
+- **包管理器与全局 DSH**：仅支持宿主机已通过 `npm >= 12` 或 `pnpm >= 12` 全局安装的 `@deepseek-ai/dsh`（本项目不自带全局 DSH 副本，也不再支持官方 DSH 源码构建模式）。升级时按宿主机原包管理器先升级 DSH（`npm 12` 自动放行 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`protobufjs` 的 install 脚本；alpha 通道检查用于提示上游最新测试版本），严格校验版本匹配后才更新本项目。
 - **代理与 registry**：`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（含小写变体）与 `npm_config_registry` 原样透传给 pnpm/npm 子进程。升级预检只展示 URL 的**协议与主机端口**（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不输出；无法解析的值只显示 `已设置（已隐藏）`，`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时才原样展示。
-- **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.4`
+- **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装前提：宿主机已安装并可执行 `dsh`）
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
 
 ---
@@ -96,7 +96,9 @@
 
 | 选项 | 说明 |
 |---|---|
-| `--local` | 使用选中的本地 checkout，跳过 Git 仓库同步 |
+| `--channel <stable\|dev>` | CLI 安装时选择更新通道：`stable`（默认，拉取 GitHub Release 稳定版压缩包并校验 SHA-256）或 `dev`（跟随 `main` 分支） |
+| `--pin <version\|commit>` | 安装后立即锁定到指定版本或提交，后续 `upgrade` 默认跳过 |
+| `--local` | 使用选中的本地 checkout（源码安装模式），跳过远端同步 |
 | `--offline` | 复用已有的 `$DSH_HOME/repo`。补齐部署脚本依赖时使用 pnpm 的离线模式 |
 | `--link` | 使用当前 checkout 的工作区包以 `link:` 协议挂载（用于本地开发调试） |
 | `--repo-url <url>` | 指定仓库地址（也可通过 `DSH_ASSISTANT_REPO_URL` 设置） |

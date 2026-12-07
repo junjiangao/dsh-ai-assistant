@@ -242,188 +242,32 @@ describe('停机与 systemd 开关', () => {
   });
 });
 
-describe('官方源码模式', () => {
-  /** @param {ReturnType<typeof makeSandbox>} box @param {Record<string, string>} [extra] */
-  const runSource = (box, extra = {}) => box.run(
-    ['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-    { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js'), ...extra }
-  );
-
-  it('干净 master：构建在停服务之前完成，install.sh 收到构建出的 bin', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const stdout = runSource(box);
-    assert.match(stdout, /构建产物/u);
-    const build = box.logIndex('pnpm run build');
-    const stop = box.logIndex('systemctl --user stop');
-    assert.ok(build >= 0, '必须真的构建');
-    assert.ok(stop > build, '源码构建必须在停服务之前完成');
-    // 发布目录按 <baseline>-<commit> 固定：同版本不同 commit 不会互相踩。
-    const releaseBin = join(box.home, 'dsh-releases', '9.9.9-c0ffee1', 'apps', 'cli', 'lib', 'bin.js');
-    assert.ok(existsSync(releaseBin), '构建产物应落在数据根下的持久 worktree 里');
-    assert.match(stdout, new RegExp('构建产物 ' + releaseBin.replaceAll('/', '\\/'), 'u'));
-    assert.ok(box.logIndex('systemctl --user start') > box.logIndex('install.sh'));
-    // 本地 tag 已经与远端一致时不 fetch（只 ls-remote 比对），也不做 --tags --force 的整体覆盖。
-    assert.equal(box.logLines().filter((line) => line.includes('git ') && line.includes(' fetch')).length, 0, 'tag 已一致就不 fetch');
-    assert.ok(box.logLines().some((line) => line.includes('ls-remote')), '用 ls-remote 比对目标 ref');
-  });
-
-  it('构建失败：服务未被触碰', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none', flags: { FAKE_FAIL_BUILD: '1' } });
-    const result = box.runExpectFailure(
-      ['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') }
-    );
+describe('DSH 来源精简、版本门禁与 npm 12 allow-scripts', () => {
+  it('传入 --dsh-source 明确报错拒绝（已精简移除 DSH 源码构建模式）', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false });
+    const result = box.runExpectFailure(['--home', box.home, '--dsh-source', '/tmp/some-dsh'], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /源码构建失败/u);
-    assert.equal(box.logIndex('systemctl --user stop'), -1);
-  });
-
-  const negatives = [
-    ['脏工作区', { source: { status: ' M apps/cli/x.js' } }, /工作区不干净/u],
-    ['自定义分支', { source: { branch: 'feature/x' } }, /自定义分支/u],
-    ['已分叉的 master', { source: { ahead: '3' } }, /未推送提交/u],
-    ['错误 origin', { source: { remote: 'git@github.com:someone/deepseek-harness.git' } }, /origin 不是官方仓库/u],
-    ['远端缺 tag', { flags: { FAKE_REMOTE_TAG_MISSING: '1' } }, /远端没有 tag/u],
-    ['tag 里清单版本不符', { source: { manifestVersion: '0.0.1' } }, /与项目基线 9\.9\.9 不一致/u]
-  ];
-  for (const [label, variant, pattern] of negatives) {
-    it('源码预检失败（' + label + '）：不进入维护窗口', () => {
-      const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none', source: variant.source ?? {}, flags: variant.flags });
-      const result = box.runExpectFailure(
-        ['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-        { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') }
-      );
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr, pattern);
-      assert.equal(box.logIndex('systemctl --user stop'), -1);
-      assert.equal(box.logIndex('pnpm run build'), -1);
-    });
-  }
-
-  it('--dsh-source 与 DSH_BIN 的仓库根不一致时失败', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none' });
-    const other = join(box.root, 'other-source');
-    mkdirSync(join(other, 'apps', 'cli'), { recursive: true });
-    writeFileSync(join(other, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9', bin: { dsh: 'lib/bin.js' } }));
-    const result = box.runExpectFailure(
-      ['--home', box.home, '--dry-run', '--dsh-source', other],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') }
-    );
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /互相矛盾的官方源码树|参数矛盾/u);
-  });
-
-  it('源码 dry-run 不联网、不写 Git index、不建 worktree', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const dry = box.run(['--home', box.home, '--dry-run', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.match(dry, /\[dry-run\] 源码树只读校验通过/u);
-    assert.equal(box.logIndex('ls-remote'), -1);
-    assert.equal(box.logIndex('fetch'), -1);
-    const statusCalls = box.logLines().filter((line) => /git .*status /u.test(line));
-    assert.ok(statusCalls.length > 0);
-    assert.ok(statusCalls.every((line) => line.startsWith('git --no-optional-locks ')));
-    assert.equal(box.logIndex('worktree add'), -1);
-    assert.equal(box.logIndex('pnpm run build'), -1);
-    assert.equal(box.logIndex('systemctl --user stop'), -1);
-  });
-});
-
-
-describe('发布目录：按 commit 固定、运行中的目录绝不动', () => {
-  it('同版本同 commit 复用已有 worktree，不重复 add/remove', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none' });
-    const args = ['--home', box.home, '--dsh-source', box.paths.sourceDir];
-    box.run(args, { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    const adds = box.logLines().filter((line) => line.includes('worktree add')).length;
-    assert.equal(adds, 1);
-    // 第二次：单元已指向发布目录、目录里是同一个 commit，只校验不重建（不再需要 DSH_BIN）。
-    const again = box.run(args, FAST);
-    assert.match(again, /构建产物/u);
-    assert.equal(box.logLines().filter((line) => line.includes('worktree add')).length, 1, '复用同 commit 的 worktree');
-    assert.equal(box.logLines().filter((line) => line.includes('worktree remove')).length, 0);
-  });
-
-  it('运行中的发布目录 commit 不匹配时失败，且不删除目录', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const releaseDir = join(box.home, 'dsh-releases', '9.9.9-c0ffee1');
-    mkdirSync(join(releaseDir, 'apps', 'cli', 'lib'), { recursive: true });
-    mkdirSync(join(releaseDir, '.git'), { recursive: true });
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9', bin: { dsh: 'lib/bin.js' } }));
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), '#!/usr/bin/env bash\necho 9.9.9\n');
-    chmodSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), 0o755);
-    writeFileSync(join(releaseDir, '.fake-head'), '0ldc0mm1t\n');
-    // 运行中的实例就指向这个目录（旧 commit）。
-    writeFileSync(box.unitFile,
-      '[Service]\nExecStart=' + join(releaseDir, 'apps', 'cli', 'lib', 'bin.js') + ' --profile assistant\n'
-      + 'Environment=DSH_HOME=' + box.home + '\nEnvironment=ASSISTANT_HOME=' + box.home + '\n');
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance'], FAST);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /正被运行中的实例使用|commit 与目标不一致/u);
-    assert.equal(box.logLines().filter((line) => line.includes('worktree remove')).length, 0, '绝不移除运行中的目录');
-    assert.equal(box.logIndex('install.sh'), -1);
-    assert.ok(existsSync(join(releaseDir, '.fake-head')), '目录内容必须原样保留');
-  });
-
-  it('--home 传符号链接别名时，仍按 realpath 认出"正在使用"的目录', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const releaseDir = join(box.home, 'dsh-releases', '9.9.9-c0ffee1');
-    mkdirSync(join(releaseDir, 'apps', 'cli', 'lib'), { recursive: true });
-    mkdirSync(join(releaseDir, '.git'), { recursive: true });
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9', bin: { dsh: 'lib/bin.js' } }));
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), '#!/usr/bin/env bash\necho 9.9.9\n');
-    chmodSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), 0o755);
-    writeFileSync(join(releaseDir, '.fake-head'), '0ldc0mm1t\n');
-    writeFileSync(box.unitFile,
-      '[Service]\nExecStart=' + join(releaseDir, 'apps', 'cli', 'lib', 'bin.js') + ' --profile assistant\n'
-      + 'Environment=DSH_HOME=' + box.home + '\nEnvironment=ASSISTANT_HOME=' + box.home + '\n');
-    const alias = join(box.root, 'home-alias');
-    symlinkSync(box.home, alias);
-    const result = box.runExpectFailure(['--home', alias, '--maintenance'], FAST);
-    assert.notEqual(result.status, 0);
-    // 关键：不能因为字面路径不同就把正在跑的目录当成空闲目录重建。
-    assert.match(result.stderr, /正被运行中的实例使用|commit 与目标不一致/u);
-    assert.equal(box.logLines().filter((line) => line.includes('worktree remove')).length, 0);
+    assert.match(result.stderr, /已移除 --dsh-source/u);
     assert.equal(box.logIndex('install.sh'), -1);
   });
 
-  it('未被使用的旧 worktree commit 不符：报错保留现场，绝不 worktree remove', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none' });
-    const releaseDir = join(box.home, 'dsh-releases', '9.9.9-c0ffee1');
-    mkdirSync(join(releaseDir, 'apps', 'cli', 'lib'), { recursive: true });
-    mkdirSync(join(releaseDir, '.git'), { recursive: true });
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9', bin: { dsh: 'lib/bin.js' } }));
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), '#!/usr/bin/env bash\necho 9.9.9\n');
-    chmodSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), 0o755);
-    writeFileSync(join(releaseDir, '.fake-head'), '0ldc0mm1t\n');
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
+  it('--no-upgrade-dsh 且本地 DSH 落后于基线：预检直接拒绝，不停服不动 Profile', () => {
+    const box = sandbox({ kind: 'pnpm', version: '0.0.1', running: true });
+    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--no-upgrade-dsh'], FAST);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /commit 与目标不一致，拒绝重建或删除/u);
-    assert.match(result.stderr, /worktree remove/u, '给出人工处理指引');
-    assert.equal(box.logLines().filter((line) => line.includes('worktree remove')).length, 0, '绝不替用户删目录');
-    assert.ok(existsSync(join(releaseDir, '.fake-head')));
-    assert.equal(box.logIndex('pnpm run build'), -1);
+    assert.match(result.stderr, /本地 DSH 版本 0\.0\.1 与项目锁定基线 9\.9\.9 不一致/u);
+    assert.equal(box.logIndex('systemctl --user stop'), -1);
+    assert.equal(box.logIndex('install.sh'), -1);
   });
 
-  it('源码版升级到下一基线：当前 worktree 与目标 tag 分开校验，目标取主 checkout', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const releaseDir = join(box.home, 'dsh-releases', '9.9.8-0ldc0mm1t');
-    mkdirSync(join(releaseDir, 'apps', 'cli', 'lib'), { recursive: true });
-    mkdirSync(join(releaseDir, '.git'), { recursive: true });
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.8', bin: { dsh: 'lib/bin.js' } }));
-    writeFileSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), '#!/usr/bin/env bash\necho 9.9.8\n');
-    chmodSync(join(releaseDir, 'apps', 'cli', 'lib', 'bin.js'), 0o755);
-    writeFileSync(join(releaseDir, '.fake-head'), '0ldc0mm1t\n');
-    writeFileSync(box.unitFile,
-      '[Service]\nExecStart=' + join(releaseDir, 'apps', 'cli', 'lib', 'bin.js') + ' --profile assistant\n'
-      + 'Environment=DSH_HOME=' + box.home + '\nEnvironment=ASSISTANT_HOME=' + box.home + '\n');
-    // 不传 --dsh-source：目标源码树应从运行中 worktree 的共同 git 目录推出主 checkout。
-    const stdout = box.run(['--home', box.home, '--maintenance'], FAST);
-    assert.match(stdout, /同仓库主 checkout/u);
-    assert.match(stdout, /构建产物/u);
-    assert.ok(box.logLines().some((line) => line.includes('worktree add')), '要为新 tag 建自己的 worktree');
-    assert.ok(box.logIndex('install.sh') >= 0);
+  it('npm 12 跨版本升级自动携带 --allow-scripts 放行原生/helper 包', () => {
+    const box = sandbox({ kind: 'npm', version: '0.0.1', running: false });
+    box.run(['--home', box.home, '--maintenance'], FAST);
+    const npmLine = box.logLines().find((line) => line.startsWith('npm install -g')) ?? '';
+    assert.match(npmLine, /--allow-scripts=@deepseek-ai\/dsh-subprocess-local/u);
+    assert.match(npmLine, /--allow-scripts=koffi/u);
+    assert.match(npmLine, /--allow-scripts=node-pty/u);
+    assert.match(npmLine, /--allow-scripts=protobufjs/u);
   });
 });
 
@@ -442,20 +286,6 @@ describe('维护窗口：过渡态与查询异常都拒绝写入', () => {
     const result = box.runExpectFailure(['--home', box.home], FAST);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /无法读取|状态未知|拒绝/u);
-    assert.equal(box.logIndex('install.sh'), -1);
-  });
-
-  it('进入维护窗口前服务被重新拉起（源码构建期间）：写入前重新核对会拦住', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none', flags: { FAKE_FAIL_BUILD: '0' } });
-    // 构建期间有人手工起了实例：让 build 顺带把状态改成 active。
-    const pnpmFake = readFileSync(join(box.bin, 'pnpm'), 'utf8');
-    writeFileSync(join(box.bin, 'pnpm'),
-      pnpmFake.replace("if [ \"\${2:-}\" = \"build\" ]; then",
-        "if [ \"\${2:-}\" = \"build\" ]; then\n      printf 'active\\n' > \"$FAKE_STATE/active\"; printf 'running\\n' > \"$FAKE_STATE/substate\"; printf '777\\n' > \"$FAKE_STATE/mainpid\""));
-    const result = box.runExpectFailure(['--home', box.home, '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /服务未停稳|无法停止/u);
     assert.equal(box.logIndex('install.sh'), -1);
   });
 });
@@ -484,28 +314,6 @@ describe('预检：env 路径保留、可写性、工具链、只读模式', () 
     } finally {
       chmodSync(box.paths.pnpmRoot, 0o755);
     }
-  });
-
-  it('目标 tag 声明的 pnpm 版本与本机不一致：预检失败，服务未被触碰', () => {
-    // 助理侧 12.25.1 满足 major >= 12，冲突只发生在源码构建那一份与目标 tag 的 11.28.5 之间。
-    const box = sandbox({
-      kind: 'source', version: '0.0.1', running: true, unit: 'none',
-      pnpmVersion: '12.25.1', packageManagerVersion: '11.28.5'
-    });
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /pnpm 版本与目标 tag 声明的不一致/u);
-    assert.equal(box.logIndex('systemctl --user stop'), -1);
-  });
-
-  it('本地 tag 与远端不一致：失败且不做强制覆盖（不 fetch --force）', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none', source: { tag: 'deadbee', remotePeeled: 'c0ffee1' } });
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /与远端指向不一致/u);
-    assert.equal(box.logLines().filter((line) => line.includes('fetch')).length, 0, '冲突时不 fetch，避免掩盖问题');
   });
 });
 
@@ -826,27 +634,6 @@ describe('P2：只读探测与工具链/Node 一致性', () => {
     const created = readdirSync(fresh, { recursive: true }).filter((entry) => !['home', 'xdg', 'cache'].includes(String(entry)));
     assert.deepEqual(created, [], 'dry-run 不得在 HOME/XDG/cache 下写入任何东西');
   });
-
-  it('复合 engines 范围（^x || >=y）按范围判定', () => {
-    const ok = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none', enginesNode: '^22.18.0 || >=24.0.0' });
-    ok.run(['--home', ok.home, '--dsh-source', ok.paths.sourceDir], { ...FAST, DSH_BIN: join(ok.paths.sourcePkg, 'lib', 'bin.js') });
-
-    const bad = sandbox({ kind: 'source', version: '0.0.1', running: false, unit: 'none', enginesNode: '>=99.0.0 || ^99.0.0' });
-    const result = bad.runExpectFailure(['--home', bad.home, '--dsh-source', bad.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(bad.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /engines 要求/u);
-    assert.equal(bad.logIndex('systemctl --user stop'), -1);
-  });
-
-  it('源码模式：单元 PATH 里的 node 与构建用的不是同一份就失败', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js'), FAKE_UNIT_PATH: '/nonexistent/bin' });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /生效 PATH 里找不到 node|不是同一份/u);
-    assert.equal(box.logIndex('systemctl --user start'), -1);
-  });
 });
 
 describe('心跳：医生检查之后仍然足够新', () => {
@@ -887,54 +674,10 @@ describe('校验 systemd 启动参数和环境文件 PATH', () => {
     assert.match(result.stderr, /argv 不是 --profile assistant/u);
     assert.equal(box.logIndex('systemctl --user start'), -1);
   });
-
-  it('env 文件显式清空 PATH：按空值核对源码模式的 node', () => {
-    const box = sandbox({ kind: 'source', version: '0.0.1', running: true, unit: 'none' });
-    // install.sh stub 用 ASSISTANT_CONFIG_DIR（缺省 $FAKE_CONFIG）写 EnvironmentFile，
-    // 而 upgrade.sh 默认的 CONFIG_DIR 是 $HOME/.config/dsh-assistant（沙盒 HOME=fake-home）。
-    const envFile = join(box.root, 'fake-home', '.config', 'dsh-assistant', 'env');
-    box.writeEnvFile(envFile, 'PATH=\n');
-    const result = box.runExpectFailure(['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      { ...FAST, DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /生效 PATH 里找不到 node/u);
-    assert.match(result.stderr, /来源：.*env/u);
-    assert.equal(box.logIndex('systemctl --user start'), -1);
-  });
 });
 
 
-describe('0.2.3-alpha.4 演练暴露的问题：角色绑定、依赖就绪与提交目标', () => {
-  it('双 pnpm：助理侧 12 与源码构建 11.28.5 各用各的，互不冲突', () => {
-    const box = sandbox({
-      kind: 'source',
-      version: '9.9.9',
-      running: false,
-      unit: 'none',
-      pnpmVersion: '12.25.1',
-      packageManagerVersion: '11.28.5',
-      sourcePnpmVersion: '11.28.5'
-    });
-    const stdout = box.run(
-      ['--home', box.home, '--maintenance', '--dsh-source', box.paths.sourceDir],
-      {
-        ...FAST,
-        DSH_BIN: join(box.paths.sourcePkg, 'lib', 'bin.js'),
-        DSH_SOURCE_PNPM_BIN: join(box.root, 'fixture', 'pnpm-source')
-      }
-    );
-    assert.match(stdout, /源码 pnpm\s+\S*pnpm-source（11\.28\.5/u);
-    const lines = box.logLines();
-    const sourceBuild = lines.find((line) => line.startsWith('pnpm-source run build')) ?? '';
-    assert.match(sourceBuild, /manage=true/u, '源码构建必须带 manage=true');
-    assert.ok(sourceBuild.includes('cwd=' + join(box.home, 'dsh-releases')), '构建在发布 worktree 里进行');
-    const sourceInstall = lines.find((line) => line.startsWith('pnpm-source install --frozen-lockfile')) ?? '';
-    assert.match(sourceInstall, /manage=true/u);
-    // 同一轮里助理侧的仓库依赖仍走 major >= 12 那份，且必须 manage=false。
-    const repoInstall = lines.find((line) => line.startsWith('pnpm install --frozen-lockfile')) ?? '';
-    assert.match(repoInstall, /manage=false/u, '助理侧必须带 manage=false');
-    assert.ok(repoInstall.includes('cwd=' + box.repo), '助理侧在仓库根安装');
-  });
+describe('0.2.3-alpha.4 演练暴露的问题：依赖就绪与 dry-run 只读', () => {
 
   it('全新 checkout 缺 js-yaml：先用助理侧 pnpm 补依赖，再继续', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: false, protocol: 'file' });

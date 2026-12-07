@@ -1,4 +1,5 @@
 mod backup;
+mod channel;
 mod health;
 mod logs;
 mod restore;
@@ -18,8 +19,11 @@ pub(crate) const UNIT: &str = "dsh-assistant.service";
 const HELP: &str = "\
 用法：dsh-assistant [--repo <仓库目录>] <命令> [参数]
 
-  install [参数]        安装助手和用户服务
-  upgrade [参数]        检查或升级 DSH 和助手（支持 --sync [--repo-url] [--ref]）
+  install [参数]        安装助手和用户服务（支持 --channel stable|dev、--pin <版本>）
+  upgrade [参数]        检查或升级 DSH 和助手（支持 --sync、--to <版本>、--no-upgrade-dsh）
+  channel [子命令]      查看或切换更新通道（status / set stable|dev）
+  pin [<版本>|--current] 锁定当前实例版本，跳过后续升级
+  unpin                 解除版本锁定，恢复通道追踪
   self-update [参数]    更新 dsh-assistant CLI（--from-release / --from-source）
   backup [参数]         备份已停止的助手实例
   restore [参数]        从备份归档恢复助手实例并重建 Profile
@@ -31,10 +35,9 @@ const HELP: &str = "\
   service <状态操作>    status / start / stop / restart / enable / disable
 
 各子命令均支持 --help。
-部署命令依次从 --repo、DSH_ASSISTANT_REPO、当前目录、数据根下的 repo 缓存定位项目 checkout；
-install 找不到本地 checkout 时，按 --repo-url（默认 GitHub）与 --ref（默认 main）同步到
-数据根下的 repo（数据根由 --home / ASSISTANT_HOME 决定，默认 ~/.dsh-assistant）。
---local 用选中的 checkout，--offline 复用已有的 repo 缓存。两者都跳过 Git 同步。";
+安装前提：宿主机已安装可用的 Node.js（满足 DSH 最低要求）、npm 12 / pnpm 12 与全局 dsh。
+CLI 安装默认使用 stable 通道（GitHub Release 稳定版压缩包），可用 channel set dev 切换开发版；
+源码安装使用本地 checkout（--local / --repo），并支持 pin 锁定提交。";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1).collect()) {
@@ -71,6 +74,9 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
+        Some("channel") => channel::run_channel(&args[1..]).map(|()| 0),
+        Some("pin") => channel::run_pin(&args[1..]).map(|()| 0),
+        Some("unpin") => channel::run_unpin(&args[1..]).map(|()| 0),
         Some("restore") => restore::run(repo.as_deref(), &args[1..]).map(|()| 0),
         Some("uninstall") => uninstall::run(&args[1..]).map(|()| 0),
         Some("self-update") => self_update::run(repo.as_deref(), &args[1..]).map(|()| 0),
@@ -85,9 +91,6 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             upgrade_transaction::cold_rebuild_prepare(&args[1..]).map(|()| 0)
         }
         Some("__upgrade-cold-rebuild-done") => upgrade_transaction::cold_rebuild_done().map(|()| 0),
-        Some("__upgrade-stage-runtime") => {
-            upgrade_transaction::stage_runtime(&args[1..]).map(|()| 0)
-        }
         Some("upgrade") => run_upgrade(repo.as_deref(), &args[1..]),
         Some("service") => {
             if args
@@ -117,30 +120,47 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 "install" => "deploy/install.sh",
                 _ => "deploy/bin/doctor.sh",
             };
-            let rest = &args[1..];
+            let (install_channel, install_pin, rest_owned) = if command == "install" {
+                parse_install_channel_args(&args[1..])?
+            } else {
+                (None, None, args[1..].to_vec())
+            };
+            let rest = rest_owned.as_slice();
             let home = home_dir(rest)?;
-            // 自举或默认缓存同步模式下，先由 CLI 同步 ~/.dsh-assistant/repo，再用同步后的新版脚本执行，
-            // 避免运行旧缓存里的 install.sh 去渲染新版模板，且同一次安装不再联网 fetch 第二遍。
+            let is_dry_or_help = has_flag(rest, "--dry-run")
+                || has_flag(rest, "--help")
+                || has_flag(rest, "-h");
+            // 自举或默认缓存同步模式下，先由 CLI 准备 ~/.dsh-assistant/repo，再用新版脚本执行，
+            // 避免运行旧缓存里的 install.sh 去渲染新版模板，且同一次安装不再重复联网拉取。
             let mut skip_repo_sync = false;
+            let mut installed_bundle: Option<channel::ReleaseBundle> = None;
+            let mut install_mode = "source";
             let install_syncs_cache = command == "install"
                 && repo.is_none()
                 && !has_flag(rest, "--local")
                 && !has_flag(rest, "--link")
                 && !has_flag(rest, "--offline")
-                && !has_flag(rest, "--dry-run")
-                && !has_flag(rest, "--help")
-                && !has_flag(rest, "-h")
-                && home.join("repo").join(".git").is_dir();
+                && !is_dry_or_help
+                && (home.join("repo").join(".git").is_dir()
+                    || install_channel.as_deref() == Some("stable"));
             let root = if install_syncs_cache {
                 skip_repo_sync = true;
-                install_from_remote(rest, &home)?
+                install_mode = "cli";
+                let (dir, bundle) =
+                    install_from_remote(rest, &home, install_channel.as_deref())?;
+                installed_bundle = bundle;
+                dir
             } else {
                 match repo_root(repo.as_deref(), &home)? {
                     Some(root) => root,
                     // 没有本地 checkout 时只有 install 能给出明确参数提示或尝试自举。
                     None if command == "install" => {
                         skip_repo_sync = true;
-                        install_from_remote(rest, &home)?
+                        install_mode = "cli";
+                        let (dir, bundle) =
+                            install_from_remote(rest, &home, install_channel.as_deref())?;
+                        installed_bundle = bundle;
+                        dir
                     }
                     None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
                 }
@@ -150,18 +170,60 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             if skip_repo_sync {
                 child.env("DSH_ASSISTANT_SKIP_REPO_SYNC", "1");
             }
-            exit_status(child.status(), script)
+            let code = exit_status(child.status(), script)?;
+            if command == "install" && code == 0 && !is_dry_or_help && home.exists() {
+                let mut state = channel::load_state(&home);
+                state.install_mode = install_mode.to_owned();
+                if let Some(ch) = install_channel {
+                    state.channel = ch;
+                } else if installed_bundle.is_some() {
+                    state.channel = "stable".to_owned();
+                } else if has_flag(rest, "--ref") || flag_value(rest, "--ref").is_some() {
+                    state.channel = "dev".to_owned();
+                }
+                if let Some(url) = flag_value(rest, "--repo-url") {
+                    state.repo_url = url.to_string_lossy().into_owned();
+                }
+                if let Some(bundle) = &installed_bundle {
+                    state.current_version = Some(bundle.version.clone());
+                    state.current_commit = bundle.commit.clone();
+                } else if let Some(commit) = upgrade_transaction::app_commit(&root) {
+                    state.current_commit = Some(commit);
+                }
+                if let Some(pin) = install_pin {
+                    state.pinned = Some(pin);
+                }
+                let _ = channel::save_state(&home, &state);
+            }
+            Ok(code)
         }
         _ => Err("未知命令，请运行 dsh-assistant --help".into()),
     }
 }
 
 fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8, String> {
-    let (sync, repo_url, repo_ref, forwarded) = parse_upgrade_sync_args(raw_args)?;
+    let (sync, repo_url, repo_ref, to_version, explicit_channel, forwarded) =
+        parse_upgrade_sync_args(raw_args)?;
     let home = home_dir(&forwarded)?;
     let is_dry_or_help = forwarded
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
+    let is_recover = forwarded.iter().any(|arg| arg == "--recover");
+    let no_upgrade_dsh = forwarded.iter().any(|arg| arg == "--no-upgrade-dsh");
+    let dsh_bin_arg = flag_value(&forwarded, "--dsh-bin")
+        .or_else(|| env::var_os("DSH_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+
+    // 锁定检查：已锁定版本且未显式 --to / --dry-run / --help / --recover 时，直接跳过升级。
+    let mut state = channel::load_state(&home);
+    if !is_dry_or_help && !is_recover && to_version.is_none() {
+        if let Some(pinned) = &state.pinned {
+            println!(
+                "upgrade: 当前实例已锁定在版本 {pinned}，跳过升级（如需升级请先执行 dsh-assistant unpin 或传 --to <版本>）"
+            );
+            return Ok(0);
+        }
+    }
 
     // 先记下 repo 当前的 HEAD 与"上一次已确立的 Profile 生效 commit"：--sync 之后
     // 仓库 HEAD 会变，而 Profile 生效版本只能来自上一次升级结果，绝不拿当前 HEAD 冒充。
@@ -170,15 +232,21 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     let previous_effective = upgrade_transaction::previous_effective(&home);
     let head_repo = resolved.clone();
 
-    let root = if sync {
+    let effective_channel = explicit_channel
+        .as_deref()
+        .unwrap_or(state.channel.as_str());
+    let mut synced_release: Option<channel::ReleaseBundle> = None;
+
+    let root = if sync || to_version.is_some() {
         let effective_url = repo_url
             .or_else(|| {
                 env::var("DSH_ASSISTANT_REPO_URL")
                     .ok()
                     .filter(|v| !v.is_empty())
             })
-            .unwrap_or_else(|| DEFAULT_REPO_URL.to_owned());
+            .unwrap_or_else(|| state.repo_url.clone());
         let effective_ref = repo_ref
+            .clone()
             .or_else(|| {
                 env::var("DSH_ASSISTANT_REPO_REF")
                     .ok()
@@ -187,12 +255,63 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
 
         let cache = home.join("repo");
+        let use_stable_release = effective_channel == "stable"
+            && (to_version.is_some()
+                || env::var_os("DSH_ASSISTANT_RELEASE_API_URL").is_some()
+                || (repo_ref.is_none()
+                    && channel::github_slug(&effective_url).is_some()
+                    && !cache.join(".git").is_dir()));
+
         let sync_result = match resolved {
-            None => sync_repo_cache(&home, &effective_url, &effective_ref),
+            None => {
+                if use_stable_release {
+                    sync_release_with_dsh_gate(
+                        &home,
+                        &effective_url,
+                        to_version.as_deref(),
+                        dsh_bin_arg.as_deref(),
+                        no_upgrade_dsh,
+                        is_dry_or_help,
+                    )
+                    .map(|(dir, bundle)| {
+                        synced_release = Some(bundle);
+                        dir
+                    })
+                } else {
+                    sync_repo_cache_with_dsh_gate(
+                        &home,
+                        &effective_url,
+                        &effective_ref,
+                        dsh_bin_arg.as_deref(),
+                        no_upgrade_dsh,
+                    )
+                }
+            }
             Some(root) => {
                 let is_cache = cache.canonicalize().ok().is_some_and(|c| c == root);
                 if is_cache {
-                    sync_repo_cache(&home, &effective_url, &effective_ref)
+                    if use_stable_release {
+                        sync_release_with_dsh_gate(
+                            &home,
+                            &effective_url,
+                            to_version.as_deref(),
+                            dsh_bin_arg.as_deref(),
+                            no_upgrade_dsh,
+                            is_dry_or_help,
+                        )
+                        .map(|(dir, bundle)| {
+                            synced_release = Some(bundle);
+                            dir
+                        })
+                    } else {
+                        sync_repo_cache_with_dsh_gate(
+                            &home,
+                            &effective_url,
+                            &effective_ref,
+                            dsh_bin_arg.as_deref(),
+                            no_upgrade_dsh,
+                        )
+                    }
                 } else if is_git_dirty(&root) {
                     Err(format!(
                         "本地开发仓库 {} 存在未提交改动，拒绝 --sync 覆盖（请先提交/清理，或去掉 --sync）",
@@ -212,9 +331,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             Ok(root) => root,
             Err(error) => {
                 if !is_dry_or_help && home.exists() {
-                    let from_ver = upgrade_transaction::probe_dsh_version(None);
-                    // 同步可能在 checkout 到目标 commit 之后才失败（例如新代码缺部署脚本），
-                    // 所以结束时必须重新读一次 HEAD；Profile 没被碰过，生效版本沿用上一次的。
+                    let from_ver = upgrade_transaction::probe_dsh_version(dsh_bin_arg.as_deref());
                     let cache = home.join("repo");
                     let repo_at_end = head_repo
                         .clone()
@@ -234,7 +351,6 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                         &from_ver,
                         &error,
                         Some(&facts),
-                        // --sync 失败时 Profile 没被碰过：生效运行时仍是原来那份未核实的 dsh。
                         None,
                     );
                 }
@@ -246,21 +362,183 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?
     };
 
-    upgrade_transaction::run(&root, &forwarded, from_app_commit.as_deref())
+    let code = upgrade_transaction::run(&root, &forwarded, from_app_commit.as_deref())?;
+    if code == 0 && !is_dry_or_help && !is_recover && home.exists() {
+        if let Some(bundle) = &synced_release {
+            state.current_version = Some(bundle.version.clone());
+            state.current_commit = bundle.commit.clone();
+            if to_version.is_some() {
+                state.pinned = Some(bundle.version.clone());
+            }
+            let _ = channel::save_state(&home, &state);
+        } else if let Some(commit) = upgrade_transaction::app_commit(&root) {
+            state.current_commit = Some(commit);
+            let _ = channel::save_state(&home, &state);
+        }
+    }
+    Ok(code)
+}
+
+fn sync_release_with_dsh_gate(
+    home: &Path,
+    repo_url: &str,
+    tag: Option<&str>,
+    dsh_bin: Option<&Path>,
+    no_upgrade_dsh: bool,
+    dry_run: bool,
+) -> Result<(PathBuf, channel::ReleaseBundle), String> {
+    let bundle = channel::fetch_release_manifest(repo_url, tag)?;
+    let local_dsh = upgrade_transaction::probe_dsh_version(dsh_bin);
+    if local_dsh.is_empty() {
+        return Err("检测不到可用的本地 dsh：安装与升级前提是宿主机已通过 npm 12 / pnpm 12 安装全局 dsh".into());
+    }
+    if local_dsh != bundle.dsh_baseline && no_upgrade_dsh {
+        return Err(format!(
+            "DSH 版本门禁未通过：目标稳定版 {} 锁定 DSH {}，当前本机为 {}（已指定 --no-upgrade-dsh，未下载/修改应用代码）",
+            bundle.version, bundle.dsh_baseline, local_dsh
+        ));
+    }
+    if dry_run {
+        println!(
+            "upgrade: 目标稳定版 {}（DSH 基线 {}，当前本机 DSH {}）",
+            bundle.version, bundle.dsh_baseline, local_dsh
+        );
+        let existing = home.join("repo");
+        if is_checkout(&existing) {
+            return Ok((existing, bundle));
+        }
+    }
+    let dir = channel::install_release_tarball(home, &bundle)?;
+    Ok((dir, bundle))
+}
+
+fn sync_repo_cache_with_dsh_gate(
+    home: &Path,
+    url: &str,
+    reference: &str,
+    dsh_bin: Option<&Path>,
+    no_upgrade_dsh: bool,
+) -> Result<PathBuf, String> {
+    let target = home.join("repo");
+    if target.join(".git").is_dir() && no_upgrade_dsh {
+        let dir = target.to_string_lossy().into_owned();
+        git(&["-C", &dir, "fetch", "--depth", "1", url, reference])?;
+        let target_baseline = channel::read_git_ref_baseline(&target, "FETCH_HEAD")?;
+        let local_dsh = upgrade_transaction::probe_dsh_version(dsh_bin);
+        if local_dsh.is_empty() {
+            return Err("检测不到可用的本地 dsh：升级前提是宿主机已通过 npm 12 / pnpm 12 安装全局 dsh".into());
+        }
+        if local_dsh != target_baseline {
+            return Err(format!(
+                "DSH 版本门禁未通过：远端目标锁定 DSH {target_baseline}，当前本机为 {local_dsh}（已指定 --no-upgrade-dsh，未切换本地仓库）"
+            ));
+        }
+        git(&["-C", &dir, "checkout", "--force", "--detach", "FETCH_HEAD"])?;
+        return target
+            .canonicalize()
+            .map_err(|error| format!("无法读取仓库路径 {}：{error}", target.display()));
+    }
+    sync_repo_cache(home, url, reference)
+}
+
+fn parse_install_channel_args(
+    args: &[OsString],
+) -> Result<(Option<String>, Option<String>, Vec<OsString>), String> {
+    let mut channel_opt: Option<String> = None;
+    let mut pin_opt: Option<String> = None;
+    let mut forwarded = Vec::with_capacity(args.len());
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--channel") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .filter(|v| *v == "stable" || *v == "dev")
+                    .ok_or("--channel 只支持 stable 或 dev")?;
+                channel_opt = Some(value.to_owned());
+            }
+            Some(text) if text.starts_with("--channel=") => {
+                let value = text.strip_prefix("--channel=").unwrap_or("");
+                if value != "stable" && value != "dev" {
+                    return Err("--channel 只支持 stable 或 dev".into());
+                }
+                channel_opt = Some(value.to_owned());
+            }
+            Some("--pin") => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--pin 需要版本号或提交哈希")?;
+                pin_opt = Some(value.to_string_lossy().into_owned());
+            }
+            Some(text) if text.starts_with("--pin=") => {
+                let value = text.strip_prefix("--pin=").unwrap_or("");
+                if value.is_empty() {
+                    return Err("--pin 需要版本号或提交哈希".into());
+                }
+                pin_opt = Some(value.to_owned());
+            }
+            _ => forwarded.push(arg.clone()),
+        }
+    }
+    Ok((channel_opt, pin_opt, forwarded))
 }
 
 fn parse_upgrade_sync_args(
     args: &[OsString],
-) -> Result<(bool, Option<String>, Option<String>, Vec<OsString>), String> {
+) -> Result<
+    (
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<OsString>,
+    ),
+    String,
+> {
     let mut sync = false;
     let mut repo_url: Option<String> = None;
     let mut repo_ref: Option<String> = None;
+    let mut to_version: Option<String> = None;
+    let mut explicit_channel: Option<String> = None;
     let mut forwarded = Vec::with_capacity(args.len());
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--sync") => sync = true,
+            Some("--to") => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--to 需要目标版本号（如 v2026.12.07）")?;
+                to_version = Some(value.to_string_lossy().into_owned());
+            }
+            Some(text) if text.starts_with("--to=") => {
+                let value = text.strip_prefix("--to=").unwrap_or("");
+                if value.is_empty() {
+                    return Err("--to 需要目标版本号（如 v2026.12.07）".into());
+                }
+                to_version = Some(value.to_owned());
+            }
+            Some("--channel") => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .filter(|v| *v == "stable" || *v == "dev")
+                    .ok_or("--channel 只支持 stable 或 dev")?;
+                explicit_channel = Some(value.to_owned());
+            }
+            Some(text) if text.starts_with("--channel=") => {
+                let value = text.strip_prefix("--channel=").unwrap_or("");
+                if value != "stable" && value != "dev" {
+                    return Err("--channel 只支持 stable 或 dev".into());
+                }
+                explicit_channel = Some(value.to_owned());
+            }
             Some("--repo-url") => {
                 let value = iter
                     .next()
@@ -292,7 +570,14 @@ fn parse_upgrade_sync_args(
             _ => forwarded.push(arg.clone()),
         }
     }
-    Ok((sync, repo_url, repo_ref, forwarded))
+    Ok((
+        sync,
+        repo_url,
+        repo_ref,
+        to_version,
+        explicit_channel,
+        forwarded,
+    ))
 }
 
 fn is_git_dirty(dir: &Path) -> bool {
@@ -387,7 +672,11 @@ pub(crate) fn home_dir(args: &[OsString]) -> Result<PathBuf, String> {
 ///
 /// `--local`、`--link` 和 `--offline` 跳过 Git 同步，因此需要可用的本地 checkout 或缓存。
 /// 返回刚同步好的缓存，调用方让 deploy/install.sh 复用它并跳过重复 Git 同步。
-fn install_from_remote(args: &[OsString], home: &Path) -> Result<PathBuf, String> {
+fn install_from_remote(
+    args: &[OsString],
+    home: &Path,
+    install_channel: Option<&str>,
+) -> Result<(PathBuf, Option<channel::ReleaseBundle>), String> {
     let target = home.join("repo");
     if has_flag(args, "--offline") {
         return Err(format!(
@@ -403,12 +692,51 @@ fn install_from_remote(args: &[OsString], home: &Path) -> Result<PathBuf, String
     let url = flag_value(args, "--repo-url")
         .or_else(|| env::var_os("DSH_ASSISTANT_REPO_URL").filter(|value| !value.is_empty()))
         .map_or_else(|| OsString::from(DEFAULT_REPO_URL), OsString::from);
-    let reference = flag_value(args, "--ref")
-        .or_else(|| env::var_os("DSH_ASSISTANT_REPO_REF").filter(|value| !value.is_empty()))
-        .map_or_else(|| OsString::from(DEFAULT_REPO_REF), OsString::from);
     let url = url.to_string_lossy().into_owned();
-    let reference = reference.to_string_lossy().into_owned();
-    sync_repo_cache(home, &url, &reference)
+    let explicit_ref = flag_value(args, "--ref")
+        .or_else(|| env::var_os("DSH_ASSISTANT_REPO_REF").filter(|value| !value.is_empty()));
+
+    let wants_stable = install_channel == Some("stable")
+        || (install_channel.is_none()
+            && explicit_ref.is_none()
+            && (env::var_os("DSH_ASSISTANT_RELEASE_API_URL").is_some()
+                || channel::github_slug(&url).is_some()));
+
+    if wants_stable {
+        match channel::fetch_release_manifest(&url, None) {
+            Ok(bundle) => {
+                let dsh_bin = env::var_os("DSH_BIN")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let local_dsh = upgrade_transaction::probe_dsh_version(dsh_bin.as_deref());
+                if local_dsh.is_empty() {
+                    return Err(
+                        "安装前提未满足：宿主机未检测到可用的 dsh，请先通过 npm 12 / pnpm 12 全局安装 @deepseek-ai/dsh"
+                            .into(),
+                    );
+                }
+                if local_dsh != bundle.dsh_baseline {
+                    return Err(format!(
+                        "DSH 版本不匹配：稳定版 {} 锁定 DSH {}，当前本机为 {}；请先安装/升级 @deepseek-ai/dsh@{}",
+                        bundle.version, bundle.dsh_baseline, local_dsh, bundle.dsh_baseline
+                    ));
+                }
+                let dir = channel::install_release_tarball(home, &bundle)?;
+                return Ok((dir, Some(bundle)));
+            }
+            Err(error) if install_channel == Some("stable") => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "dsh-assistant: 未拉取到稳定版 Release（{error}），回退到 Git 仓库同步"
+                );
+            }
+        }
+    }
+
+    let reference = explicit_ref
+        .map_or_else(|| DEFAULT_REPO_REF.to_owned(), |v| v.to_string_lossy().into_owned());
+    let dir = sync_repo_cache(home, &url, &reference)?;
+    Ok((dir, None))
 }
 
 /// 将远端仓库同步到 `$DSH_HOME/repo` 缓存目录，返回规范化后的路径。

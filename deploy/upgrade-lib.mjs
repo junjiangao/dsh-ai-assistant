@@ -1714,6 +1714,9 @@ export function readUnitInfo({ unitFile }) {
  * @returns {Record<string, string>}
  */
 export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = UNIT_NAME, systemd = undefined, dryRun = false, probe }) {
+  if (typeof dshSource === 'string' && dshSource !== '') {
+    fail('已移除 --dsh-source（DSH 官方源码构建模式）：仅支持宿主机 npm 12 / pnpm 12 全局安装的 @deepseek-ai/dsh');
+  }
   const systemdAvailable = systemd ?? (run('systemctl', ['--user', 'show-environment']).ok);
   // 生效单元（含 drop-in / EnvironmentFile）优先；读不到才退回磁盘模板。
   /** @type {ReturnType<typeof readUnitInfo> | undefined} */
@@ -1794,46 +1797,26 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
   /** @type {ReturnType<typeof classify>} */
   let classified;
   if (bin === '') {
-    if (distinctSources.length === 1) classified = classify(join(sourceSignals[0].dir, 'apps', 'cli', 'lib', 'bin.js'));
-    else fail('检测不到 dsh：请设置 DSH_BIN、用 --dsh-source 指定官方源码树，或先安装 @deepseek-ai/dsh');
+    fail('检测不到 dsh：本项目的安装与升级前提是宿主机已通过 npm 12 或 pnpm 12 全局安装可用的 @deepseek-ai/dsh');
   } else {
     classified = classify(bin, binSource);
   }
+  if (classified.kind === 'source') {
+    fail('不再支持 DSH 源码构建模式：请改用 npm 12 或 pnpm 12 全局安装 @deepseek-ai/dsh');
+  }
 
   if (unit !== undefined && unit.dshBin !== '' && realpathOrUndefined(unit.dshBin) !== classified.real) {
-    const bothSource = classified.kind === 'source' && gitCommonDir(dirname(dirname(classified.real))) !== undefined;
     fail([
       '生效单元里的 ExecStart 与本次选定的 dsh 不是同一份（参数矛盾）：',
       '  单元（' + unit.unitFile + '）：' + unit.dshBin,
       '  本次                     ：' + classified.bin,
-      bothSource ? '两者在同一个源码仓库里但指向不同文件：确认你要升级的是单元里跑的那一份。' : '',
       '要么用 DSH_BIN 指向单元里那份，要么重跑 install.sh 让单元指向新的一份；不要在两者之间猜。'
-    ].filter((line) => line !== '').join('\n'));
-  }
-  if (distinctSources.length === 1 && classified.kind !== 'source') {
-    fail([
-      '显式指定了官方源码树，但选定的 dsh 不在源码树里（参数矛盾）：',
-      '  --dsh-source = ' + sourceSignals[0].dir,
-      '  dsh          = ' + classified.bin,
-      '请用源码树构建出的 apps/cli/lib/bin.js 作为 DSH_BIN。'
     ].join('\n'));
   }
 
-  // 目标来源：显式给的优先；否则源码安装取"主 checkout"（同一仓库的其它 worktree 用共同目录认亲），
-  // 这样"源码版升到下一基线"不需要手工再指一次路径。
-  const currentSourceRoot = classified.kind === 'source' ? String(classified.root) : '';
-  const currentCommon = currentSourceRoot === '' ? undefined : gitCommonDir(currentSourceRoot);
-  const mainCheckout = currentCommon === undefined ? undefined : dirname(currentCommon);
-  /** @type {string} */
-  let sourceTarget = '';
-  let sourceTargetFrom = '';
-  if (typeof dshSource === 'string' && dshSource !== '') {
-    sourceTarget = resolve(dshSource);
-    sourceTargetFrom = 'explicit';
-  } else if (currentSourceRoot !== '') {
-    sourceTarget = mainCheckout ?? currentSourceRoot;
-    sourceTargetFrom = mainCheckout !== undefined && mainCheckout !== currentSourceRoot ? 'main-checkout' : 'current';
-  }
+  const currentSourceRoot = '';
+  const sourceTarget = '';
+  const sourceTargetFrom = '';
 
   // 生效单元的 EnvironmentFile 必须是我们认得的标准布局，且不能把数据根/dsh 指到别处。
   const envFiles = unit?.envFiles ?? [];
@@ -1922,7 +1905,7 @@ export function planUpgrade({ baseline, dshBin, dshSource, unitFile, unitName = 
     sourcetree: currentSourceRoot,
     sourcetarget: sourceTarget,
     sourcetargetfrom: sourceTargetFrom,
-    sourcecommon: currentCommon ?? '',
+    sourcecommon: '',
     writepath,
     npmprefix,
     webapp: ''
@@ -2009,6 +1992,96 @@ export function pidState({ pidFile }) {
     if (code === 'EPERM') return { state: 'running', pid, code };
     return { state: 'error', pid, code: code || 'EUNKNOWN' };
   }
+}
+
+/**
+ * 读取指定 dsh 可执行文件同树 @deepseek-ai/dsh/package.json 声明的 engines.node。
+ * @param {string | undefined} dshBin
+ * @returns {string | undefined}
+ */
+export function readDshNodeEngines(dshBin) {
+  if (!dshBin) return undefined;
+  const real = realpathOrUndefined(resolve(dshBin));
+  if (!real) return undefined;
+  let dir = dirname(real);
+  // 若是 pnpm shim，读 shim 指向的包目录
+  const target = shimTarget(real);
+  if (target?.dir) {
+    const manifest = readJson(join(target.dir, 'package.json'));
+    if (manifest?.name === DSH_NAME && typeof manifest?.engines?.node === 'string') {
+      return manifest.engines.node;
+    }
+  }
+  for (let depth = 0; depth < 6; depth += 1) {
+    const manifest = readJson(join(dir, 'package.json'));
+    if (manifest?.name === DSH_NAME && typeof manifest?.engines?.node === 'string') {
+      return manifest.engines.node;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+/**
+ * 校验当前 Node.js 版本是否满足 DSH 最低版本要求。
+ * @param {{ dshBin?: string, repoRoot?: string, requiredRange?: string, nodeVersion?: string }} input
+ * @returns {{ node: string, required: string, source: string, ok: string }}
+ */
+export function verifyNodeEngines({ dshBin, repoRoot, requiredRange, nodeVersion = process.versions.node }) {
+  let required = requiredRange?.trim() || '';
+  let source = 'explicit';
+  if (!required) {
+    const fromDsh = readDshNodeEngines(dshBin);
+    if (fromDsh) {
+      required = fromDsh;
+      source = 'dsh';
+    }
+  }
+  if (!required && repoRoot) {
+    const pkg = readJson(join(repoRoot, 'package.json'));
+    if (typeof pkg?.engines?.node === 'string' && pkg.engines.node.trim() !== '') {
+      required = pkg.engines.node.trim();
+      source = 'repo';
+    }
+  }
+  if (!required) {
+    required = '^24.22.3 || >=26.13.1';
+    source = 'default';
+  }
+  const cleanNode = String(nodeVersion).replace(/^v/i, '').trim();
+  const { ok } = satisfiesRange(cleanNode, required);
+  if (!ok) {
+    fail(
+      `当前 Node.js 版本 ${cleanNode} 不满足 DSH 最低要求（${required}，来源：${source}）；请先升级 Node.js 再继续`
+    );
+  }
+  return { node: cleanNode, required, source, ok: 'yes' };
+}
+
+/**
+ * 按宿主机包管理器（npm / pnpm）检查 @deepseek-ai/dsh 的 alpha 通道最新版本。
+ * @param {{ kind: string, npmBin?: string, pnpmBin?: string, dryRun?: boolean }} input
+ * @returns {{ channel: string, latest: string, status: string }}
+ */
+export function checkDshAlphaChannel({ kind, npmBin = 'npm', pnpmBin = 'pnpm', dryRun = false }) {
+  if (dryRun) {
+    return { channel: 'alpha', latest: '', status: 'skipped' };
+  }
+  const tool = kind === 'pnpm' ? pnpmBin : npmBin;
+  const result = run(tool, ['view', `${DSH_NAME}@alpha`, 'version'], {
+    env: kind === 'pnpm' ? pnpmRoleEnv('assistant') : process.env
+  });
+  if (!result.ok) {
+    return { channel: 'alpha', latest: '', status: 'unavailable' };
+  }
+  const latest = result.out.split('\n').at(-1)?.trim().replace(/^['"]|['"]$/g, '') ?? '';
+  return {
+    channel: 'alpha',
+    latest,
+    status: latest ? 'ok' : 'unavailable'
+  };
 }
 
 /** @param {string[]} argv @returns {{ command: string, flags: Record<string, string> }} */
@@ -2208,9 +2281,27 @@ export function main(argv) {
       emit(pidState({ pidFile: flags.file ?? fail('缺少 --file') }));
       return 0;
     }
-    process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|source-verify|source-worktree|'
-      + 'source-build-verify|install-tree|profile|freshness|toolinfo|unit|unit-effective|unit-state|unit-binding|unit-match|'
-      + 'env-check|writable|preset-clean|toolchain|pnpm-binding|heartbeat|pid> [--key value]\n');
+    if (command === 'node-check') {
+      emit(verifyNodeEngines({
+        ...(flags['dsh-bin'] === undefined ? {} : { dshBin: flags['dsh-bin'] }),
+        ...(flags.repo === undefined ? {} : { repoRoot: flags.repo }),
+        ...(flags.range === undefined ? {} : { requiredRange: flags.range }),
+        ...(flags['node-version'] === undefined ? {} : { nodeVersion: flags['node-version'] })
+      }));
+      return 0;
+    }
+    if (command === 'dsh-alpha') {
+      emit(checkDshAlphaChannel({
+        kind: flags.kind ?? 'pnpm',
+        ...(flags['npm-bin'] === undefined ? {} : { npmBin: flags['npm-bin'] }),
+        ...(flags['pnpm-bin'] === undefined ? {} : { pnpmBin: flags['pnpm-bin'] }),
+        dryRun: flags['dry-run'] !== undefined
+      }));
+      return 0;
+    }
+    process.stderr.write('用法：node deploy/upgrade-lib.mjs <plan|classify|npm-global|'
+      + 'install-tree|profile|freshness|toolinfo|unit|unit-effective|unit-state|unit-binding|unit-match|'
+      + 'env-check|writable|preset-clean|pnpm-binding|heartbeat|pid|node-check|dsh-alpha> [--key value]\n');
     return 2;
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');

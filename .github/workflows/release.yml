@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2026.12.07); defaults to current ref name'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to publish'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm 12
+        uses: pnpm/action-setup@v4
+        with:
+          version: '12'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install baseline DSH for preset verification
+        run: |
+          BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" deploy/gen-preset.mjs | head -n 1)"
+          echo "DSH_BASELINE=$BASELINE" >> "$GITHUB_ENV"
+          pnpm add -g "@deepseek-ai/dsh@$BASELINE"
+
+      - name: Run JS typecheck, tests, and preset check
+        run: pnpm verify
+
+      - name: Run Rust test suite
+        run: cargo test --locked
+
+  build-cli:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            asset: dsh-assistant-linux-x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            asset: dsh-assistant-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build dsh-assistant release binary
+        run: |
+          cargo build --release --locked
+          cp target/release/dsh-assistant "${{ matrix.asset }}"
+          chmod +x "${{ matrix.asset }}"
+          ./"${{ matrix.asset }}" --version
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.arch }}
+          path: ${{ matrix.asset }}
+
+  publish:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/cli
+          merge-multiple: true
+
+      - name: Build release tarball and manifest
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          args=(--version "$TAG" --out-dir dist/release)
+          for bin in dist/cli/dsh-assistant-*; do
+            [ -f "$bin" ] && args+=(--cli-asset "$bin")
+          done
+          node deploy/build-release.mjs "${args[@]}"
+          ls -la dist/release
+          cat dist/release/release-manifest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$RELEASE_TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+          else
+            gh release create "$TAG" dist/release/* \
+              --title "$TAG" \
+              --generate-notes
+          fi

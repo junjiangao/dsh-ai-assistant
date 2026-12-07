@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { buildRelease, sha256File } from '../build-release.mjs';
+import { checkDshAlphaChannel, verifyNodeEngines } from '../upgrade-lib.mjs';
+
+/** @type {string[]} */
+const cleanup = [];
+afterEach(() => {
+  while (cleanup.length > 0) {
+    const dir = cleanup.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('deploy/build-release.mjs', () => {
+  it('生成稳定版压缩包、release-manifest.json 与 SHA256SUMS', () => {
+    const root = mkdtempSync(join(tmpdir(), 'build-release-test-'));
+    cleanup.push(root);
+    const fakeRepo = join(root, 'repo');
+    const outDir = join(root, 'dist');
+    const fakeCli = join(root, 'dsh-assistant-linux-x86_64');
+    mkdirSync(join(fakeRepo, 'deploy'), { recursive: true });
+    writeFileSync(
+      join(fakeRepo, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-ai-assistant',
+        engines: { node: '^24.22.3 || >=26.13.1', npm: '>=12', pnpm: '>=12' }
+      })
+    );
+    writeFileSync(
+      join(fakeRepo, 'deploy', 'gen-preset.mjs'),
+      "const BASELINE_VERSION = '0.2.3-alpha.4';\n"
+    );
+    writeFileSync(fakeCli, '#!/bin/sh\necho dsh-assistant 0.1.0\n');
+
+    const result = buildRelease({
+      version: 'v2026.12.07',
+      outDir,
+      cliAssets: [fakeCli],
+      repoRoot: fakeRepo
+    });
+
+    assert.equal(result.manifest.version, 'v2026.12.07');
+    assert.equal(result.manifest.dshBaseline, '0.2.3-alpha.4');
+    assert.equal(result.manifest.dshChannel, 'alpha');
+    assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
+    assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
+    assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
+    assert.equal(result.manifest.cliAssets.length, 1);
+    assert.equal(result.manifest.cliAssets[0].os, 'linux');
+    assert.equal(result.manifest.cliAssets[0].arch, 'x86_64');
+    assert.ok(existsSync(join(outDir, 'dsh-assistant-linux-x86_64')));
+
+    const sums = readFileSync(result.sumsPath, 'utf8');
+    assert.match(sums, /dsh-ai-assistant-v2026\.12\.07\.tar\.gz/u);
+    assert.match(sums, /dsh-assistant-linux-x86_64/u);
+    assert.match(sums, /release-manifest\.json/u);
+  });
+});
+
+describe('verifyNodeEngines 与 checkDshAlphaChannel', () => {
+  it('按 DSH engines.node 复合范围校验当前 Node 版本', () => {
+    const ok24 = verifyNodeEngines({ requiredRange: '^24.22.3 || >=26.13.1', nodeVersion: '24.23.0' });
+    assert.equal(ok24.ok, 'yes');
+    const ok26 = verifyNodeEngines({ requiredRange: '^24.22.3 || >=26.13.1', nodeVersion: '26.14.0' });
+    assert.equal(ok26.ok, 'yes');
+    assert.throws(
+      () => verifyNodeEngines({ requiredRange: '^24.22.3 || >=26.13.1', nodeVersion: '22.18.0' }),
+      /不满足 DSH 最低要求/u
+    );
+  });
+
+  it('dry-run 时跳过 alpha 通道联网查询', () => {
+    const res = checkDshAlphaChannel({ kind: 'pnpm', dryRun: true });
+    assert.equal(res.channel, 'alpha');
+    assert.equal(res.status, 'skipped');
+  });
+});

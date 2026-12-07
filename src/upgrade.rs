@@ -30,24 +30,14 @@ pub fn probe(args: &[OsString]) -> Result<(), String> {
         return Err("pnpm 全局与 npm 全局均安装了 DSH。请用 --dsh-bin 明确选择要升级的安装".into());
     }
 
-    let install = real
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .and_then(|root| {
-            package(&root.join("apps/cli"), &real, "source").map(|mut install| {
-                install.root = root.to_owned();
-                install
-            })
-        })
-        .or_else(|| {
-            pnpm.into_iter()
-                .find(|(shim, _)| shim == &real)
-                .map(|(_, install)| install)
-        })
+    let install = pnpm
+        .into_iter()
+        .find(|(shim, _)| shim == &real)
+        .map(|(_, install)| install)
         .or_else(|| npm.into_iter().find(|install| install.entry == real))
         .ok_or_else(|| {
             format!(
-                "无法从磁盘确认 {} 的 DSH 安装来源。请核对 npm/pnpm 全局安装或 DSH 源码 checkout",
+                "无法从磁盘确认 {} 的 DSH 安装来源。仅支持宿主机 npm 12 / pnpm 12 全局安装的 @deepseek-ai/dsh",
                 bin.display()
             )
         })?;

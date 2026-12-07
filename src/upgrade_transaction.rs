@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -265,9 +265,6 @@ fn arguments(args: &[OsString]) -> Result<(PathBuf, bool, Option<PathBuf>), Stri
             }
         } else {
             other = true;
-            if arg == "--dsh-source" && iter.next().is_none() {
-                return Err(format!("{} 需要路径", arg.to_string_lossy()));
-            }
         }
     }
     if recover && other {
@@ -498,57 +495,6 @@ pub(crate) fn write_upgrade_result_with(
     Ok(())
 }
 
-pub fn stage_runtime(args: &[OsString]) -> Result<(), String> {
-    let [home, version] = args else {
-        return Err("独立 DSH 发布参数无效".into());
-    };
-    let journal = journal_path()?;
-    let version = version
-        .to_str()
-        .filter(|value| {
-            !value.is_empty()
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        })
-        .ok_or("无效的 DSH 基线版本")?;
-    let releases = Path::new(home).join("dsh-releases");
-    fs::create_dir_all(&releases).map_err(|error| format!("无法准备 DSH 发布目录：{error}"))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let release = releases.join(format!("npm-{version}-{nonce}"));
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&release)
-        .map_err(|error| error.to_string())?;
-    let result = execute(
-        Command::new("npm")
-            .args(["install", "--global", "--no-audit", "--no-fund", "--prefix"])
-            .arg(&release)
-            .arg(format!("@deepseek-ai/dsh@{version}"))
-            .stdout(Stdio::null()),
-        "准备隔离 DSH 运行时",
-    );
-    if let Err(error) = result {
-        let _ = fs::remove_dir_all(&release);
-        return Err(error);
-    }
-    // 记进事务：回滚时只删"本次新建"的这一个目录，旧实例在用的 release 目录绝不动。
-    //
-    // 包管理器路径先 stage_runtime 再 checkpoint（checkpoint 要停服，暂存必须在停服之前完成），
-    // 此时 state.json 还不存在：先写一份 staging 记录，checkpoint 会把 stagedRuntime 带进正式记录。
-    let mut record = match read_journal(&journal)? {
-        Some(record) => record,
-        None => json!({ "phase": "staging" }),
-    };
-    record["stagedRuntime"] = json!(release.to_str().ok_or("无法编码隔离运行时路径")?);
-    write_journal(&journal, &record)?;
-    println!("{}", release.join("bin/dsh").display());
-    Ok(())
-}
-
 pub fn start() -> Result<(), String> {
     let journal = journal_path()?;
     let record = read_journal(&journal)?.ok_or("缺少升级回滚点")?;
@@ -615,13 +561,6 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
         "fromDshVersion": declared_from_version(),
         "previousEffectiveAppCommit": previous_effective(home),
         "wait": wait.as_secs() });
-    // stage_runtime 先于 checkpoint 执行时已把 stagedRuntime 写进 staging 记录：
-    // 整段覆盖会把它丢掉，回滚就不知道本轮新建的是哪一份隔离运行时。
-    if let Some(staged) = read_journal(&journal)? {
-        if let Some(path) = staged["stagedRuntime"].as_str().filter(|path| !path.is_empty()) {
-            record["stagedRuntime"] = json!(path);
-        }
-    }
     write_journal(&journal, &record)?;
     if running {
         println!("upgrade: 停止用户服务，进入升级切换");
@@ -824,12 +763,6 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
         // 已提交：Profile 就是新内容，不能回滚。补齐结果文件后再清理（顺序不能反）。
         return finish_committed(home, journal);
     }
-    if phase == "staging" {
-        // 只有 stage_runtime 落过盘、还没 checkpoint：Profile 与服务从未被碰过，
-        // 回滚只需要清掉本轮新建的隔离运行时。
-        cleanup_staged_runtime(home, &record)?;
-        return remove_journal(journal);
-    }
     let managed = record["managed"]
         .as_bool()
         .ok_or("升级恢复日志缺少服务管理状态")?;
@@ -903,55 +836,7 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
         wait_healthy(repo, home, wait, since)?;
         println!("upgrade: 回滚后旧服务与心跳已恢复");
     }
-    // 清理排在"旧服务已恢复运行 + 心跳正常"之后：它只是磁盘收尾，
-    // 绝不能因为清理失败把已经跑起来的旧实例判成回滚尚未完成。
-    cleanup_staged_runtime(home, &record)?;
     remove_journal(journal)
-}
-
-/// 回滚时清理本次新建的隔离运行时（stage_runtime 记进 journal 的 stagedRuntime）。
-///
-/// 只认 journal 记下的那一个目录，且必须直接位于 <home>/dsh-releases 下：旧实例正在用的
-/// release 目录、以及任何被写坏的路径都不动（宁可留垃圾，也不能删错）。
-///
-/// 除"越界"这一条安全防护外，其余失败（父目录已不在、stat 出错、删除出错）只打印警告：
-/// 清理是磁盘收尾，不能把已经恢复好的旧 Profile 与旧服务判成回滚失败。
-fn cleanup_staged_runtime(home: &Path, record: &Value) -> Result<(), String> {
-    let Some(staged) = record["stagedRuntime"].as_str().filter(|path| !path.is_empty()) else {
-        return Ok(());
-    };
-    let staged = PathBuf::from(staged);
-    let releases = home.join("dsh-releases");
-    let inside = match (staged.parent().map(Path::canonicalize), releases.canonicalize()) {
-        (Some(Ok(parent)), Ok(releases)) => parent == releases,
-        // 父目录或 dsh-releases 已经不在（回滚前就没建成、已被清理、或路径读不出来）：
-        // 没有可删的东西，也不该由清理阻断回滚。
-        _ => {
-            println!(
-                "upgrade: 跳过隔离运行时清理（{} 不可用）：{}",
-                releases.display(),
-                staged.display()
-            );
-            return Ok(());
-        }
-    };
-    if !inside {
-        return Err(format!(
-            "事务记录的隔离运行时不在 {} 下，拒绝清理：{}",
-            releases.display(),
-            staged.display()
-        ));
-    }
-    match present(&staged) {
-        Ok(true) => match fs::remove_dir_all(&staged) {
-            Ok(()) => println!("upgrade: 已清理本次新建的隔离运行时 {}", staged.display()),
-            // 清理失败不改变"回滚成功"的结论：Profile 已经恢复，残留目录只是磁盘垃圾。
-            Err(error) => println!("upgrade: 无法清理隔离运行时 {}：{error}", staged.display()),
-        },
-        Ok(false) => {}
-        Err(error) => println!("upgrade: 无法检查隔离运行时 {}：{error}", staged.display()),
-    }
-    Ok(())
 }
 
 fn wait_stopped(repo: &Path, home: &Path, managed: bool, wait: Duration) -> Result<(), String> {
@@ -1255,30 +1140,5 @@ mod tests {
         // 不带参数：老调用方仍然可用（提交后按旧行为探测）。
         assert_eq!(commit_target(&[]).unwrap(), (None, None));
         assert!(commit_target(&[OsString::from("--nope")]).is_err());
-    }
-
-    #[test]
-    fn rollback_cleanup_touches_only_the_recorded_staged_runtime() {
-        let base = env::temp_dir().join(format!("dsh-staged-cleanup-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let releases = base.join("dsh-releases");
-        let previous = releases.join("npm-0.2.3-alpha.3-1");
-        let fresh = releases.join("npm-0.2.3-alpha.4-2");
-        for dir in [&previous, &fresh] {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join("marker"), "x").unwrap();
-        }
-        cleanup_staged_runtime(&base, &json!({ "stagedRuntime": fresh.to_str().unwrap() })).unwrap();
-        assert!(!fresh.exists(), "本次新建的隔离运行时必须被清理");
-        assert!(previous.exists(), "旧实例在用的 release 目录不能动");
-
-        let outside = base.join("elsewhere");
-        fs::create_dir_all(&outside).unwrap();
-        let bad = json!({ "stagedRuntime": outside.to_str().unwrap() });
-        assert!(cleanup_staged_runtime(&base, &bad).is_err(), "dsh-releases 之外的路径一律拒绝清理");
-        assert!(outside.exists());
-
-        cleanup_staged_runtime(&base, &json!({})).unwrap();
-        let _ = fs::remove_dir_all(&base);
     }
 }
