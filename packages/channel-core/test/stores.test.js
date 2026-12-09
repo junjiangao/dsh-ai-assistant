@@ -72,6 +72,30 @@ describe('ChannelStores', () => {
     assert.equal(stores.ledger.all()[0].state, 'final');
   });
 
+  it('账本：待投递分段跨重启保留，限额只淘汰最早结算的历史', async () => {
+    const { dir, clock, tick } = fixture();
+    const options = { dir, channel: 'telegram', ledgerLimit: 1, clock };
+    const { ledger } = new ChannelStores(options);
+    const route = { routeKey: 'telegram:default:42:', sessionId: 's', kind: /** @type {const} */ ('user') };
+    const pending = await ledger.open({ ...route, turn: 1 });
+    /** @type {import('../src/final-delivery.js').Segment[]} */
+    const segments = [{ kind: 'text', text: '待投递', status: 'pending' }];
+    await ledger.draft(pending.id, { segments });
+    const slow = await ledger.open({ ...route, turn: 2 });
+    const fast = await ledger.open({ ...route, turn: 3 });
+    await ledger.abandon(fast.id, 'cancelled');
+    tick(1);
+    const final = { messageId: 'm', text: '终稿', finalHash: 'abc' };
+    assert.equal((await ledger.finalize(slow.id, final)).written, true);
+
+    const reloaded = new ChannelStores(options).ledger;
+    assert.deepEqual(reloaded.openFor(route.routeKey).map((entry) => entry.id), [pending.id]);
+    assert.deepEqual(reloaded.findByTurn('s', 1)?.segments, segments);
+    assert.equal(reloaded.findByTurn('s', 3), undefined);
+    assert.equal(reloaded.findByTurn('s', 2)?.state, 'final');
+    assert.equal((await reloaded.finalize(slow.id, final)).written, false);
+  });
+
   it('提问记录：pendingForRoute 同时给出 open 与 expired，已结算的不再出现', async () => {
     const { dir, clock } = fixture();
     const stores = new ChannelStores({ dir, channel: 'telegram', clock });

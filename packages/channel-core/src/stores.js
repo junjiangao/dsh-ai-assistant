@@ -259,8 +259,6 @@ export class ChannelStores {
             updatedAt: now
           };
           data.entries.push(entry);
-          const overflow = data.entries.length - self.#ledgerLimit;
-          if (overflow > 0) data.entries.splice(0, overflow);
           return entry;
         });
       },
@@ -299,6 +297,7 @@ export class ChannelStores {
           entry.text = final.text;
           entry.finalHash = final.finalHash;
           entry.updatedAt = self.#clock.now();
+          trimClosedHistory(data, self.#ledgerLimit, entry);
           return { written: true, entry };
         });
       },
@@ -315,6 +314,7 @@ export class ChannelStores {
           entry.state = 'aborted';
           entry.abandonReason = reason;
           entry.updatedAt = self.#clock.now();
+          trimClosedHistory(data, self.#ledgerLimit, entry);
         });
       },
       /** @param {string} id @param {number} epoch */
@@ -326,6 +326,7 @@ export class ChannelStores {
           if(entry.segments)entry.segments=structuredClone(entry.segments);
           for(const part of entry.segments ?? [])if(part.status==='sending'){part.status='unknown';part.error='通道停止时平台回执未确认';}
           entry.updatedAt=self.#clock.now();
+          trimClosedHistory(data, self.#ledgerLimit, entry);
         });
       },
       /**
@@ -440,6 +441,21 @@ export class ChannelStores {
  */
 function findEntry(entries, id) {
   return /** @type {LedgerEntry[]} */ (entries).find((entry) => entry.id === id);
+}
+
+/**
+ * 限额只算已结算历史；保留原数组的开单顺序供 findByTurn 查询。
+ * @param {{entries: LedgerEntry[]}} data
+ * @param {number} limit
+ * @param {LedgerEntry} latest 本次结算的记录，同一毫秒内优先保留
+ */
+function trimClosedHistory(data, limit, latest) {
+  if (data.entries.length <= limit) return;
+  const closed = data.entries.filter((entry) => entry.state === 'final' || entry.state === 'aborted');
+  if (closed.length <= limit) return;
+  closed.sort((a, b) => a.updatedAt - b.updatedAt || Number(a === latest) - Number(b === latest));
+  const expired = new Set(closed.slice(0, closed.length - limit));
+  data.entries = data.entries.filter((entry) => !expired.has(entry));
 }
 
 /**
