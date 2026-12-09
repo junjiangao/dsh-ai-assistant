@@ -122,6 +122,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
   }
 
   return { revokeChannel:(/** @type {string} */ channel)=>{for(const entry of pending.values())if(entry.route.channel===channel)entry.settle?.('cancelled');},request, handleEvent, skip, dispose,
+    hasPendingSession: (/** @type {string} */ id) => [...pending.values()].some((entry) => entry.sessionId === id),
     pendingRefs: (/** @type {string} */ key, /** @type {string} */ owner) =>
       pendingFor(key, owner).map((entry) => 'ap-' + entry.nonce) };
 }

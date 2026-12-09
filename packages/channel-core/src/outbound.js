@@ -1124,6 +1124,11 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       }).catch(() => undefined);
     } finally {
       stopTyping(current);
+      if (current.kind === 'user' && config.sessionIdleTimeoutMs > 0) {
+        await resolved.stores.routes.touch(resolved.routeKey, sessionId).catch((error) => {
+          logger.warn('channel-core: 无法更新 IM 会话活动时间：' + messageOf(error));
+        });
+      }
       deliveries.delete(keyOf(resolved.routeKey, sessionId, turn));
       // 无论成功、失败还是抛错都要释放终稿处理权，否则这一回合以后再也进不来。
       finalizing.delete(turnKey);

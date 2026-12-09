@@ -173,12 +173,14 @@ export class ChannelStores {
       /**
        * @param {string} key
        * @param {{ sessionId: string, agentPreset?: string, userId?: string, cwd?: string, topic?: string }} binding
-       * @returns {Promise<RouteEntry>}
+       * @param {(previous: RouteEntry | undefined) => boolean} [ifCurrent] 在落盘前同步复核换绑条件
+       * @returns {Promise<RouteEntry | undefined>}
        */
-      async bind(key, binding) {
+      async bind(key, binding, ifCurrent) {
         return await self.#routeStore.update((data) => {
           const now = self.#clock.now();
           const previous = data.routes[key];
+          if (ifCurrent && !ifCurrent(previous)) return undefined;
           const entry = {
             sessionId: binding.sessionId,
             ...(binding.agentPreset === undefined ? {} : { agentPreset: binding.agentPreset }),
@@ -196,6 +198,16 @@ export class ChannelStores {
           return entry;
         });
       },
+      /** 延续活动时间，只可更新仍指向该会话的路由；晚到回合不能刷新替换后的会话。
+       * @param {string} key @param {string} sessionId
+       */
+      async touch(key, sessionId) {
+        await self.#routeStore.update((data) => {
+          const entry = data.routes[key];
+          if (entry?.sessionId !== sessionId) return;
+          entry.lastActiveAt = Math.max(entry.updatedAt, entry.lastActiveAt ?? 0, self.#clock.now());
+        });
+      },
       /** Move an idle, owned session between private-chat topics in one atomic state write.
        * @param {{from:string,to:string,sessionId:string,userId:string,allowed:()=>boolean}} input */
       async transfer(input) {
@@ -208,7 +220,8 @@ export class ChannelStores {
           for (const key of Object.keys(history)) history[key] = history[key].filter((/** @type {string} */ id) => id !== input.sessionId);
           if (source.sessionId === input.sessionId) delete data.routes[input.from];
           if (target && target.sessionId !== input.sessionId) history[input.to] = [...new Set([target.sessionId, ...(history[input.to] ?? [])])].slice(0, 50);
-          data.routes[input.to] = { ...source, sessionId: input.sessionId, updatedAt: self.#clock.now() };
+          const { lastActiveAt: _lastActiveAt, ...binding } = source;
+          data.routes[input.to] = { ...binding, sessionId: input.sessionId, updatedAt: self.#clock.now() };
           return true;
         });
       },
@@ -438,6 +451,7 @@ function findEntry(entries, id) {
  * @property {string} [userId] 绑定时记下平台用户 id，用于"推给 owner"（身份 diff、告警）
  * @property {number} createdAt
  * @property {number} updatedAt
+ * @property {number} [lastActiveAt] 最近一次已接收的 IM 输入或该 IM 回合结算
  */
 
 /**

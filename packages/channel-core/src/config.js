@@ -20,6 +20,7 @@ import { resolveWatchdogConfig } from './watchdog.js';
  * @property {number} maxMessageChars 平台单条消息长度上限（超出的终稿分条发送）
  * @property {number} heartbeatIntervalMs 心跳写盘间隔
  * @property {number} questionTimeoutMs 阻塞式提问的兜底超时
+ * @property {number} sessionIdleTimeoutMs IM 会话闲置后换新的阈值；0 关闭
  * @property {number} adapterDrainTimeoutMs 通道排空期限
  * @property {number} adapterStopTimeoutMs 传输停止期限
  * @property {number} taskTimeoutMs 后台任务执行期限，0 表示不限时
@@ -90,6 +91,7 @@ export function resolveCoreConfig(raw = {}, env = process.env, home = homedir())
     maxMessageChars: integer('maxMessageChars', 4000, 200),
     heartbeatIntervalMs: integer('heartbeatIntervalMs', 30000, 1000),
     questionTimeoutMs: integer('questionTimeoutMs', 600000, 1000),
+    sessionIdleTimeoutMs: integer('sessionIdleTimeoutMs', 6 * 60 * 60 * 1000, 0),
     adapterDrainTimeoutMs:integer('adapterDrainTimeoutMs',15000,1),
     adapterStopTimeoutMs:integer('adapterStopTimeoutMs',5000,1),
     taskTimeoutMs,

@@ -25,6 +25,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {ReturnType<import('./group-routing.js').createGroupClaims>} [deps.claimGroup]
  * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} [deps.entryPolicy]
  * @param {(key:string)=>boolean} [deps.hasActiveTurn]
+ * @param {(channel:string,sessionId:string)=>boolean} [deps.holdsSession] 宿主运行、终稿在途或审批中
  * @param {import('./util.js').Clock} deps.clock
  * @param {{ debug: (m: string) => void, info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} deps.logger
  * @param {import('./audit.js').AuditLog} deps.audit
@@ -44,7 +45,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
+export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
   /**
    * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
    *
@@ -271,6 +272,43 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       }
       let repaired = false;
       let createdNow = false;
+      // 先校验角色，再检查闲置：角色切换所接回的历史会话不应马上过期。
+      // 即便建新会话期间宿主刚开始工作，落盘前的同步检查也会保留旧绑定。
+      const idleMs = config.sessionIdleTimeoutMs;
+      /** @param {import('./stores.js').RouteEntry | undefined} current */
+      const canRotate = (current) => {
+        if (!hasInput || idleMs <= 0 || !current || current.sessionId !== sessionId ||
+            state.inFlight.has(rk) || holdsSession?.(event.channel, current.sessionId) || hasActiveTurn?.(rk)) return false;
+        const now = clock.now();
+        const lastActive = Math.max(current.updatedAt, current.lastActiveAt ?? 0);
+        if (!Number.isFinite(lastActive) || now - lastActive < idleMs) return false;
+        // 兼容旧路由文件，也覆盖回合账本已落盘但活动时间尚未保存的情形。
+        if (stores.ledger.all().some((entry) =>
+          entry.routeKey === rk && entry.sessionId === current.sessionId && entry.kind === 'user' && now - entry.updatedAt < idleMs)) return false;
+        return !stores.approvals.openForSession(current.sessionId).length && !stores.ledger.openFor(rk).some((entry) =>
+          entry.sessionId === current.sessionId && entry.segments !== undefined);
+      };
+      if (binding && binding.sessionId === sessionId && canRotate(binding)) {
+        // 群聊由另一位白名单成员触发时，不改变既有历史的归属；已撤销的 owner 则不继承。
+        const owner = binding.userId !== undefined && (!isAuthorized || isAuthorized({ ...event, userId: binding.userId }))
+          ? binding.userId : event.userId;
+        const topic = { name: event.topic?.name ?? binding.topic,
+          cwd: roleCwd ?? event.topic?.cwd ?? binding.cwd, preset: event.topic?.preset ?? binding.agentPreset };
+        const created = await createSession(topic, selected?.role, false);
+        if ('error' in created) {
+          // 自动换会话失败时，保持旧会话可用，不让闲置检查阻断入站。
+          logger.warn('channel-core: IM 闲置换会话失败，将继续使用旧会话：' + messageOf(created.error));
+        } else if (await bindRoute(stores, rk, { ...event, topic, userId: owner }, created,
+          (current) => (!isAuthorized || isAuthorized(event)) && canRotate(current))) {
+          audit.record('session-idle-rotated', { channel: event.channel, routeKey: rk, priorSessionId: sessionId, sessionId: created.sessionId });
+          sessionId = created.sessionId;
+          createdNow = true;
+        }
+        if (!createdNow && stores.routes.get(rk)?.sessionId !== sessionId) {
+          // 其他私聊话题可能在异步建会话期间迁走了旧会话；这里不向被迁走的会话提交。
+          return { status: 'failed', error: new Error('IM 路由已变更，等待消息重投') };
+        }
+      }
       if (sessionId === undefined) {
         const created = await createSession(event.topic, selected?.role);
         if ('error' in created) {
@@ -368,6 +406,11 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
 
       audit.record('inbound-submitted', { channel: event.channel, chatId: event.chatId, sessionId, requestId, mode: inserting ? 'steer' : 'queue' });
       const result = await settleEvent('accepted', { sessionId });
+      if (idleMs > 0) {
+        await stores.routes.touch(rk, sessionId).catch((error) => {
+          logger.warn('channel-core: 无法更新 IM 会话活动时间：' + messageOf(error));
+        });
+      }
       if (inserting && reply !== undefined) {
         void reply.finish('已受理插话，结果将随当前回合回复。').catch((error) => logger.warn('企微插话回执失败：' + messageOf(error)));
       } else if (promptMode !== undefined && reply === undefined) {
@@ -399,9 +442,10 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    * 按话题规则建会话；规则里的 preset/cwd 坏了就回退默认，而不是让这个聊天永久失败。
    * @param {{ name?: string, preset?: string, cwd?: string } | undefined} topic
    * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} [role]
+   * @param {boolean} [allowTopicFallback] 自动轮换不能静默放弃原工作区或预设
    * @returns {Promise<{ sessionId: string, agentPreset?: string, cwd?: string } | { error: unknown }>}
    */
-  async function createSession(topic, role) {
+  async function createSession(topic, role, allowTopicFallback = true) {
     // 话题规则里的 cwd 优先；没写就用默认工作区（$DSH_HOME/workspace），
     // 这样每个新会话都落在同一个被 Web 归组的工作区里，而不是各自以家目录为根。
     const topicCwd = typeof topic?.cwd === 'string' ? topic.cwd : undefined;
@@ -414,7 +458,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     try {
       return createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
     } catch (error) {
-      if (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model || role.persona)) return { error };
+      if (!allowTopicFallback || (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model || role.persona))) return { error };
       // 只有话题里真的写了东西才值得回退重试：否则这次失败与"话题规则"无关。
       if (topicPreset === undefined && topicCwd === undefined) return { error };
       logger.warn(`channel-core: 话题规则建会话失败（${messageOf(error)}），回退默认配置`);
@@ -434,16 +478,16 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    * @param {string} rk
    * @param {import('./protocol.js').InboundEvent} event
    * @param {{ sessionId: string, agentPreset?: string, cwd?: string }} created
-   * @returns {Promise<void>}
+   * @param {(previous: import('./stores.js').RouteEntry | undefined) => boolean} [ifCurrent]
    */
-  async function bindRoute(stores, rk, event, created) {
-    await stores.routes.bind(rk, {
+  async function bindRoute(stores, rk, event, created, ifCurrent) {
+    return await stores.routes.bind(rk, {
       sessionId: created.sessionId,
       userId: event.userId,
       ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
       cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir,
       ...(event.topic?.name === undefined ? {} : { topic: event.topic.name })
-    });
+    }, ifCurrent);
   }
 
   return { ingest };

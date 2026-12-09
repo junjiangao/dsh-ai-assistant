@@ -421,6 +421,11 @@ export function apply(ctx, rawConfig = {}) {
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
     entryPolicy,
     hasActiveTurn: outbound.hasActiveTurn,
+    holdsSession: (channel, sessionId) => {
+      const status = ctx.get('agents')?.get?.(sessionId)?.status;
+      return (status !== undefined && status !== 'idle') ||
+        outbound.ownsSession(channel, sessionId) || approvals.hasPendingSession(sessionId);
+    },
     // 入站提前打一次「正在输入」：适配器不支持 typing 时返回 undefined，由 inbound 自己跳过。
     typing: (route) => {
       const adapter = adapterFor(route.channel);
