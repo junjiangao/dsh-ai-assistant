@@ -205,3 +205,49 @@ test('群首响、点名额度和持久化轮询对多个机器人得出一致�
   assert.deepEqual(list(rotate, 'c'), [false, false, true]);
   assert.deepEqual(list(rotate, undefined), [true, false, false]);
 });
+
+test('首条文本、/task start 和 /model 按同一话题建父会话；后续委派复用它', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  const cwd = join(fake.home, 'workspace', 'docs');
+  mkdirSync(cwd, { recursive: true });
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] }, agents: { reviewer: {} } });
+  const { adapter, host } = await attach(fake, 'telegram');
+  const core = fake.ctx.get('channelCore');
+  const rule = { name: '文档', preset: 'writer', cwd };
+  const task = '/task start reviewer 校对标题';
+  for (const [threadId, text] of [['41', '你好'], ['42', task], ['43', '/model provider-a/model-b']]) {
+    const event = { ...topic, threadId, topic: rule };
+    await host.ingest(inboundEvent({ ...event, text }));
+    if (text === task) assert.match(adapter.lastText(), /已接受任务/u);
+    if (threadId === '43') assert.match(adapter.lastText(), /已切换当前会话模型/u);
+    const binding = () => core.listMessageBindings().find((item) => item.route.threadId === threadId)?.entry;
+    const { sessionId, topic: name, agentPreset, cwd: actual } = binding();
+    assert.deepEqual({ name, agentPreset, cwd: actual }, { name: rule.name, agentPreset: rule.preset, cwd });
+    const header = fake.sessions.get(sessionId).header;
+    assert.deepEqual([header.cwd, header.agentPreset], [cwd, rule.preset]);
+    if (text === task) {
+      await host.ingest(inboundEvent({ ...event, text: task }));
+      assert.match(adapter.lastText(), /已接受任务/u);
+      assert.equal(binding().sessionId, sessionId, '默认角色的话题目录不是工作区冲突');
+    }
+  }
+});
+
+test('角色清除显式 cwd 后，/model 不修改旧目录的会话，也不自动换绑', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  mkdirSync(join(fake.home, 'workspace', 'ops'), { recursive: true });
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] }, agents: { ops: { cwd: 'ops' } } });
+  const { adapter, host } = await attach(fake, 'telegram');
+  const event = { chatType: 'private', chatId: '7', topic: { role: 'ops' }, text: '/model provider-a/model-b' };
+  await host.ingest(inboundEvent(event));
+  const previous = [...fake.modelSelections];
+  assert.equal(previous.length, 1);
+  const { settings } = fake.ctx.get('assistantRoles');
+  settings.save({ section: 'roles', revision: settings.read().roleRevision, roles: [{ id: 'ops' }] });
+  await host.ingest(inboundEvent(event));
+  assert.match(adapter.lastText(), /会话工作区与当前角色不符/u);
+  assert.deepEqual(fake.modelSelections, previous);
+  assert.equal(fake.creates.length, 1);
+});

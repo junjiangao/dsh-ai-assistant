@@ -1,3 +1,4 @@
+import { roleWorkspaceDir } from './entry-session.js';
 import { readonlyCopy } from './extensions.js';
 import { randomBytes } from 'node:crypto';
 import { createImControls } from './im-controls.js';
@@ -355,7 +356,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     // 与入站建会话同一条口径：话题/绑定都没指定 cwd 时，落在默认工作区。
     // 具名角色以**当前角色**的有效目录为准：清空显式 cwd 之后不能再被旧 binding.cwd 拉回旧项目目录。
     // `default` 角色没有角色目录语义，保持话题/绑定/默认工作区的顺序。
-    const roleCwd = context.role !== undefined && context.role.id !== 'default' ? roleWorkspaceDir(context.role) : undefined;
+    const roleCwd = context.role !== undefined && context.role.id !== 'default' ? roleWorkspaceDir(context.role, workspaceDir) : undefined;
     const cwd = roleCwd ?? event.topic?.cwd ?? binding?.cwd ?? workspaceDir;
     const topicName = event.topic?.name ?? binding?.topic;
     try {
@@ -515,7 +516,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     }
     if (target === undefined) return `没有找到会话 ${reference}；发 /sessions 看可用列表。`;
     const current = context.stores.routes.get(context.routeKey);
-    if (context.role !== undefined && roleWorkspaceDir(context.role) !== undefined && roleSessionMatches !== undefined &&
+    if (context.role !== undefined && roleWorkspaceDir(context.role, workspaceDir) !== undefined && roleSessionMatches !== undefined &&
         !(await roleSessionMatches(target.sessionId, context.role, target.cwd))) return '该会话不属于当前角色工作区。';
     if (target.userId !== undefined && target.userId !== event.userId) return '目标会话不属于当前用户。';
     const cwd = target.cwd ?? context.role?.cwd ?? event.topic?.cwd ?? current?.cwd;
@@ -742,20 +743,6 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string }} context
    * @returns {Promise<string>}
    */
-  /**
-   * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
-   *
-   * 与 inbound 同一口径：策略 A 之后"清空显式 cwd"意味着回到默认工作区，
-   * 只按 `role.cwd !== undefined` 判定会漏掉这种角色，继续沿用旧项目目录的会话。
-   * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录）。
-   * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} role
-   * @returns {string | undefined}
-   */
-  function roleWorkspaceDir(role) {
-    if (role.cwd !== undefined) return role.cwd;
-    return role.id === 'default' ? undefined : workspaceDir;
-  }
-
   /** @param {any} event @param {any} context */
   async function notifyCommand(event, context) {
     const arg = (event.command?.args ?? '').trim().toLowerCase();

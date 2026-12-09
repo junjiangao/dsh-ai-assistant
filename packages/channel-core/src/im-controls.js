@@ -1,3 +1,4 @@
+import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
 import { describeEntry, ENTRY_FIELDS, isEntryField } from './entry-settings.js';
 import { selectionLabel } from './session-controls.js';
 
@@ -32,21 +33,19 @@ export function createImControls({ sessionControls, entrySettings, entryPolicy, 
     const bound = context.stores.routes.get(context.routeKey);
     if (bound) {
       if (bound.userId !== undefined && bound.userId !== event.userId) throw new Error('当前会话属于该入口的其他用户。');
-      if (context.role?.cwd && roleSessionMatches && !(await roleSessionMatches(bound.sessionId, context.role))) {
+      if (context.role && roleWorkspaceDir(context.role, workspaceDir) !== undefined && roleSessionMatches && !(await roleSessionMatches(bound.sessionId, context.role))) {
         throw new Error('会话工作区与当前角色不符，请先发 /new。');
       }
       const { agent } = await sessionController.resolveAgent(bound.sessionId);
       return agent ? { id: bound.sessionId, agent } : undefined;
     }
     if (!create) return undefined;
-    const cwd = event.topic?.cwd ?? workspaceDir;
-    const request = { cwd, ...(event.topic?.preset === undefined ? {} : { agentPreset: event.topic.preset }) };
+    const request = entrySessionRequest(event.topic, context.role, workspaceDir);
     const next = createRoleSession ? await createRoleSession(request, context.role) : await sessionController.create(request);
     const { agent } = await sessionController.resolveAgent(next.sessionId);
     return agent ? {
       id: next.sessionId, agent,
-      bind: () => context.stores.routes.bind(context.routeKey, { sessionId: next.sessionId, userId: event.userId,
-        cwd: next.cwd ?? cwd, ...(next.agentPreset === undefined ? {} : { agentPreset: next.agentPreset }) })
+      bind: () => context.stores.routes.bind(context.routeKey, entrySessionBinding(event, next, request.cwd))
     } : undefined;
   }
 

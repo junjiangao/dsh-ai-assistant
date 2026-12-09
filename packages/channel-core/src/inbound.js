@@ -1,3 +1,4 @@
+import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
 import { createHash } from 'node:crypto';
 import { assertInboundEvent } from './protocol.js';
 import { routeKey, truncate } from './util.js';
@@ -46,21 +47,6 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
 export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
-  /**
-   * 入口当前角色的**有效工作目录**：显式 `cwd` 优先，具名角色没配时就是默认工作区。
-   *
-   * 必须按有效目录判定，而不是只看 `role.cwd !== undefined`：策略 A 之后"清空显式 cwd"意味着
-   * 角色回到默认工作区，若还按"有 cwd 才校验"跳过，就会继续发往旧项目目录的会话。
-   * `default` 角色没配 cwd 时返回 undefined（沿用话题/历史目录，不改旧行为）。
-   * @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole | undefined} role
-   * @returns {string | undefined}
-   */
-  function roleWorkspaceDir(role) {
-    if (role === undefined) return undefined;
-    if (role.cwd !== undefined) return role.cwd;
-    return role.id === 'default' ? undefined : config.workspaceDir;
-  }
-
   /** 已经因为 typing 失败记过 warn 的路由（同一路由只记一次，最多 200 条）。 @type {Set<string>} */
   const typingWarned = new Set();
 
@@ -252,7 +238,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       /** @type {string | undefined} */
       let sessionId = binding?.sessionId;
       if(sessionId && !sessionAllowed(sessionId))sessionId=undefined;
-      const roleCwd = roleWorkspaceDir(selected?.role);
+      const roleCwd = roleWorkspaceDir(selected?.role, config.workspaceDir);
       if (sessionId !== undefined && selected?.role !== undefined && roleCwd !== undefined && roleSessionMatches !== undefined) {
         try {
           if (!(await roleSessionMatches(sessionId, selected.role))) {
@@ -446,26 +432,20 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    * @returns {Promise<{ sessionId: string, agentPreset?: string, cwd?: string } | { error: unknown }>}
    */
   async function createSession(topic, role, allowTopicFallback = true) {
-    // 话题规则里的 cwd 优先；没写就用默认工作区（$DSH_HOME/workspace），
-    // 这样每个新会话都落在同一个被 Web 归组的工作区里，而不是各自以家目录为根。
-    const topicCwd = typeof topic?.cwd === 'string' ? topic.cwd : undefined;
-    const topicPreset = typeof topic?.preset === 'string' ? topic.preset : undefined;
-    /** @type {{ agentPreset?: string, cwd: string }} */
-    const request = {
-      ...(topicPreset === undefined ? {} : { agentPreset: topicPreset }),
-      cwd: topicCwd ?? config.workspaceDir
-    };
+    const request = entrySessionRequest(topic, role, config.workspaceDir);
     try {
-      return createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
+      const created = createRoleSession === undefined ? await sessionController.create(request) : await createRoleSession(request, role);
+      return { ...created, cwd: created.cwd ?? request.cwd };
     } catch (error) {
       if (!allowTopicFallback || (role?.id !== undefined && (role.id !== 'default' || role.preset || role.cwd || role.model || role.persona))) return { error };
       // 只有话题里真的写了东西才值得回退重试：否则这次失败与"话题规则"无关。
-      if (topicPreset === undefined && topicCwd === undefined) return { error };
+      if (topic?.preset === undefined && topic?.cwd === undefined) return { error };
       logger.warn(`channel-core: 话题规则建会话失败（${messageOf(error)}），回退默认配置`);
       audit.record('topic-role-fallback', { channel: 'inbound', topic: topic?.name, error: messageOf(error) });
       try {
-        return createRoleSession === undefined ? await sessionController.create({ cwd: config.workspaceDir })
+        const created = createRoleSession === undefined ? await sessionController.create({ cwd: config.workspaceDir })
           : await createRoleSession({ cwd: config.workspaceDir }, role);
+        return { ...created, cwd: created.cwd ?? config.workspaceDir };
       } catch (fallbackError) {
         return { error: fallbackError };
       }
@@ -481,13 +461,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
    * @param {(previous: import('./stores.js').RouteEntry | undefined) => boolean} [ifCurrent]
    */
   async function bindRoute(stores, rk, event, created, ifCurrent) {
-    return await stores.routes.bind(rk, {
-      sessionId: created.sessionId,
-      userId: event.userId,
-      ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
-      cwd: created.cwd ?? event.topic?.cwd ?? config.workspaceDir,
-      ...(event.topic?.name === undefined ? {} : { topic: event.topic.name })
-    }, ifCurrent);
+    return await stores.routes.bind(rk, entrySessionBinding(event, created, config.workspaceDir), ifCurrent);
   }
 
   return { ingest };

@@ -1,3 +1,4 @@
+import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
 import { assertOperationActive,operationIsActive,currentOperation } from '@junjiangao/assistant-runtime/operation-scope';
 import { serviceFacade } from '@junjiangao/assistant-runtime/role-types';
 import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
@@ -717,17 +718,18 @@ export function apply(ctx, rawConfig = {}) {
       if(selected.invalid)throw new Error('当前入口角色不可用');
       /** @type {string|undefined} */
       let id=storage.routes.get(selected.key)?.sessionId;
-      if(id && !(await roleSessionMatches(id,selected.role))) {
+      if(id && (!sessionAllowed(id) || (roleWorkspaceDir(selected.role,config.workspaceDir) !== undefined &&
+          !(await roleSessionMatches(id,selected.role))))) {
         if(state.inFlight.has(selected.key) || outbound.hasActiveTurn(selected.key))throw new Error('旧会话仍在运行，请在回合结束后重试。');
         id=undefined;
       }
       if(!id) {
-        const created=await createForRole({cwd:event.topic?.cwd ?? config.workspaceDir},selected.role);
+        const request=entrySessionRequest(event.topic,selected.role,config.workspaceDir);
+        const created=await createForRole(request,selected.role);
         const sessionId=created.sessionId;
         if(typeof sessionId!=='string')throw new Error('宿主未返回会话 ID');
         id=sessionId;
-        await storage.routes.bind(selected.key,{sessionId,userId:event.userId,...(created.cwd ? {cwd:created.cwd}:{}),
-          ...(created.agentPreset ? {agentPreset:created.agentPreset}:{})});
+        await storage.routes.bind(selected.key,entrySessionBinding(event,created,request.cwd));
       }
       return id;
     },
