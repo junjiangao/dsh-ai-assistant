@@ -183,12 +183,20 @@ sync_repository
 say "install: 代码来源 $REPO_ROOT"
 
 # ── 0. 前置检查 ────────────────────────────────────────────────────────────────
+# pnpm 12 的全局命令在 PNPM_HOME/bin，旧布局的 pnpm 启动器也可能在 PNPM_HOME 本身。
+# 仅补显式配置的目录；已有 PATH 的工具优先，绝不猜用户目录或另装一个版本。
+if [ -n "${PNPM_HOME:-}" ]; then
+  [[ "$PNPM_HOME" == /* ]] || { echo "install: PNPM_HOME 必须是绝对路径" >&2; exit 1; }
+  for dir in "$PNPM_HOME/bin" "$PNPM_HOME"; do
+    if [ -d "$dir" ]; then export PATH="$PATH:$dir"; fi
+  done
+fi
 DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
 [ -n "$DSH_BIN" ] || { echo "install: 找不到 dsh（pnpm add -g @deepseek-ai/dsh）" >&2; exit 1; }
 NODE_BIN="$(command -v node || true)"
 [ -n "$NODE_BIN" ] || { echo "install: 找不到 node" >&2; exit 1; }
-PNPM_BIN="$(command -v pnpm || true)"
-[ -n "$PNPM_BIN" ] || { echo "install: 找不到 pnpm" >&2; exit 1; }
+PNPM_BIN="$(type -P pnpm || true)"
+[ -n "$PNPM_BIN" ] || { echo "install: 找不到 pnpm：请先安装 pnpm 12+，并把启动器目录加入 PATH" >&2; exit 1; }
 
 # 单元 PATH 用 fnm 的默认别名目录（跟随默认版本），而不是解析后的版本目录：
 # 版本目录在升级 node 后失效；systemd 里的 sh 脚本不读 shell 初始化，裸 node 找不到。
@@ -198,15 +206,18 @@ if [ -x "$FNM_NODE_BIN_DIR/node" ]; then
 else
   NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN")")"
 fi
-PNPM_BIN_DIR="$(dirname "$(readlink -f "$PNPM_BIN")")"
-
+# pnpm 常是 bin/pnpm -> ../lib/.../pnpm.cjs。解析目录而不是文件，保留名为 pnpm 的入口。
+PNPM_BIN_DIR="$(cd -P -- "$(dirname -- "$PNPM_BIN")" && pwd -P)"
+if [ "$NODE_BIN_DIR/pnpm" -ef "$PNPM_BIN" ]; then
+  PNPM_BIN_DIR="$NODE_BIN_DIR"
+fi
 # 合并并净化服务 PATH：
 #   1. 置顶 NODE_BIN_DIR、PNPM_BIN_DIR、~/.local/bin（保证运行时与标准 CLI 分发目录优先且稳定）；
 #   2. 继承安装时当前用户的 $PATH，过滤空项、相对路径及会话临时目录（/run/user/*、/tmp/*、fnm_multishells）；
 #   3. 末尾兜底 /usr/local/bin、/usr/bin、/bin，按出现顺序去重；
 #   4. 按 systemd Environment= 语法转义 % 与含空白/引号的路径。
 SERVICE_PATH="$(node -e '
-const [nodeDir, pnpmDir, localBin, userPath] = process.argv.slice(1);
+const [nodeDir, pnpmDir, localBin, userPath, pnpmHome] = process.argv.slice(1);
 const seen = new Set();
 const out = [];
 const push = (entry, filterVolatile) => {
@@ -214,28 +225,65 @@ const push = (entry, filterVolatile) => {
   const normalized = entry.length > 1 ? entry.replace(/\/+$/u, "") : entry;
   if (filterVolatile) {
     if (/^\/run\/user(?:\/|$)/u.test(normalized)) return;
-    if (/^\/tmp(?:\/|$)/u.test(normalized)) return;
+    if (/^\/(?:var\/)?tmp(?:\/|$)/u.test(normalized)) return;
     if (/(?:^|\/)fnm_multishells(?:\/|$)/u.test(normalized)) return;
   }
   if (seen.has(normalized)) return;
   seen.add(normalized);
   out.push(normalized);
 };
-for (const entry of [nodeDir, pnpmDir, localBin]) push(entry, false);
+// 若 Node 工具目录还带另一份旧 pnpm，确保用安装时选中的那份。
+const fs = require("node:fs");
+const shadowed = nodeDir !== pnpmDir && fs.existsSync(nodeDir + "/pnpm");
+if (shadowed) push(pnpmDir, true);
+push(nodeDir, false);
+push(pnpmDir, true);
+push(localBin, false);
+if (pnpmHome) push(pnpmHome + "/bin", true);
 for (const entry of String(userPath || "").split(":")) push(entry, true);
 for (const entry of ["/usr/local/bin", "/usr/bin", "/bin"]) push(entry, false);
 process.stdout.write(out.join(":"));
-' "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$HOME/.local/bin" "${PATH:-}")"
+' "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$HOME/.local/bin" "${PATH:-}" "${PNPM_HOME:-}")"
 
-SERVICE_PATH_ENV="$(node -e '
-const value = process.argv[1].replaceAll("%", "%%");
-const assignment = "PATH=" + value;
+# 与安装器/升级器的子命令共用同一个入口；若只在会话临时目录可见，不生成有问题的单元。
+if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+  if ! service_pnpm="$(PATH="$SERVICE_PATH" type -P pnpm)" || ! [ "$service_pnpm" -ef "$PNPM_BIN" ]; then
+    echo "install: 后台服务 PATH 找不到安装时的 pnpm；请将 pnpm 12+ 安装在持久的 bin 目录后重试" >&2
+    exit 1
+  fi
+  service_node="$(PATH="$SERVICE_PATH" type -P node || true)"
+  if ! [ "$service_node" -ef "$NODE_BIN_DIR/node" ]; then
+    echo "install: pnpm 启动器目录遮蔽了服务 Node；请将 node 和 pnpm 放在同一工具链，或配置独立的 PNPM_HOME/bin" >&2
+    exit 1
+  fi
+  export PATH="$SERVICE_PATH"
+fi
+
+# 沿用升级器的 assistant 角色校验，不另定版本策略；离线安装不允许 Corepack 下载。
+export npm_config_manage_package_manager_versions=false NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false
+if [ "$OFFLINE" -eq 1 ]; then export COREPACK_ENABLE_NETWORK=0; fi
+if [ "$DRY_RUN" -eq 0 ]; then
+  "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" pnpm-binding >/dev/null
+fi
+
+unit_env() {
+  "$NODE_BIN" -e '
+const [key, input] = process.argv.slice(1);
+if (/[\r\n]/u.test(input)) { console.error("install: " + key + " 不能含有换行"); process.exit(1); }
+const value = input.replaceAll("%", "%%");
+const assignment = key + "=" + value;
 if (/[\s"\x27\\]/u.test(value)) {
   process.stdout.write("\"" + assignment.replace(/\\/gu, "\\\\").replace(/"/gu, "\\\"") + "\"");
 } else {
   process.stdout.write(assignment);
 }
-' "$SERVICE_PATH")"
+' "$1" "$2"
+}
+SERVICE_PATH_ENV="$(unit_env PATH "$SERVICE_PATH")"
+PNPM_HOME_LINE=""
+if [ -n "${PNPM_HOME:-}" ]; then
+  PNPM_HOME_LINE="Environment=$(unit_env PNPM_HOME "$PNPM_HOME")"
+fi
 
 # gen-preset.mjs 依赖 js-yaml；首次从 GitHub 克隆的缓存没有 node_modules，按需补齐。
 if [ "$DRY_RUN" -eq 0 ] && [ ! -d "$REPO_ROOT/node_modules/js-yaml" ]; then
@@ -438,7 +486,7 @@ render() {
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
   if ! node -e '
 const fs = require("node:fs");
-const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv] = process.argv.slice(1);
+const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine] = process.argv.slice(1);
 let content = fs.readFileSync(templatePath, "utf8");
 const replacements = [
   ["@REPO_ROOT@", repoRoot],
@@ -449,12 +497,13 @@ const replacements = [
   ["@NODE_BIN_DIR@", nodeBinDir],
   ["@PNPM_BIN_DIR@", pnpmBinDir],
   ["@SERVICE_PATH_ENV@", servicePathEnv],
+  ["@PNPM_HOME_LINE@", pnpmHomeLine],
 ];
 for (const [token, value] of replacements) {
-  content = content.replaceAll(token, value);
+  content = content.replaceAll(token, () => value);
 }
 fs.writeFileSync(outPath, content, "utf8");
-' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" \
+' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" \
       || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1

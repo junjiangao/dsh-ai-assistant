@@ -205,8 +205,8 @@ dsh-assistant self-update             # 更新 dsh-assistant CLI（支持 --from
 ```
 
 在 checkout 外执行安装、升级或诊断时，CLI 可查找数据根下的 `repo` 缓存。也可用 `dsh-assistant --repo <checkout> <命令>` 或 `DSH_ASSISTANT_REPO` 显式指定。
-安装和诊断沿用部署脚本。Rust 管理升级切换与回滚，底层 Profile 安装沿用部署脚本；传入 `--sync` 时仅同步 `$DSH_HOME/repo` 缓存（保护本地开发 checkout 不被覆盖），升级结束原子写入 `$DSH_HOME/run/upgrade-result.json` 供状态查询与 IM 重启后自动回报。源码版升级加 `--dsh-source <官方仓库目录>`。运行中的实例在升级前完成可预备的运行时准备，切换后用新 PID 心跳和 doctor 验收。升级失败会恢复旧 Profile 和用户单元，并重新拉起原本运行的实例。进程异常中断后可执行 `dsh-assistant upgrade --recover`。单实例切换期间，通道连接会重新建立。
-`dsh-assistant upgrade --dry-run` 从磁盘读取当前 DSH 的安装来源和版本，运行本地 Git、systemd 与 preset 校验。
+Rust CLI 管理升级切换和回滚，部署脚本负责准备依赖、安装 Profile 和渲染用户服务。传入 `--sync` 时仅同步数据根下的仓库缓存，不覆盖本地开发 checkout。安装和实际升级需要 pnpm 12+；`dsh-assistant upgrade --dry-run` 只检查启动器是否可找到，并从磁盘读取 DSH 安装来源和版本。
+升级会在切换前预检，切换后用新进程的心跳和 doctor 验收。切换后失败会尝试恢复旧 Profile 与用户单元；中断后可执行 `dsh-assistant upgrade --recover`。聊天触发的升级失败或回滚后，助理在线时会主动回报到发起的聊天或话题。旧版若在 Telegram 里找不到 pnpm，见[安装指南中的过渡步骤](docs/install.md#6-常见问题与排错)。
 日志可用 `dsh-assistant logs` 或 `journalctl --user -u dsh-assistant.service` 查看。
 
 先停止目标实例及同一数据根的一次性任务，再使用 GNU tar 备份。示例使用默认数据根，备份目标目录须已存在。
