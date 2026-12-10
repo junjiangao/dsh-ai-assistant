@@ -18,20 +18,20 @@ import { eventually, settle } from './support/wait.js';
 /**
  * 直接装配出站编排（不启动整个插件），时间与 sleep 完全可控。
  */
-async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy, logger, sessionAllowed, authorize, isAuthorized } = {}) {
+async function harness({ channel = 'telegram', editIntervalMs = 20, maxMessageChars, typingIntervalMs, entryPolicy, logger, sessionAllowed, authorize, isAuthorized } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-outbound-'));
-  const channelDir = join(dir, 'channels', 'telegram');
+  const channelDir = join(dir, 'channels', channel);
   const clock = { now: () => now };
   let now = 1000;
-  const stores = new ChannelStores({ dir: channelDir, channel: 'telegram', clock });
-  await stores.routes.bind('telegram:default:42:', { sessionId: 'session-1', userId: '7' });
+  const stores = new ChannelStores({ dir: channelDir, channel, clock });
+  await stores.routes.bind(`${channel}:default:42:`, { sessionId: 'session-1', userId: '7' });
   const config = {
     ...resolveCoreConfig({ home: dir }),
     editIntervalMs,
     ...(maxMessageChars === undefined ? {} : { maxMessageChars }),
     ...(typingIntervalMs === undefined ? {} : { typingIntervalMs })
   };
-  const adapter = createFakeAdapter();
+  const adapter = createFakeAdapter({ id: channel });
   const state = new RuntimeState({ clock });
   const heartbeat = new Heartbeat({ path: join(dir, 'run', 'heartbeat.json'), clock });
   const audit = new AuditLog({ dir: join(dir, 'audit') });
@@ -41,7 +41,7 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
   adapter.adapter.react = async (/** @type {any} */ chat, /** @type {string} */ messageId, /** @type {string|null} */ emoji) => {
     reacted.push([chat.chatId, messageId, emoji]);
   };
-  const reactions = createReactions({ adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined), warn: () => {} });
+  const reactions = createReactions({ adapterFor: (id) => (id === channel ? adapter.adapter : undefined), warn: () => {} });
 
   const resolveRoute = (sessionId) => {
     const found = stores.routes.bySession(sessionId);
@@ -59,7 +59,7 @@ async function harness({ editIntervalMs = 20, maxMessageChars, typingIntervalMs,
     heartbeat,
     pacer,
     resolveRoute,
-    adapterFor: (channel) => (channel === 'telegram' ? adapter.adapter : undefined),
+    adapterFor: (id) => (id === channel ? adapter.adapter : undefined),
     allRoutes, entryPolicy, reactions,
     ...(sessionAllowed === undefined ? {} : { sessionAllowed }),
     ...(authorize === undefined ? {} : { authorize }),
@@ -318,15 +318,18 @@ describe('出站编排', () => {
     assert.deepEqual(mixed.documents.map((file) => file.path), ['/tmp/a.png', '/tmp/b.mp4']);
   });
 
-  it('通道不支持附件时，交付物退化为文字路径', async () => {
-    const h = await harness();
-    h.state.markInFlight('telegram:default:42:', 'session-1');
-    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
-    await h.sessionEvent('session-1', { type: 'deliverables/presented', data: { turn: 1, callId: 'c1', files: [{ path: '/tmp/report.pdf' }] } });
-    const session = { id: 'session-1', events: /** @type {any[]} */ ([]), seq: 0, snapshotEvents: () => session.events };
-    await h.outbound.onSessionEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
-    assert.equal(h.adapter.outbox.at(-1)?.kind, 'send');
-    assert.match(h.adapter.lastText(), /📎 交付物：\n- \/tmp\/report.pdf/u);
+  it('通道不支持附件时，仅提示文件名，不发送宿主路径或描述', async () => {
+    for (const channel of ['telegram', 'discord']) {
+      const h = await harness({ channel });
+      h.state.markInFlight(`${channel}:default:42:`, 'session-1');
+      await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+      const path = channel === 'telegram' ? '/private/workspace/report.pdf' : String.raw`C:\private\workspace\report.pdf`;
+      await h.sessionEvent('session-1', { type: 'deliverables/presented', data: { turn: 1, callId: 'c1', files: [{ path, description: path }] } });
+      await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      assert.equal(h.adapter.outbox.at(-1)?.kind, 'send', channel);
+      assert.equal(h.adapter.lastText(), '📎 交付物：\n- report.pdf', channel);
+      assert.ok(h.adapter.outbox.every(row => !row.text.includes(path)), channel);
+    }
   });
 
   it('恢复：把仍开着的投递补上中断提示并封口', async () => {

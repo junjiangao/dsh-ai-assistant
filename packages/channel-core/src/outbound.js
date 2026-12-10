@@ -3,6 +3,7 @@ import { parseRouteKey } from './util.js';
 import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
+import { win32 } from 'node:path';
 import { parseReminderScheduleIds } from '@junjiangao/assistant-runtime/schedule-source';
 import { hashText, routeKey } from './util.js';
 
@@ -1061,7 +1062,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
             ...(index === 0 && current.messageId ? { editId: current.messageId } : {}) })),
           ...current.deliverables.map((file) => adapter.sendDocument
             ? { kind: /** @type {const} */ ('file'), path: file.path, caption: file.description, status: /** @type {const} */ ('pending') }
-            : { kind: /** @type {const} */ ('text'), text: '📎 交付物：\n- ' + file.path, status: /** @type {const} */ ('pending') })
+            : { kind: /** @type {const} */ ('text'), text: '📎 交付物：\n- ' + win32.basename(file.path), status: /** @type {const} */ ('pending') })
         ];
         // 相册只能装同一种媒体：图片与视频各自成组，图片+视频混排（或含其它类型）仍逐件发送。
         const mediaKinds = current.deliverables.map((file) => /\.(jpe?g|png|webp)$/iu.test(file.path) ? 'photo' : /\.(mp4|mov)$/iu.test(file.path) ? 'video' : 'file');
@@ -1094,7 +1095,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         current.extraMessageIds.push(sent.messageId);
       }
       const ledgerEntry = await current.ledgerReady;
-      // 交付物：present 产出的文件在终稿之后作为附件发出；通道不支持附件时退化为文字路径。
+      // 交付物：present 产出的文件在终稿之后作为附件发出；通道不支持附件时只列文件名，不发送宿主路径或文件描述。
       if (current.deliverables.length > 0) {
         if (typeof adapter.sendDocument === 'function') {
           for (const file of current.deliverables) {
@@ -1106,7 +1107,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
             }
           }
         } else {
-          const listing = current.deliverables.map((file) => `- ${file.path}${file.description === undefined ? '' : `（${file.description}）`}`).join('\n');
+          const listing = current.deliverables.map((file) => `- ${win32.basename(file.path)}`).join('\n');
           await pacer.run(chatKey, async () => await adapter.send(chat, splitForDelivery(`📎 交付物：\n${listing}`, config)[0] ?? '', {}));
         }
       }
