@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
 /** 单元已退出且没有本次结果的孤立通知最多保留 10 分钟；仍在运行或已有结果的不丢。 */
@@ -127,24 +126,16 @@ export function createUpgradeManager(options) {
    * @returns {Promise<{ ok: boolean, canRun: boolean, text: string, currentDshVersion?: string, targetBaseline?: string, needsDshUpdate?: boolean }>}
    */
   async function check({ channel }) {
-    const [dshVer, dryRun] = await Promise.all([
-      detectDshVersion(),
-      runner(dshAssistantBin, ['upgrade', '--dry-run', '--home', dshHome], { timeoutMs: 60_000 })
-    ]);
-
-    const combined = [dryRun.stdout, dryRun.stderr].filter((part) => part.trim() !== '').join('\n');
-    const parsed = parseDryRunOutput(combined);
-    const currentDshVersion = dshVer ?? parsed.currentVersion;
-    const targetBaseline = parsed.targetBaseline ?? readBaselineFromRepo(dshHome);
-
-    /** @type {boolean | undefined} */
-    let needsDshUpdate = parsed.needsDshUpdate;
-    if (needsDshUpdate === undefined && currentDshVersion !== undefined && targetBaseline !== undefined) {
-      needsDshUpdate = currentDshVersion !== targetBaseline;
-    }
-
-    const ok = dryRun.code === 0;
+    // 不传 --sync：旧版 Rust CLI 会在 --sync --dry-run 下切换在用的缓存。
+    const dryRun = await runner(dshAssistantBin, ['upgrade', '--dry-run', '--check-target', '--home', dshHome], { timeoutMs: 60_000 });
+    const parsed = parseDryRunOutput(dryRun.stdout);
+    const { currentVersion: currentDshVersion, target } = parsed;
+    const targetBaseline = target === undefined ? undefined : parsed.targetBaseline;
+    const needsDshUpdate = currentDshVersion === undefined || targetBaseline === undefined
+      ? undefined : currentDshVersion !== targetBaseline;
+    const ok = dryRun.code === 0 && target !== undefined && needsDshUpdate !== undefined;
     const lines = ['升级预检（只读）'];
+    if (target !== undefined) lines.push(`- 目标助手：${target}`);
     lines.push(`- 当前 DSH 版本：${currentDshVersion ?? '未知'}`);
     lines.push(`- 目标基线版本：${targetBaseline ?? '未知'}`);
     if (needsDshUpdate === true) {
@@ -165,7 +156,9 @@ export function createUpgradeManager(options) {
         ? '请点击下方「确认升级」按钮开始维护升级，或点击「取消」。'
         : '确认执行维护升级请发送：/upgrade run');
     } else {
-      const reason = extractFailureReason(dryRun);
+      const reason = dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
+        ? '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本'
+        : extractFailureReason(dryRun);
       lines.push(`- 预检结论：未通过（${reason}）`);
       lines.push('');
       lines.push('请先在终端排查上述预检问题后再升级。');
@@ -209,7 +202,7 @@ export function createUpgradeManager(options) {
     }
 
     const fromDshVersion = await detectDshVersion();
-    const targetBaseline = readBaselineFromRepo(dshHome);
+    // 目标由独立升级进程重新解析，不把当前 checkout 的旧基线记为目标。
     const startedAt = clock.now();
     const stamp = formatStamp(startedAt) + '-' + randomBytes(2).toString('hex');
     const unitName = `dsh-assistant-upgrade-${stamp}`;
@@ -227,7 +220,6 @@ export function createUpgradeManager(options) {
       requestedBy,
       startedAt,
       ...(fromDshVersion === undefined ? {} : { fromDshVersion }),
-      ...(targetBaseline === undefined ? {} : { targetBaseline }),
       unitName,
       logPath
     };
@@ -291,8 +283,7 @@ export function createUpgradeManager(options) {
       userId: requestedBy,
       unitName,
       logPath,
-      ...(fromDshVersion === undefined ? {} : { fromDshVersion }),
-      ...(targetBaseline === undefined ? {} : { targetBaseline })
+      ...(fromDshVersion === undefined ? {} : { fromDshVersion })
     });
     // 预检失败不会重启 daemon；不能只靠下一次 adapter ready 才通知。
     void reportPostRestart(chat.channel);
@@ -561,13 +552,15 @@ export function createUpgradeManager(options) {
 /**
  * 解析 `dsh-assistant upgrade --dry-run` 输出里的关键字段。
  * @param {string} output
- * @returns {{ targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }}
+ * @returns {{ target?: string, targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }}
  */
 export function parseDryRunOutput(output) {
-  /** @type {{ targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }} */
+  /** @type {{ target?: string, targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }} */
   const parsed = {};
   for (const rawLine of output.split(/\r?\n/u)) {
     const line = rawLine.trim();
+    const targetMatch = /^upgrade: 目标助手\s+(.+)$/u.exec(line);
+    if (targetMatch?.[1]) parsed.target = targetMatch[1];
     const baselineMatch = /项目基线\s+(\S+)/u.exec(line);
     if (baselineMatch?.[1]) parsed.targetBaseline = baselineMatch[1];
 
@@ -588,30 +581,6 @@ export function parseDryRunOutput(output) {
     if (serviceMatch?.[1]) parsed.serviceState = serviceMatch[1].trim();
   }
   return parsed;
-}
-
-/**
- * 从仓库的 `deploy/gen-preset.mjs` 读取目标基线版本作为兜底。
- * @param {string} dshHome
- * @returns {string | undefined}
- */
-export function readBaselineFromRepo(dshHome) {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(dshHome, 'repo', 'deploy', 'gen-preset.mjs'),
-    resolve(here, '..', '..', '..', 'deploy', 'gen-preset.mjs')
-  ];
-  for (const filePath of candidates) {
-    if (!existsSync(filePath)) continue;
-    try {
-      const content = readFileSync(filePath, 'utf8');
-      const match = /^const BASELINE_VERSION = '([^']+)'/mu.exec(content);
-      if (match?.[1]) return match[1];
-    } catch {
-      /* 忽略不可读候选路径 */
-    }
-  }
-  return undefined;
 }
 
 /**

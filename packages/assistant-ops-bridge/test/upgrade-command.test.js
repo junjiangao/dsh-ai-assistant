@@ -49,6 +49,7 @@ function makeRunner(handler) {
 
 /** 典型的 dry-run 成功输出（需要更新 DSH）。 */
 const DRY_RUN_NEEDS_UPDATE = [
+  'upgrade: 目标助手    Git 123456789abc',
   'upgrade: 数据根      /tmp/dsh-home',
   'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
@@ -60,6 +61,7 @@ const DRY_RUN_NEEDS_UPDATE = [
 
 /** 典型的 dry-run 成功输出（已匹配基线）。 */
 const DRY_RUN_MATCHED = [
+  'upgrade: 目标助手    Git 123456789abc',
   'upgrade: 数据根      /tmp/dsh-home',
   'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
@@ -167,7 +169,7 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
       assert.match(sent.buttons[0][0].data, /^im-upgrade:/u);
       assert.equal(sent.buttons[0][1].label, '取消');
       assert.match(sent.buttons[0][1].data, /^im-upgrade:/u);
-      assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run')));
+      assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run') && call.args.includes('--check-target') && !call.args.includes('--sync')));
     } finally {
       await core.fake.dispose();
     }
@@ -205,6 +207,18 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
     } finally {
       await fake.dispose();
     }
+  });
+
+  it('旧 CLI 的本地 dry-run 成功也不能当作目标已核实', async () => {
+    const { calls, runner } = makeRunner(() => ({ code: 0, stdout: DRY_RUN_MATCHED.replace(/^upgrade: 目标助手.*\n/u, '') }));
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'old-cli', text: '/upgrade check' }));
+      const sent = core.adapter.outbox.at(-1);
+      assert.match(sent.text, /预检结论：未通过/u);
+      assert.equal(sent.buttons, undefined);
+      assert.equal(calls.find((item) => item.command === 'dsh-assistant')?.args.includes('--sync'), false);
+    } finally { await core.fake.dispose(); }
   });
 
   it('dry-run 失败时报告原因且不附带确认按钮', async () => {

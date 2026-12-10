@@ -24,14 +24,18 @@ extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
-pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>) -> Result<u8, String> {
+pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verified_release_pin: Option<&str>) -> Result<u8, String> {
     let current_exe = env::current_exe().map_err(|error| error.to_string())?;
     let mut legacy = Command::new("bash");
     legacy
         .arg(repo.join("deploy/upgrade.sh"))
         .args(args)
         .env("DSH_ASSISTANT_UPGRADE_PROBE", current_exe)
-        .env_remove(TRANSACTION_ENV);
+        .env_remove(TRANSACTION_ENV)
+        .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
+    if let Some(pin) = verified_release_pin {
+        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", pin);
+    }
     if args
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h")

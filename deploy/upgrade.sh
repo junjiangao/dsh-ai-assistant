@@ -38,6 +38,7 @@ UNIT_NAME="dsh-assistant.service"
 # 拉起与验收的等待上限：慢机器/慢盘可以调大，测试用 2 秒避免空等。
 WAIT_SECONDS="${UPGRADE_WAIT_SECONDS:-60}"
 DRY_RUN=0
+CHECK_TARGET_BASELINE=""
 MAINTENANCE=0
 NO_RESTART=0
 NO_SYSTEMD=0
@@ -55,6 +56,9 @@ usage() { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}/
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --check-target-baseline)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--check-target-baseline 缺少目标版本"
+      CHECK_TARGET_BASELINE="$2"; shift ;;
     --maintenance) MAINTENANCE=1 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-systemd) NO_SYSTEMD=1 ;;
@@ -149,6 +153,12 @@ commit_transaction() {
 
 BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
 [ -n "$BASELINE" ] || die "无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION"
+
+REPO_BASELINE="$BASELINE"
+if [ -n "$CHECK_TARGET_BASELINE" ]; then
+  [ "$DRY_RUN" -eq 1 ] || die "--check-target-baseline 只允许在只读预检中使用"
+  BASELINE="$CHECK_TARGET_BASELINE"
+fi
 
 # ── 0. systemd 与服务状态（只读）─────────────────────────────────────────────
 # --no-systemd 是"完全不碰 systemd"：连探测都不做。隔离演练/CI 里 systemctl 往往连得到宿主机的
@@ -369,21 +379,29 @@ esac
 ensure_repo_deps
 
 # 生成的 preset 是否被本地手改：用 Git 判断，与当前 DSH 版本无关（版本不匹配时同样要查）。
-if ! preset_git="$(lib preset-clean --repo "$REPO_ROOT")"; then
-  exit 1
-fi
-if [ "$(kv "$preset_git" clean)" != "yes" ] || [ "$(kv "$preset_git" tracked)" != "yes" ]; then
-  die "生成的 preset 快照被本地改过（或未被跟踪）：$(kv "$preset_git" status)
+if [ -n "${DSH_ASSISTANT_VERIFIED_RELEASE_PIN:-}" ] && [ ! -e "$REPO_ROOT/.git" ] && [ "$REPO_BASELINE" = "$DSH_ASSISTANT_VERIFIED_RELEASE_PIN" ]; then
+  PRESET_CHECK="通过（Rust 已校验 Release 压缩包 SHA256 和 pin）"
+elif [ -n "$CHECK_TARGET_BASELINE" ] && [ ! -e "$REPO_ROOT/.git" ]; then
+  PRESET_CHECK="本机无 Git 工作树"
+else
+  if ! preset_git="$(lib preset-clean --repo "$REPO_ROOT")"; then
+    exit 1
+  fi
+  if [ "$(kv "$preset_git" clean)" != "yes" ] || [ "$(kv "$preset_git" tracked)" != "yes" ]; then
+    die "生成的 preset 快照被本地改过（或未被跟踪）：$(kv "$preset_git" status)
 upgrade: 先在仓库里跑 node deploy/gen-preset.mjs 并 review diff，把生成文件恢复到与仓库一致"
+  fi
+  PRESET_CHECK="通过（Git 校验）"
 fi
-PRESET_CHECK="通过（Git 校验）"
-# 当前 DSH 就是目标版本时，再让生成器核对一遍 row 引用（版本不同时它只能比较"另一棵树"的快照）。
-if [ "$VERSIONMATCH" = "yes" ]; then
+if [ "$VERSIONMATCH" = "yes" ] && [ "$BASELINE" = "$REPO_BASELINE" ]; then
   if ! preset_message="$(gen_preset --check --dsh-bin "${PRESET_BIN:-$DSHBIN}" 2>&1)"; then
     die "$preset_message
 upgrade: 生成的 preset 快照与仓库不一致（本地手改或引用缺失）：先在仓库里跑 node deploy/gen-preset.mjs 并 review diff"
   fi
-  PRESET_CHECK="通过（Git + 生成器校验）"
+  PRESET_CHECK="${PRESET_CHECK}；生成器通过"
+fi
+if [ -n "$CHECK_TARGET_BASELINE" ]; then
+  PRESET_CHECK="$PRESET_CHECK（本地检查；目标内容在升级时校验）"
 fi
 
 # link 模式的仓库就是运行中的代码：预检阶段确认它与 profile 声明的目标一致。
@@ -393,22 +411,13 @@ if [ "$PROTOCOL" = "link" ]; then
   [ "$repo_bundle" = "$target_real" ] || die "profile 的 link: 目标 $PROFILE_TARGET 不是当前仓库的 packages/$PROFILE_BUNDLE：请先在当前仓库跑 deploy/install.sh --link 收敛"
 fi
 
-# ── 2. 目标运行时解析与 alpha 通道检查 ───────────────────────────────────────
+# ── 2. 目标运行时解析 ───────────────────────────────────────
 DSH_TARGET="$DSHBIN"
 WEBAPP_TARGET="$WEBAPP"
 # 全新 checkout 里 plan 运行时 js-yaml 还没装好，WEBAPP 可能是空的：ensure_repo_deps 补齐依赖后
 # 在这里重算一次，否则要等到 Profile 重装之后才发现拿不到同树 dsh-web-app。
-if [ -z "$WEBAPP_TARGET" ] && [ "$VERSIONMATCH" = "yes" ]; then
+if [ -z "$WEBAPP_TARGET" ] && [ "$VERSIONMATCH" = "yes" ] && [ "$BASELINE" = "$REPO_BASELINE" ]; then
   WEBAPP_TARGET="$(resolve_webapp "$DSH_TARGET")"
-fi
-
-DSH_ALPHA_LATEST=""
-DSH_ALPHA_STATUS="skipped"
-if [ "$DRY_RUN" -eq 0 ]; then
-  if alpha_out="$(lib dsh-alpha --kind "$KIND" 2>/dev/null)"; then
-    DSH_ALPHA_LATEST="$(kv "$alpha_out" latest)"
-    DSH_ALPHA_STATUS="$(kv "$alpha_out" status)"
-  fi
 fi
 
 # ── 3. 打印计划（dry-run 到此为止）────────────────────────────────────────────
@@ -421,18 +430,11 @@ if [ "$VERSIONMATCH" = "yes" ]; then
 else
   say "upgrade: 当前版本    $DSHVERSION（将先通过 $KIND 升级至 $BASELINE）"
 fi
-if [ "$DSH_ALPHA_STATUS" = "ok" ] && [ -n "$DSH_ALPHA_LATEST" ]; then
-  if [ "$DSH_ALPHA_LATEST" != "$BASELINE" ]; then
-    say "upgrade: DSH alpha   $DSH_ALPHA_LATEST（当前项目锁定 $BASELINE；大版本适配以本项目基线为准）"
-  else
-    say "upgrade: DSH alpha   $DSH_ALPHA_LATEST（与当前项目基线一致）"
-  fi
-fi
 say "upgrade: 目标 dsh    $DSH_TARGET"
 if [ -n "$WEBAPP_TARGET" ]; then
   say "upgrade: dsh-web-app $WEBAPP_TARGET"
 else
-  say "upgrade: dsh-web-app （待升级后解析：当前安装里没有基线版本的 dsh-web-app）"
+  say "upgrade: dsh-web-app （在目标版本上解析并校验）"
 fi
 say "upgrade: 插件模式    $PROTOCOL（$PROFILE_TARGET）"
 if [ "$UNIT_RUNNING" -eq 1 ]; then
@@ -492,7 +494,7 @@ else
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "upgrade: [dry-run] 计划如上；未安装、未停启服务、未联网查询 Git、未调用 doctor"
+  say "upgrade: [dry-run] 计划如上；未安装、未停启服务、脚本未联网查询 Git、未调用 doctor"
   exit 0
 fi
 

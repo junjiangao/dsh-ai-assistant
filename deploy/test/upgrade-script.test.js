@@ -33,6 +33,7 @@ describe('pnpm 全局：正常升级与顺序', () => {
     assert.match(stdout, /已匹配，跳过 DSH 包安装/u);
     assert.match(stdout, /upgrade: 完成/u);
     assert.equal(box.logIndex('pnpm add -g'), -1, '同版本不得再装一遍全局包');
+    assert.equal(box.logLines().some((line) => /^(?:npm|pnpm) view .*@deepseek-ai\/dsh/u.test(line)), false, '同版本不得查询 DSH registry 标签');
     const installLine = box.logLines().find((line) => line.startsWith('install.sh')) ?? '';
     assert.match(installLine, /--home/u);
     assert.doesNotMatch(installLine, /--start/u, 'install.sh 绝不带 --start（拉起由 upgrade.sh 负责）');

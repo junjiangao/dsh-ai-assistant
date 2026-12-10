@@ -323,6 +323,9 @@ fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, String> {
         .filter(|v| !v.is_empty())
         .ok_or("release-manifest.json 缺少 version")?
         .to_owned();
+    if release["tag_name"].as_str() != Some(version.as_str()) {
+        return Err("已发布的 Release 标签与 manifest.version 不匹配".into());
+    }
     let dsh_baseline = manifest["dshBaseline"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -423,6 +426,12 @@ pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<Pa
         ));
     }
 
+    let generator = fs::read_to_string(staging_dir.join("deploy/gen-preset.mjs")).ok();
+    if generator.as_deref().and_then(extract_baseline).as_deref() != Some(&bundle.dsh_baseline) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("Release 压缩包内 DSH pin 与 manifest 不一致，未切换仓库".into());
+    }
+
     let target = home.join("repo");
     let backup = home.join(format!(".repo-prev-{pid}"));
     let _ = fs::remove_dir_all(&backup);
@@ -446,6 +455,35 @@ pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<Pa
     target
         .canonicalize()
         .map_err(|error| format!("无法读取仓库路径 {}：{error}", target.display()))
+}
+
+/// 仅在私有临时仓库读取同一次 fetch 的 commit 和基线，不写入在用仓库或执行远端代码。
+pub fn read_remote_git_target(url: &str, reference: &str) -> Result<(String, String), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let dir = env::temp_dir().join(format!("dsh-check-target-{}-{stamp}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)
+        .map_err(|e| format!("无法建立临时预检目录：{e}"))?;
+    let result = (|| {
+        for args in [vec!["init", "--quiet", "--bare"],
+                     vec!["fetch", "--quiet", "--no-tags", "--depth=1", "--", url, reference]] {
+            let status = Command::new("git").arg("-C").arg(&dir).args(args)
+                .env("GIT_TERMINAL_PROMPT", "0").stderr(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("无法读取目标 Git 引用 {reference}；未更改本地助手或 DSH"));
+            }
+        }
+        let sha = Command::new("git")
+            .arg("-C").arg(&dir)
+            .args(["rev-parse", "--short=12", "FETCH_HEAD^{commit}"])
+            .output().map_err(|e| e.to_string())?;
+        if !sha.status.success() { return Err("无法确认目标 Git 提交".into()); }
+        Ok((format!("Git {}", String::from_utf8_lossy(&sha.stdout).trim()),
+            read_git_ref_baseline(&dir, "FETCH_HEAD")?))
+    })();
+    let _ = fs::remove_dir_all(dir);
+    result
 }
 
 /// 从 git 仓库的某个提交对象（如 FETCH_HEAD）读取 deploy/gen-preset.mjs 的 BASELINE_VERSION，
@@ -495,10 +533,9 @@ fn curl_bytes(url: &str, github_api: bool) -> Result<Vec<u8>, String> {
     cmd.arg(url);
     let output = cmd
         .output()
-        .map_err(|error| format!("无法启动 curl 访问 {url}：{error}"))?;
+        .map_err(|error| format!("无法启动 curl 获取发布元数据：{error}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!("请求 {url} 失败：{stderr}"));
+        return Err(format!("读取 Release 元数据失败（{}），请检查网络和发布源", output.status));
     }
     Ok(output.stdout)
 }
