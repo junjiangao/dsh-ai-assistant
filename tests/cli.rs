@@ -329,6 +329,9 @@ fn upgrade_restores_previous_profile_and_unit_after_failed_start_or_interruption
         fixture.file("assistant data/sessions/conversation", "persistent-session");
         fixture.file("service", "active");
         fixture.file("unit", "previous-unit");
+        if scenario == "prepare" {
+            fixture.file("assistant data/run/upgrade-result.json", r#"{"effectiveAppCommit":"last-working"}"#);
+        }
         fixture.file("deploy/install.sh", "");
         fixture.file("deploy/bin/doctor.sh", "");
         fixture.file("deploy/upgrade-lib.mjs", r#"
@@ -361,7 +364,7 @@ esac
             "deploy/upgrade.sh",
             r#"
 set -eu
-if [ "$SCENARIO" = prepare ]; then exit 11; fi
+if [ "$SCENARIO" = prepare ]; then printf '%s' missing > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/pnpm-preflight"; exit 11; fi
 "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes yes 3
 printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
 printf target-unit > unit
@@ -430,6 +433,11 @@ if [ "$SCENARIO" = doctor ]; then exit 14; fi
         }
         if scenario == "prepare" {
             assert!(!fixture.0.join("calls").exists());
+            let result = read_upgrade_result(&fixture);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["effectiveAppCommit"], "last-working");
+            assert!(result["summary"].as_str().unwrap().contains("找不到 pnpm"));
+            assert!(!fixture.0.join("assistant data/run/upgrade-transaction").exists());
         }
     }
 }

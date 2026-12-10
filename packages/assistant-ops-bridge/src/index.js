@@ -23,7 +23,7 @@ export function apply(ctx, rawConfig = {}) {
         const action = /** @type {{action?:string}} */ (context.payload)?.action;
         if (action === 'cancel') return '已取消升级。';
         if (action !== 'run') return '升级确认已失效，请重新查询。';
-        const chat={channel:context.route.channel,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
+        const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
         const result=await manager.run({chat,requestedBy:context.actor,onStarted:context.reply});
         if (!result.started && result.text !== undefined) return result.text;
       }));
@@ -42,7 +42,7 @@ export function apply(ctx, rawConfig = {}) {
             ]] : undefined;
             await context.reply(checked.text,buttons);
           } else if (action === 'run') {
-            const chat={channel:context.route.channel,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
+            const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
             const result=await manager.run({chat,requestedBy:context.event.userId,onStarted:context.reply});
             if (!result.started && result.text !== undefined) return result.text;
           } else if (action === 'status') return await manager.status();

@@ -51,7 +51,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 另有 `coldRebuild`（`{attempted, state, backupPath, reason, moved}` 或 `null`）。`deploy/upgrade.sh` 的预检还会打印 PATH 的 pnpm / npm 路径与"禁止自动切换时可用版本"、根仓库 `packageManager`、Profile 目录里实跑的 pnpm 版本与 Profile 自己声明的 `packageManager`、repo commit。
 
-包管理器只按**大版本**核对，不锁补丁号：仓库 `engines` 声明 `pnpm >= 12` 与 `npm >= 12`（当前最低主版本要求），依赖版本由锁文件锁定并用 `pnpm install --frozen-lockfile` 校验，因此不必在仓库里写死补丁号。预检在 pnpm 主版本 < 12 时告警（pnpm 10 在非交互无 TTY 下会 abort 掉需要重建的 `node_modules`）；检测到 npm 主版本 < 12 时同样告警，且仅当本次安装来源是 npm 时附注它影响本次全局升级。代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 及小写变体）与 `npm_config_registry` 在预检里按**白名单**展示：URL 只输出协议与主机端口（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不出现，解析失败只给 `已设置（已隐藏）`；`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时原样展示；大小写同名变量同时存在且值不同会附加提示。运行期这些变量仍原样透传给 pnpm/npm 子进程。
+包管理器只按**大版本**核对，不锁补丁号：仓库 `engines` 声明 `pnpm >= 12` 与 `npm >= 12`（当前最低主版本要求），依赖版本由锁文件锁定并用 `pnpm install --frozen-lockfile` 校验，因此不必在仓库里写死补丁号。只读预检找不到 pnpm 启动器时拒绝，正式执行在 pnpm 主版本 < 12 时中止（pnpm 10 在非交互无 TTY 下会 abort 掉需要重建的 `node_modules`）；检测到 npm 主版本 < 12 时同样告警，且仅当本次安装来源是 npm 时附注它影响本次全局升级。代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 及小写变体）与 `npm_config_registry` 在预检里按**白名单**展示：URL 只输出协议与主机端口（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不出现，解析失败只给 `已设置（已隐藏）`；`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时原样展示；大小写同名变量同时存在且值不同会附加提示。运行期这些变量仍原样透传给 pnpm/npm 子进程。
 
 零写入范围限定**普通 `--dry-run`**：它不建事务、不写 `upgrade-result.json`、不执行包管理器。`--sync --dry-run` 仍会拉取并切换 `$DSH_HOME/repo` 缓存，不属于零写入。
 
@@ -62,8 +62,8 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 `channel-core` 提供 `/upgrade [check|run|status]` 命令，仅允许私聊 owner、单 owner 或群管理员（`entryAdministrators`）调用，全部操作写入审计日志：
 
 1. **阶段一（只读预检）**：`/upgrade` 或 `/upgrade check` 查询当前 `dsh --version` 与目标基线，并运行 `dsh-assistant upgrade --dry-run --home <DSH_HOME>`。预检通过后，Telegram 附带「确认升级 / 取消」内联按钮（`im-upgrade:` 前缀，5 分钟 TTL，校验发起用户且一次性生效），企业微信提示发送 `/upgrade run`。
-2. **阶段二（脱离 cgroup 执行）**：确认或 `/upgrade run` 先检查活跃 `dsh-assistant-upgrade-*` 单元、事务目录与 `systemd-run` 可用性，原子写入 `$DSH_HOME/run/upgrade-notice.json` 并立即回复聊天，随后通过 `systemd-run --user --unit=<unitName> --collect` 在独立 transient unit 中运行 `dsh-assistant upgrade --maintenance --sync --home <DSH_HOME>`（日志重定向至 `$DSH_HOME/logs/upgrade-<stamp>.log` 并注入 `DSH_ASSISTANT_UPGRADE_LOG`），确保停止 `dsh-assistant.service` 不会终止升级器。
-3. **状态查询与重启后自动回报**：`/upgrade status` 读取 `upgrade-notice.json`、`upgrade-result.json` 与 `systemctl --user is-active` 展示进度或结果及日志尾部。服务重启并在对应通道适配器注册后，若存在 10 分钟内的 `upgrade-notice.json` 且对应 `upgrade-result.json` 就绪（或升级单元已退出），助理自动将最终结果回推至原聊天并清理通知文件。
+2. **阶段二（脱离 cgroup 执行）**：确认或 `/upgrade run` 先检查活跃 `dsh-assistant-upgrade-*` 单元、事务目录与 `systemd-run` 可用性，原子写入 `$DSH_HOME/run/upgrade-notice.json` 并立即回复聊天，随后通过 `systemd-run --user --unit=<unitName> --collect` 在独立 transient unit 中运行 `dsh-assistant upgrade --maintenance --sync --home <DSH_HOME>`（日志重定向至 `$DSH_HOME/logs/upgrade-<stamp>.log` 并注入 `DSH_ASSISTANT_UPGRADE_LOG`），确保停止 `dsh-assistant.service` 不会终止升级器。临时单元显式沿用助手的 PATH、PNPM_HOME 和相关实例路径，不复制聊天凭据。
+3. **状态查询与主动回报**：启动升级后，原服务跟踪升级单元；如服务重启，原通道就绪后接续同一通知。成功、失败及实际回滚均回推到发起账号的原聊天/话题；准备阶段未切换或停服的失败不再显示为回滚。主动通知不附加日志原文或日志路径；`/upgrade status` 可查询进度、结果及本机日志位置。运行超过 10 分钟不丢回执，只有已退出且没有匹配结果的过期通知才清理。助手或消息通道完全离线时不能即时发出；通知文件在确认投递后才清理。
 
 ## 服务健康、日志与生命周期
 

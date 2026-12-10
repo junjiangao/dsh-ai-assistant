@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
-/** 10 分钟内有效：超过后视为过期升级通知，启动时自动清理而不重发陈旧消息。 */
+/** 单元已退出且没有本次结果的孤立通知最多保留 10 分钟；仍在运行或已有结果的不丢。 */
 export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
 
 /**
@@ -23,7 +23,7 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
 /**
  * `$DSH_HOME/run/upgrade-notice.json` 结构。
  * @typedef {object} UpgradeNotice
- * @property {{ channel: string, chatId: string, threadId?: string }} chat
+ * @property {{ channel: string, account?: string, chatId: string, threadId?: string }} chat
  * @property {string} requestedBy
  * @property {number} startedAt
  * @property {string} [fromDshVersion]
@@ -50,7 +50,7 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
  * @property {{now:()=>number}} clock
  * @property {{ info: (m: string) => void, warn: (m: string) => void, error: (m: string) => void }} logger
  * @property {{record:(kind:string,data:Record<string,unknown>)=>void}} audit
- * @property {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, owner?:string }) => Promise<{ messageId?: string }>} sendDirect
+ * @property {(chat: { channel: string, account?: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, owner?:string }) => Promise<{ messageId?: string }>} sendDirect
  * @property {CommandRunner} [runner]
  * @property {NodeJS.ProcessEnv} [env]
  * @property {string} [dshBin]
@@ -184,7 +184,7 @@ export function createUpgradeManager(options) {
   /**
    * 阶段二：执行脱离 cgroup 的维护升级（`/upgrade run` 或 Telegram 确认回调）。
    * @param {object} input
-   * @param {{ channel: string, chatId: string, threadId?: string }} input.chat
+   * @param {{ channel: string, account?: string, chatId: string, threadId?: string }} input.chat
    * @param {string} input.requestedBy
    * @param {(text: string) => Promise<void>} input.onStarted
    * @returns {Promise<{ started: boolean, text?: string, unitName?: string, logPath?: string }>}
@@ -220,6 +220,7 @@ export function createUpgradeManager(options) {
     const notice = {
       chat: {
         channel: chat.channel,
+        ...(chat.account ? { account: chat.account } : {}),
         chatId: chat.chatId,
         ...(chat.threadId === undefined ? {} : { threadId: chat.threadId })
       },
@@ -252,6 +253,11 @@ export function createUpgradeManager(options) {
       '--collect',
       `--setenv=DSH_ASSISTANT_UPGRADE_LOG=${logPath}`,
       `--setenv=DSH_HOME=${dshHome}`,
+      // 独立单元由 user manager 启动，不继承助手单元的环境。只带工具链/实例路径；
+      // 不复制整个环境（聊天 token、模型 key 等不属于升级器）。
+      ...['PATH', 'PNPM_HOME', 'DSH_BIN', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ASSISTANT_CONFIG_DIR']
+        .filter((key) => env[key])
+        .map((key) => `--setenv=${key}=${env[key]}`),
       `--property=StandardOutput=append:${logPath}`,
       `--property=StandardError=append:${logPath}`,
       '--',
@@ -288,6 +294,8 @@ export function createUpgradeManager(options) {
       ...(fromDshVersion === undefined ? {} : { fromDshVersion }),
       ...(targetBaseline === undefined ? {} : { targetBaseline })
     });
+    // 预检失败不会重启 daemon；不能只靠下一次 adapter ready 才通知。
+    void reportPostRestart(chat.channel);
     return { started: true, unitName, logPath };
   }
 
@@ -316,8 +324,9 @@ export function createUpgradeManager(options) {
         return lines.join('\n');
       }
 
-      if (result !== undefined && result.finishedAt >= notice.startedAt) {
-        return formatResultReport(result, notice.logPath);
+      const fresh = readFreshResult(notice);
+      if (fresh !== undefined) {
+        return formatResultReport(fresh, notice.logPath);
       }
 
       const lines = [
@@ -347,48 +356,41 @@ export function createUpgradeManager(options) {
     const notice = readNotice();
     if (notice === undefined || notice.chat.channel !== channel) return false;
 
-    if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
-      logger.warn(`assistant-ops-bridge: 升级通知已过期（unit=${notice.unitName}），已自动清理`);
-      removeFileQuietly(noticePath);
-      return false;
-    }
-
     if (reportingUnits.has(notice.unitName)) return false;
     reportingUnits.add(notice.unitName);
 
     try {
-      /** @type {UpgradeResult | undefined} */
-      let result = readFreshResult(notice.startedAt);
-      if (result === undefined) {
-        let unitState = await queryUnitState(notice.unitName);
-        let attempts = 0;
-        while ((unitState === 'active' || unitState === 'activating') && attempts < maxPollAttempts && !disposed) {
+      let result;
+      let terminalChecks = 0;
+      let unitState;
+      // 既覆盖发起升级后仍存活的进程，也覆盖切换/回滚后重新上线的进程。
+      // 单元在运行就继续等；只有“单元已退出却无结果”才有短暂的收尾等待。
+      while (!disposed && readNotice()?.unitName === notice.unitName) {
+        result = readFreshResult(notice);
+        if (result !== undefined) break;
+        unitState = await queryUnitState(notice.unitName);
+        if (unitState === 'active' || unitState === 'activating') {
+          terminalChecks = 0;
+        } else {
+          result = readFreshResult(notice); // 查询单元期间可能刚写入最终结果。
+          if (result !== undefined) break;
           if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
-            logger.warn(`assistant-ops-bridge: 等待升级结果超时（unit=${notice.unitName}），已清理通知`);
-            removeFileQuietly(noticePath);
+            if (readNotice()?.unitName === notice.unitName) removeFileQuietly(noticePath);
             return false;
           }
-          await sleep(pollIntervalMs);
-          if (disposed) return false;
-          attempts += 1;
-          result = readFreshResult(notice.startedAt);
-          if (result !== undefined) break;
-          unitState = await queryUnitState(notice.unitName);
+          if (++terminalChecks >= maxPollAttempts) break;
         }
-        if (result === undefined && (unitState === 'active' || unitState === 'activating')) {
-          // 单元仍在运行，保留 notice 供 /upgrade status 或下次启动继续检查。
-          return false;
-        }
+        await sleep(pollIntervalMs);
       }
-
+      if (disposed || readNotice()?.unitName !== notice.unitName) return false;
       const text = result !== undefined
-        ? formatResultReport(result, notice.logPath)
-        : formatFallbackPostRestart(notice);
+        ? formatResultReport(result, notice.logPath, false)
+        : `${unitState === 'failed' ? '❌ 后台升级单元失败' : '⚠️ 未收到本次升级结果'}，无法确认是否完成回滚。可用 /upgrade status 查看详情。`;
 
       const delivered = await deliverWithRetry(notice.chat, text, notice.requestedBy);
       if (!delivered) return false;
 
-      removeFileQuietly(noticePath);
+      if (readNotice()?.unitName === notice.unitName) removeFileQuietly(noticePath);
       audit.record('upgrade-notified', {
         channel: notice.chat.channel,
         chatId: notice.chat.chatId,
@@ -410,13 +412,14 @@ export function createUpgradeManager(options) {
   }
 
   /**
-   * @param {{ channel: string, chatId: string, threadId?: string }} chat
+   * @param {{ channel: string, account?: string, chatId: string, threadId?: string }} chat
    * @param {string} text
    * @param {string} owner
    * @returns {Promise<boolean>}
    */
   async function deliverWithRetry(chat, text, owner) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (disposed) return false;
       try {
         await sendDirect(chat, text, { throws: true, owner });
         return true;
@@ -459,6 +462,7 @@ export function createUpgradeManager(options) {
 
     const existing = readNotice();
     if (existing !== undefined) {
+      if (reportingUnits.has(existing.unitName)) return existing.unitName;
       const unitState = await queryUnitState(existing.unitName);
       if (unitState === 'active' || unitState === 'activating') {
         return existing.unitName;
@@ -502,6 +506,7 @@ export function createUpgradeManager(options) {
     return {
       chat: {
         channel: chat.channel,
+        ...(typeof chat.account === 'string' && chat.account ? { account: chat.account } : {}),
         chatId: chat.chatId,
         ...(typeof chat.threadId === 'string' && chat.threadId !== '' ? { threadId: chat.threadId } : {})
       },
@@ -540,12 +545,13 @@ export function createUpgradeManager(options) {
   }
 
   /**
-   * @param {number} startedAt
+   * @param {UpgradeNotice} notice
    * @returns {UpgradeResult | undefined}
    */
-  function readFreshResult(startedAt) {
+  function readFreshResult(notice) {
     const result = readResult();
-    if (result === undefined || result.finishedAt < startedAt) return undefined;
+    if (result === undefined || result.finishedAt < notice.startedAt) return undefined;
+    if (result.logPath !== undefined && result.logPath !== notice.logPath) return undefined;
     return result;
   }
 
@@ -611,9 +617,10 @@ export function readBaselineFromRepo(dshHome) {
 /**
  * @param {UpgradeResult} result
  * @param {string} [fallbackLogPath]
+ * @param {boolean} [includeLogTail] 自动通知不附加主机日志路径及原文。
  * @returns {string}
  */
-function formatResultReport(result, fallbackLogPath) {
+function formatResultReport(result, fallbackLogPath, includeLogTail = true) {
   const title = result.status === 'committed'
     ? '✅ 升级完成'
     : result.status === 'rolled_back'
@@ -626,28 +633,15 @@ function formatResultReport(result, fallbackLogPath) {
   lines.push(`- 完成时间：${formatTime(result.finishedAt)}`);
   lines.push(`- 摘要：${result.summary}`);
   const logPath = result.logPath ?? fallbackLogPath;
-  if (logPath !== undefined) {
+  if (!includeLogTail) {
+    if (result.status !== 'committed') lines.push('可用 /upgrade status 查看详情。');
+  } else if (logPath !== undefined) {
     lines.push(`- 日志：${logPath}`);
     if (result.status !== 'committed') {
       const tail = readLogTail(logPath);
       if (tail !== undefined) lines.push('', '最近日志：', tail);
     }
   }
-  return lines.join('\n');
-}
-
-/**
- * @param {UpgradeNotice} notice
- * @returns {string}
- */
-function formatFallbackPostRestart(notice) {
-  const lines = [
-    'ℹ️ 服务已完成重启，但未读取到升级结果文件',
-    `- 升级单元：${notice.unitName}`,
-    `- 日志：${notice.logPath}`
-  ];
-  const tail = readLogTail(notice.logPath);
-  if (tail !== undefined) lines.push('', '最近日志：', tail);
   return lines.join('\n');
 }
 

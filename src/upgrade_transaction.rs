@@ -77,6 +77,7 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>) -> Res
     // 先留一份"探到的"版本给"事务目录都建不起来"的失败结果用；正常情况下
     // checkpoint 会把预检核实过的 fromDshVersion 写进 journal，下面以 journal 为准。
     let probed_from_version = probe_dsh_version(dsh_bin.as_deref());
+    let effective_before_prepare = previous_effective(&home);
     DirBuilder::new()
         .mode(0o700)
         .create(&journal)
@@ -172,6 +173,42 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>) -> Res
                 // 原样返回非零退出码：调用方看到的失败原因不变。
                 Ok(code) => Ok(code),
                 Err(err) => Err(err),
+            }
+        }
+        // checkpoint 先将 stopping 写入日志，才会停止服务或切换 Profile。
+        // 没有记录时只有准备阶段的临时文件；不能把找不到 pnpm 等失败报成已回滚。
+        other if record.is_none() => {
+            let reason = match &other {
+                Ok(0) => "升级脚本未建立回滚点".to_owned(),
+                Ok(code) => format!("升级脚本退出码 {code}"),
+                Err(err) => err.clone(),
+            };
+            // 只接受固定的诊断码，不把任意包管理器 stderr 或进程环境发到聊天。
+            let reason = match fs::read_to_string(journal.join("pnpm-preflight")).as_deref() {
+                Ok("missing") => "找不到 pnpm，请检查服务 PATH 或 PNPM_HOME".to_owned(),
+                Ok("version") => "pnpm 无法运行或版本不满足 >=12".to_owned(),
+                _ => reason,
+            };
+            let summary = format!("升级准备失败（{reason}），未切换服务或 Profile");
+            let facts = UpgradeFacts {
+                from_app_commit: from_app_commit.map(str::to_owned),
+                to_app_commit: app_commit(repo),
+                effective_app_commit: effective_before_prepare,
+                cold_rebuild: None,
+            };
+            write_upgrade_result_with(
+                &home,
+                "failed",
+                &from_dsh_version,
+                &from_dsh_version,
+                &summary,
+                Some(&facts),
+                None,
+            )?;
+            remove_journal(&journal)?;
+            match other {
+                Ok(0) => Err(summary),
+                outcome => outcome,
             }
         }
         other => {

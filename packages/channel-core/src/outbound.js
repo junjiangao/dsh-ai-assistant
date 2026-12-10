@@ -588,12 +588,15 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
    * @returns {Promise<{ messageId?: string }>}
    */
   async function sendDirect(chat, text, options = {}) {
-    const rawAdapter = adapterFor(chat.channel);
+    const current = adapterFor(chat.channel);
+    const rawAdapter = chat.account === undefined || chat.account === (current?.account ?? 'default') ? current : undefined;
     const route = { ...chat, account:chat.account ?? rawAdapter?.account ?? 'default' };
     const owner = options.owner ?? allRoutes().find(item=>routeKey(item.route)===routeKey(route))?.entry.userId;
     const adapter = !authorize ? rawAdapter : authorizedAdapter(rawAdapter,()=>adapterFor(chat.channel)===rawAdapter && authorize(route,owner));
     if (adapter === undefined) {
-      logger.warn(`channel-core: 通道 ${chat.channel} 未注册，出站被丢弃`);
+      const reason = `channel-core: 通道 ${chat.channel} 没有匹配的账号适配器，出站被丢弃`;
+      logger.warn(reason);
+      if (options.throws === true) throw new Error(reason);
       return {};
     }
     const chunks = splitForDelivery(text, config);

@@ -227,6 +227,23 @@ fi
 if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_RESTART" -eq 1 ]; then
   die "--no-restart 只能在服务已停止时使用（当前 $UNIT_NAME 正在运行）"
 fi
+# systemd 不读取登录 shell 的初始化。老单元遗漏了 pnpm 的 bin 目录时，兼容
+# pnpm 的两个用户级布局；只使用已安装的可执行文件，不加载 shell 配置或下载工具。
+if ! command -v pnpm >/dev/null 2>&1; then
+  pnpm_home="${PNPM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pnpm}"
+  for dir in "$pnpm_home/bin" "$pnpm_home"; do
+    if [[ "$dir" = /* ]] && [ -f "$dir/pnpm" ] && [ -x "$dir/pnpm" ]; then
+      export PATH="$dir:$PATH"
+      break
+    fi
+  done
+fi
+# --dry-run 只检查能否找到命令，不执行 pnpm/Corepack；正式升级另有版本门禁。
+if ! command -v pnpm >/dev/null 2>&1; then
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then printf '%s' missing > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/pnpm-preflight"; fi
+  die "找不到 pnpm：请安装 pnpm 12+，并将其启动器目录加入助手服务的 PATH，或设置 PNPM_HOME。尚未停服。"
+fi
+
 # ── 1. 只读预检 ──────────────────────────────────────────────────────────────
 # --no-systemd 时不传 --unit：库在拿不到 systemd 时会退回读磁盘单元文件，隔离演练里那可能是
 # 宿主机真实单元（ExecStart/DSH_HOME 都会污染判定）。
@@ -286,6 +303,7 @@ ASSISTANT_PNPM_BIN=""
 ASSISTANT_PNPM_BINDIR=""
 if [ "$DRY_RUN" -eq 0 ]; then
   if ! pnpm_out="$(lib pnpm-binding)"; then
+    if [ "$NATIVE_TRANSACTION" -eq 1 ]; then printf '%s' version > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/pnpm-preflight"; fi
     exit 1
   fi
   ASSISTANT_PNPM_BIN="$(kv "$pnpm_out" assistantbin)"
