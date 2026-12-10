@@ -95,7 +95,8 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 
 - `assistant/message` 的 `message.content` 里 `{ type: 'tool-call', id, name }` 给出 callId 与工具名（`dsh-session/lib/index.js:827-831`）；
 - `tool/result` 的 `data.message.source.callId` 用于清除对应状态（`dsh-session/lib/index.js:839`）。
-- 工具状态行选**持久事件**而不是流帧：`assistant/message` 的 tool-call 块带确定的名字与 callId，`tool/result` 带 callId；流帧里可能有 `tool-call-delta`，但字段形状与是否带 name 未核对，不作为数据源。
+- 工具状态行选**持久事件**而不是流帧：`assistant/message` 的 tool-call 块带确定的名字与 callId，`tool/result` 带 callId；流中只检查工具块的类型以撤回该步旁白，不读取其参数。
+- 通道正文只接受公开文本块。收到工具块后，不将同一步的旁白并入终稿；已确认的工具阶段只能作为独立临时预览，原始推理、调用参数与工具结果不投递。流中若只有普通 `text-delta`，后续块到达前无法预知它是工具步骤的旁白。
 
 ## 6. 提问（`ctx.userQuestions`）
 

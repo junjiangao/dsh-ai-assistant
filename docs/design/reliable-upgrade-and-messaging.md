@@ -20,7 +20,7 @@
 ## 消息语义
 
 - 企业微信文件在白名单和收据检查之后下载，校验下载域名及大小，用消息携带的密钥解密。使用短期素材 ID 发送文件，上传完成确认前不发送聊天消息。群聊回复仍受平台被动回复窗口约束。
-- 新发 Telegram Markdown 终稿优先使用 `sendRichMessage`，包括表格。接口不支持时回退到 `sendMessage` + 实体；改写已有群聊草稿用 `editMessageText` + 实体。实体路径将表格降级为列表。私聊原生草稿 ID 与持久终稿 ID 独立。Telegram 默认 `auto`：私聊优先用原生草稿 `sendMessageDraft`，群聊用 `editMessageText` 编辑同一条消息，原生草稿不可用时自动退化；显式 `edit` 一律编辑，`off` 只发终稿（`off` 且入口显式要流式时仍会尝试一次原生草稿）。回合开始时读取提示开关，关闭后只隐藏思考/工具进度提示行与工具结果摘要；`typing`（正在输入）与提示开关解耦，用户回合开始时打一次并在回合中按 `typingIntervalMs` 续期。
+- 新发 Telegram Markdown 终稿优先使用 `sendRichMessage`，包括表格。接口不支持时回退到 `sendMessage` + 实体；改写已有群聊草稿用 `editMessageText` + 实体。实体路径将表格降级为列表。私聊原生草稿 ID 与持久终稿 ID 独立。Telegram 默认 `auto`：私聊优先用原生草稿 `sendMessageDraft`，群聊用 `editMessageText` 编辑同一条消息，原生草稿不可用时自动退化；显式 `edit` 一律编辑，`off` 只发终稿（`off` 且入口显式要流式时仍会尝试一次原生草稿）。回合开始时读取提示开关，思考/工具阶段只用于临时状态预览，不与回答拼接，不降级为普通聊天消息；持久终稿取非工具调用步骤的公开文本；`typing`（正在输入）与提示开关解耦，用户回合开始时打一次并在回合中按 `typingIntervalMs` 续期。
 - Telegram 停止时取消尚未返回的长轮询和退避等待，当前正在处理的入站仍走收据提交；其余入站由下次轮询从已提交游标继续。
 - 默认 Profile 仅在配置真实 token 时启动 Telegram。企业微信单实例由 `DSH_WECOM_MODE` 启用。显式实例名单中的每个适配器使用实例级模式、路由、收件箱和白名单。[多实例配置](../install.md#42-企业微信多实例)
 - 「设置 → 个人助手 → 消息通道」向宿主所有者展示已连接通道的状态、Bot 展示默认值和各聊天或 Topic 的有效配置。配置更新校验所有者、同源与修订值。入口设置及绑定权限见[消息通道命令与设置](im-command-and-settings-plan.md)。

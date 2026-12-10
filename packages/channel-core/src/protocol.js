@@ -93,7 +93,7 @@
  * @property {(event:InboundEvent)=>Promise<string|undefined>} [command]
  * @property {() => import('./entry-settings.js').EntryDefaults} [entryDefaults]
  * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
- * @property {() => boolean} [showProgress] 每回合开始时读取，只控制工具进度状态行与工具结果摘要；「正在输入」由 typing 独立负责
+ * @property {() => boolean} [showProgress] 每回合开始时读取，只控制临时预览中的工具进度，不进入聊天正文；「正在输入」由 typing 独立负责
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”（入站受理时先打一次，回合中按 typingIntervalMs 续期）；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
  * @property {(chat: ChatRef, messageId: string, emoji: string|null) => Promise<void>} [react]

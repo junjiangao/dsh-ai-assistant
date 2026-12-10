@@ -169,7 +169,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     if (resolved === undefined) return;
     const delivery = latestOf(resolved.routeKey, sessionId);
     if (delivery !== undefined && delivery.reply !== undefined && !delivery.finalized) {
-      delivery.reply.update(delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false), '等待确认…');
+      delivery.reply.update(delivery.presentation?.policy.replies === 'final' ? '' : delivery.text, '等待确认…');
     }
   }
 
@@ -655,7 +655,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       steps: new Map(),
       tools: new Map(),
       toolStarts: new Map(),
-      toolOutcomes: [],
+      lastToolOutcome: '',
       deliverables: [],
       lastEditAt: 0,
       timer: undefined,
@@ -682,7 +682,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
    * 回合进行中的“正在输入”。Telegram 的 typing 5 秒过期，所以按配置间隔续。
    *
    * **不受** showProgress（Web 的「显示思考与进度提示」/ 入口的 progress）控制：
-   * 那个开关只管文字草稿里的工具状态行（progressLine）与工具结果摘要；
+   * 那个开关只管临时预览里的工具进度；
    * 「正在输入」是「消息已收到、正在处理」的基础反馈，关掉思考提示时反而更需要它。
    *
    * 失败只在本回合记一次 warn（限频，不影响投递主流程）。
@@ -726,7 +726,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   async function flushDraft(delivery) {
     if (delivery.finalized || !canDeliver(delivery)) return;
     if (delivery.reply !== undefined) {
-      const body = delivery.presentation?.policy.replies === 'final' ? '' : draftText(delivery, false);
+      const body = delivery.presentation?.policy.replies === 'final' ? '' : delivery.text;
       const stage = progressLine(delivery) || (body ? '' : '正在处理…');
       delivery.reply.update(body, stage);
       return;
@@ -738,26 +738,34 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       return;
     }
     if (delivery.kind === 'user') startTyping(delivery);
-    const text = draftText(delivery, delivery.showProgress);
-    if (text.trim() === '') return;
+    // 状态可以独占临时预览，但从不与正文拼接，也不降级成普通聊天消息。
+    const text = delivery.text;
+    const statusOnly = !text.trim();
+    const stage = statusOnly ? progressLine(delivery) : '';
     const adapter = deliveryAdapter(delivery);
     if (adapter === undefined || (delivery.presentation === undefined
       ? adapter.capabilities?.streaming === false : delivery.presentation.effectiveReply !== 'stream')) return;
+    if (statusOnly && delivery.messageId === null &&
+        (adapter.preview === undefined || delivery.previewDisabled || (!stage && !delivery.lastEditAt))) return;
     const chat = { chatId: delivery.chatId, ...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}), ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) };
-    const body = clampDraft(text, config);
+    // 如果已发出的旁白随后被识别为工具步骤，先撤下这段草稿，等正常正文。
+    const body = statusOnly ? '…' : clampDraft(text, config);
     const chatKey = chatKeyOf({ channel: delivery.channel, chatId: delivery.chatId, ...(delivery.threadId === undefined ? {} : { threadId: delivery.threadId }) });
     delivery.sending = true;
     delivery.lastEditAt = clock.now();
+    // 限速队列/原生预览可能在等待期间跨步骤。仍可发送较短的有效前缀，但不再发送已撤回的旁白。
+    const obsolete = () => delivery.finalized || (statusOnly ? !!delivery.text.trim() : !delivery.text.startsWith(text));
     const run = (async () => {
       try {
         if (delivery.messageId === null) {
           const sent = await pacer.run(chatKey, async () => {
-            if (delivery.finalized) return undefined;
+            if (obsolete()) return undefined;
             if (!delivery.previewDisabled && adapter.preview !== undefined) {
-              if (await adapter.preview(chat, delivery.draftId, body, delivery.presentation?.effectiveReply === 'stream')) return undefined;
+              if (await adapter.preview(chat, delivery.draftId, stage || body, delivery.presentation?.effectiveReply === 'stream')) return undefined;
               delivery.previewDisabled = true;
-              if (delivery.finalized) return undefined;
+              if (obsolete()) return undefined;
             }
+            if (statusOnly) return undefined;
             return await adapter.send(chat, body, {});
           });
           if (sent?.messageId !== undefined) {
@@ -766,7 +774,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
           }
         } else {
           await pacer.run(chatKey, async () => {
-            if (delivery.finalized) return 'skipped';
+            if (obsolete()) return 'skipped';
             return await adapter.edit(chat, /** @type {string} */ (delivery.messageId), body, {});
           });
           await draftRecord(delivery, { text: delivery.text });
@@ -835,23 +843,31 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         // chunk 帧不带 step：记住这一步，后续 chunk 才能归位到同一步。
         delivery.currentStep = frame.step;
         delivery.steps.set(frame.step, '');
+        delivery.text = draftText(delivery);
       }
       // 重试的步骤会把工具调用再发一遍；旧 callId 的状态已经失效。
       delivery.tools.clear();
       delivery.toolStarts.clear();
+      delivery.lastToolOutcome = '';
       return;
     }
     if (frame?.type !== 'chunk') return;
     const chunk = frame.chunk;
-    if (chunk?.type === 'reasoning-delta' && delivery.reply !== undefined && !delivery.text) {
+    const step = typeof frame.step === 'number' ? frame.step : delivery.currentStep;
+    if ((chunk?.type === 'block-start' && chunk.blockType === 'tool-call') || chunk?.type === 'tool-call-delta' ||
+        (chunk?.type === 'block-end' && chunk.block?.type === 'tool-call')) {
+      if (markToolStep(delivery, step)) scheduleFlush(delivery);
+      return;
+    }
+    if (chunk?.type === 'reasoning-delta' && delivery.showProgress && delivery.reply !== undefined && !delivery.text) {
       delivery.reply.update('', '正在分析…');
     }
     if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text === '') return;
     // DSH 只在 start 帧带 step，chunk 帧没有：不记住当前步，多步回合的后续步骤会全部落回 0 号步，
     // 重试清理与步间分隔都失效（不同步的旁白粘成一坨，重试还把整段覆盖掉）。
-    const step = typeof frame.step === 'number' ? frame.step : delivery.currentStep;
+    if (delivery.steps.get(step) === null) return;
     delivery.steps.set(step, `${delivery.steps.get(step) ?? ''}${chunk.text}`);
-    delivery.text = draftText(delivery, false);
+    delivery.text = draftText(delivery);
 
     const now = clock.now();
     // 首帧草稿做一次短聚合：1~2 个字就发包会立刻把整个 editIntervalMs 窗口占满，
@@ -922,16 +938,19 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     // 草稿里显示“正在执行 X”，让长工具调用期间不是一片空白。
     if (event.type === 'assistant/message') {
       const current = deliveryFor(sessionId, resolved.routeKey, event.data?.turn);
-      if (current === undefined || current.finalized || !current.showProgress) return;
-      let added = false;
+      if (current === undefined || current.finalized) return;
+      let changed = false;
       for (const block of event.data?.message?.content ?? []) {
-        if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+        if (block?.type !== 'tool-call') continue;
+        const step = typeof event.data.step === 'number' ? event.data.step : current.currentStep;
+        if (markToolStep(current, step)) changed = true;
+        if (current.showProgress && typeof block.id === 'string' && typeof block.name === 'string') {
           current.tools.set(block.id, block.name);
           current.toolStarts.set(block.id, clock.now());
-          added = true;
+          changed = true;
         }
       }
-      if (added) scheduleFlush(current);
+      if (changed) scheduleFlush(current);
       return;
     }
 
@@ -948,8 +967,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         if (current.presentation?.policy.steps === 'detailed' && safeToolName(name)) {
           const message = event.data?.message;
           const failed = message?.isError === true || event.data?.isError === true;
-          current.toolOutcomes.push(name + ' · ' + (failed ? '失败' : '已结束') + (elapsed >= 1000 ? ' · ' + Math.round(elapsed / 1000) + ' 秒' : ''));
-          if (current.toolOutcomes.length > 3) current.toolOutcomes.shift();
+          current.lastToolOutcome = name + ' · ' + (failed ? '失败' : '已结束') + (elapsed >= 1000 ? ' · ' + Math.round(elapsed / 1000) + ' 秒' : '');
         }
         scheduleFlush(current);
       }
@@ -1019,10 +1037,8 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       current.tools.clear();
       const reason = event.data?.reason ?? { kind: 'completed' };
       const summary = finalTextOf(session, turn, current, reason);
-      const toolSummary = current.showProgress && current.presentation?.policy.steps === 'detailed'
-        ? current.toolOutcomes.join('、') : '';
       const usage = usageFooter(session, turn, current.presentation?.policy.usage ?? 'off');
-      const finalText = [summary, toolSummary, usage].filter(Boolean).join('\n\n');
+      const finalText = [summary, usage].filter(Boolean).join('\n\n');
       const chunks = adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
         ?? splitForDelivery(finalText, config);
       const hash = hashText(finalText);
@@ -1350,10 +1366,10 @@ async function draftRecord(delivery, patch) {
  * @property {boolean} previewDisabled
  * @property {string[]} extraMessageIds 终稿分条时补发的消息
  * @property {string} text 助手正文（不含工具状态行）
- * @property {Map<number, string>} steps
+ * @property {Map<number, string|null>} steps null 表示该步是工具调用，正文不保留它的旁白
  * @property {Map<string, string>} tools 正在执行的工具：callId → 名称
  * @property {Map<string, number>} toolStarts
- * @property {string[]} toolOutcomes
+ * @property {string} lastToolOutcome
  * @property {{ path: string, description?: string }[]} deliverables
  * @property {number} lastEditAt
  * @property {NodeJS.Timeout | undefined} timer
@@ -1367,22 +1383,27 @@ async function draftRecord(delivery, patch) {
  */
 
 /**
- * 按步拼接草稿：多步回合里逐步旁白与最终结论都保留，重试只覆盖同一步。
+ * 只合并公开文本；遇见工具块后立即从草稿移除该步旁白，同一步重试会重新开始。
  * @param {Delivery} delivery
- * @param {boolean} [includeTools]
- * @returns {string}
  */
-function draftText(delivery, includeTools = true) {
-  const body = [...delivery.steps.entries()]
+function draftText(delivery) {
+  return [...delivery.steps.entries()]
     .sort(([left], [right]) => left - right)
     .map(([, text]) => text)
-    .filter((text) => text.trim() !== '')
+    .filter((text) => text?.trim())
     .join('\n\n');
-  if (!includeTools) return body;
-  return [body, progressLine(delivery)].filter((part) => part.trim() !== '').join('\n\n');
 }
 
- /** @param {string} name */
+/** @param {Delivery} delivery @param {number} step */
+function markToolStep(delivery, step) {
+  const previous = delivery.steps.get(step);
+  delivery.steps.set(step, null);
+  if (!previous) return false;
+  delivery.text = draftText(delivery);
+  return true;
+}
+
+/** @param {string} name */
 function safeToolName(name) {
   return /^[a-zA-Z0-9_-]{1,60}$/u.test(name);
 }
@@ -1391,7 +1412,7 @@ function safeToolName(name) {
 function progressLine(delivery) {
   if (!delivery.showProgress) return '';
   const names = [...delivery.tools.values()].filter(safeToolName);
-  if (names.length === 0) return delivery.toolOutcomes.at(-1) ?? '';
+  if (names.length === 0) return delivery.lastToolOutcome;
   if (delivery.presentation?.policy.steps === 'compact') return '⏳ 正在执行工具…';
   return '⏳ 正在执行 ' + names.slice(0, 3).join('、') + (names.length > 3 ? ' 等…' : '…');
 }
@@ -1418,29 +1439,31 @@ function usageFooter(session, turn, level) {
 export function finalTextOf(session, turn, delivery, reason) {
   /** @type {Map<number, string>} */
   const steps = new Map();
-  let answer = '';
+  let lastCommittedStep = -1;
   if (typeof session.snapshotEvents === 'function') {
     for (const event of session.snapshotEvents()) {
       if (event.type !== 'assistant/message') continue;
       if (event.data?.turn !== turn) continue;
-      const step = typeof event.data?.step === 'number' ? event.data.step : 0;
-      const text = (event.data.message?.content ?? [])
+      const step = typeof event.data.step === 'number' ? event.data.step : 0;
+      lastCommittedStep = Math.max(lastCommittedStep, step);
+      const blocks = event.data.message?.content ?? [];
+      // 工具步骤的公开旁白是进度，不是回答；即使仅最后回答或回合中止也不把它兜底成终稿。
+      if (blocks.some((/** @type {any} */ block) => block?.type === 'tool-call')) continue;
+      const text = blocks
         .filter((/** @type {{type: string}} */ block) => block.type === 'text')
         .map((/** @type {{text?: string}} */ block) => block.text ?? '')
         .join('');
       if (text.trim() === '') continue;
-      if (!(event.data.message?.content ?? []).some((/** @type {any} */ block) => block.type === 'tool-call')) answer = text;
       steps.set(step, steps.get(step) === undefined ? text : `${steps.get(step)}\n\n${text}`);
     }
   }
-  let text = [...steps.entries()]
-    .sort(([left], [right]) => left - right)
-    .map(([, value]) => value)
-    .filter((value) => value.trim() !== '')
-    .join('\n\n');
-  if (delivery.presentation?.policy.replies === 'final') {
-    text = answer || [...steps.values()].at(-1) || [...delivery.steps.values()].at(-1) || '';
-  } else if (text.trim() === '') text = delivery.text.trim();
+  // 后续步骤有时在提交 assistant/message 前被中断。只从尚未提交的步骤补回可见文本，
+  // 不用整条草稿兜底，以免把已提交的工具步骤旁白或被重试取代的残句重新放回终稿。
+  for (const [step, partial] of delivery.steps) {
+    if (step > lastCommittedStep && partial?.trim()) steps.set(step, partial);
+  }
+  const texts = [...steps.entries()].sort(([left], [right]) => left - right).map(([, value]) => value);
+  let text = delivery.presentation?.policy.replies === 'final' ? texts.at(-1) ?? '' : texts.join('\n\n');
   if (reason.kind === 'error') {
     const code = reason.error?.code ?? 'ERROR';
     const message = reason.error?.message ?? '回合失败';

@@ -185,7 +185,8 @@ test('同群两个入站各自建立回复流，丢失终帧回执时不补发�
   const one = frames.filter((row) => row.headers.req_id === 'r1').map((row) => row.body.stream);
   const two = frames.filter((row) => row.headers.req_id === 'r2').map((row) => row.body.stream);
   assert.equal(one[0].content, '正在处理…');
-  assert.ok(one.some((row) => row.content.includes('部分正文')));
+  assert.ok(one.some((row) => row.content === '部分正文'));
+  assert.equal(one.some((row) => row.content.includes('正在执行 check')), false);
   assert.equal(one.at(-1).content, '一号终稿');
   assert.equal(two[0].content, '排队中…');
   assert.equal(two.at(-1).content, '二号终稿');

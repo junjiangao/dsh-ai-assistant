@@ -98,7 +98,7 @@
 | `/display [status\|reset]` | 查看每个字段的当前值、来源和平台降级原因。接受 `reset <字段>`，裸 `reset` 清除该入口的展示覆盖 |
 | `/display reply final\|stream\|status` | 控制正文发送时机。Telegram 支持 `final/stream`，选 stream 时按 Bot 能力使用原生草稿或编辑。企微 Bot 还支持 status。自建应用和桥接能力为终稿 |
 | `/display progress on\|off` | 等待、排队、输入和分析类提示的总开关。用户提问、审批请求和实际失败照常作为业务消息投递 |
-| `/display steps compact\|standard\|detailed` | 简洁档只报阶段，标准档加工具名称，详细档加结算结果和可用耗时。展示来自受控事件字段 |
+| `/display steps compact\|standard\|detailed` | 简洁档只报阶段，标准档加工具名称，详细档加结算结果和可用耗时。仅在支持临时状态预览的入口展示，不进入回答正文 |
 | `/display replies all\|final` | `all` 保留按序合并的公开阶段文本，`final` 只保留最后一个可识别的公开回答 |
 | `/display usage off\|compact\|detailed` | 在终稿附带本轮用量，默认 off。简洁显示总量，详细显示输入、输出和已知缓存统计 |
 | `/input [status\|queue\|steer\|reset]` | 配置当前入口的忙时模式。默认排队，合适时允许插话。单次发送方式可覆盖默认值 |

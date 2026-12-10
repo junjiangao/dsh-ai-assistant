@@ -431,20 +431,24 @@ describe('出站编排', () => {
     assert.equal(h.adapter.typings.length, afterEnd, '无人值守回合不应 typing');
   });
 
-  it('工具调用期间草稿显示状态行，后续文本把它覆盖', async () => {
+  it('工具状态仅在临时预览单独显示，不产生普通聊天消息', async () => {
     const h = await harness();
+    const frames = [];
+    h.adapter.adapter.preview = async (_chat, _id, text) => { frames.push(text); return true; };
     h.state.markInFlight('telegram:default:42:', 'session-1');
     await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
     await h.sessionEvent('session-1', {
       type: 'assistant/message',
       data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '先跑一下' }, { type: 'tool-call', id: 'call-1', name: 'bash' }] } }
     });
-    await eventually(() => h.adapter.lastText().includes('⏳ 正在执行 bash'), { label: 'tool status' });
+    await eventually(() => frames.includes('⏳ 正在执行 bash…'), { label: 'temporary tool status' });
+    assert.deepEqual(h.adapter.outbox, []);
 
     await h.sessionEvent('session-1', { type: 'tool/result', data: { turn: 1, step: 0, message: { source: { kind: 'tool', callId: 'call-1' } } } });
     h.advance(1000);
-    h.delta('结果出来了');
-    await eventually(() => h.adapter.lastText() === '结果出来了', { label: 'status cleared by text' });
+    h.start(1, { step: 1 });
+    h.delta('结果出来了', { step: 1 });
+    await eventually(() => frames.at(-1) === '结果出来了', { label: 'only public text in preview' });
   });
 
   it('关闭思考与进度提示只隐藏工具状态行，「正在输入」照常续期', async () => {
@@ -463,7 +467,8 @@ describe('出站编排', () => {
     });
     await settle();
     assert.deepEqual(frames, [], '工具调用期间不出草稿：状态行归 showProgress 管');
-    h.delta('正文');
+    h.start(1, { step: 1 });
+    h.delta('正文', { step: 1 });
     await eventually(() => frames.length === 1);
     assert.deepEqual(frames, ['正文']);
     await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
@@ -753,4 +758,42 @@ it('仅最后回答 suppresses intermediate drafts and appends usage from the sa
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
   assert.equal(h.adapter.lastText(), '最终回答\n\n本轮用量 · 7 tokens');
   assert.equal(h.adapter.outbox.length, 1);
+});
+
+it('仅最后回答不会把无答案的工具步骤兜底为终稿，中断时仍保留下一步尚未提交的正文', async () => {
+  for (const withPartial of [false, true]) {
+    const h = await harness({ entryPolicy: () => ({
+      effectiveReply: 'final', policy: { reply: 'final', replies: 'final', progress: 'on', steps: 'detailed', usage: 'off' }
+    }) });
+    h.state.markInFlight('telegram:default:42:', 'session-1');
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    h.delta('工具步骤的旁白');
+    const event = { type: 'assistant/message', data: { turn: 1, step: 0, message: { content: [
+      { type: 'text', text: '工具步骤的旁白' }, { type: 'tool-call', name: 'example', id: 'a' }
+    ] } } };
+    await h.sessionEvent('session-1', event);
+    if (withPartial) { h.start(1, { step: 1 }); h.delta('已确认的部分', { step: 1 }); }
+    await h.outbound.onSessionEvent({ id: 'session-1', snapshotEvents: () => [event] },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } });
+    assert.equal(h.adapter.lastText(), (withPartial ? '已确认的部分\n\n' : '') + '⚠️ 本回合被中断');
+  }
+});
+
+it('原生预览异步失败时不把已经识别为工具步骤的旁白降级成新消息', async () => {
+  const h = await harness();
+  let finishPreview;
+  h.adapter.adapter.preview = () => new Promise(resolve => { finishPreview = resolve; });
+  h.state.markInFlight('telegram:default:42:', 'session-1');
+  await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+  h.delta('正在检查。');
+  await eventually(() => typeof finishPreview === 'function');
+  await h.sessionEvent('session-1', { type: 'assistant/message', data: { turn: 1, step: 0,
+    message: { content: [{ type: 'text', text: '正在检查。' }, { type: 'tool-call', id: 'a', name: 'check' }] } } });
+  finishPreview(false);
+  await settle();
+  h.start(1, { step: 1 });
+  h.delta('公开结论', { step: 1 });
+  await eventually(() => h.adapter.lastText() === '公开结论');
+  assert.deepEqual(h.adapter.outbox.map(row => row.text), ['公开结论']);
+  await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 });

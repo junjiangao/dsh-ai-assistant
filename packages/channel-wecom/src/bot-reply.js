@@ -109,10 +109,13 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
     update(text, stage) {
       if (mode === 'off' || finalizing || state === 'closed' || state === 'expired') return;
       if (showThinking) {
-        latest = mode === 'stream' && text.trim() ? text + (stage ? '\n\n' + stage : '') : stage || '正在生成回复…';
+        // 企业微信同一 stream 的更新是整段替换：有正文就只展示正文；
+        // 阶段提示只能独占尚无正文（或显式 status 模式）的临时帧。
+        latest = mode === 'stream' && text.trim() ? text : stage || '正在生成回复…';
       } else {
-        if (mode !== 'stream' || !text.trim()) return;
-        latest = text;
+        if (mode !== 'stream' || (!text.trim() && state === 'new')) return;
+        // 先前送出的公开文字后来被识别为工具步骤时也要撤下，不能在等终稿时留下旧旁白。
+        latest = text.trim() ? text : '…';
         if (state === 'new') {
           startFrame(text);
           return;
