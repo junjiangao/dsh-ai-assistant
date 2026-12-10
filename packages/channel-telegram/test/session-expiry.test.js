@@ -37,6 +37,7 @@ test('Telegram 论坛只轮换闲置话题的 DSH 会话，终稿仍投递到原
       return updates.splice(0);
     },
     async setMyCommands() { return true; },
+    async deleteMyCommands() { return true; },
     async createForumTopic() { topicCreates += 1; return { message_thread_id: 999 }; },
     async sendMessage(request) {
       sends.push(request);

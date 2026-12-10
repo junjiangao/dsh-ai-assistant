@@ -35,6 +35,10 @@ function stubTransport(script) {
       calls.push({ method: 'downloadFile', request });
       return { bytes: Buffer.from('bytes!'), name: 'a.txt' };
     },
+    async deleteMyCommands(request) {
+      calls.push({ method: 'deleteMyCommands', request });
+      return true;
+    },
     async setMyCommands(request) {
       calls.push({ method: 'setMyCommands', request });
       return true;
@@ -277,12 +281,12 @@ describe('适配器', () => {
     assert.equal(transport.calls.at(-1).request.threadId, undefined);
   });
 
-  it('setCommandMenu 校验后按 default scope 注册', async () => {
+  it('setCommandMenu 校验后先发布默认菜单，再处理更具体的范围', async () => {
     const transport = stubTransport({ updates: [] });
     const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
     const count = await adapter.setCommandMenu([{ name: 'new', description: '开新会话' }]);
     assert.equal(count, 1);
-    const call = transport.calls.at(-1);
+    const call = transport.calls[0];
     assert.equal(call.method, 'setMyCommands');
     assert.deepEqual(call.request.scope, { type: 'default' });
     assert.deepEqual(call.request.commands, [{ command: 'new', description: '开新会话' }]);

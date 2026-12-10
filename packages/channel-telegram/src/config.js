@@ -1,3 +1,4 @@
+import { menuCleanupTargets } from './command-menus.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseProxyUrl } from '@junjiangao/assistant-runtime/proxy';
@@ -17,6 +18,7 @@ export function isPlaceholderToken(token) {
  * @typedef {object} TelegramConfig
  * @property {string} dshHome
  * @property {'legacy'|'mention'|'all'|'off'} groupTrigger
+ * @property {import('./command-menus.js').MenuTarget[]} commandMenuCleanup
  * @property {string[]} allowedChats
  * @property {string} account
  * @property {'simulated'|'http'} transport
@@ -76,6 +78,7 @@ export function resolveTelegramConfig(raw = {}, env = process.env, home = homedi
   if (!Array.isArray(allowedChats) || allowedChats.some((value) => typeof value !== 'string' || !/^-?\d+$/u.test(value))) throw new Error('allowedChats 必须是聊天 ID 列表');
   return Object.freeze({
     groupTrigger: /** @type {'legacy'|'mention'|'all'|'off'} */ (groupTrigger), allowedChats,
+    commandMenuCleanup: menuCleanupTargets(raw.commandMenuCleanup ?? env.DSH_TELEGRAM_COMMAND_MENU_CLEANUP),
     dshHome,
     account: typeof raw.account === 'string' && raw.account !== '' ? raw.account : 'default',
     transport: requested,
