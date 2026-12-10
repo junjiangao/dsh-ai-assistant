@@ -27,6 +27,13 @@
       }
     },
     {
+      "id": "channel-discord-doctor",
+      "name": "@junjiangao/channel-discord/doctor",
+      "disabled": {
+        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
+      }
+    },
+    {
       "id": "assistant-startup",
       "name": "@junjiangao/assistant-startup"
     },
@@ -100,6 +107,17 @@
       ],
       "disabled": {
         "__jsExpr": "((process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
+      }
+    },
+    {
+      "id": "channel-discord",
+      "name": "@junjiangao/channel-discord",
+      "inject": [
+        "assistantStartup",
+        "channelCore"
+      ],
+      "disabled": {
+        "__jsExpr": "!process.env.DISCORD_BOT_TOKEN?.trim() || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
       }
     }
   ]

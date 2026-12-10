@@ -24,6 +24,7 @@
     "@junjiangao/assistant-ops-bridge": "file:../assistant-ops-bridge",
     "@junjiangao/channel-core": "file:../channel-core",
     "@junjiangao/channel-telegram": "file:../channel-telegram",
-    "@junjiangao/channel-wecom": "file:../channel-wecom"
+    "@junjiangao/channel-wecom": "file:../channel-wecom",
+    "@junjiangao/channel-discord": "file:../channel-discord"
   }
 }

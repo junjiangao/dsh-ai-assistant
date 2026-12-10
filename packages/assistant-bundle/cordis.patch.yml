@@ -4,6 +4,8 @@
   disabled: !!js '!(process.argv.some((arg) => arg === ''--doctor'') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === ''-o'' || arg === ''-h'') && process.env.DSH_ASSISTANT_MODE?.trim() === ''doctor'')'
 - id: channel-wecom-doctor
   disabled: !!js '!(process.argv.some((arg) => arg === ''--doctor'') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === ''-o'' || arg === ''-h'') && process.env.DSH_ASSISTANT_MODE?.trim() === ''doctor'')'
+- id: channel-discord-doctor
+  disabled: !!js '!(process.argv.some((arg) => arg === ''--doctor'') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === ''-o'' || arg === ''-h'') && process.env.DSH_ASSISTANT_MODE?.trim() === ''doctor'')'
 - id: assistant-tasks
   disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
 - id: channel-core
@@ -16,3 +18,5 @@
   disabled: !!js ((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))
 - id: channel-wecom
   disabled: !!js ((process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))
+- id: channel-discord
+  disabled: !!js '!process.env.DISCORD_BOT_TOKEN?.trim() || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === ''-o'' || arg === ''-h'') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== ''daemon'')'

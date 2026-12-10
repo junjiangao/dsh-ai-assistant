@@ -18,14 +18,14 @@ export function generatePluginBundles({check=false}={}) {
   const prefix=readFileSync(join(root,'deploy/templates/core-overrides.patch.yml.tmpl'),'utf8').replaceAll('"@@DAEMON_DISABLED@@"',JSON.stringify(catalog.daemonDisabled));
   const notice='# 由 deploy/plugin-bundles.mjs 根据唯一槽位目录生成；修改 deploy/plugin-catalog.json 后重新生成。\n';
   const outputs=new Map([[join(root,'packages/assistant-core-bundle/cordis.patch.yml'),notice+prefix+'\n# 可选槽位保持禁用；未安装包不会被导入。\n'+dump([{insert:slots}])]]);
-  const packages=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','assistant-ops-bridge','channel-core','channel-telegram','channel-wecom'];
+  const packages=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','assistant-ops-bridge','channel-core','channel-telegram','channel-wecom','channel-discord'];
   /** @param {string[]} ids */
   function activation(ids) {
     return catalog.slots.filter((/** @type {any} */ row)=>ids.includes(row.id)).map((/** @type {any} */ row)=>({id:row.id,disabled:row.disabled ?? false}));
   }
   for(const name of packages) {
     const ids=[name,...(name.startsWith('channel-') || name==='assistant-ops-bridge' ? ['channel-core']:[])];
-    if(name==='channel-telegram' || name==='channel-wecom')ids.push(name+'-doctor');
+    if(['channel-telegram','channel-wecom','channel-discord'].includes(name))ids.push(name+'-doctor');
     outputs.set(join(root,'packages',name,'cordis.patch.yml'),notice+'# 在 assistant-core-bundle 之后启用，用户 Profile 覆盖最后应用。\n'+dump(activation(ids)));
   }
   outputs.set(join(root,'packages/assistant-bundle/cordis.patch.yml'),notice+'# 默认全功能组合；基础 Web/身份/记忆/角色来自 assistant-core-bundle。\n'+dump(activation(catalog.slots.filter((/** @type {any} */ row)=>!always.has(row.id)).map((/** @type {any} */ row)=>row.id))));

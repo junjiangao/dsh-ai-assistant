@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { writeJsonAtomicSync } from '../packages/assistant-runtime/src/state-files.js';
 const CORE='@junjiangao/assistant-core-bundle',FULL='@junjiangao/assistant-bundle';
-const included=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','assistant-ops-bridge','channel-core','channel-telegram','channel-wecom'];
+const included=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','assistant-ops-bridge','channel-core','channel-telegram','channel-wecom','channel-discord'];
 /** Keep one insertion layer, preserve unrelated bundles and the user's final row overrides. @param {any} manifest @param {{flavor:'core'|'full',repo:string,protocol:'file'|'link'}} options */
 export function normalizeProfileBundles(manifest,{flavor,repo,protocol}) {
   if(!manifest || typeof manifest!=='object' || Array.isArray(manifest))throw new Error('Profile 清单格式错误');

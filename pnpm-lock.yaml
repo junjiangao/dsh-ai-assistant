@@ -38,6 +38,9 @@ importers:
       '@junjiangao/channel-core':
         specifier: file:../channel-core
         version: link:../channel-core
+      '@junjiangao/channel-discord':
+        specifier: file:../channel-discord
+        version: link:../channel-discord
       '@junjiangao/channel-telegram':
         specifier: file:../channel-telegram
         version: link:../channel-telegram
@@ -109,6 +112,15 @@ importers:
       '@junjiangao/assistant-runtime':
         specifier: file:../assistant-runtime
         version: link:../assistant-runtime
+
+  packages/channel-discord:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
+      '@junjiangao/channel-core':
+        specifier: file:../channel-core
+        version: link:../channel-core
 
   packages/channel-telegram:
     dependencies:

@@ -1,0 +1,32 @@
+{
+  "name": "@junjiangao/channel-discord",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Discord Bot：Gateway v10 入站、REST 回复及交互按钮",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./doctor": "./src/doctor.js"
+  },
+  "files": [
+    "src/",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime",
+    "@junjiangao/channel-core": "file:../channel-core"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

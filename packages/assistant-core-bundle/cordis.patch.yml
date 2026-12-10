@@ -147,6 +147,9 @@
     - id: channel-wecom-doctor
       name: '@junjiangao/channel-wecom/doctor'
       disabled: true
+    - id: channel-discord-doctor
+      name: '@junjiangao/channel-discord/doctor'
+      disabled: true
     - id: assistant-startup
       name: '@junjiangao/assistant-startup'
     - id: assistant-model-fallback
@@ -181,6 +184,12 @@
       disabled: true
     - id: channel-wecom
       name: '@junjiangao/channel-wecom'
+      inject:
+        - assistantStartup
+        - channelCore
+      disabled: true
+    - id: channel-discord
+      name: '@junjiangao/channel-discord'
       inject:
         - assistantStartup
         - channelCore

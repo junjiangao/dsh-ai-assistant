@@ -278,7 +278,7 @@ dsh plugin --profile assistant add "file:$PWD/packages/channel-wecom"
 dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
 ```
 
-可独立添加 roles、memory、tasks、stt、ops-bridge、channel-core、Telegram 与企微；包目录均位于 `packages/`。先有 `assistant-core-bundle` 基础层，再添加能力层。管理单个通道优先启停其插件行；关闭完整组合内的一项能力不能只移除该包的独立 bundle，因为完整组合仍会启用它。运行期启停的前置条件和状态验收见热卸载说明。
+可独立添加 roles、memory、tasks、stt、ops-bridge、channel-core、Telegram、企微与 [Discord](notes/discord-channel.md)；包目录均位于 `packages/`。先有 `assistant-core-bundle` 基础层，再添加能力层。管理单个通道优先启停其插件行；关闭完整组合内的一项能力不能只移除该包的独立 bundle，因为完整组合仍会启用它。运行期启停的前置条件和状态验收见热卸载说明。
 
 安装器递归检查本地 `file:` / `link:` 依赖，循环、包名冲突或源清单缺失会在 Profile 包管理操作前失败。`--link` 按依赖顺序显式连接全部本地包；生产安装仍用快照。升级新鲜度检查从每个父包的实际解析作用域查找子包，能检测多层漏装与陈旧副本。Profile 排序器去除完整组合已提供的重复能力层并保留用户额外 bundle。
 
