@@ -1,6 +1,7 @@
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { hindsightConfig, installHindsight } from './hindsight.js';
 import { resolveMemoryConfig } from './config.js';
 import { MEMORY_ORDER, MEMORY_SECTION, renderMemorySection } from './prompt.js';
 import { MemoryStore, TARGETS } from './store.js';
@@ -20,11 +21,12 @@ export const VERSION = '0.1.0';
 /**
  * 长期记忆插件（设计文档 §5.2）。
  *
- * 三件事：
+ * 核心能力：
  * 1. `$DSH_HOME/memory/{MEMORY,USER}.md` 的原子读写，单文件字节上限防止撑爆上下文；
  * 2. 以动态 `text` 函数注册一个 prompt section：每次组装提示词都重新读文件，
  *    所以 `memory_update` 之后**同一回合的下一步**就能看到新内容，不需要重启；
- * 3. 注册 `memory_read` / `memory_update` 两个工具，并提供 `assistantMemory` 服务供诊断查询。
+ * 3. 注册 `memory_read` / `memory_update` 两个工具，并提供 `assistantMemory` 服务供诊断查询；
+ * 4. 显式配置 Hindsight 时启用分域的远程记忆。
  *
  * 空文件不注入任何内容：section 文本为空时提示词组装会把它过滤掉，不留只有标题的噪音。
  *
@@ -34,6 +36,7 @@ export const VERSION = '0.1.0';
  */
 export function apply(ctx, rawConfig = {}) {
   const config = resolveMemoryConfig(rawConfig);
+  const hindsight = hindsightConfig();
   const store = new MemoryStore(config);
   const bindings = createSessionMetadataIndex(config.dshHome);
   /** @param {string | undefined} sessionId */
@@ -60,6 +63,7 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('assistantMemory', {
     version: VERSION,
+    hindsight: { enabled: !!hindsight, autoRecall: hindsight?.autoRecall ?? false },
     dir: store.dir,
     limitBytes: store.limitBytes,
     files: { memory: store.pathFor('memory'), user: store.pathFor('user') },
@@ -83,6 +87,8 @@ export function apply(ctx, rawConfig = {}) {
   for (const tool of createMemoryTools({ store, storeFor, logger })) {
     ctx.effect(() => ctx.tools.register(tool), 'assistant-memory: ' + tool.name);
   }
+
+  if (hindsight) installHindsight(ctx, bindings, hindsight);
 
   const status = store.status();
   logger.info('已就绪：' + status.files
