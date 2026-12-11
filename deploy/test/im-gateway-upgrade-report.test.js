@@ -6,7 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { startGatewayUpgradeReporting } from '../im-gateway-upgrade-report.mjs';
 
-test('共享入口在业务进程不在线时，仍按原账号和话题投递升级失败', async t => {
+for (const [status, summary, expected] of [
+  ['failed', '候选未通过联验，未切换旧版', /候选未通过联验/u],
+  ['skipped', '实例设置了版本锁，本次未升级', /已跳过升级，版本未变.*版本锁/su]
+]) test(`共享入口在业务进程不在线时，仍按原账号和话题投递 ${status}`, async t => {
   const home = mkdtempSync(join(tmpdir(), 'im-upgrade-report-'));
   const run = join(home, 'run');
   mkdirSync(run);
@@ -17,7 +20,7 @@ test('共享入口在业务进程不在线时，仍按原账号和话题投递�
     chat, startedAt: Date.now() - 10, requestedBy: 'owner', unitName: 'dsh-assistant-upgrade-fixture', logPath
   }), { mode: 0o600 });
   writeFileSync(join(run, 'upgrade-result.json'), JSON.stringify({
-    logPath, status: 'failed', finishedAt: Date.now(), summary: '候选未通过联验，未切换旧版'
+    logPath, status, finishedAt: Date.now(), summary
   }), { mode: 0o600 });
   /** @type {{ route:any,text:string }[]} */
   const replies = [];
@@ -36,7 +39,7 @@ test('共享入口在业务进程不在线时，仍按原账号和话题投递�
   for (let n = 0; n < 40 && existsSync(file); n++) await delay(5);
   assert.equal(replies.length, 1);
   assert.deepEqual(replies[0].route, chat);
-  assert.match(replies[0].text, /候选未通过联验/u);
+  assert.match(replies[0].text, expected);
   assert.doesNotMatch(replies[0].text, /upgrade-local\.log/u);
   assert.equal(existsSync(file), false);
 });

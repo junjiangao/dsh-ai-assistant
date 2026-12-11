@@ -158,7 +158,9 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
   it('共享入口：任一启用通道未就绪就不签发确认，三个平台共用同一预检', async () => {
     for (const channel of ['telegram', 'wecom', 'discord']) {
       let ready = false;
-      const { calls, runner } = makeRunner(() => ({
+      let pinned = false;
+      const { calls, runner } = makeRunner(() => pinned
+        ? { code: 1, stderr: '当前助手已锁定在 v2026.12.07，不会自动升级' } : ({
         code: 0, stdout: DRY_RUN_MATCHED + (ready ? '\nupgrade: channel-online-ready 1\n' : '')
       }));
       const fake = createFakeDsh();
@@ -184,6 +186,11 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
         const confirmed = adapter.outbox.at(-1);
         assert.match(confirmed.text, /已启用的通道入口通过预检/u);
         assert.match(confirmed.text, /\/upgrade run [a-f0-9]{24}/u);
+        pinned = true;
+        await host.ingest(inboundEvent({ ...input, rawId: 'online-pinned-' + channel }));
+        const locked = adapter.outbox.at(-1);
+        assert.match(locked.text, /已锁定在 v2026\.12\.07/u);
+        assert.doesNotMatch(locked.text, /\/upgrade run [a-f0-9]{24}/u);
         assert.ok(calls.every(({ command, args }) =>
           command === 'dsh-assistant' && args.includes('--channel-online') &&
             args.includes('--check-target') && !args.includes('--sync')));
@@ -619,7 +626,11 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
     }
   });
 
-  for (const status of ['failed', 'rolled_back']) {
+  for (const [status, summary, expected] of [
+    ['failed', '找不到 pnpm，未切换服务或 Profile', /升级失败.*找不到 pnpm/su],
+    ['rolled_back', 'doctor 未通过，已恢复原版本', /已自动回滚/u],
+    ['skipped', '实例设置了版本锁，本次未升级', /已跳过升级，版本未变.*版本锁/su]
+  ]) {
     it(`不重启时 ${status} 也主动发回发起话题，运行超过等待窗口不漏报或重复`, async () => {
       let now = 1_700_000_000_000;
       let polls = 0;
@@ -639,14 +650,13 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
         const manager = core.fake.ctx.get('assistantOpsBridge');
         await manager.reportPostRestart('telegram'); // 第二个 ready 不建立重复投递。
         writeJsonAtomicSync(join(core.fake.home, 'run', 'upgrade-result.json'), {
-          status, finishedAt: now, summary: status === 'failed' ? '找不到 pnpm，未切换服务或 Profile' : 'doctor 未通过，已恢复原版本', logPath,
+          status, finishedAt: now, summary, logPath,
         });
         await eventually(() => !existsSync(noticePath));
-        const replies = core.adapter.outbox.filter(m => m.text.includes('升级失败'));
+        const replies = core.adapter.outbox.filter(m => expected.test(m.text));
         assert.equal(replies.length, 1);
         assert.equal(replies[0].chatId, '42');
         assert.equal(replies[0].threadId, '99');
-        assert.match(replies[0].text, status === 'failed' ? /找不到 pnpm/u : /已自动回滚/u);
         assert.doesNotMatch(replies[0].text, /local-only|服务已完成重启/u);
         assert.ok(!replies[0].text.includes(logPath));
       } finally { await core.fake.dispose(); }
@@ -804,7 +814,7 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
     }
   });
 
-  it('过期通知（> 10 分钟）直接清理而不发送陈旧消息', async () => {
+  it('单元已结束且超过 10 分钟仍无本次结果，主动回报未知而非静默清理', async () => {
     const now = 1_700_001_000_000;
     const fake = createFakeDsh();
     mkdirSync(join(fake.home, 'run'), { recursive: true });
@@ -815,6 +825,9 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
       startedAt: now - UPGRADE_NOTICE_TTL_MS - 1000,
       unitName: 'dsh-assistant-upgrade-stale',
       logPath: join(fake.home, 'logs', 'upgrade-stale.log')
+    });
+    writeJsonAtomicSync(join(fake.home, 'run', 'upgrade-result.json'), {
+      status: 'committed', finishedAt: now, summary: '其他升级成功', logPath: ''
     });
     const { runner } = makeRunner(() => ({ code: 3, stdout: 'inactive\n' }));
     apply(fake.ctx, {
@@ -827,8 +840,10 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
     const host = core.registerAdapter(adapter.adapter);
     await adapter.adapter.start(host);
     try {
-      await eventually(() => !existsSync(noticePath), { label: 'stale notice cleaned' });
-      assert.equal(adapter.outbox.length, 0);
+      await eventually(() => !existsSync(noticePath), { label: 'missing result reported' });
+      assert.equal(adapter.outbox.length, 1);
+      assert.match(adapter.outbox[0].text, /未收到本次升级结果.*无法确认版本是否变更/u);
+      assert.doesNotMatch(adapter.outbox[0].text, /其他升级成功|已自动回滚/u);
     } finally {
       await fake.dispose();
     }

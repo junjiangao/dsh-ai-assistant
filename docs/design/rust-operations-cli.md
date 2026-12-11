@@ -8,7 +8,7 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 | `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。`doctor` 同时核对 `heartbeat.json` 新鲜度及运行中 MainPID 与已加载 systemd 用户单元下次启动的工具路径（`node`、`pnpm`、`dsh`、`dsh-assistant`，npm 安装来源还需 `npm`）。读取已加载的 drop-in 和可解析的 EnvironmentFile；无法核实时提示未知，不使用终端 PATH 推断，也不执行这些工具。 |
 | `upgrade` | Rust 探测宿主机 npm 12 / pnpm 12 全局 DSH、检查版本锁定（`pin`）、前置校验目标 `dshBaseline` 门禁、可选 `--sync` / `--to <tag>` 拉取稳定版压缩包或同步开发分支、管理升级锁和回滚点、停启服务，并在事务结束时原子写入 `$DSH_HOME/run/upgrade-result.json`。部署脚本负责按原包管理器升级全局 DSH（npm 12 自动附带 `--allow-scripts`）、Profile 刷新与运行验收；传 `--no-upgrade-dsh` 时仅做严格版本门禁而不自动升 DSH。 |
 | `channel [status\|set <stable\|dev>]` | 查看或切换更新通道（持久化在 `$DSH_HOME/run/channel.json`）；CLI 安装默认 `stable`（拉取 GitHub Release 稳定版压缩包），可切换 `dev` 追踪 `main` 分支。 |
-| `pin [<版本>\|--current]` / `unpin` | 锁定或解除当前实例版本锁定；锁定后 `dsh-assistant upgrade` 默认跳过升级（显式 `--to <版本>` 除外）。 |
+| `pin [<版本>\|--current]` / `unpin` | 锁定或解除当前实例版本锁定；默认不锁定。仅 `pin` 或安装时显式 `--pin` 写入版本锁；`upgrade --to <版本>` 只选择本次目标，不创建、替换或解除版本锁。 |
 | `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 下载 GitHub Release 校验 `--version` 后原子替换，或 `--from-source` 通过 `cargo install --locked` 编译安装）。 |
 | `service status\|start\|stop\|restart\|enable\|disable` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
 | `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`，输出 `healthy` / `degraded` / `down`（`healthy` 返回 0，其余返回 1）。 |
@@ -37,7 +37,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 启动门控保存在独立 drop-in，受保护切换未完成时，默认启动任务不能抢跑半安装的 Profile。新版本或恢复后的旧版本只有在升级器显式授权本次开机的启动时才运行。升级期间临时要求停止请用 `dsh-assistant service stop`：维护意图随本次事务持久化，由 worker 与恢复单元共同遵守；裸 `systemctl stop` 无法区分升级器自己的停服，不用于表达新的维护停服意图。不可验证旧基座、恢复失败或受系统限流时保留日志供管理员处理。手动修复后 `dsh-assistant upgrade --recover --home <数据根>`，再按需启动。恢复不自行发送聊天内容，沿用原事务的日志关联和原通道回执。
 
-升级事务进入最终状态（`committed` / `rolled_back` / `failed`）时，CLI 原子写入 `$DSH_HOME/run/upgrade-result.json`（权限 `0600`，含 `status`、`finishedAt`、`fromDshVersion`、`toDshVersion`、`summary` 及可选 `logPath`，读取 `DSH_ASSISTANT_UPGRADE_LOG`）。锁竞争拒绝场景不会覆写正在进行的升级结果。
+升级事务进入最终状态（`committed` / `rolled_back` / `failed`，后台任务遇到版本锁为 `skipped`）时，CLI 原子写入 `$DSH_HOME/run/upgrade-result.json`（权限 `0600`，含 `status`、`finishedAt`、`fromDshVersion`、`toDshVersion`、`summary` 及可选 `logPath`，读取 `DSH_ASSISTANT_UPGRADE_LOG`）。版本锁在预检后出现时，拒绝已确认计划并写入关联的 `skipped` 回执，不切换或停服；未关联消息的本地跳过只打印提示，不覆盖最近结果。锁竞争拒绝场景不会覆写正在进行的升级结果。
 
 结果里另记三个应用侧 commit，用来区分"仓库已同步到哪个 commit"与"Profile 里实际生效的是哪个 commit"（DSH 版本相同不代表应用代码升级了）。**三者语义严格分开，没有可靠来源时写 `null`，绝不拿当前 repo HEAD 冒充 Profile 版本**：
 
@@ -49,7 +49,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 `effectiveAppCommit` 的取值来源：提交 → 经校验的稳定版清单 commit（如有）或本次 `__upgrade-commit` 记下的 Git 完整 SHA；回滚成功 → `checkpoint` 时从上一份 `upgrade-result.json` 取出并写入 journal 的 `previousEffectiveAppCommit`（首次升级没有历史，为 `null`）；回滚失败 → `null`（Profile 内容未知，不能声称已恢复）；`--sync` 失败（未触碰 Profile）→ 上一份结果里的 `effectiveAppCommit`。因此"连续两次失败回滚"或"运维先 `git pull` 再升级失败"都不会把 repo 的新 HEAD 误报成 Profile 的版本。
 
-`effectiveAppCommit` 的**持久化顺序**：提交成功时先原子写入 `upgrade-result.json`（含该字段）并确认成功，**之后**才清理事务目录；写入失败就保留事务目录（唯一恢复依据）并让本次升级显式失败，不吞错、不宣告成功。`--recover`（以及任何后续升级开始前）遇到 `phase == "committed"` 的残留事务时，先从事务记录**幂等补齐**通道状态和结果文件：稳定版保留 tag、发布包 SHA-256 和显式 `--to` 的锁定；源码版记录完整 commit。落盘成功后再清理事务目录；补齐失败同样保留事务并报错。因此"提交后、写结果前"崩溃不会丢掉已经生效的版本。
+`effectiveAppCommit` 的**持久化顺序**：提交成功时先原子写入 `upgrade-result.json`（含该字段）并确认成功，**之后**才清理事务目录；写入失败就保留事务目录（唯一恢复依据）并让本次升级显式失败，不吞错、不宣告成功。`--recover`（以及任何后续升级开始前）遇到 `phase == "committed"` 的残留事务时，先从事务记录**幂等补齐**通道状态和结果文件：稳定版保留 tag 和发布包 SHA-256；源码版记录完整 commit；恢复不改动已有版本锁，也不应用旧版事务日志的隐式锁定。落盘成功后再清理事务目录；补齐失败同样保留事务并报错。因此"提交后、写结果前"崩溃不会丢掉已经生效的版本。
 
 后台 worker 在切换前把本次日志路径（与原消息通知关联）保存在事务中。`upgrade --recover` 对已提交事务补齐成功，对未提交事务完成恢复后补齐 `rolled_back`；在建立回滚点前中断则写 `failed`，不声称发生过回滚。旧日志没有请求关联时仍可离线恢复，但不把无来源结果归给任意聊天。所有路径均先原子写入并同步结果、再清理事务；如果结果写入失败，已经恢复的事务只补写结果，不再切换 Profile 或重新启动服务。旧日志没有核实旧 DSH 二进制时，回滚结果只说明 Profile 与原服务状态已恢复，不填写未经确认的目标 DSH 版本。
 
@@ -69,7 +69,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 1. **阶段一（只读预检）**：`/upgrade` 或 `/upgrade check` 运行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，用服务实际选取的 DSH 安装与目标助手 pin 比较；旧 CLI 不支持时要求更新，不尝试有副作用的旧同步预检。只允许 pin 已匹配的实例从聊天执行维护；不匹配时提示管理员改用本地 CLI，不发确认按钮。预检通过后，Telegram 附带「确认升级 / 取消」内联按钮（`im-upgrade:` 前缀，5 分钟 TTL，校验发起用户、通道账号、聊天及话题，只能使用一次）；文字确认按预检提示发送 `/upgrade run <确认码>`，不能省略确认码。再次预检替换旧计划。
 2. **阶段二（脱离 cgroup 执行）**：有效按钮或 `/upgrade run <确认码>` 先检查活跃 `dsh-assistant-upgrade-*` 单元、事务目录与 `systemd-run` 可用性，原子写入 `$DSH_HOME/run/upgrade-notice.json` 并立即回复聊天，随后通过 `systemd-run --user --unit=<unitName> --collect` 在独立 transient unit 中运行 `dsh-assistant upgrade --maintenance --sync --no-upgrade-dsh --expect-target <预检JSON> --home <DSH_HOME>`，Rust 对实际准备的同一 Git 对象或 Release 清单做校验，目标或已生效版本变化即拒绝并要求重新确认（日志重定向至 `$DSH_HOME/logs/upgrade-<stamp>.log` 并注入 `DSH_ASSISTANT_UPGRADE_LOG`），确保停止 `dsh-assistant.service` 不会终止升级器。此路径仍是停机维护，会断开通道；结果等通道恢复后再回报。临时单元显式沿用助手的 PATH、PNPM_HOME 和相关实例路径，不复制聊天凭据。
-3. **状态查询与主动回报**：启动升级后，原服务跟踪升级单元；如服务重启，原通道就绪后接续同一通知。成功、失败及实际回滚均回推到发起账号的原聊天/话题；准备阶段未切换或停服的失败不再显示为回滚。主动通知不附加日志原文或日志路径；`/upgrade status` 可查询进度、结果及本机日志位置。运行超过 10 分钟不丢回执，只有已退出、没有待恢复事务且没有匹配结果的过期通知才清理。助手或消息通道完全离线时不能即时发出；能送达时先报告待恢复，保留原通知，最终恢复也发回同一话题。
+3. **状态查询与主动回报**：启动升级后，原服务跟踪升级单元；如服务重启，原通道就绪后接续同一通知。成功、跳过、失败及实际回滚均主动回推到发起账号的原聊天/话题；准备阶段未切换或停服的失败不再显示为回滚。主动通知不附加日志原文或日志路径；`/upgrade status` 可查询进度、结果及本机日志位置。单元退出且没有待恢复事务时，若还是没有关联结果，主动报告「无法确认版本是否变更」；即使超过 10 分钟也不静默清理。助手或消息通道完全离线时不能即时发出；能送达时先报告待恢复，保留原通知，最终恢复也发回同一话题。
 
 ## 服务健康、日志与生命周期
 

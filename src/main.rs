@@ -22,7 +22,7 @@ const HELP: &str = "\
 用法：dsh-assistant [--repo <仓库目录>] <命令> [参数]
 
   install [参数]        安装助手和用户服务（支持 --channel stable|dev、--pin <版本>）
-  upgrade [参数]        检查或升级 DSH 和助手（支持 --sync、--to <版本>、--no-upgrade-dsh）
+  upgrade [参数]        检查或升级 DSH 和助手（--to <版本> 仅指定本次目标，不锁定）
   channel [子命令]      查看或切换更新通道（status / set stable|dev）
   pin [<版本>|--current] 锁定当前实例版本，跳过后续升级
   unpin                 解除版本锁定，恢复通道追踪
@@ -278,25 +278,29 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         }
     }
 
-    // 锁定检查：已锁定版本且未显式 --to / --dry-run / --help / --recover 时，直接跳过升级。
+    // --to 只绕过本次锁定检查，不创建、覆盖或解除已有的版本锁。
     let state = channel::load_state(&home);
     if !is_dry_or_help && !is_recover && to_version.is_none() {
         if let Some(pinned) = &state.pinned {
-            if expected.is_some() {
-                let error = "实例版本锁定已变化，未应用升级；请重新预检并确认";
+            let requires_recheck = expected.is_some();
+            let summary = if requires_recheck {
+                format!("预检后实例设置了版本锁（{pinned}），本次未升级。解除锁定后请重新预检并确认。")
+            } else {
+                format!("实例已设置版本锁（{pinned}），跳过升级。可先执行 dsh-assistant unpin，或用 --to <版本> 指定本次目标。")
+            };
+            // 只有有日志关联的后台任务需要通知；本机跳过不覆盖历史结果。
+            if requires_recheck || env::var_os("DSH_ASSISTANT_UPGRADE_LOG").is_some_and(|path| !path.is_empty()) {
                 let facts = upgrade_transaction::UpgradeFacts {
                     effective_app_commit: upgrade_transaction::previous_effective(&home),
                     effective_assistant: upgrade_transaction::previous_effective_identity(&home),
                     ..Default::default()
                 };
-                let _ = upgrade_transaction::write_upgrade_result_with(
-                    &home, "failed", "", "", error, Some(&facts), None,
-                );
-                return Err(error.into());
+                upgrade_transaction::write_upgrade_result_with(
+                    &home, "skipped", "", "", &summary, Some(&facts), None,
+                )?;
             }
-            println!(
-                "upgrade: 当前实例已锁定在版本 {pinned}，跳过升级（如需升级请先执行 dsh-assistant unpin 或传 --to <版本>）"
-            );
+            if requires_recheck { return Err(summary); }
+            println!("upgrade: {summary}");
             return Ok(0);
         }
     }
@@ -469,13 +473,9 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?
     };
 
-    let verified_release = synced_release.as_ref().map(|bundle| upgrade_transaction::VerifiedRelease {
-        bundle,
-        pin: to_version.is_some(),
-    });
     upgrade_transaction::run(
         &root, &forwarded, from_app_commit.as_deref(),
-        verified_release, guard.as_ref(), candidate.as_ref(), relay.as_ref(),
+        synced_release.as_ref(), guard.as_ref(), candidate.as_ref(), relay.as_ref(),
     )
 }
 

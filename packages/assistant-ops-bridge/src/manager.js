@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
-/** 单元已退出且没有本次结果的孤立通知最多保留 10 分钟；仍在运行、等待恢复或已有结果的不丢。 */
+/** 单元已退出却没有关联结果，超过 10 分钟的通知不再等待落盘，直接回报。 */
 export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
 
 /**
@@ -35,7 +35,7 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
 /**
  * `$DSH_HOME/run/upgrade-result.json` 共享契约（由 `dsh-assistant upgrade` 写入）。
  * @typedef {object} UpgradeResult
- * @property {'committed'|'rolled_back'|'failed'} status
+ * @property {'committed'|'rolled_back'|'failed'|'skipped'} status
  * @property {number} finishedAt
  * @property {string} [fromDshVersion]
  * @property {string} [toDshVersion]
@@ -193,16 +193,14 @@ export function createUpgradeManager(options) {
     } else if (ok || (split && needsDshUpdate === true)) {
       lines.push('- 预检结论：需要更新 DSH 基座，只能在本机终端维护。');
       lines.push('请在终端执行：dsh-assistant upgrade --maintenance --sync');
-    } else if (split) {
-      lines.push('- 在线升级预检未通过：没有核实全部已启用的消息入口或业务进程已就绪。');
-      lines.push('请检查共享入口及 CLI 版本；本次不会改走停机维护。');
     } else {
       const reason = dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
-        ? '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本'
+        ? (split ? '未核实共享入口和业务进程就绪，请检查入口配置与 CLI 版本'
+          : '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本')
         : extractFailureReason(dryRun);
-      lines.push(`- 预检结论：未通过（${reason}）`);
+      lines.push(`- ${split ? '在线升级预检未通过' : '预检结论：未通过'}（${reason}）`);
       lines.push('');
-      lines.push('请先在终端排查上述预检问题后再升级。');
+      lines.push(split ? '本次不会改走停机维护。' : '请先在终端排查上述预检问题后再升级。');
     }
 
     return {
@@ -452,10 +450,7 @@ export function createUpgradeManager(options) {
           result = readFreshResult(notice); // 查询单元期间可能刚写入最终结果。
           if (existsSync(transactionDir)) continue;
           if (result !== undefined) break; // 查询时升级器可能刚建立事务。
-          if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
-            if (readNotice()?.unitName === notice.unitName) removeFileQuietly(noticePath);
-            return false;
-          }
+          if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) break;
           if (++terminalChecks >= maxPollAttempts) break;
         }
         await sleep(pollIntervalMs);
@@ -463,7 +458,7 @@ export function createUpgradeManager(options) {
       if (disposed || readNotice()?.unitName !== notice.unitName) return false;
       const text = result !== undefined
         ? formatResultReport(result, notice.logPath, false)
-        : `${unitState === 'failed' ? '❌ 后台升级单元失败' : '⚠️ 未收到本次升级结果'}，无法确认是否完成回滚。可用 /upgrade status 查看详情。`;
+        : `${unitState === 'failed' ? '❌ 后台升级单元失败，未写入结果' : '⚠️ 未收到本次升级结果'}，无法确认版本是否变更。\n- 开始时间：${formatTime(notice.startedAt)}`;
 
       const delivered = await deliverWithRetry(notice.chat, text, notice.requestedBy);
       if (!delivered) return false;
@@ -597,7 +592,7 @@ export function createUpgradeManager(options) {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
     const value = /** @type {Record<string, unknown>} */ (raw);
     if (
-      (value.status !== 'committed' && value.status !== 'rolled_back' && value.status !== 'failed')
+      (value.status !== 'committed' && value.status !== 'rolled_back' && value.status !== 'failed' && value.status !== 'skipped')
       || typeof value.summary !== 'string'
     ) {
       return undefined;
@@ -689,7 +684,9 @@ function formatResultReport(result, fallbackLogPath, includeLogTail = true) {
     ? '✅ 升级完成'
     : result.status === 'rolled_back'
       ? '⚠️ 升级失败，已自动回滚'
-      : '❌ 升级失败';
+      : result.status === 'skipped'
+        ? 'ℹ️ 已跳过升级，版本未变'
+        : '❌ 升级失败';
   const lines = [title];
   if (result.fromDshVersion !== undefined || result.toDshVersion !== undefined) {
     lines.push(`- DSH 版本：${result.fromDshVersion ?? '未知'} → ${result.toDshVersion ?? '未知'}`);
@@ -698,7 +695,7 @@ function formatResultReport(result, fallbackLogPath, includeLogTail = true) {
   lines.push(`- 摘要：${result.summary}`);
   const logPath = result.logPath ?? fallbackLogPath;
   if (!includeLogTail) {
-    if (result.status !== 'committed') lines.push('可用 /upgrade status 查看详情。');
+    if (result.status !== 'committed' && result.status !== 'skipped') lines.push('可用 /upgrade status 查看详情。');
   } else if (logPath !== undefined) {
     lines.push(`- 日志：${logPath}`);
     if (result.status !== 'committed') {

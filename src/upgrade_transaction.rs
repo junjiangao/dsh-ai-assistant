@@ -217,31 +217,22 @@ pub fn validate_recovery_args(args: &[OsString]) -> Result<(), String> {
 }
 
 /// Identity from the API manifest whose tarball the CLI has already verified.
-pub struct VerifiedRelease<'a> {
-    pub bundle: &'a channel::ReleaseBundle,
-    pub pin: bool,
-}
-
-impl VerifiedRelease<'_> {
-    fn journal_fields(&self) -> Value {
-        let bundle = self.bundle;
-        let commit = bundle.commit.as_deref().filter(|commit| {
-            matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
-        json!({
-            "tag":bundle.version,
-            "sha256":bundle.tarball_sha256,
-            "commit":commit,
-            "pin":self.pin,
-        })
-    }
+fn release_journal_fields(bundle: &channel::ReleaseBundle) -> Value {
+    let commit = bundle.commit.as_deref().filter(|commit| {
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    json!({
+        "tag":bundle.version,
+        "sha256":bundle.tarball_sha256,
+        "commit":commit,
+    })
 }
 
 pub fn run(
     repo: &Path,
     args: &[OsString],
     from_app_commit: Option<&str>,
-    verified_release: Option<VerifiedRelease<'_>>,
+    verified_release: Option<&channel::ReleaseBundle>,
     guard: Option<&UpgradeLock>,
     candidate: Option<&Candidate>,
     relay: Option<&Value>,
@@ -254,8 +245,8 @@ pub fn run(
         .env("DSH_ASSISTANT_UPGRADE_PROBE", current_exe)
         .env_remove(TRANSACTION_ENV)
         .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
-    if let Some(release) = verified_release.as_ref() {
-        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", &release.bundle.dsh_baseline);
+    if let Some(release) = verified_release {
+        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", &release.dsh_baseline);
     }
     if args
         .iter()
@@ -303,7 +294,7 @@ pub fn run(
         "fromDshVersion": probed_from_version,
         "previousEffectiveAppCommit": effective_before_prepare,
         "previousEffectiveAssistant": effective_identity_before,
-        "targetRelease": verified_release.as_ref().map(VerifiedRelease::journal_fields),
+        "targetRelease": verified_release.map(release_journal_fields),
         "onlineRelay": relay,
         "candidateRepo": candidate.map(|candidate| candidate.dir.join("repo")),
     });
@@ -710,9 +701,7 @@ fn finish_committed_with(
         state.current_version = release.and_then(|value| journal_string(value, "tag")).map(str::to_owned);
         state.current_commit = facts.effective_app_commit.clone();
         state.current_sha256 = release.and_then(|value| journal_string(value, "sha256")).map(str::to_owned);
-        if release.is_some_and(|value| value["pin"] == true) {
-            state.pinned = state.current_version.clone();
-        }
+        // 版本锁是运维配置，旧 journal 的隐式 pin 也不再应用。
         channel::save_state(home, &state)?;
     }
     let to_dsh_version = committed_version(Some(&record), dsh_bin);
