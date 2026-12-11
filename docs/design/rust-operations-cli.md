@@ -33,7 +33,9 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口。受管缓存通过 `--sync [--repo-url <url>] [--ref <ref>]` 或 `--to <tag>` 更新时，先取得实例锁、处理上次未完成的事务，再准备独立的助手候选。预检或下载失败不替换活动代码，也不停服务。切换时先停稳、保存原源码和 Profile／单元快照，再把 `$DSH_HOME/repo` 切换到候选，最后验证新进程、心跳与 doctor。已有自管开发 checkout 不会被同步覆盖，`link:` 仍用于显式的开发安装。
 
-切换失败时离线恢复旧助手源码、Profile（含依赖）和原单元，不恢复或降级宿主 DSH，也不回滚历史会话和通道账本。若当前 DSH 已不兼容旧助手，恢复到文件后保持待处理，不冒然拉起；管理员用原 npm/pnpm 恢复兼容基座后执行 `dsh-assistant upgrade --recover --home <数据根>`。原服务本来停止时保持停止。服务进程的现有看门狗不负责自动清理或撤销升级事务；本阶段中断恢复由 `--recover` 或下一次受管升级接手。
+切换失败时离线恢复旧助手源码、Profile（含依赖）和原单元，不恢复或降级宿主 DSH，也不回滚历史会话和通道账本。若当前 DSH 已不兼容旧助手，恢复到文件后保持待处理，不冒然拉起；管理员用原 npm/pnpm 恢复兼容基座后执行 `dsh-assistant upgrade --recover --home <数据根>`。原服务本来停止时保持停止。进程内看门狗只管 daemon 健康。Linux 用户单元安装另提供一次性事务恢复：先更新 CLI 并重新运行安装器渲染用户单元。安装器校验服务 PATH 中选定的 CLI 与本轮控制器都支持启动门控；恢复单元固定使用这份 CLI 的绝对路径。不满足时首次迁移保留旧路径。受管实例写入请求日志后、任何停服和切换前，排队 `dsh-assistant-reconcile.service`。它在独立 cgroup 等待同一把 `flock`（包括尚在执行的子进程），正常结束不重复动作；worker 意外退出才接手未完成的事务。用户管理器启动时，`dsh-assistant-reconcile-boot.service` 只在事务目录非空时排队一次，不启用 linger、不循环重试、不重置 systemd 启动限流。守护未安装的旧实例和 `--no-systemd` 部署继续使用手动 `--recover`。未配置 linger 时，无登录用户管理器就不能保证立即恢复。
+
+启动门控保存在独立 drop-in，受保护切换未完成时，默认启动任务不能抢跑半安装的 Profile。新版本或恢复后的旧版本只有在升级器显式授权本次开机的启动时才运行。升级期间临时要求停止请用 `dsh-assistant service stop`：维护意图随本次事务持久化，由 worker 与恢复单元共同遵守；裸 `systemctl stop` 无法区分升级器自己的停服，不用于表达新的维护停服意图。不可验证旧基座、恢复失败或受系统限流时保留日志供管理员处理。手动修复后 `dsh-assistant upgrade --recover --home <数据根>`，再按需启动。恢复不自行发送聊天内容，沿用原事务的日志关联和原通道回执。
 
 升级事务进入最终状态（`committed` / `rolled_back` / `failed`）时，CLI 原子写入 `$DSH_HOME/run/upgrade-result.json`（权限 `0600`，含 `status`、`finishedAt`、`fromDshVersion`、`toDshVersion`、`summary` 及可选 `logPath`，读取 `DSH_ASSISTANT_UPGRADE_LOG`）。锁竞争拒绝场景不会覆写正在进行的升级结果。
 

@@ -1,0 +1,4 @@
+[Service]
+# Keep ordinary source-only installs working without a CLI when no upgrade is pending.
+# The installed drop-in survives rollback of a daemon unit from an older release.
+ExecCondition=/bin/sh -c 'test ! -d "$$1/run/upgrade-transaction" || exec "$$2" __upgrade-admit --home "$$1"' upgrade-gate @RECOVERY_HOME_ARG@ @RECOVERY_CLI_ARG@

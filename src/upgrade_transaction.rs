@@ -32,7 +32,7 @@ pub struct UpgradeLock {
 }
 
 impl UpgradeLock {
-    pub fn acquire(home: &Path) -> Result<Self, String> {
+    pub fn acquire(home: &Path, wait: bool) -> Result<Self, String> {
         let run_dir = home.join("run");
         fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
         let lock = OpenOptions::new()
@@ -44,7 +44,7 @@ impl UpgradeLock {
             .open(run_dir.join("upgrade.lock"))
             .map_err(|error| format!("无法打开升级锁：{error}"))?;
         // 子脚本也持有同一把锁，避免 CLI 被终止后恢复流程与在途脚本重叠。
-        if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        if unsafe { flock(lock.as_raw_fd(), if wait { LOCK_EX } else { LOCK_EX | LOCK_NB }) } != 0 {
             return Err(format!("无法取得升级锁：{}", io::Error::last_os_error()));
         }
         if unsafe { fcntl(lock.as_raw_fd(), F_SETFD, 0i32) } < 0 {
@@ -67,12 +67,28 @@ impl UpgradeLock {
         let record = read_journal(&self.journal)?;
         let saved_repo = record.as_ref().and_then(|value| value["repo"].as_str());
         let repo = saved_repo.map(Path::new).filter(|p| p.is_dir()).or(repo);
-        if repo.is_none() && record.as_ref().is_some_and(|r| {
+        let outcome = if repo.is_none() && record.as_ref().is_some_and(|r| {
             !matches!(r["phase"].as_str(), Some("committed" | "recovered"))
         }) {
-            return Err("升级中断且无法定位部署脚本；已保留事务恢复点".into());
+            Err("升级中断且无法定位部署脚本；已保留事务恢复点".into())
+        } else {
+            recover_pending(repo.unwrap_or(&self.home), &self.home, &self.journal)
+        };
+        // A surviving/restored adapter can notify the originating chat immediately
+        // and still consume the final outcome after the operator completes recovery.
+        if outcome.is_err() && automatic_recovery() && !matches!(
+            record.as_ref().and_then(|r| r["phase"].as_str()), Some("committed" | "recovered")
+        ) {
+            if let Ok(Some(request)) = read_journal_file(&self.journal, "request") {
+                if let Some(log) = journal_string(&request, "logPath") {
+                    write_upgrade_result_at(&self.home, "failed",
+                        journal_string(&request, "fromDshVersion").unwrap_or(""), "",
+                        "后台未能恢复助手，已保留恢复点；请检查本机恢复单元日志",
+                        None, None, log)?;
+                }
+            }
         }
-        recover_pending(repo.unwrap_or(&self.home), &self.home, &self.journal)
+        outcome
     }
 
     pub fn stage(&self) -> Result<Candidate, String> {
@@ -85,6 +101,93 @@ impl UpgradeLock {
         sync_directory(&releases)?;
         Ok(Candidate { dir, home: self.home.clone(), journal: self.journal.clone() })
     }
+}
+
+const RECONCILE: &str = "dsh-assistant-reconcile.service";
+
+pub fn automatic_recovery() -> bool {
+    env::var_os("DSH_ASSISTANT_AUTO_RECOVER").as_deref() == Some(OsStr::new("1"))
+}
+
+// The renderer binds the single per-user daemon to one data root. Do not wake
+// another installation when this CLI operates on an offline fixture/other home.
+fn guarded_home() -> Result<Option<PathBuf>, String> {
+    let config = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")));
+    let Some(config) = config else { return Ok(None); };
+    let path = config.join("systemd/user").join(RECONCILE);
+    let unit = match fs::read_to_string(path) {
+        Ok(unit) => unit,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取升级恢复单元失败：{e}")),
+    };
+    let value = unit.lines().find_map(|line| line.strip_prefix("ConditionDirectoryNotEmpty="))
+        .and_then(|p| p.strip_suffix("/run/upgrade-transaction"))
+        .ok_or("恢复单元缺少已安装的数据根，请重新安装用户单元")?;
+    Ok(Some(PathBuf::from(value.replace("%%", "%"))))
+}
+
+fn arm_recovery(home: &Path) -> Result<(), String> {
+    if guarded_home()?.and_then(|p| p.canonicalize().ok()).as_deref() != Some(home) { return Ok(()); }
+    // Restart rather than coalescing start with a previous oneshot that is
+    // about to exit. We hold the lock; it cannot be in the recovery critical section.
+    execute(Command::new("systemctl").args(["--user", "--no-block", "restart", RECONCILE]), "排队后台升级恢复")
+}
+
+pub fn record_operator_stop() -> Result<(), String> {
+    let Some(home) = guarded_home()? else { return Ok(()); };
+    let journal = home.join("run/upgrade-transaction");
+    match File::create(journal.join("operator-stop")) {
+        Ok(file) => {
+            file.sync_all().map_err(|e| e.to_string())?;
+            sync_directory(&journal)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("记录升级期间的主动停服请求失败：{e}")),
+    }
+}
+
+fn start_permit(journal: &Path) -> Result<PathBuf, String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+    Ok(journal.join(format!("allow-start-{}", boot.trim())))
+}
+
+// Called by the installed systemd ExecCondition, not by normal health checks.
+pub fn admit(home: &Path) -> Result<bool, String> {
+    let journal = home.join("run/upgrade-transaction");
+    if present(&journal.join("operator-stop"))? { return Ok(false); }
+    let Some(record) = read_journal(&journal)? else { return Ok(true); };
+    if record["running"] != true { return Ok(false); }
+    Ok(match record["phase"].as_str() {
+        Some("committed" | "recovered") => true,
+        Some("protected" | "restored" | "stopping") => live_start_permit(&journal)?,
+        _ => false,
+    })
+}
+
+// A permit file may survive SIGKILL. Its close-on-exec lock cannot: only the
+// synchronous caller authorizing this start holds it, not the systemctl child.
+fn live_start_permit(journal: &Path) -> Result<bool, String> {
+    let file = match File::open(start_permit(journal)?) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 { return Ok(false); }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock { Ok(true) } else { Err(error.to_string()) }
+}
+
+fn authorized_start(journal: &Path) -> Result<(), String> {
+    if present(&journal.join("operator-stop"))? { return Err("升级期间已请求停服，不会自动启动".into()); }
+    let permit = start_permit(journal)?;
+    let lease = File::create(&permit).map_err(|e| e.to_string())?;
+    if unsafe { flock(lease.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(format!("无法取得本次启动许可：{}", io::Error::last_os_error()));
+    }
+    let result = systemctl("start");
+    let _ = fs::remove_file(permit);
+    result
 }
 
 pub struct Candidate {
@@ -204,10 +307,10 @@ pub fn run(
     });
     write_journal_file(&journal, "request", &request)?;
     sync_directory(journal.parent().ok_or("升级日志目录缺少父路径")?)?;
-    let outcome = exit_status(
-        legacy.env(TRANSACTION_ENV, &journal).status(),
-        "deploy/upgrade.sh",
-    );
+    let arm = if args.iter().any(|arg| arg == "--no-systemd") { Ok(()) } else { arm_recovery(&home) };
+    let outcome = arm.and_then(|()| exit_status(
+        legacy.env(TRANSACTION_ENV, &journal).status(), "deploy/upgrade.sh",
+    ));
     // 提交标记、冷重建记录、checkpoint 记下的"上次已确立的生效 commit"都要在事务目录
     // 被清掉之前读出来：升级结果里必须能看出 "repo 同步到了哪个 commit" 与
     // "Profile 实际生效的是哪个 commit"。
@@ -706,7 +809,7 @@ pub fn start() -> Result<(), String> {
     if record["phase"] != "protected" || record["running"] != true || record["managed"] != true {
         return Err("升级事务尚未准备好拉起用户服务".into());
     }
-    systemctl("start")
+    authorized_start(&journal)
 }
 
 pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
@@ -1048,6 +1151,13 @@ fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(
     }
     match phase {
         "protected" => {
+            // A killed start helper may have left a permit on this boot.
+            // Withdraw it before touching the active Profile.
+            match fs::remove_file(start_permit(journal)?) {
+                Ok(()) => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(format!("无法撤销升级启动许可：{e}")),
+            }
             println!("upgrade: 恢复旧 Profile 和用户服务配置");
             if let Some(unit) = &unit {
                 if unit_binding(repo, home, unit)? {
@@ -1079,7 +1189,7 @@ fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(
     }
     // Restore does not downgrade the shared DSH installation: require proof
     // that the old launcher's actual version still matches the old Profile.
-    if record["fromDshBin"].is_string() || record["candidateRepo"].is_string() {
+    if record["fromDshBin"].is_string() || record["candidateRepo"].is_string() || (automatic_recovery() && running && !present(&journal.join("operator-stop"))?) {
         let expected = record["fromDshVersion"].as_str().filter(|version| !version.is_empty());
         let current = record["fromDshBin"].as_str()
             .map(|bin| probe_dsh_version_with_path(Path::new(bin), record["fromDshPath"].as_str()))
@@ -1092,7 +1202,8 @@ fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(
         }
         record["verifiedRecoveredDshVersion"] = json!(current);
     }
-    if running {
+    let operator_stop = present(&journal.join("operator-stop"))?;
+    if running && !operator_stop {
         let unit = unit.as_deref().ok_or("恢复运行状态需要用户单元")?;
         if !unit_binding(repo, home, unit)? {
             return Err("未找到要恢复的用户单元".into());
@@ -1103,10 +1214,10 @@ fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(
                 .duration_since(UNIX_EPOCH)
                 .map_err(|error| error.to_string())?
                 .as_millis();
-            if has_field(&state, "activeState\tfailed") {
+            if !automatic_recovery() && has_field(&state, "activeState\tfailed") {
                 systemctl("reset-failed")?;
             }
-            systemctl("start")?;
+            authorized_start(journal)?;
             since
         } else {
             0
@@ -1116,7 +1227,7 @@ fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(
     }
     // 结果文件写入失败时重试只补结果，不再次搬 Profile 或覆盖之后的显式停服。
     record["phase"] = json!("recovered");
-    record["recoverySummary"] = json!(summary);
+    record["recoverySummary"] = if operator_stop { json!("已恢复原助手，按维护请求保持停服") } else { json!(summary) };
     write_journal(journal, &record)
 }
 
