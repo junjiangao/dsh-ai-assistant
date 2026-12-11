@@ -329,6 +329,9 @@ fn upgrade_restores_previous_profile_and_unit_after_failed_start_or_interruption
         fixture.file("assistant data/sessions/conversation", "persistent-session");
         fixture.file("service", "active");
         fixture.file("unit", "previous-unit");
+        if scenario == "prepare" {
+            fixture.file("assistant data/run/upgrade-result.json", r#"{"effectiveAppCommit":"last-working"}"#);
+        }
         fixture.file("deploy/install.sh", "");
         fixture.file("deploy/bin/doctor.sh", "");
         fixture.file("deploy/upgrade-lib.mjs", r#"
@@ -361,7 +364,7 @@ esac
             "deploy/upgrade.sh",
             r#"
 set -eu
-if [ "$SCENARIO" = prepare ]; then exit 11; fi
+if [ "$SCENARIO" = prepare ]; then printf '%s' missing > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/pnpm-preflight"; exit 11; fi
 "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes yes 3
 printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
 printf target-unit > unit
@@ -430,6 +433,11 @@ if [ "$SCENARIO" = doctor ]; then exit 14; fi
         }
         if scenario == "prepare" {
             assert!(!fixture.0.join("calls").exists());
+            let result = read_upgrade_result(&fixture);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["effectiveAppCommit"], "last-working");
+            assert!(result["summary"].as_str().unwrap().contains("找不到 pnpm"));
+            assert!(!fixture.0.join("assistant data/run/upgrade-transaction").exists());
         }
     }
 }
@@ -548,6 +556,100 @@ fn upgrade_dry_run_reads_npm_and_pnpm_without_running_them() {
             0,
             "{layout} wrote to HOME"
         );
+    }
+}
+
+#[test]
+fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
+    let f = Fixture::new("check-target");
+    prepare_upgrade_checkout(&f);
+    let remote = f.0.join("repo");
+    let cache = f.0.join("assistant data/repo");
+    f.file("assistant data/profiles/assistant/package.json",
+           r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
+    // old source pin and generator; the generator must NOT run against a different pin.
+    f.file("repo/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.9.0';\nprocess.exit(77);\n");
+    run_git(&remote,&["-c","user.email=test@example.invalid","-c","user.name=fixture","commit","-qam","old"]);
+    run_git(&f.0,&["clone","--quiet",remote.to_str().unwrap(),cache.to_str().unwrap()]);
+    let old_head = git_stdout(&cache, &["rev-parse", "HEAD"]);
+    let update = |pin: &str| {
+        f.file("repo/deploy/gen-preset.mjs",&format!("const BASELINE_VERSION = '{pin}';\n"));
+        run_git(&remote,&["-c","user.email=test@example.invalid","-c","user.name=fixture","commit","-qam",pin]);
+    };
+    write_dsh(&f, "npm/lib/node_modules/@deepseek-ai/dsh");
+    fs::create_dir(f.0.join("npm/bin")).unwrap();
+    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",f.0.join("npm/bin/dsh")).unwrap();
+    for tool in ["pnpm","npm","corepack"] {
+        write_executable(&f,&format!("tools/{tool}"),"#!/bin/sh\ntouch \"$ASSISTANT_HOME/unexpected-call\"\nexit 72\n");
+    }
+    let mut paths=vec![f.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let check = |extra: &[&str]| {
+        f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
+            .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
+            .args(["upgrade","--dry-run","--no-systemd"]).args(extra).output().unwrap()
+    };
+    for (pin, flag, result) in [("1.0.0","--check-target","跳过 DSH 包安装"),("2.0.0","--sync","升级至 2.0.0")] {
+        update(pin);
+        let out=check(&[flag,"--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","master"]);
+        let stdout=String::from_utf8_lossy(&out.stdout).to_string();
+        assert_success(out);
+        let short=git_stdout(&remote,&["rev-parse","--short=12","HEAD"]);
+        assert!(stdout.contains(&format!("目标助手    Git {}",short.trim())), "{stdout}");
+        assert!(stdout.contains(result), "{stdout}");
+        assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
+        assert!(!cache.join(".git/FETCH_HEAD").exists());
+        assert!(!f.0.join("assistant data/unexpected-call").exists());
+    }
+    // 有 manifest、无 tarball：检查只能读 manifest，既不能下载发布包，也不能回退 Git。
+    let manifest = f.0.join("manifest.json");
+    f.file("manifest.json", &serde_json::json!({"version":"v1","dshBaseline":"1.0.0",
+        "tarball":{"name":"assistant.tar.gz","sha256":"0".repeat(64)}}).to_string());
+    let api = f.0.join("release.json");
+    f.file("release.json", &serde_json::json!({"tag_name":"v1","assets":[
+        {"name":"release-manifest.json","browser_download_url":format!("file://{}",manifest.display())},
+        {"name":"assistant.tar.gz","browser_download_url":"file:///not-downloaded/assistant.tar.gz"}
+    ]}).to_string());
+    let stable = f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
+        .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
+        .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",api.display()))
+        .args(["upgrade","--dry-run","--check-target","--channel","stable","--no-systemd"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&stable.stdout).to_string();
+    assert_success(stable);
+    assert!(stdout.contains("目标助手    Release v1") && stdout.contains("跳过 DSH 包安装"), "{stdout}");
+    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
+    let unavailable=check(&["--check-target","--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","unknown-fixture-ref"]);
+    assert!(!unavailable.status.success());
+    assert!(!String::from_utf8_lossy(&unavailable.stdout).contains("已匹配"));
+    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
+    assert!(!f.0.join("assistant data/run").exists());
+}
+
+#[test]
+fn verified_release_uses_generator_without_requiring_a_git_worktree() {
+    let f = Fixture::new("verified-release-shell");
+    prepare_upgrade_checkout(&f);
+    fs::rename(f.0.join("repo/.git"),f.0.join("fixture-git")).unwrap();
+    f.file("assistant data/profiles/assistant/package.json", r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
+    f.file("repo/deploy/gen-preset.mjs","const BASELINE_VERSION = '1.0.0';\nif (process.argv.includes('--check')) { console.error('fixture-generator-checked'); process.exit(1); }\n");
+    write_dsh(&f, "npm/lib/node_modules/@deepseek-ai/dsh");
+    write_executable(&f, "npm/lib/node_modules/@deepseek-ai/dsh/lib/bin.js", "#!/bin/sh\necho 1.0.0\n");
+    fs::create_dir(f.0.join("npm/bin")).unwrap();
+    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",f.0.join("npm/bin/dsh")).unwrap();
+    write_executable(&f, "tools/pnpm", "#!/bin/sh\nexit 73\n");
+    let mut paths=vec![f.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    for verified in [false, true] {
+        let mut cmd = Command::new("bash");
+        cmd.current_dir(&f.0).arg("repo/deploy/upgrade.sh").args(["--dry-run", "--no-systemd", "--home"])
+            .arg(f.0.join("assistant data")).arg("--dsh-bin").arg(f.0.join("npm/bin/dsh"))
+            .env("HOME",f.0.join("user")).env("PATH",std::env::join_paths(&paths).unwrap())
+            .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
+        if verified { cmd.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN","1.0.0"); }
+        let result=cmd.output().unwrap();
+        assert!(!result.status.success());
+        let stderr=String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(if verified { "fixture-generator-checked" } else { "git status 失败" }), "{stderr}");
     }
 }
 
@@ -2096,6 +2198,7 @@ fn upgrade_stable_release_checks_dsh_gate_and_verifies_tarball() {
     // 构建一份模拟的稳定版源码压缩包
     let pkg_root = fixture.0.join("release-src/dsh-ai-assistant-v2026.12.07");
     fs::create_dir_all(pkg_root.join("deploy/bin")).unwrap();
+    fs::write(pkg_root.join("deploy/gen-preset.mjs"), "const BASELINE_VERSION = '0.2.3-alpha.4';\n").unwrap();
     fs::write(
         pkg_root.join("deploy/install.sh"),
         "#!/bin/sh\nexit 0\n",
@@ -2117,6 +2220,7 @@ fn upgrade_stable_release_checks_dsh_gate_and_verifies_tarball() {
 set -eu
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$REPO_DIR" "$ASSISTANT_HOME" "$REPO_DIR/unit" no no 3
+[ "$DSH_ASSISTANT_VERIFIED_RELEASE_PIN" = "0.2.3-alpha.4" ]
 printf 'from-release-v2026.12.07' > "$ASSISTANT_HOME/profiles/assistant/package.json"
 "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$DSH_BIN" --target-dsh-version 0.2.3-alpha.4
 "#,

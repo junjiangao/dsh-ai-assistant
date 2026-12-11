@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parseCommand as parseCoreCommand } from '../../channel-core/src/commands.js';
@@ -47,6 +49,7 @@ function makeRunner(handler) {
 
 /** 典型的 dry-run 成功输出（需要更新 DSH）。 */
 const DRY_RUN_NEEDS_UPDATE = [
+  'upgrade: 目标助手    Git 123456789abc',
   'upgrade: 数据根      /tmp/dsh-home',
   'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
@@ -58,6 +61,7 @@ const DRY_RUN_NEEDS_UPDATE = [
 
 /** 典型的 dry-run 成功输出（已匹配基线）。 */
 const DRY_RUN_MATCHED = [
+  'upgrade: 目标助手    Git 123456789abc',
   'upgrade: 数据根      /tmp/dsh-home',
   'upgrade: 项目基线    0.2.3-alpha.4',
   'upgrade: DSH 来源    npm（/usr/local/bin/dsh）',
@@ -165,7 +169,7 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
       assert.match(sent.buttons[0][0].data, /^im-upgrade:/u);
       assert.equal(sent.buttons[0][1].label, '取消');
       assert.match(sent.buttons[0][1].data, /^im-upgrade:/u);
-      assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run')));
+      assert.ok(calls.some((call) => call.command === 'dsh-assistant' && call.args.includes('--dry-run') && call.args.includes('--check-target') && !call.args.includes('--sync')));
     } finally {
       await core.fake.dispose();
     }
@@ -203,6 +207,18 @@ describe('/upgrade 阶段一：只读预检与平台按钮', () => {
     } finally {
       await fake.dispose();
     }
+  });
+
+  it('旧 CLI 的本地 dry-run 成功也不能当作目标已核实', async () => {
+    const { calls, runner } = makeRunner(() => ({ code: 0, stdout: DRY_RUN_MATCHED.replace(/^upgrade: 目标助手.*\n/u, '') }));
+    const core = await startCore({ config: { upgrade: { runner } } });
+    try {
+      await core.host.ingest(inboundEvent({ rawId: 'old-cli', text: '/upgrade check' }));
+      const sent = core.adapter.outbox.at(-1);
+      assert.match(sent.text, /预检结论：未通过/u);
+      assert.equal(sent.buttons, undefined);
+      assert.equal(calls.find((item) => item.command === 'dsh-assistant')?.args.includes('--sync'), false);
+    } finally { await core.fake.dispose(); }
   });
 
   it('dry-run 失败时报告原因且不附带确认按钮', async () => {
@@ -301,16 +317,34 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
 
   it('Telegram 点击「确认升级」按钮触发升级且按钮一次性失效', async () => {
     const now = 1_700_000_000_000;
+    // user manager 只有系统 PATH；助手单元另外有安装时绑定的 pnpm 和 CLI。
+    const toolsDir = mkdtempSync(join(tmpdir(), 'dsh-user tools-'));
+    const servicePath = toolsDir + ':/usr/bin:/bin';
+    writeFileSync(join(toolsDir, 'pnpm'), '#!/bin/sh\nprintf "%s" "$PNPM_HOME"\n', { mode: 0o755 });
+    writeFileSync(join(toolsDir, 'dsh-assistant'), '#!/bin/sh\n[ "$1 $2 $3" = "upgrade --maintenance --sync" ] && exec pnpm --version\n', { mode: 0o755 });
+    let workerOutput;
     const { calls, runner } = makeRunner((command, args) => {
       if (command === 'dsh' && args[0] === '--version') return { code: 0, stdout: '0.2.3-alpha.2\n' };
       if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };
       if (command === 'systemctl' && args.includes('list-units')) return { code: 0, stdout: '' };
       if (command === 'systemd-run' && args[0] === '--version') return { code: 0, stdout: 'systemd 255\n' };
-      if (command === 'systemd-run' && args.includes('--collect')) return { code: 0, stdout: '' };
+      if (command === 'systemd-run' && args.includes('--collect')) {
+        const childEnv = { PATH: '/usr/bin:/bin' };
+        for (const arg of args.filter(item => item.startsWith('--setenv='))) {
+          const value = arg.slice('--setenv='.length);
+          const eq = value.indexOf('=');
+          childEnv[value.slice(0, eq)] = value.slice(eq + 1);
+        }
+        assert.equal(childEnv.TEST_PRIVATE_SETTING, undefined);
+        const [exe, ...argv] = args.slice(args.indexOf('--') + 1);
+        const worker = spawnSync(exe, argv, { env: childEnv, encoding: 'utf8' });
+        workerOutput = worker.stdout;
+        return { code: worker.status, stderr: worker.error?.message ?? worker.stderr };
+      }
       return { code: 0 };
     });
     const core = await startCore({
-      config: { upgrade: { runner, clock: { now: () => now } } }
+      config: { upgrade: { runner, clock: { now: () => now }, env: { PATH: servicePath, PNPM_HOME: toolsDir, TEST_PRIVATE_SETTING: 'not-for-worker' } } }
     });
     try {
       await core.host.ingest(inboundEvent({ rawId: 'confirm-1', text: '/upgrade' }));
@@ -324,6 +358,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
         callback: { id: 'q-run', data: runToken }
       }));
       assert.match(core.adapter.acks.at(-1) ?? '', /正在处理/u);
+      assert.equal(workerOutput, toolsDir, '独立单元应按助手单元的 PATH 找到 CLI 和 pnpm，并沿用 PNPM_HOME');
       assert.match(core.adapter.lastText(), /已开始维护升级/u);
       assert.equal(calls.filter((call) => call.command === 'systemd-run' && call.args.includes('--collect')).length, 1);
 
@@ -338,6 +373,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
       assert.equal(calls.filter((call) => call.command === 'systemd-run' && call.args.includes('--collect')).length, 1);
     } finally {
       await core.fake.dispose();
+      rmSync(toolsDir, { recursive: true, force: true });
     }
   });
 
@@ -409,7 +445,7 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
       const noticePath = join(core.fake.home, 'run', 'upgrade-notice.json');
       assert.ok(existsSync(noticePath));
       const notice = JSON.parse(readFileSync(noticePath, 'utf8'));
-      assert.deepEqual(notice.chat, { channel: 'telegram', chatId: '42', threadId: '99' });
+      assert.deepEqual(notice.chat, { channel: 'telegram', account: 'default', chatId: '42', threadId: '99' });
       assert.equal(notice.requestedBy, '7');
       assert.equal(notice.startedAt, now);
       assert.equal(notice.fromDshVersion, '0.2.3-alpha.2');
@@ -467,6 +503,39 @@ describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
       await core.fake.dispose();
     }
   });
+
+  for (const status of ['failed', 'rolled_back']) {
+    it(`不重启时 ${status} 也主动发回发起话题，运行超过等待窗口不漏报或重复`, async () => {
+      let now = 1_700_000_000_000;
+      let polls = 0;
+      const { runner } = makeRunner((cmd, args) => {
+        if (cmd === 'systemctl' && args.includes('is-active')) { polls++; return { code: 0, stdout: 'active' }; }
+        return { code: 0, stdout: '' };
+      });
+      const core = await startCore({ config: { upgrade: { runner, clock: { now: () => now }, pollIntervalMs: 5, maxPollAttempts: 1 } } });
+      try {
+        await core.host.ingest(inboundEvent({ rawId: 'notify-' + status, threadId: '99', text: '/upgrade run' }));
+        const noticePath = join(core.fake.home, 'run', 'upgrade-notice.json');
+        const { logPath } = JSON.parse(readFileSync(noticePath, 'utf8'));
+        writeFileSync(logPath, 'local-only maintenance diagnostic');
+        now += UPGRADE_NOTICE_TTL_MS + 1000;
+        await eventually(() => polls >= 3);
+        const manager = core.fake.ctx.get('assistantOpsBridge');
+        await manager.reportPostRestart('telegram'); // 第二个 ready 不建立重复投递。
+        writeJsonAtomicSync(join(core.fake.home, 'run', 'upgrade-result.json'), {
+          status, finishedAt: now, summary: status === 'failed' ? '找不到 pnpm，未切换服务或 Profile' : 'doctor 未通过，已恢复原版本', logPath,
+        });
+        await eventually(() => !existsSync(noticePath));
+        const replies = core.adapter.outbox.filter(m => m.text.includes('升级失败'));
+        assert.equal(replies.length, 1);
+        assert.equal(replies[0].chatId, '42');
+        assert.equal(replies[0].threadId, '99');
+        assert.match(replies[0].text, status === 'failed' ? /找不到 pnpm/u : /已自动回滚/u);
+        assert.doesNotMatch(replies[0].text, /local-only|服务已完成重启/u);
+        assert.ok(!replies[0].text.includes(logPath));
+      } finally { await core.fake.dispose(); }
+    });
+  }
 
   it('/upgrade status 报告活跃进度与日志尾部，以及完成后的结果摘要', async () => {
     const now = 1_700_000_000_000;
@@ -599,9 +668,9 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
     mkdirSync(join(fake.home, 'run'), { recursive: true });
     const noticePath = join(fake.home, 'run', 'upgrade-notice.json');
     writeJsonAtomicSync(noticePath, {
-      chat: { channel: 'telegram', chatId: '42' },
+      chat: { channel: 'telegram', account: 'bot-two', chatId: '42', threadId: '7' },
       requestedBy: '7',
-      startedAt: now - 20_000,
+      startedAt: now - UPGRADE_NOTICE_TTL_MS - 20_000,
       unitName: 'dsh-assistant-upgrade-retry',
       logPath: join(fake.home, 'logs', 'upgrade-retry.log')
     });
@@ -622,11 +691,18 @@ describe('重启后自动回报 upgrade-notice.json + upgrade-result.json', () =
     });
     const core = /** @type {any} */ (fake.ctx.get('channelCore'));
     const adapter = createFakeAdapter();
+    adapter.adapter.account = 'bot-two';
+    const send = adapter.adapter.send.bind(adapter.adapter);
+    const accounts = [];
+    adapter.adapter.send = (chat, ...rest) => { accounts.push(chat.account); return send(chat, ...rest); };
     adapter.failNextSend(new Error('transient network error'));
     const host = core.registerAdapter(adapter.adapter);
     await adapter.adapter.start(host);
     try {
       await eventually(() => adapter.outbox.length > 0, { label: 'retried notification sent' });
+      assert.equal(adapter.outbox.length, 1);
+      assert.deepEqual(accounts, ['bot-two', 'bot-two']); // 同一账号重试一次，最终送达一条。
+      assert.equal(adapter.outbox[0].threadId, '7');
       assert.match(adapter.outbox[0].text, /已自动回滚/u);
       await eventually(() => !existsSync(noticePath), { label: 'notice cleaned after retry' });
     } finally {

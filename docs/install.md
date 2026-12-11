@@ -41,7 +41,8 @@
 - **操作系统**：Linux（支持 `systemd --user`；容器或无 systemd 环境可用 `--no-systemd`）
 - **基础工具**：`bash`、`git`、`tar`（GNU tar，用于备份/恢复）
 - **Node.js 运行时**：跟随当前 `@deepseek-ai/dsh` 基线的 `engines.node` 要求（`0.2.3-alpha.4` 要求 `^24.22.3 || >=26.13.1`），安装与升级预检会自动校验。
-- **包管理器与全局 DSH**：仅支持宿主机已通过 `npm >= 12` 或 `pnpm >= 12` 全局安装的 `@deepseek-ai/dsh`（本项目不自带全局 DSH 副本，也不再支持官方 DSH 源码构建模式）。升级时按宿主机原包管理器先升级 DSH（`npm 12` 自动放行 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`protobufjs` 的 install 脚本；alpha 通道检查用于提示上游最新测试版本），严格校验版本匹配后才更新本项目。
+- **pnpm 启动器**：即使用 npm 安装全局 DSH，助手仓库依赖和 Profile 仍需可执行的 pnpm 12 或更高主版本，不锁补丁号。请使用持久的启动器目录，而非仅在当前终端有效的临时目录。若使用自定义 `PNPM_HOME`，请设为绝对路径；安装器会在服务单元中保留它。
+- **包管理器与全局 DSH**：仅支持宿主机已通过 `npm >= 12` 或 `pnpm >= 12` 全局安装的 `@deepseek-ai/dsh`（本项目不自带全局 DSH 副本，也不再支持官方 DSH 源码构建模式）。升级时以目标助手锁定的版本为准；已匹配则跳过 DSH 包操作，不匹配才由宿主机原包管理器更新 DSH（`npm 12` 自动放行 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`protobufjs` 的 install 脚本），严格校验版本匹配后才更新本项目。
 - **代理与 registry**：`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（含小写变体）与 `npm_config_registry` 原样透传给 pnpm/npm 子进程。升级预检只展示 URL 的**协议与主机端口**（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不输出；无法解析的值只显示 `已设置（已隐藏）`，`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时才原样展示。
 - **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装前提：宿主机已安装并可执行 `dsh`）
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
@@ -240,23 +241,25 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 4. **日常升级、恢复与卸载**：
 
-   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run` 预检，再执行 `dsh-assistant upgrade --maintenance --sync`（使用默认 `$DSH_HOME/repo` 缓存时会先同步远端代码）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
-   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；在 Telegram 点击「确认升级」按钮或在企微发送 `/upgrade run` 后，助理会通过独立的 `systemd-run --user` 单元执行升级，并在服务重启恢复后自动向原聊天回报结果。期间可用 `/upgrade status` 查看实时进度或最近结果。
+   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（使用默认 `$DSH_HOME/repo` 缓存时会先同步远端代码）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
+   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；在 Telegram 点击「确认升级」按钮或在企微发送 `/upgrade run` 后，助理会通过独立的 `systemd-run --user` 单元执行升级。若预检或执行失败且旧服务仍在线，会主动向发起升级的聊天或话题报告；已停服并回滚时，原服务恢复后再报告回滚结果。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
    - **恢复旧备份要配同版本的 checkout**：备份归档不记录助手与 DSH 的版本，`restore` 用**当前 checkout** 的基线重建 Profile。升级之后想回到升级前的备份，必须换回与备份同版本的旧 checkout：
      `DSH_BIN=<旧版 dsh> dsh-assistant --repo <旧版 checkout> restore --input <archive.tar.gz> --home <数据根>`
      （直接用新 checkout 会因 `dsh --version` 与 `deploy/gen-preset.mjs` 的基线不一致而失败。）
 
-   **参数与安装形态的两个坑**：
-
-   - `--repo` 是**全局参数**，必须写在子命令之前：`dsh-assistant --repo <checkout> upgrade --maintenance`。写成 `dsh-assistant upgrade --repo <checkout>` 会被 `deploy/upgrade.sh` 当作未知参数直接退出。
-   - 可升级的 DSH 安装形态只有三种：`pnpm add -g` 的 pnpm 全局、`npm install -g --prefix <prefix>` 的 npm 全局、官方 deepseek-harness 源码树。用 `npm install --prefix <dir>` 装出来的 dsh 不在全局布局里，CLI 会报"无法从磁盘确认 DSH 安装来源"，请改用前三种之一。
-   - 源码升级涉及两份 pnpm：DSH 源码构建必须精确等于目标 tag 的 `packageManager`（例如 11.28.5，可用 `DSH_SOURCE_PNPM_BIN` 指向它），助理仓库与 Profile 刷新要求 `major >= 12`。两者不能共用同一个 PATH 版本，脚本会分别在停服前核验。
+   **参数与安装来源**：`--repo` 是全局参数，必须放在子命令之前，例如 `dsh-assistant --repo <checkout> upgrade --maintenance`。宿主 DSH 仅支持 npm 或 pnpm 全局安装；普通 `npm install --prefix <dir>` 或官方源码树不属于支持范围。
 
 ---
 
 ## 6. 常见问题与排错
 
+- **Telegram 升级反复提示找不到 pnpm 并回滚**：先别在聊天中重复确认。在运行助手的 Linux 用户终端执行：
+  ```sh
+  command -v pnpm && pnpm --version  # 应为 12 或更高主版本
+  dsh-assistant channel status
+  ```
+  一旦当前通道包含修复，先在这个终端执行一次 `dsh-assistant upgrade --maintenance --sync`，让运行中的旧版运维桥和服务单元一起更新。随后在 Telegram 发送 `/upgrade check`，通过后再确认升级。`stable` 取已发布的 GitHub Release，不会因修复合入 `main` 就自动获得；`dev` 跟随 `main`。自管 checkout 应先更新代码，再用 `dsh-assistant --repo <checkout> upgrade --maintenance`。若使用自定义数据根，为命令加上 `--home <数据根>`；若有版本锁定，先核对目标版本，不必反复重试。
 - **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
 - **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。升级时的 `--no-systemd` 表示完全不读也不碰 systemd（隔离演练/容器里 `systemctl` 往往连得到宿主机），此时"实例还在跑"由数据根里的 `run/host.pid` 兜底拒绝写入。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。

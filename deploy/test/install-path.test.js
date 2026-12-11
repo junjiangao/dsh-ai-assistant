@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -8,13 +8,18 @@ import { describe, it } from 'node:test';
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const NODE_BIN = process.execPath;
 const NODE_BIN_DIR = dirname(realpathSync(NODE_BIN));
+// A user unit with PrivateTmp cannot run its tools from /tmp or /var/tmp.
+// Use the checkout if possible; never put test files in the user's real home.
+const stableFixtureBase = [realpathSync(REPO_ROOT), realpathSync(tmpdir())]
+  .find(dir => !/^\/(?:tmp|var\/tmp|run\/user)(?:\/|$)/u.test(dir));
+const installTest = stableFixtureBase ? it : it.skip;
 
 /**
  * 构建最小可执行沙箱，运行真实 deploy/install.sh --local 并读取渲染出的 systemd 单元。
- * @param {{ userPath: string[], withFnmDefault?: boolean }} options
+ * @param {{ userPath: string[], withFnmDefault?: boolean, pnpmShim?: boolean, pnpmVersion?: string, pnpmHome?: string }} options
  */
 function runInstallInSandbox(options) {
-  const root = mkdtempSync(join(tmpdir(), 'install-path-'));
+  const root = mkdtempSync(join(stableFixtureBase, '.install-path-test-'));
   try {
     const repo = join(root, 'repo');
     const fakeHome = join(root, 'fake-home');
@@ -32,7 +37,9 @@ function runInstallInSandbox(options) {
 
     copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(repo, 'deploy', 'install.sh'));
     chmodSync(join(repo, 'deploy', 'install.sh'), 0o755);
-    for(const file of ['local-packages.mjs','profile-bundles.mjs'])copyFileSync(join(REPO_ROOT,'deploy',file),join(repo,'deploy',file));
+    for (const file of ['local-packages.mjs', 'profile-bundles.mjs', 'upgrade-lib.mjs']) {
+      copyFileSync(join(REPO_ROOT, 'deploy', file), join(repo, 'deploy', file));
+    }
     writeFileSync(join(repo,'deploy/profile-preflight.mjs'),'// preflight is independently tested\n');
     mkdirSync(join(repo,'packages/assistant-runtime/src'),{recursive:true});
     copyFileSync(join(REPO_ROOT,'packages/assistant-runtime/src/state-files.js'),join(repo,'packages/assistant-runtime/src/state-files.js'));
@@ -69,8 +76,11 @@ function runInstallInSandbox(options) {
     chmodSync(dshBin, 0o755);
 
     const pnpmBin = join(binDir, 'pnpm');
-    writeFileSync(pnpmBin, '#!/usr/bin/env bash\nexit 0\n');
-    chmodSync(pnpmBin, 0o755);
+    const pnpmTarget = options.pnpmShim ? join(root, 'lib', 'pnpm', 'bin', 'pnpm.cjs') : pnpmBin;
+    mkdirSync(dirname(pnpmTarget), { recursive: true });
+    writeFileSync(pnpmTarget, '#!/bin/sh\n[ "$1" = "--version" ] && echo ' + (options.pnpmVersion ?? '12.25.1') + '\nexit 0\n');
+    chmodSync(pnpmTarget, 0o755);
+    if (options.pnpmShim) symlinkSync(pnpmTarget, pnpmBin);
 
     const systemctlBin = join(binDir, 'systemctl');
     writeFileSync(systemctlBin, '#!/usr/bin/env bash\nexit 0\n');
@@ -84,8 +94,15 @@ function runInstallInSandbox(options) {
       expectedNodeDir = fnmDefault;
     }
 
-    const pathValue = [binDir, NODE_BIN_DIR, ...options.userPath, '/usr/bin', '/bin'].join(':');
-    execFileSync('bash', [join(repo, 'deploy', 'install.sh'), '--local', '--home', assistantHome], {
+    // fnm exposes a session-local directory symlink, npm exposes a differently named file symlink.
+    let terminalBin = binDir;
+    if (options.pnpmShim) {
+      terminalBin = join(root, 'fnm_multishells', 'current', 'bin');
+      mkdirSync(dirname(terminalBin), { recursive: true });
+      symlinkSync(binDir, terminalBin, 'dir');
+    }
+    const pathValue = [terminalBin, NODE_BIN_DIR, ...options.userPath, '/usr/bin', '/bin'].join(':');
+    const result = spawnSync('bash', [join(repo, 'deploy', 'install.sh'), '--local', '--home', assistantHome], {
       env: {
         HOME: fakeHome,
         XDG_CONFIG_HOME: xdgConfig,
@@ -93,16 +110,25 @@ function runInstallInSandbox(options) {
         DSH_BIN: dshBin,
         REPO_BUNDLE: join(repo, 'packages', 'assistant-bundle'),
         PATH: pathValue,
+        ...(options.pnpmHome ? { PNPM_HOME: options.pnpmHome } : {}),
       },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     const unitPath = join(xdgConfig, 'systemd', 'user', 'dsh-assistant.service');
-    const unitText = readFileSync(unitPath, 'utf8');
+    const unitText = existsSync(unitPath) ? readFileSync(unitPath, 'utf8') : '';
+    if (!options.pnpmVersion) assert.equal(result.status, 0, result.stderr);
     const envLine = unitText.split('\n').find((line) => line.startsWith('Environment=PATH=') || line.startsWith('Environment="PATH='));
+    const unitPathValue = (envLine ?? '').replace(/^Environment="?PATH=/u, '').replace(/"$/u, '').replaceAll('%%', '%');
+    // 模拟新进程只拿到渲染后的 PATH，不继承安装终端或 fnm 多会话环境。
+    const resolved = spawnSync('/bin/sh', ['-c', 'command -v pnpm'], { env: { PATH: unitPathValue }, encoding: 'utf8' });
     return {
       unitText,
+      status: result.status,
+      stderr: result.stderr,
+      hasProfile: existsSync(join(assistantHome, 'profiles', 'assistant')),
+      servicePnpm: resolved.stdout?.trim() ?? '',
       envLine: envLine ?? '',
       fakeHome,
       expectedNodeDir,
@@ -114,7 +140,7 @@ function runInstallInSandbox(options) {
 }
 
 describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
-  it('置顶 node、pnpm、~/.local/bin，继承用户 PATH，过滤临时与相对目录且不硬编码 ~/.cargo/bin', () => {
+  installTest('置顶 node、pnpm、~/.local/bin，继承用户 PATH，过滤临时与相对目录且不硬编码 ~/.cargo/bin', () => {
     const res = runInstallInSandbox({
       withFnmDefault: true,
       userPath: [
@@ -147,7 +173,22 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
     assert.ok(!segments.includes(join(res.fakeHome, '.cargo', 'bin')), '未在用户 PATH 中时不应硬编码 ~/.cargo/bin');
   });
 
-  it('本地编译安装环境：用户 PATH 包含 ~/.cargo/bin 时应保留', () => {
+  installTest('npm/Corepack 的 pnpm.cjs 链接保留命名为 pnpm 的入口，并向 unit 传入自定义 PNPM_HOME', () => {
+    const res = runInstallInSandbox({ userPath: [], pnpmShim: true, pnpmHome: '/opt/pkg tools/100% pnpm' });
+    assert.equal(res.servicePnpm, join(res.expectedPnpmDir, 'pnpm'), '新的服务进程应能找到原 pnpm 启动器');
+    assert.ok(!res.envLine.includes('/lib/pnpm/bin'), '不可把包内部目录当作 PATH 的 pnpm 入口');
+    assert.ok(res.unitText.includes('Environment="PNPM_HOME=/opt/pkg tools/100%% pnpm"'));
+  });
+
+  installTest('旧版 pnpm 在写入 Profile 和服务单元之前报错', () => {
+    const res = runInstallInSandbox({ userPath: [], pnpmVersion: '11.28.5' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /pnpm.*12/u);
+    assert.equal(res.hasProfile, false);
+    assert.equal(res.unitText, '');
+  });
+
+  installTest('本地编译安装环境：用户 PATH 包含 ~/.cargo/bin 时应保留', () => {
     const res = runInstallInSandbox({
       userPath: ['/opt/custom/cargo-home/.cargo/bin'],
     });
@@ -155,7 +196,7 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
     assert.ok(segments.includes('/opt/custom/cargo-home/.cargo/bin'));
   });
 
-  it('含空格与 % 的路径按 systemd Environment= 语法正确转义并包裹引号', () => {
+  installTest('含空格与 % 的路径按 systemd Environment= 语法正确转义并包裹引号', () => {
     const res = runInstallInSandbox({
       userPath: ['/opt/my tools/bin', '/opt/100%/bin', '/opt/hash#dir/bin'],
     });

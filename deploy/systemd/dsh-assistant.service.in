@@ -45,6 +45,7 @@ Environment=DSH_HOME=@ASSISTANT_HOME@
 Environment=ASSISTANT_HOME=@ASSISTANT_HOME@
 Environment=HOME=%h
 Environment=@SERVICE_PATH_ENV@
+@PNPM_HOME_LINE@
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
 Environment=DSH_ASSISTANT_WATCHDOG=1
 EnvironmentFile=@CONFIG_DIR@/env

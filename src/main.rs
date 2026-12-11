@@ -205,6 +205,10 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     let (sync, repo_url, repo_ref, to_version, explicit_channel, forwarded) =
         parse_upgrade_sync_args(raw_args)?;
     let home = home_dir(&forwarded)?;
+    let dry_run = has_flag(&forwarded, "--dry-run");
+    if has_flag(raw_args, "--check-target") && !dry_run {
+        return Err("--check-target 只能配合 --dry-run 使用".into());
+    }
     let is_dry_or_help = forwarded
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
@@ -213,6 +217,11 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     let dsh_bin_arg = flag_value(&forwarded, "--dsh-bin")
         .or_else(|| env::var_os("DSH_BIN").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
+
+    if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
+        let root = repo_root(explicit_repo, &home)?.ok_or("请在本地助手仓库中查看 upgrade --help")?;
+        return upgrade_transaction::run(&root, &forwarded, None, None);
+    }
 
     // 锁定检查：已锁定版本且未显式 --to / --dry-run / --help / --recover 时，直接跳过升级。
     let mut state = channel::load_state(&home);
@@ -262,6 +271,33 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                     && channel::github_slug(&effective_url).is_some()
                     && !cache.join(".git").is_dir()));
 
+        if dry_run {
+            // 旧 CLI 遇到 --check-target --dry-run 只会报告未知参数，不会误切生产 checkout。
+            let root = resolved.as_deref().ok_or("未找到已安装助手仓库，无法进行只读升级预检")?;
+            if let Some(pin) = state.pinned.as_ref().filter(|_| to_version.is_none()) {
+                return Err(format!("当前助手已锁定在 {pin}，不会自动升级"));
+            }
+            let is_cache = cache.canonicalize().ok().as_deref() == Some(root);
+            let (target, baseline) = if !is_cache {
+                if is_git_dirty(root) {
+                    return Err("本地开发仓库有未提交的改动；实际升级不会同步此 checkout".into());
+                }
+                let commit = upgrade_transaction::app_commit(root)
+                    .ok_or("无法确认本地开发仓库的目标提交")?;
+                (format!("本地源码 {}", &commit[..12.min(commit.len())]),
+                 channel::read_git_ref_baseline(root, "HEAD")?)
+            } else if use_stable_release {
+                let bundle = channel::fetch_release_manifest(&effective_url, to_version.as_deref())?;
+                (format!("Release {}", bundle.version), bundle.dsh_baseline)
+            } else {
+                channel::read_remote_git_target(&effective_url, &effective_ref)?
+            };
+            println!("upgrade: 目标助手    {target}");
+            let mut args = forwarded.clone();
+            args.extend([OsString::from("--check-target-baseline"), baseline.into()]);
+            return upgrade_transaction::run(root, &args, None, None);
+        }
+
         let sync_result = match resolved {
             None => {
                 if use_stable_release {
@@ -271,7 +307,6 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                         to_version.as_deref(),
                         dsh_bin_arg.as_deref(),
                         no_upgrade_dsh,
-                        is_dry_or_help,
                     )
                     .map(|(dir, bundle)| {
                         synced_release = Some(bundle);
@@ -297,7 +332,6 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                             to_version.as_deref(),
                             dsh_bin_arg.as_deref(),
                             no_upgrade_dsh,
-                            is_dry_or_help,
                         )
                         .map(|(dir, bundle)| {
                             synced_release = Some(bundle);
@@ -362,7 +396,10 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?
     };
 
-    let code = upgrade_transaction::run(&root, &forwarded, from_app_commit.as_deref())?;
+    let code = upgrade_transaction::run(
+        &root, &forwarded, from_app_commit.as_deref(),
+        synced_release.as_ref().map(|bundle| bundle.dsh_baseline.as_str()),
+    )?;
     if code == 0 && !is_dry_or_help && !is_recover && home.exists() {
         if let Some(bundle) = &synced_release {
             state.current_version = Some(bundle.version.clone());
@@ -385,7 +422,6 @@ fn sync_release_with_dsh_gate(
     tag: Option<&str>,
     dsh_bin: Option<&Path>,
     no_upgrade_dsh: bool,
-    dry_run: bool,
 ) -> Result<(PathBuf, channel::ReleaseBundle), String> {
     let bundle = channel::fetch_release_manifest(repo_url, tag)?;
     let local_dsh = upgrade_transaction::probe_dsh_version(dsh_bin);
@@ -397,16 +433,6 @@ fn sync_release_with_dsh_gate(
             "DSH 版本门禁未通过：目标稳定版 {} 锁定 DSH {}，当前本机为 {}（已指定 --no-upgrade-dsh，未下载/修改应用代码）",
             bundle.version, bundle.dsh_baseline, local_dsh
         ));
-    }
-    if dry_run {
-        println!(
-            "upgrade: 目标稳定版 {}（DSH 基线 {}，当前本机 DSH {}）",
-            bundle.version, bundle.dsh_baseline, local_dsh
-        );
-        let existing = home.join("repo");
-        if is_checkout(&existing) {
-            return Ok((existing, bundle));
-        }
     }
     let dir = channel::install_release_tarball(home, &bundle)?;
     Ok((dir, bundle))
@@ -509,7 +535,7 @@ fn parse_upgrade_sync_args(
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
-            Some("--sync") => sync = true,
+            Some("--sync" | "--check-target") => sync = true,
             Some("--to") => {
                 let value = iter
                     .next()

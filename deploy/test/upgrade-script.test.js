@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { makeSandbox } from './support/upgrade-sandbox.js';
@@ -33,6 +33,7 @@ describe('pnpm 全局：正常升级与顺序', () => {
     assert.match(stdout, /已匹配，跳过 DSH 包安装/u);
     assert.match(stdout, /upgrade: 完成/u);
     assert.equal(box.logIndex('pnpm add -g'), -1, '同版本不得再装一遍全局包');
+    assert.equal(box.logLines().some((line) => /^(?:npm|pnpm) view .*@deepseek-ai\/dsh/u.test(line)), false, '同版本不得查询 DSH registry 标签');
     const installLine = box.logLines().find((line) => line.startsWith('install.sh')) ?? '';
     assert.match(installLine, /--home/u);
     assert.doesNotMatch(installLine, /--start/u, 'install.sh 绝不带 --start（拉起由 upgrade.sh 负责）');
@@ -71,6 +72,45 @@ describe('npm 全局', () => {
 });
 
 describe('失败保护：预检失败不碰服务', () => {
+  it('无交互 PATH：从 PNPM_HOME/bin 找回启动器，预检不执行它，升级前后使用同一份', () => {
+    const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true });
+    const pnpmHome = join(box.root, 'custom pnpm');
+    mkdirSync(join(pnpmHome, 'bin'), { recursive: true });
+    renameSync(join(box.bin, 'pnpm'), join(pnpmHome, 'bin/pnpm'));
+    for (const cmd of ['awk', 'bash', 'basename', 'cat', 'chmod', 'cp', 'cut', 'date', 'dirname', 'env', 'grep', 'head', 'ln', 'mkdir', 'mv', 'paste', 'readlink', 'realpath', 'rm', 'sed', 'sh', 'sleep', 'tail', 'touch', 'tr']) {
+      symlinkSync('/bin/' + cmd, join(box.bin, cmd));
+    }
+    symlinkSync(process.execPath, join(box.bin, 'node'));
+    const env = { ...FAST, PATH: box.bin, PNPM_HOME: pnpmHome };
+    const dry = box.run(['--home', box.home, '--dry-run'], env);
+    assert.ok(dry.includes(join(pnpmHome, 'bin/pnpm')));
+    // 沙盒直接运行 shell（无 Rust probe 时旧的来源分类会读包管理器）；版本门禁不能启动。
+    assert.equal(box.logIndex('pnpm --version'), -1);
+    assert.equal(box.logIndex('systemctl --user stop'), -1);
+    const out = box.run(['--home', box.home, '--maintenance'], env);
+    assert.ok(out.includes(join(pnpmHome, 'bin/pnpm')));
+    assert.match(out, /upgrade: 完成/u);
+    assert.ok(box.logIndex('pnpm install --frozen-lockfile') >= 0);
+  });
+
+  it('后台确实没有 pnpm：只读预检和确认执行都在停服、换 Profile 之前拒绝', () => {
+    const box = sandbox({ kind: 'npm', version: '9.9.9', running: true });
+    rmSync(join(box.bin, 'pnpm'));
+    symlinkSync(process.execPath, join(box.bin, 'node'));
+    // 只放本测试依赖的基础命令，不依赖测试机器是否把 pnpm 装进 /usr/bin。
+    for (const cmd of ['bash', 'dirname', 'sed', 'head', 'sh', 'cat']) {
+      symlinkSync('/bin/' + cmd, join(box.bin, cmd));
+    }
+    const env = { ...FAST, PATH: box.bin, PNPM_HOME: join(box.root, 'not-installed') };
+    for (const action of ['--dry-run', '--maintenance']) {
+      const result = box.runExpectFailure(['--home', box.home, action], env);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /找不到 pnpm.*尚未停服/u);
+    }
+    assert.equal(box.logIndex('systemctl --user stop'), -1);
+    assert.equal(box.logIndex('install.sh'), -1);
+  });
+
   it('--dry-run 只读预检：打印计划、不写文件、不停服务、不跑 doctor', () => {
     const box = sandbox({ kind: 'pnpm', version: '0.0.1', running: true });
     const stdout = box.run(['--home', box.home, '--dry-run'], FAST);
