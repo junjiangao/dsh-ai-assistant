@@ -55,16 +55,20 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     let config_dir = config_dir()?;
     let unit_file = unit_file_path()?;
 
+    let unit_dir = unit_file.parent().ok_or("无法定位用户单元目录")?;
+    for name in ["dsh-assistant-reconcile-boot.service", "dsh-assistant-reconcile.service"] {
+        run_systemctl_best_effort(&["--user", "stop", name]);
+    }
+    run_systemctl_best_effort(&["--user", "disable", "dsh-assistant-reconcile-boot.service"]);
     run_systemctl_best_effort(&["--user", "stop", UNIT]);
     run_systemctl_best_effort(&["--user", "disable", UNIT]);
 
-    match fs::remove_file(&unit_file) {
-        Ok(()) => println!("已移除用户单元：{}", unit_file.display()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            println!("用户单元不存在，跳过移除：{}", unit_file.display());
-        }
-        Err(error) => {
-            return Err(format!("无法移除用户单元 {}：{error}", unit_file.display()));
+    for file in [unit_file.clone(), unit_dir.join("dsh-assistant-reconcile.service"),
+        unit_dir.join("dsh-assistant-reconcile-boot.service"), unit_dir.join("dsh-assistant.service.d/50-upgrade-gate.conf")] {
+        match fs::remove_file(&file) {
+            Ok(()) => println!("已移除用户配置：{}", file.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("无法移除 {}：{error}", file.display())),
         }
     }
 

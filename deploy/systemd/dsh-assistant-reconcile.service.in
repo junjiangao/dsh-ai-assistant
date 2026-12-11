@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover interrupted assistant upgrade
+ConditionDirectoryNotEmpty=@RECOVERY_HOME@/run/upgrade-transaction
+
+[Service]
+Type=oneshot
+Environment=@SERVICE_PATH_ENV@
+@PNPM_HOME_LINE@
+Environment=@RECOVERY_HOME_ENV@
+Environment=DSH_ASSISTANT_AUTO_RECOVER=1
+# Wait for the existing worker and its subprocesses, not for a second lease.
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/env @RECOVERY_CLI_ARG@ upgrade --recover

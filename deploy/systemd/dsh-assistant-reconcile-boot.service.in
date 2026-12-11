@@ -1,0 +1,13 @@
+[Unit]
+Description=Queue pending upgrade recovery at user-manager startup
+# The daemon's gate must evaluate before recovery can clear the journal.
+After=dsh-assistant.service
+ConditionDirectoryNotEmpty=@RECOVERY_HOME@/run/upgrade-transaction
+
+[Service]
+Type=oneshot
+# No synchronous dependency on the daemon: recovery may itself start it.
+ExecStart=/usr/bin/systemctl --user --no-block start dsh-assistant-reconcile.service
+
+[Install]
+WantedBy=default.target

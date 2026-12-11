@@ -84,6 +84,11 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("logs") => logs::run(&args[1..]),
         Some("health") => health::run(&args[1..]),
         Some("web") => web::run(&args[1..]).map(|()| 0),
+        Some("__upgrade-admit") if args.get(1).is_some_and(|a| a == "--protocol") => {
+            println!("1");
+            Ok(0)
+        }
+        Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?).map(|allow| if allow { 0 } else { 1 }),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
         Some("__upgrade-commit") => upgrade_transaction::commit(&args[1..]).map(|()| 0),
@@ -105,12 +110,18 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 (
                     2,
                     Some(action @ ("status" | "start" | "stop" | "restart" | "enable" | "disable")),
-                ) => exit_status(
-                    Command::new("systemctl")
-                        .args(["--user", action, UNIT])
-                        .status(),
-                    "systemctl",
-                ),
+                ) => {
+                    let intent = if action == "stop" { upgrade_transaction::record_operator_stop() }
+                        else { Ok(()) };
+                    let code = exit_status(
+                        Command::new("systemctl").args(["--user", action, UNIT]).status(),
+                        "systemctl",
+                    )?;
+                    // Even if persisting the upgrade-time intention failed, issue
+                    // the requested immediate stop, then surface the recording failure.
+                    intent?;
+                    Ok(code)
+                }
                 _ => {
                     Err("用法：dsh-assistant service <status|start|stop|restart|enable|disable>".into())
                 }
@@ -244,7 +255,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         upgrade_transaction::validate_recovery_args(raw_args)?;
     }
     let guard = (!is_dry_or_help)
-        .then(|| upgrade_transaction::UpgradeLock::acquire(&home))
+        .then(|| upgrade_transaction::UpgradeLock::acquire(&home, is_recover && upgrade_transaction::automatic_recovery()))
         .transpose()?;
     if let Some(guard) = guard.as_ref() {
         // 若断在两次缓存 rename 之间，活动 repo 可能暂缺；日志保有候选源码路径。

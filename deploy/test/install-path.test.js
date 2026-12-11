@@ -16,7 +16,7 @@ const installTest = stableFixtureBase ? it : it.skip;
 
 /**
  * 构建最小可执行沙箱，运行真实 deploy/install.sh --local 并读取渲染出的 systemd 单元。
- * @param {{ userPath: string[], withFnmDefault?: boolean, pnpmShim?: boolean, pnpmVersion?: string, pnpmHome?: string }} options
+ * @param {{ userPath: string[], withFnmDefault?: boolean, pnpmShim?: boolean, pnpmVersion?: string, pnpmHome?: string, oldCli?: boolean, oldController?: boolean }} options
  */
 function runInstallInSandbox(options) {
   const root = mkdtempSync(join(stableFixtureBase, '.install-path-test-'));
@@ -43,10 +43,7 @@ function runInstallInSandbox(options) {
     writeFileSync(join(repo,'deploy/profile-preflight.mjs'),'// preflight is independently tested\n');
     mkdirSync(join(repo,'packages/assistant-runtime/src'),{recursive:true});
     copyFileSync(join(REPO_ROOT,'packages/assistant-runtime/src/state-files.js'),join(repo,'packages/assistant-runtime/src/state-files.js'));
-    copyFileSync(
-      join(REPO_ROOT, 'deploy', 'systemd', 'dsh-assistant.service.in'),
-      join(repo, 'deploy', 'systemd', 'dsh-assistant.service.in')
-    );
+    cpSync(join(REPO_ROOT, 'deploy', 'systemd'), join(repo, 'deploy', 'systemd'), { recursive: true });
     cpSync(join(REPO_ROOT, 'deploy', 'templates'), join(repo, 'deploy', 'templates'), { recursive: true });
 
     writeFileSync(join(repo, 'deploy', 'gen-preset.mjs'), [
@@ -82,6 +79,9 @@ function runInstallInSandbox(options) {
     chmodSync(pnpmTarget, 0o755);
     if (options.pnpmShim) symlinkSync(pnpmTarget, pnpmBin);
 
+    const cli = join(binDir, 'dsh-assistant');
+    writeFileSync(cli, '#!/bin/sh\n' + (options.oldCli ? 'exit 1' : '[ "$*" = "__upgrade-admit --protocol" ] && echo 1') + '\n');
+    chmodSync(cli, 0o755);
     const systemctlBin = join(binDir, 'systemctl');
     writeFileSync(systemctlBin, '#!/usr/bin/env bash\nexit 0\n');
     chmodSync(systemctlBin, 0o755);
@@ -108,6 +108,7 @@ function runInstallInSandbox(options) {
         XDG_CONFIG_HOME: xdgConfig,
         ASSISTANT_CONFIG_DIR: configDir,
         DSH_BIN: dshBin,
+        ...(options.oldController ? { DSH_ASSISTANT_UPGRADE_PROBE: "/bin/false" } : {}),
         REPO_BUNDLE: join(repo, 'packages', 'assistant-bundle'),
         PATH: pathValue,
         ...(options.pnpmHome ? { PNPM_HOME: options.pnpmHome } : {}),
@@ -118,7 +119,21 @@ function runInstallInSandbox(options) {
 
     const unitPath = join(xdgConfig, 'systemd', 'user', 'dsh-assistant.service');
     const unitText = existsSync(unitPath) ? readFileSync(unitPath, 'utf8') : '';
-    if (!options.pnpmVersion) assert.equal(result.status, 0, result.stderr);
+    if (!options.pnpmVersion) {
+      assert.equal(result.status, 0, result.stderr);
+      const unitDir = dirname(unitPath);
+      if (options.oldCli || options.oldController) {
+        assert.ok(!existsSync(join(unitDir, 'dsh-assistant-reconcile.service')));
+        assert.ok(!existsSync(join(unitDir, 'dsh-assistant.service.d/50-upgrade-gate.conf')));
+      } else {
+        const recover = readFileSync(join(unitDir, 'dsh-assistant-reconcile.service'), 'utf8');
+        assert.ok(recover.includes('ConditionDirectoryNotEmpty=' + assistantHome + '/run/upgrade-transaction'));
+        assert.ok(recover.includes('ExecStart=/usr/bin/env ' + JSON.stringify(cli) + ' upgrade --recover'));
+        assert.ok(recover.includes('Environment="ASSISTANT_HOME=' + assistantHome + '"'));
+        assert.ok(readFileSync(join(unitDir, 'dsh-assistant-reconcile-boot.service'), 'utf8').includes('After=dsh-assistant.service'));
+        assert.ok(readFileSync(join(unitDir, 'dsh-assistant.service.d/50-upgrade-gate.conf'),'utf8').includes('__upgrade-admit'));
+      }
+    }
     const envLine = unitText.split('\n').find((line) => line.startsWith('Environment=PATH=') || line.startsWith('Environment="PATH='));
     const unitPathValue = (envLine ?? '').replace(/^Environment="?PATH=/u, '').replace(/"$/u, '').replaceAll('%%', '%');
     // 模拟新进程只拿到渲染后的 PATH，不继承安装终端或 fnm 多会话环境。
@@ -140,6 +155,12 @@ function runInstallInSandbox(options) {
 }
 
 describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
+  installTest('旧 CLI 仍可以装主单元，不安装无法执行的门控', () => {
+    assert.equal(runInstallInSandbox({userPath: [], oldCli: true}).status, 0);
+  });
+  installTest('PATH 里已有新 CLI 但本次升级由旧 CLI 执行时也不激活门控', () => {
+    assert.equal(runInstallInSandbox({userPath: [], oldController: true}).status, 0);
+  });
   installTest('置顶 node、pnpm、~/.local/bin，继承用户 PATH，过滤临时与相对目录且不硬编码 ~/.cargo/bin', () => {
     const res = runInstallInSandbox({
       withFnmDefault: true,

@@ -492,8 +492,10 @@ render() {
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
   if ! node -e '
 const fs = require("node:fs");
-const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine] = process.argv.slice(1);
+const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli] = process.argv.slice(1);
 let content = fs.readFileSync(templatePath, "utf8");
+const recoveryHome = require("node:path").resolve(assistantHome).replaceAll("%", "%%");
+const execArg = value => JSON.stringify(value.replaceAll("$", () => "$$"));
 const replacements = [
   ["@REPO_ROOT@", repoRoot],
   ["@DSH_BIN@", dshBin],
@@ -503,13 +505,17 @@ const replacements = [
   ["@NODE_BIN_DIR@", nodeBinDir],
   ["@PNPM_BIN_DIR@", pnpmBinDir],
   ["@SERVICE_PATH_ENV@", servicePathEnv],
+  ["@RECOVERY_HOME@", recoveryHome],
+  ["@RECOVERY_HOME_ARG@", execArg(recoveryHome)],
+  ["@RECOVERY_CLI_ARG@", execArg(recoveryCli.replaceAll("%", "%%"))],
+  ["@RECOVERY_HOME_ENV@", JSON.stringify("ASSISTANT_HOME=" + recoveryHome)],
   ["@PNPM_HOME_LINE@", pnpmHomeLine],
 ];
 for (const [token, value] of replacements) {
   content = content.replaceAll(token, () => value);
 }
 fs.writeFileSync(outPath, content, "utf8");
-' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" \
+' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" \
       || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1
@@ -518,10 +524,38 @@ fs.writeFileSync(outPath, content, "utf8");
 
 if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   run mkdir -p "$UNIT_DIR"
-  # 只有一个单元：存活由单元内的 Restart=on-failure 与 channel-core 的进程内看门狗负责，
-  # 不再安装 dsh-assistant-health.service / .timer。
+  # Direct shell/source installs may not have the Rust CLI. An older CLI must
+  # not install a gate it cannot satisfy, especially during migration rollback.
+  guarded=0
+  service_cli="$(PATH="$SERVICE_PATH" type -P dsh-assistant || true)"
+  supports_recovery() { [ -n "$1" ] && [ "$("$1" __upgrade-admit --protocol 2>/dev/null)" = 1 ]; }
+  if supports_recovery "$service_cli" && {
+    [ -z "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ] || supports_recovery "$DSH_ASSISTANT_UPGRADE_PROBE";
+  }; then
+    guarded=1
+  elif [ -f "$UNIT_DIR/dsh-assistant-reconcile.service" ]; then
+    echo "install: 已安装事务守护，但服务 PATH 或本次控制器的 CLI 不兼容；请先 self-update" >&2
+    exit 1
+  else
+    say "install: 未启用升级事务守护；请先更新服务 PATH 中的 dsh-assistant CLI，再运行 install"
+  fi
   render "$REPO_ROOT/deploy/systemd/dsh-assistant.service.in" "$UNIT_DIR/dsh-assistant.service"
+  if [ "$guarded" = 1 ]; then
+    run mkdir -p "$UNIT_DIR/dsh-assistant.service.d"
+    render "$REPO_ROOT/deploy/systemd/upgrade-gate.conf.in" "$UNIT_DIR/dsh-assistant.service.d/50-upgrade-gate.conf"
+    for name in dsh-assistant-reconcile dsh-assistant-reconcile-boot; do
+      render "$REPO_ROOT/deploy/systemd/$name.service.in" "$UNIT_DIR/$name.service"
+    done
+  fi
   run systemctl --user daemon-reload
+  if [ "$guarded" = 1 ]; then
+    # A user-manager startup trigger, not an enabled daemon or health timer.
+    run systemctl --user enable dsh-assistant-reconcile-boot.service
+    # This can be the first guard-capable install inside an existing transaction.
+    if [ -n "${DSH_ASSISTANT_UPGRADE_TRANSACTION:-}" ] && [ -f "$DSH_ASSISTANT_UPGRADE_TRANSACTION/request.json" ]; then
+      run systemctl --user --no-block start dsh-assistant-reconcile.service
+    fi
+  fi
   if [ "${DSH_ASSISTANT_PRESERVE_ENABLE:-0}" != 1 ]; then
     run systemctl --user enable dsh-assistant.service
   fi

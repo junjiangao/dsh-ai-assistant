@@ -1389,6 +1389,14 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
     fs::write(data_home.join("keep.txt"), "data").unwrap();
     fs::write(cfg_dir.join("env"), "KEY=1").unwrap();
     fs::write(&unit_file, "[Unit]\n").unwrap();
+    let units = unit_file.parent().unwrap();
+    let guard = units.join("dsh-assistant-reconcile.service");
+    let boot = units.join("dsh-assistant-reconcile-boot.service");
+    let dropin = units.join("dsh-assistant.service.d");
+    fs::create_dir_all(&dropin).unwrap();
+    for file in [&guard, &boot, &dropin.join("50-upgrade-gate.conf"), &dropin.join("operator.conf")] {
+        fs::write(file, "[Unit]\n").unwrap();
+    }
 
     fixture.file(
         "mock-bin/systemctl",
@@ -1417,6 +1425,8 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
         .unwrap();
     assert_success(out);
     assert!(!unit_file.exists());
+    assert!(!guard.exists() && !boot.exists() && !dropin.join("50-upgrade-gate.conf").exists());
+    assert!(dropin.join("operator.conf").exists(), "retain operator drop-ins");
     assert!(data_home.exists());
     assert!(cfg_dir.exists());
     let calls = fs::read_to_string(fixture.0.join("sys-calls.txt")).unwrap();
@@ -2679,5 +2689,103 @@ exit 17
         }
         assert!(!journal.exists());
         assert_eq!(fs::read_dir(home.join("assistant-releases")).unwrap().count(), 0);
+    }
+}
+
+/// The CLI which a nonblocking user-manager job would launch is a separate
+/// process. The fake systemctl only records/authorizes jobs; no host D-Bus.
+#[test]
+fn supervised_recovery_waits_for_worker_and_respects_stop_and_start_gate() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let wait_file = |p: &Path| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !p.exists() { assert!(Instant::now() < limit, "waiting for {}", p.display()); std::thread::sleep(Duration::from_millis(10)); }
+    };
+    for scenario in ["resume", "operator-stop", "originally-stopped", "wrong-dsh"] {
+        let f = app_commit_fixture(&format!("supervised-{scenario}"), r#"
+set -eu
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes "$WAS_RUNNING" 2
+printf candidate > "$ASSISTANT_HOME/profiles/assistant/package.json"
+touch protected
+while [ ! -f interrupt ]; do sleep 0.02; done
+kill -KILL "$PPID"
+"#);
+        let home = f.0.join("assistant data");
+        let cfg = f.0.join("xdg");
+        let journal = home.join("run/upgrade-transaction");
+        f.file("xdg/systemd/user/dsh-assistant-reconcile.service", &format!(
+            "[Unit]\nConditionDirectoryNotEmpty={}/run/upgrade-transaction\n", home.display()
+        ));
+        f.file("service", if scenario == "originally-stopped" { "inactive" } else { "active" });
+        f.file("version", "v1");
+        f.file("dsh", "#!/bin/sh\ncat version\n");
+        f.file("deploy/upgrade-lib.mjs", r#"
+import { readFileSync } from 'node:fs';
+if (process.argv[2] === 'unit-state') console.log(readFileSync('service','utf8') === 'active' ? 'activeState\tactive\nmainPid\t101' : 'activeState\tinactive\nsafe\tyes');
+else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
+else if (process.argv[2] === 'pid') console.log('state\tgone');
+else if (process.argv[2] === 'heartbeat') console.log('state\tok');
+"#);
+        f.file("systemctl", r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> calls
+case "$2" in
+  --no-block) test "$3" = restart && test "$4" = dsh-assistant-reconcile.service; touch queued;;
+  start) "$TEST_CLI" __upgrade-admit; printf active > service;;
+  stop) printf inactive > service;;
+esac
+"#);
+        for executable in ["dsh", "systemctl"] {
+            fs::set_permissions(f.0.join(executable), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(f.0.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let cli = || {
+            let mut c = f.cli();
+            c.env("XDG_CONFIG_HOME", &cfg).env("TEST_CLI", env!("CARGO_BIN_EXE_dsh-assistant"))
+                .env("DSH_ASSISTANT_UPGRADE_FROM_BIN", f.0.join("dsh"))
+                .env("DSH_ASSISTANT_UPGRADE_FROM_VERSION", "v1")
+                .env("WAS_RUNNING", if scenario == "originally-stopped" { "no" } else { "yes" })
+                .env("PATH", &path);
+            c
+        };
+        let mut worker = cli().env("DSH_ASSISTANT_UPGRADE_LOG", "original-request.log")
+            .args(["upgrade", "--maintenance"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        wait_file(&f.0.join("queued"));
+        let mut guard = cli().env("DSH_ASSISTANT_AUTO_RECOVER", "1").args(["upgrade", "--recover"])
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        wait_file(&f.0.join("protected"));
+        assert!(guard.try_wait().unwrap().is_none(), "must wait for live worker lock");
+        // Simulate stale permit files from a previous boot and a dead helper on this boot.
+        fs::write(journal.join("allow-start-prior-boot"), "").unwrap();
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        fs::write(journal.join(format!("allow-start-{}", boot.trim())), "").unwrap();
+        assert!(!cli().arg("__upgrade-admit").status().unwrap().success(), "no unverified boot");
+        if scenario == "operator-stop" {
+            assert_success(cli().args(["service", "stop"]).output().unwrap());
+            assert!(journal.join("operator-stop").exists());
+        }
+        if scenario == "wrong-dsh" { f.file("version", "v2"); }
+        f.file("interrupt", "worker exits");
+        assert!(!worker.wait().unwrap().success());
+        let result = guard.wait_with_output().unwrap();
+        if scenario == "wrong-dsh" {
+            assert!(!result.status.success());
+            assert!(journal.exists());
+            assert_eq!(read_upgrade_result(&f)["status"], "failed");
+            assert_eq!(read_upgrade_result(&f)["logPath"], "original-request.log");
+            assert_eq!(fs::read_to_string(f.0.join("service")).unwrap(), "inactive");
+            // No package manager or automatic retries: repair the pin then use the public entry point.
+            f.file("version", "v1");
+            assert_success(cli().args(["upgrade", "--recover"]).output().unwrap());
+        } else { assert_success(result); }
+        assert!(!journal.exists());
+        assert_eq!(read_upgrade_result(&f)["status"], "rolled_back");
+        assert_eq!(read_upgrade_result(&f)["logPath"], "original-request.log");
+        assert_eq!(fs::read_to_string(home.join("profiles/assistant/package.json")).unwrap(), "previous-profile");
+        assert_eq!(fs::read_to_string(f.0.join("service")).unwrap(),
+            if matches!(scenario, "resume" | "wrong-dsh") { "active" } else { "inactive" });
+        assert!(!fs::read_to_string(f.0.join("calls")).unwrap().contains("reset-failed"));
     }
 }
