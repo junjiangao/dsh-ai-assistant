@@ -87,12 +87,12 @@
  * @property {() => Promise<void>} stop 停止收事件
  * @property {(chat: ChatRef, text: string, options?: { buttons?: Button[][], disablePreview?: boolean, markdown?: boolean, proactive?: boolean }) => Promise<{ messageId: string }>} send
  * @property {(chat: ChatRef, messageId: string, text: string, options?: { buttons?: Button[][], markdown?: boolean }) => Promise<'ok' | 'unchanged'>} edit
- * @property {(event: InboundEvent, queued:boolean, presentation?:import('./entry-settings.js').EntryView) => NativeReply | undefined} [openReply]
+ * @property {(event: InboundEvent, queued:boolean, presentation?:import('./entry-settings.js').EntryView) => NativeReply | undefined | Promise<NativeReply | undefined>} [openReply]
  * @property {(chat: ChatRef, draftId: number, text: string, streamingOverride?:boolean) => Promise<boolean>} [preview] 临时预览没有终稿消息 ID，false 时回退到普通编辑
  * @property {(event:InboundEvent,view:import('./entry-settings.js').EntryView)=>Promise<boolean>} [admit]
  * @property {(event:InboundEvent)=>Promise<string|undefined>} [command]
  * @property {() => import('./entry-settings.js').EntryDefaults} [entryDefaults]
- * @property {(text: string, limit: number) => string[]} [splitFinal] 在平台支持的边界内拆分终稿
+ * @property {(text: string, limit: number) => string[] | Promise<string[]>} [splitFinal] 在平台支持的边界内拆分终稿
  * @property {() => boolean} [showProgress] 每回合开始时读取，只控制临时预览中的工具进度，不进入聊天正文；「正在输入」由 typing 独立负责
  * @property {(chat: ChatRef) => Promise<void>} [typing] 回合进行中的“正在输入”（入站受理时先打一次，回合中按 typingIntervalMs 续期）；不支持时 core 跳过
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]

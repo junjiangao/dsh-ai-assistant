@@ -1043,7 +1043,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       const summary = finalTextOf(session, turn, current, reason);
       const usage = usageFooter(session, turn, current.presentation?.policy.usage ?? 'off');
       const finalText = [summary, usage].filter(Boolean).join('\n\n');
-      const chunks = adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
+      const chunks = await adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
         ?? splitForDelivery(finalText, config);
       const hash = hashText(finalText);
 

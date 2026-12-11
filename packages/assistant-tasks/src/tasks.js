@@ -25,7 +25,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   const active = new Map();
   /** @type {Map<string, Promise<void>>} */
   const deliveries = new Map();
-  let closed = false;
+  let closed = false, upgradeFenced = false;
 
   /** @param {Task[]} next */
   function save(next) {
@@ -170,7 +170,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   }
 
   function tick() {
-    if (closed) return;
+    if (closed || upgradeFenced) return;
     for (const task of tasks) {
       if (!authorized(task)) continue;
       if (task.delivery === 'pending' && !deliveries.has(task.id)) deliveries.set(task.id, publish(task));
@@ -220,6 +220,10 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       save([...tasks, { ...input, role, id, childId, state: 'queued' }]);
       return id;
     },
+    // A fence pauses new starts/retries; queued work stays in the existing persistent ledger.
+    /** @param {boolean} value */
+    setUpgradeFenced(value){upgradeFenced=value;},
+    upgradeIdle:()=>!active.size && !deliveries.size,
     get,
     findChild,
     recent: () => tasks.slice(-20).reverse(),

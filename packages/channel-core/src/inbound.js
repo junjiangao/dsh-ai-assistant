@@ -17,7 +17,7 @@ import { canonicalWorkspacePath } from './workspace.js';
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
  * @param {ReturnType<import('./extensions.js').createChannelExtensions>['transformInbound']} [deps.transformInbound]
  * @param {import('./config.js').CoreConfig} deps.config
- * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined,
+ * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined|Promise<import('./protocol.js').NativeReply|undefined>,
  * track:(sessionId:string,requestId:string,reply:import('./protocol.js').NativeReply)=>void,
  * take:(sessionId:string,requestId:string)=>import('./protocol.js').NativeReply|undefined }} [deps.nativeReplies]
  * @param {(id:string,request:string,event:import('./protocol.js').InboundEvent)=>void} [deps.rememberInput]
@@ -225,7 +225,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     const receiptDisplay = steeringActive && display !== undefined
       ? { ...display, effectiveReply: /** @type {const} */ ('final'),
         policy: { ...display.policy, progress: /** @type {const} */ ('off') } } : display;
-    const reply = hasInput ? nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
+    const reply = hasInput ? await nativeReplies?.open(event, state.inFlight.has(rk), receiptDisplay) : undefined;
     // 与 openReply 同处打开回执句柄：句柄自己串行化"贴 👀 → 撤"，绝不参与正文投递。
     // 门槛与 pingTyping 一致：正在跑的回合里插话不另贴一枚新的 👀。
     const reaction = !steeringActive && hasInput ? reactions?.open(event) : undefined;

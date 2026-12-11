@@ -144,13 +144,17 @@ export function createUpgradeManager(options) {
     const entry = { id: randomBytes(12).toString('hex'), expires: clock.now() + confirmTTL };
     pending.set(key, entry);
     // 不传 --sync：旧版 Rust CLI 会在 --sync --dry-run 下切换在用的缓存。
-    const dryRun = await runner(dshAssistantBin, ['upgrade', '--dry-run', '--check-target', '--home', dshHome], { timeoutMs: 60_000 });
+    const split = Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim());
+    const dryRun = await runner(dshAssistantBin, [
+      'upgrade', '--dry-run', '--check-target', ...(split ? ['--channel-online'] : []), '--home', dshHome
+    ], { timeoutMs: 60_000 });
     const parsed = parseDryRunOutput(dryRun.stdout);
     const { plan } = parsed;
     const currentDshVersion = plan?.currentDsh;
     const targetBaseline = plan?.dshPin;
     const needsDshUpdate = plan === undefined ? undefined : plan.currentDsh !== plan.dshPin;
-    const ok = dryRun.code === 0 && plan !== undefined && pending.get(key) === entry;
+    const onlineReady = /^upgrade: channel-online-ready 1\s*$/mu.test(dryRun.stdout);
+    const ok = dryRun.code === 0 && plan !== undefined && pending.get(key) === entry && (!split || onlineReady);
     const canRun = ok && needsDshUpdate === false;
     if (canRun) {
       entry.plan = plan;
@@ -177,14 +181,21 @@ export function createUpgradeManager(options) {
 
     if (canRun) {
       lines.push('- 预检结论：通过');
+      lines.push(split
+        ? '- 在线升级：已启用的通道入口通过预检，执行时会再次核对。切换期间消息排队，回复可能稍晚。'
+        : '- 本次为停机维护，消息通道会短暂重连。');
       lines.push('');
+      const mode = split ? '在线升级' : '维护升级';
       lines.push(channel === 'telegram'
-        ? '请使用下方按钮确认或取消本次维护升级（5 分钟内有效）。'
-        : `确认本次维护升级请在 5 分钟内发送：/upgrade run ${entry.id}`);
+        ? `请使用下方按钮确认或取消本次${mode}（5 分钟内有效）。`
+        : `确认本次${mode}请在 5 分钟内发送：/upgrade run ${entry.id}`);
       if (channel === 'telegram') lines.push(`也可发送：/upgrade run ${entry.id}`);
-    } else if (ok) {
+    } else if (ok || (split && needsDshUpdate === true)) {
       lines.push('- 预检结论：需要更新 DSH 基座，只能在本机终端维护。');
       lines.push('请在终端执行：dsh-assistant upgrade --maintenance --sync');
+    } else if (split) {
+      lines.push('- 在线升级预检未通过：没有核实全部已启用的消息入口或业务进程已就绪。');
+      lines.push('请检查共享入口及 CLI 版本；本次不会改走停机维护。');
     } else {
       const reason = dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
         ? '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本'
@@ -300,7 +311,7 @@ export function createUpgradeManager(options) {
       `--setenv=DSH_HOME=${dshHome}`,
       // 独立单元由 user manager 启动，不继承助手单元的环境。只带工具链/实例路径；
       // 不复制整个环境（聊天 token、模型 key 等不属于升级器）。
-      ...['PATH', 'PNPM_HOME', 'DSH_BIN', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ASSISTANT_CONFIG_DIR']
+      ...['PATH', 'PNPM_HOME', 'DSH_BIN', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ASSISTANT_CONFIG_DIR', 'DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET']
         .filter((key) => env[key])
         .map((key) => `--setenv=${key}=${env[key]}`),
       `--property=StandardOutput=append:${logPath}`,
@@ -311,6 +322,7 @@ export function createUpgradeManager(options) {
       '--maintenance',
       '--sync',
       '--no-upgrade-dsh',
+      ...(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim() ? ['--channel-online'] : []),
       '--expect-target',
       JSON.stringify(plan),
       '--home',
@@ -342,7 +354,7 @@ export function createUpgradeManager(options) {
       ...(fromDshVersion === undefined ? {} : { fromDshVersion })
     });
     // 预检失败不会重启 daemon；不能只靠下一次 adapter ready 才通知。
-    void reportPostRestart(chat.channel);
+    if (!env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim()) void reportPostRestart(chat.channel);
     return { started: true, unitName, logPath };
   }
 

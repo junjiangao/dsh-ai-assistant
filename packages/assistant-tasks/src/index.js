@@ -38,6 +38,10 @@ export function apply(ctx) {
     send:(task,text)=>{const channel=core();if(!channel)throw new Error('消息核心不可用');return channel.sendMessage(task.route,text,{throws:true,owner:task.owner});},
     prepareWorkspace:role=>roleWorkspaces.prepare(role,join(runtime.dshHome,'workspace')),
     attachWorkspace:(id,role,cwd)=>roleWorkspaces.record(id,role,cwd)});
+  // No periodic task starts before a split worker has claimed and checked its fence.
+  if(process.env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET!==undefined) {
+    tasks.setUpgradeFenced(core()?.gatewayWorkerStatus?.()?.state!=='active');
+  }
   /**
    * 会话自身的元数据：header 里的 `cwd` 与 `agentPreset`（`dsh-session/src/types.ts` 的 SessionWireHeader）。
    * 归档迁移靠它保留原会话的实际目录与 preset，而不是回退到角色配置的默认值。
@@ -218,7 +222,7 @@ export function apply(ctx) {
       void track(captureScheduleCreate(id,event,name)).catch(error=>logger.warn('定时任务入口捕获失败：'+String(error)));
     }
   },{global:true});
-  const service={...tasks,forSession:scheduleRoutes.forSession,roleOfSession:(/** @type {string} */ id)=>tasks.findChild(id)?.role,
+  const service={...tasks,upgradeIdle:()=>tasks.upgradeIdle() && pending.size===0,forSession:scheduleRoutes.forSession,roleOfSession:(/** @type {string} */ id)=>tasks.findChild(id)?.role,
     recentRuns:()=>tasks.recent().map(({id,role,route,state,delivery,dependsOn})=>({id,role:role.id,cwd:role.cwd,route:routeKeyOf(route),state,delivery,dependsOn})),
     schedules:scheduleRoutes};
   ctx.provide('assistantTasks',service);

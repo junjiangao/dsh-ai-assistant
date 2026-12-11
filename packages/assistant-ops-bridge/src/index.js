@@ -52,7 +52,10 @@ export function apply(ctx, rawConfig = {}) {
           else return '用法：/upgrade [check|run <确认码>|status]';
         }
       }));
-      disposers.push(core.onAdapterReady((/** @type {string} */ id)=>manager.reportPostRestart(id)));
+      // 分离模式的常驻入口持有平台连接，也独占升级终态报告。
+      if (!(options.env ?? process.env).DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim()) {
+        disposers.push(core.onAdapterReady((/** @type {string} */ id)=>manager.reportPostRestart(id)));
+      }
     } catch (error) {
       for(const dispose of disposers.reverse())dispose();manager.dispose();throw error;
     }

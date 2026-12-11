@@ -244,6 +244,7 @@ pub fn run(
     verified_release: Option<VerifiedRelease<'_>>,
     guard: Option<&UpgradeLock>,
     candidate: Option<&Candidate>,
+    relay: Option<&Value>,
 ) -> Result<u8, String> {
     let current_exe = env::current_exe().map_err(|error| error.to_string())?;
     let mut legacy = Command::new("bash");
@@ -303,6 +304,7 @@ pub fn run(
         "previousEffectiveAppCommit": effective_before_prepare,
         "previousEffectiveAssistant": effective_identity_before,
         "targetRelease": verified_release.as_ref().map(VerifiedRelease::journal_fields),
+        "onlineRelay": relay,
         "candidateRepo": candidate.map(|candidate| candidate.dir.join("repo")),
     });
     write_journal_file(&journal, "request", &request)?;
@@ -346,6 +348,7 @@ pub fn run(
         // checkpoint 先将 stopping 写入日志，才会停止服务或切换 Profile。
         // 没有记录时只有准备阶段的临时文件；不能把找不到 pnpm 等失败报成已回滚。
         other if record.is_none() => {
+            settle_online(&journal, "cancel")?;
             let reason = match &other {
                 Ok(0) => "升级脚本未建立回滚点".to_owned(),
                 Ok(code) => format!("升级脚本退出码 {code}"),
@@ -632,6 +635,7 @@ fn recover_pending(repo: &Path, home: &Path, journal: &Path) -> Result<(), Strin
 fn finish_recovered(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
     let request = read_journal_file(journal, "request")?;
     let record = read_journal(journal)?;
+    settle_online(journal, if record.is_some() { "resume" } else { "cancel" })?;
     let facts = UpgradeFacts {
         from_app_commit: request.as_ref().and_then(|value| journal_string(value, "fromAppCommit")).map(str::to_owned),
         to_app_commit: attempted_app_commit(repo, request.as_ref()),
@@ -680,6 +684,7 @@ fn finish_committed_with(
 ) -> Result<(), String> {
     let record = read_journal(journal)?.ok_or("缺少升级回滚点")?;
     let request = read_journal_file(journal, "request")?;
+    settle_online(journal, "resume")?;
     let release = requested_release(request.as_ref());
     let effective = if let Some(release) = release {
         journal_string(release, "commit")
@@ -812,6 +817,45 @@ pub fn start() -> Result<(), String> {
     authorized_start(&journal)
 }
 
+/// Unfencing is deliberately after durable commit/recovery. A lost response is
+/// retried using the same fence ID; never unfence another transaction.
+fn settle_online(journal: &Path, step: &str) -> Result<(), String> {
+    if let Some(relay) = read_journal_file(journal, "relay")? {
+        let wait = Duration::from_secs(relay["wait"].as_u64().ok_or("消息交接缺少等待时间")?);
+        let action = if present(&journal.join("operator-stop"))? { "disarm" } else { step };
+        let pid = if action == "resume" {
+            let record = read_journal(journal)?.ok_or("恢复消息入口时缺少已确认的服务记录")?;
+            let repo = Path::new(record["repo"].as_str().ok_or("无法确定已恢复的服务")?);
+            Some(service_pid(repo)?)
+        } else if action == "cancel" {
+            // No stopping record => this transaction never switched the repo.
+            // The original worker may nevertheless have restarted on its own.
+            // Accept its replacement only if the active source is still the old
+            // one and the gateway owner is the actual managed service MainPID.
+            let home = journal.parent().and_then(Path::parent).ok_or("缺少实例数据根")?;
+            let active = home.join("repo");
+            let request = read_journal_file(journal, "request")?.ok_or("缺少原升级请求")?;
+            let old_commit = request["fromAppCommit"].as_str();
+            let installed = request["previousEffectiveAssistant"].as_str();
+            let previous = if let Some(commit) = old_commit {
+                app_commit(&active).as_deref() == Some(commit)
+            } else {
+                installed.is_some() && previous_effective_identity(home).as_deref() == installed
+            };
+            let unchanged = !request["candidateRepo"].as_str().map(Path::new)
+                .is_some_and(|candidate| active.canonicalize().ok().as_deref() == Some(candidate));
+            if previous && unchanged { service_pid(&active).ok() } else { None }
+        } else { None };
+        crate::upgrade_online::transition(action, &relay, wait, pid)?;
+    }
+    Ok(())
+}
+
+fn service_pid(repo: &Path) -> Result<u32, String> {
+    helper_field(&unit_state(repo)?, "mainPid").and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid > 0).ok_or("无法将网关 worker 绑定到用户单元的 MainPID".into())
+}
+
 pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     let [repo, home, unit, managed, running, wait] = args else {
         return Err("升级回滚点参数无效".into());
@@ -894,6 +938,16 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
         record["candidateRepo"] = json!(candidate);
         record["cacheExisted"] = json!(present(&home.join("repo"))?);
     }
+    if let Some(mut relay) = request.as_ref().and_then(|req| req["onlineRelay"].as_object()).cloned() {
+        if !running || !managed || !record["candidateRepo"].is_string() {
+            return Err("分离模式缺少在用 worker 或受管候选，未停服".into());
+        }
+        let pid = service_pid(Path::new(repo))?;
+        relay.insert("wait".into(), json!(wait.as_secs()));
+        let relay = Value::Object(relay);
+        write_journal_file(&journal, "relay", &relay)?;
+        crate::upgrade_online::transition("drain", &relay, wait, Some(pid))?;
+    }
     write_journal(&journal, &record)?;
     if running {
         println!("upgrade: 停止用户服务，进入升级切换");
@@ -972,6 +1026,11 @@ pub fn commit(args: &[OsString]) -> Result<(), String> {
     }
     if let Some(version) = target_version {
         record["targetDshVersion"] = json!(version);
+    }
+    if let Some(relay) = read_journal_file(&journal, "relay")? {
+        let repo = Path::new(record["repo"].as_str().ok_or("缺少候选仓库")?);
+        let wait = Duration::from_secs(record["wait"].as_u64().ok_or("缺少交接等待时间")?);
+        crate::upgrade_online::transition("candidate", &relay, wait, Some(service_pid(repo)?))?;
     }
     record["phase"] = json!("committed");
     write_journal(&journal, &record)
