@@ -1,0 +1,26 @@
+# 独立消息入口；没有 PartOf=dsh-assistant.service，业务进程停启时保持在线。
+# 必须在停掉旧直连实例、迁移凭据后，由管理员明确启用。
+[Unit]
+Description=Personal AI Assistant shared messaging gateway
+Before=dsh-assistant.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=@GATEWAY_NODE@ @GATEWAY_SCRIPT@ --check --config @GATEWAY_CONFIG@
+ExecStart=@GATEWAY_NODE@ @GATEWAY_SCRIPT@ --config @GATEWAY_CONFIG@
+WorkingDirectory=@GATEWAY_HOME@
+Environment=@GATEWAY_DSH_HOME@
+Environment=@GATEWAY_ASSISTANT_HOME@
+Environment=@GATEWAY_SOCKET@
+EnvironmentFile=@GATEWAY_ENV_FILE@
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+
+[Install]
+WantedBy=default.target

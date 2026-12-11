@@ -118,6 +118,9 @@ export class ChatPacer {
     return Math.max(0, (this.#pending.get(this.#version(key)) ?? 0) - 1);
   }
 
+  /** Includes the first send waiting for a rate token (not counted as queue depth). */
+  get busy() { return this.#pending.size!==0; }
+
   /** @returns {number} 所有 chat 的排队深度之和 */
   get totalDepth() {
     let total = 0;

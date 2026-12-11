@@ -59,6 +59,7 @@ fn backup_round_trip_and_no_overwrite() {
         ("sessions/workspace/session/session.lock", "transient"),
         ("dsh-releases/release/lib/bin.js", "built"),
         ("assistant-releases/release/deploy/install.sh", "versioned code"),
+        ("im-gateway/deploy/im-gateway.mjs", "gateway code"),
         // install.sh 同步下来的代码缓存：可从远端重新拉取，不该进备份。
         ("repo/deploy/install.sh", "cached-checkout"),
         ("run/heartbeat.json", "{}"),
@@ -108,6 +109,7 @@ fn backup_round_trip_and_no_overwrite() {
         "data/run",
         "data/dsh-releases",
         "data/assistant-releases",
+        "data/im-gateway",
         "data/repo",
         "data/profiles/assistant/node_modules",
         "data/sessions/workspace/session/session.lock",
@@ -1390,6 +1392,10 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
     fs::write(cfg_dir.join("env"), "KEY=1").unwrap();
     fs::write(&unit_file, "[Unit]\n").unwrap();
     let units = unit_file.parent().unwrap();
+    let gateway = units.join("dsh-assistant-im-gateway.service");
+    fs::write(&gateway, format!("[Service]\nEnvironment=\"DSH_HOME={}\"\n", data_home.canonicalize().unwrap().display())).unwrap();
+    fs::create_dir_all(data_home.join("im-gateway/deploy")).unwrap();
+    fs::write(data_home.join("im-gateway/deploy/im-gateway.mjs"), "// test copy").unwrap();
     let guard = units.join("dsh-assistant-reconcile.service");
     let boot = units.join("dsh-assistant-reconcile-boot.service");
     let dropin = units.join("dsh-assistant.service.d");
@@ -1425,6 +1431,7 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
         .unwrap();
     assert_success(out);
     assert!(!unit_file.exists());
+    assert!(!gateway.exists());
     assert!(!guard.exists() && !boot.exists() && !dropin.join("50-upgrade-gate.conf").exists());
     assert!(dropin.join("operator.conf").exists(), "retain operator drop-ins");
     assert!(data_home.exists());
@@ -1432,6 +1439,8 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
     let calls = fs::read_to_string(fixture.0.join("sys-calls.txt")).unwrap();
     assert!(calls.contains("--user stop dsh-assistant.service"));
     assert!(calls.contains("--user disable dsh-assistant.service"));
+    assert!(calls.find("--user stop dsh-assistant.service\n").unwrap() < calls.find("--user stop dsh-assistant-im-gateway.service\n").unwrap());
+    assert!(calls.contains("--user disable dsh-assistant-im-gateway.service"));
     assert!(calls.contains("--user daemon-reload"));
 
     // 2. 仅 --purge 无 --yes 拒绝执行
@@ -2787,5 +2796,123 @@ esac
         assert_eq!(fs::read_to_string(f.0.join("service")).unwrap(),
             if matches!(scenario, "resume" | "wrong-dsh") { "active" } else { "inactive" });
         assert!(!fs::read_to_string(f.0.join("calls")).unwrap().contains("reset-failed"));
+    }
+}
+
+/// Start at the actual check/confirm entry points against local Git and a private
+/// relay. The only fakes are systemd, DSH and the platform-neutral gateway.
+#[test]
+fn channel_online_upgrade_keeps_ingress_and_requires_all_accounts() {
+    for scenario in ["commit", "rollback", "recover", "recover-active", "old-restarted"] {
+        let f=Fixture::new(&format!("relay-{}-{scenario}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let repo=f.0.join("source"); let home=f.0.join("assistant data"); let cache=home.join("repo");
+        f.file("source/deploy/install.sh", "");f.file("source/deploy/bin/doctor.sh", "");
+        f.file("source/deploy/gen-preset.mjs","const BASELINE_VERSION = '1.0.0';\n");
+        f.file("source/deploy/plugin-catalog.json",r#"{"slots":[{"name":"@junjiangao/channel-core"}]}"#);
+        f.file("source/packages/channel-core/package.json",r#"{"name":"@junjiangao/channel-core","exports":{".":"./entry.js"},"dshAssistant":{"gatewayWorkerProtocol":1,"gatewayWorkerEntry":"./worker.js"}}"#);
+        f.file("source/packages/channel-core/entry.js","export { createGatewayWorker } from './worker.js'; throw Error('smoke must never execute the candidate');");
+        f.file("source/packages/channel-core/worker.js","export function createGatewayWorker() {}");
+        f.file("source/deploy/upgrade.sh",r#"
+set -eu
+case " $* " in *' --dry-run '*) echo "upgrade: 当前版本    1.0.0"; exit 0;; esac
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+export DSH_ASSISTANT_UPGRADE_FROM_BIN="$DSH_BIN" DSH_ASSISTANT_UPGRADE_FROM_VERSION=1.0.0
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$repo" "$ASSISTANT_HOME" "$FIXTURE/unit" yes yes 2
+printf 'candidate' > "$ASSISTANT_HOME/profiles/assistant/state"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$DSH_BIN" --target-dsh-version 1.0.0
+"#);
+        f.file("source/deploy/upgrade-lib.mjs",r#"
+import {readFileSync} from 'node:fs';
+const pid=Number(readFileSync(process.env.FIXTURE+'/service','utf8'));
+switch(process.argv[2]){
+case 'unit-state': console.log('activeState\t'+(pid?'active':'inactive')+'\nmainPid\t'+pid+'\ncontrolPid\t0\nsafe\t'+(pid?'no':'yes'));break;
+case 'unit-binding':console.log('exists\tyes');break;
+case 'heartbeat':console.log('state\tok');break;
+case 'pid':console.log('state\tgone');break;
+}
+"#);
+        f.file("unit","old-unit");f.file("service","111");f.file("events","");
+        f.file("assistant data/profiles/assistant/state","original");
+        write_executable(&f, "bin/dsh", "#!/bin/sh\necho 1.0.0\n");
+        write_executable(&f,"bin/systemctl",r#"#!/bin/sh
+case "$2" in
+stop) echo 0 > "$FIXTURE/service"; echo stop >> "$FIXTURE/events";;
+start)
+if [ "$(cat "$ASSISTANT_HOME/profiles/assistant/state")" = candidate ]; then n=222; else n=333; fi
+echo "$n" > "$FIXTURE/service"; echo "start $n" >> "$FIXTURE/events";;
+esac
+"#);
+        init_git(&repo);
+        run_git(&f.0,&["clone","--quiet",repo.to_str().unwrap(),cache.to_str().unwrap()]);
+        let original=git_stdout(&cache,&["rev-parse","HEAD"]);
+        let real_node=Command::new("node").args(["-p","process.execPath"]).output().unwrap();
+        let node=String::from_utf8_lossy(&real_node.stdout);
+        let fake=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/upgrade-relay.mjs");
+        // Only inject the synthetic RPC for the transition client; the candidate
+        // is checked with the real Node permission model and no preload.
+        write_executable(&f,"bin/node",&format!("#!/bin/sh\ncase \"$1\" in --input-type=module) exec '{}' --import '{}' \"$@\";; esac\nexec '{}' \"$@\"\n",node.trim(),fake.display(),node.trim()));
+        let socket=f.0.join("control.sock");
+        let mut paths=vec![f.0.join("bin")]; paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let call=|args:&[&str]|f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
+            .env("DSH_BIN",f.0.join("bin/dsh")).env("FIXTURE",&f.0)
+            .env("DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET",&socket)
+            .args(["upgrade","--channel-online","--channel","dev","--repo-url",repo.to_str().unwrap(),"--ref","HEAD"])
+            .args(args).output().unwrap();
+        let plan=||{
+            let output=call(&["--dry-run","--check-target"]);
+            let text=String::from_utf8_lossy(&output.stdout).to_string();assert_success(output);
+            assert!(text.contains("upgrade: channel-online-ready 1"),"{text}");
+            text.lines().find_map(|line|line.strip_prefix("upgrade: target-plan ")).unwrap().to_string()
+        };
+        let apply=|p:&str|call(&["--maintenance","--sync","--no-upgrade-dsh","--expect-target",p]);
+        let p=plan();
+        f.file("missing","worker b unavailable");
+        assert!(!apply(&p).status.success());
+        assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
+        fs::remove_file(f.0.join("missing")).unwrap();
+        // Reject an incompatible older release before any fence/stop.
+        let pkg="source/packages/channel-core/package.json";let worker_pkg=fs::read_to_string(f.0.join(pkg)).unwrap();
+        f.file(pkg,r#"{"name":"@junjiangao/channel-core","exports":{".":"./entry.js"}}"#);
+        commit_all(&repo,"old worker");
+        let unsupported=apply(&plan());
+        assert!(!unsupported.status.success() && String::from_utf8_lossy(&unsupported.stderr).contains("共享网关 worker"));
+        assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
+        f.file(pkg,&worker_pkg); f.file("source/new.txt","candidate");commit_all(&repo,"new worker");
+        if scenario=="rollback" {f.file("candidate-not-ready","1");}
+        if scenario=="recover" {f.file("temporarily-unavailable","relay resume unreachable");}
+        if scenario=="recover-active" {f.file("recovering-ledger","1");}
+        if scenario=="old-restarted" {f.file("old-worker-restarted","1");}
+        let mut output=apply(&plan());
+        if scenario=="old-restarted" {
+            assert!(!output.status.success());
+            assert_eq!(read_upgrade_result(&f)["status"],"failed");
+            assert_eq!(fs::read_to_string(f.0.join("events")).unwrap(),"fence worker-111\nresume worker-444\n");
+            assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),original);
+            assert!(!home.join("run/upgrade-transaction").exists());
+            continue;
+        }
+        if scenario.starts_with("recover") {
+            assert!(!output.status.success());
+            assert_eq!(serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(home.join("run/upgrade-transaction/state.json")).unwrap()).unwrap()["phase"], "committed");
+            let blocked=if scenario=="recover" {"temporarily-unavailable"} else {"recovering-ledger"};
+            fs::remove_file(f.0.join(blocked)).unwrap();
+            // No original IM environment. Recover the exact relay from journal;
+            // do not stop/start a healthy candidate again.
+            output=f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
+                .env("DSH_BIN",f.0.join("bin/dsh")).env("FIXTURE",&f.0)
+                .args(["upgrade","--recover"]).output().unwrap();
+        }
+        let events=fs::read_to_string(f.0.join("events")).unwrap();
+        assert!(events.starts_with("fence worker-111\nstop\nstart 222\n"),"{events}: {}",String::from_utf8_lossy(&output.stderr));
+        let result=read_upgrade_result(&f);
+        if scenario!="rollback" {assert_success(output);assert_eq!(result["status"],"committed");
+            assert!(events.ends_with("resume worker-222\n"),"{events}");
+            if scenario=="recover-active" {assert_eq!(events.matches("resume worker-222").count(),1);}}
+        else {assert!(!output.status.success());assert_eq!(result["status"],"rolled_back","{result}: {}",String::from_utf8_lossy(&output.stderr));
+            assert!(events.ends_with("stop\nstart 333\nresume worker-333\n"),"{events}");
+            assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),original);}
+        assert!(!home.join("run/upgrade-transaction").exists());
     }
 }

@@ -22,6 +22,10 @@
   "dependencies": {
     "@junjiangao/assistant-runtime": "file:../assistant-runtime"
   },
+  "dshAssistant": {
+    "gatewayWorkerProtocol": 1,
+    "gatewayWorkerEntry": "./src/gateway-worker.js"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

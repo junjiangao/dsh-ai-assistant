@@ -1,3 +1,4 @@
+import { skipDirectTransport } from '@junjiangao/channel-core';
 import { join } from 'node:path';
 import { createWecomAdapter } from './adapter.js';
 import { resolveInstances, verifyInstanceIdentity } from './instances.js';
@@ -40,6 +41,7 @@ export { registerWecomSettingsOverview } from './settings.js';
  * @returns {void}
  */
 export function apply(ctx, rawConfig = {}) {
+  if (skipDirectTransport(ctx)) return;
   // 与 channel-telegram 同一条兜底：--once / --doctor / --help 不开通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
@@ -168,6 +170,7 @@ function mountInstance(ctx, config, streaming, msgFormat) {
     health.ok = next.ok;
     health.state = next.state;
     health.detail = next.detail;
+    if (ctx.get('channelGatewayOwner') === true) host.reportHealth({ok:next.ok,state:next.state});
   };
 
   const channelCore = ctx.get('channelCore');

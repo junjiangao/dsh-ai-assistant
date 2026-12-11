@@ -496,6 +496,7 @@ export function createWecomAdapter({
     id,
     account,
     pause,
+    prepareAttachments:attachFiles,
     // core 据此决定"不流式编辑、只发终稿"，以及按钮不当键盘渲染。
     capabilities: { edit: false, buttons: false, typing: false },
     transport,

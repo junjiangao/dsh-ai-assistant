@@ -100,7 +100,7 @@ export function createDiscordAdapter(config,getOwners,io={}) {
       try {
         const result=await host.ingest(event);
         if(result.status==='failed')host.reportError(Error('Discord 入站处理失败；可重发消息'));
-        if(button&&interactions.has(msg.id))await acknowledge(msg.id,result.status==='failed'?'暂时未处理':'请求已处理或已失效');
+        if(button&&interactions.has(msg.id))await acknowledge(msg.id,result.detail==='gateway-uncertain'?'处理结果待核对，请勿重复执行':result.status==='failed'?'暂时未处理':'请求已处理或已失效');
       } finally {if(button)interactions.delete(msg.id);}
     }).catch(()=>host.reportError(Error('Discord 入站或按钮回应失败')));
   }
@@ -119,7 +119,7 @@ export function createDiscordAdapter(config,getOwners,io={}) {
     async start(host){
       if(controller)return;controller=new AbortController();const signal=controller.signal;
       loop=gateway(signal,(name,msg)=>{if(!signal.aborted)dispatch(host,name,msg);},(ready,detail)=>{
-        connected=ready;if(ready)host.reportPoll(Date.now());host.reportHealth({ok:ready,detail});
+        connected=ready;if(ready)host.reportPoll(Date.now());host.reportHealth({ok:ready,state:ready?'connected':'disconnected',detail});
       }).catch(()=>{if(!signal.aborted)host.reportError(Error('Discord Gateway 停止'));});
     },
     pause(){controller?.abort();connected=false;},

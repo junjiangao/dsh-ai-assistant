@@ -132,6 +132,7 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         // 助手版本与代码缓存由升级事务维护，不属于业务数据归档。
         "--exclude=./assistant-releases",
         "--exclude=./repo",
+        "--exclude=./im-gateway",
         "--exclude=./profiles/*/node_modules",
         "--exclude=./sessions/*/session.lock",
         r"--transform=flags=r;s|^\./|data/|;s|^\.$|data|;s|^env$|config/env|",

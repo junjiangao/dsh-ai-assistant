@@ -12,6 +12,7 @@ const HELP: &str = "\
 停止并禁用 dsh-assistant.service，移除 systemd 用户单元并重载。
 默认保留数据根（~/.dsh-assistant）与配置目录（~/.config/dsh-assistant）；
 仅在同时传入 --purge 与 --yes 时一并删除。";
+const IM_GATEWAY: &str = "dsh-assistant-im-gateway.service";
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
     let mut purge = false;
@@ -63,8 +64,27 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     run_systemctl_best_effort(&["--user", "stop", UNIT]);
     run_systemctl_best_effort(&["--user", "disable", UNIT]);
 
+    let gateway = unit_dir.join(IM_GATEWAY);
+    // 先让业务进程有机会通过网关排空，再停止保留平台连接的单元。
+    // 只停止由当前数据根安装的入口，不碰手写或报告为其他实例的同名单元。
+    let stop_gateway = home.canonicalize().ok().is_some_and(|root| {
+        let escaped = root.to_string_lossy().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");
+        let binding = format!("Environment=\"DSH_HOME={escaped}\"");
+        root.join("im-gateway/deploy/im-gateway.mjs").is_file()
+            && fs::read_to_string(&gateway).ok().is_some_and(|unit| unit.lines().any(|line| line == binding))
+    });
+    if stop_gateway {
+        let stopped = Command::new("systemctl").args(["--user", "stop", IM_GATEWAY]).status()
+            .map_err(|error| format!("无法停止独立消息入口：{error}"))?;
+        if !stopped.success() {
+            return Err("独立消息入口未能停止，暂不删除它的单元或数据".into());
+        }
+        run_systemctl_best_effort(&["--user", "disable", IM_GATEWAY]);
+    }
+
     for file in [unit_file.clone(), unit_dir.join("dsh-assistant-reconcile.service"),
-        unit_dir.join("dsh-assistant-reconcile-boot.service"), unit_dir.join("dsh-assistant.service.d/50-upgrade-gate.conf")] {
+        unit_dir.join("dsh-assistant-reconcile-boot.service"), unit_dir.join("dsh-assistant.service.d/50-upgrade-gate.conf")]
+        .into_iter().chain(stop_gateway.then_some(gateway)) {
         match fs::remove_file(&file) {
             Ok(()) => println!("已移除用户配置：{}", file.display()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

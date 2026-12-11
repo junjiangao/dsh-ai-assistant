@@ -155,6 +155,42 @@ describe('/upgrade 命令与权限门控', () => {
 });
 
 describe('/upgrade 阶段一：只读预检与平台按钮', () => {
+  it('共享入口：任一启用通道未就绪就不签发确认，三个平台共用同一预检', async () => {
+    for (const channel of ['telegram', 'wecom', 'discord']) {
+      let ready = false;
+      const { calls, runner } = makeRunner(() => ({
+        code: 0, stdout: DRY_RUN_MATCHED + (ready ? '\nupgrade: channel-online-ready 1\n' : '')
+      }));
+      const fake = createFakeDsh();
+      apply(fake.ctx, {
+        home: fake.home,
+        owners: { [channel]: ['7'] },
+        upgrade: { runner, env: { DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET: join(fake.home, 'control.sock') } }
+      });
+      const core = /** @type {any} */ (fake.ctx.get('channelCore'));
+      const adapter = createFakeAdapter({ id: channel });
+      const host = core.registerAdapter(adapter.adapter);
+      await adapter.adapter.start(host);
+      try {
+        const input = { channel, userId: '7', chatId: '7', text: '/upgrade check' };
+        await host.ingest(inboundEvent({ ...input, rawId: 'online-not-ready-' + channel }));
+        const pending = adapter.outbox.at(-1);
+        assert.match(pending.text, /在线升级预检未通过/u);
+        assert.match(pending.text, /不会改走停机维护/u);
+        assert.equal(pending.buttons, undefined);
+        assert.doesNotMatch(pending.text, /\/upgrade run [a-f0-9]{24}/u);
+        ready = true;
+        await host.ingest(inboundEvent({ ...input, rawId: 'online-ready-' + channel }));
+        const confirmed = adapter.outbox.at(-1);
+        assert.match(confirmed.text, /已启用的通道入口通过预检/u);
+        assert.match(confirmed.text, /\/upgrade run [a-f0-9]{24}/u);
+        assert.ok(calls.every(({ command, args }) =>
+          command === 'dsh-assistant' && args.includes('--channel-online') &&
+            args.includes('--check-target') && !args.includes('--sync')));
+      } finally { await fake.dispose(); }
+    }
+  });
+
   it('Telegram 发现目标 DSH pin 不匹配，不给聊天确认，提示本地维护', async () => {
     const { calls, runner } = makeRunner((command, args) => {
       if (command === 'dsh-assistant' && args.includes('--dry-run')) return { code: 0, stdout: DRY_RUN_NEEDS_UPDATE };

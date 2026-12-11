@@ -1,3 +1,4 @@
+import { skipDirectTransport } from '@junjiangao/channel-core';
 import {configuration} from './config.js';
 import {createDiscordAdapter} from './adapter.js';
 export {createDiscordAdapter} from './adapter.js';
@@ -7,6 +8,7 @@ export function apply(ctx){return mount(ctx,process.env);}
 /** Injectable I/O for the same plugin entry path used in the daemon.
  * @param {any} ctx @param {NodeJS.ProcessEnv} env @param {Parameters<typeof createDiscordAdapter>[2]} [io] */
 export function mount(ctx,env,io){
+  if (skipDirectTransport(ctx, env)) return;
   const startup=ctx.get('assistantStartup');
   if(startup&&startup.mode!=='daemon')return;
   const config=configuration(env);if(!config)return;

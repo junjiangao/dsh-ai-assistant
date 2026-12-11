@@ -1,8 +1,11 @@
+import { createGatewayWorker, gatewayWorkerConfig } from './gateway-worker.js';
+export { skipDirectTransport } from './gateway-worker.js';
+import { storeAttachment } from './attachment-store.js';
 import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
 import { assertOperationActive,operationIsActive,currentOperation } from '@junjiangao/assistant-runtime/operation-scope';
 import { serviceFacade } from '@junjiangao/assistant-runtime/role-types';
 import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
-import { constants, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createApprovals } from './approvals.js';
 import { createOwnerPolicy } from './owner-policy.js';
@@ -25,7 +28,7 @@ import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { createSessionControls } from './session-controls.js';
 import { ChannelStores } from './stores.js';
-import { inboxDirFor, parseRouteKey, routeKey as routeKeyOf, safeFileName, systemClock } from './util.js';
+import { parseRouteKey, routeKey as routeKeyOf, systemClock } from './util.js';
 import { canonicalWorkspacePath, ensureWorkspace, createSessionInWorkspace, attachSessionWorkspace } from './workspace.js';
 
 /**
@@ -79,11 +82,19 @@ export { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher, mas
  * @param {Record<string, unknown>} [rawConfig]
  * @returns {void}
  */
-export function apply(ctx, rawConfig = {}) {
+export function apply(ctx, rawConfig = {}) { return mount(ctx,rawConfig); }
+
+/** Same plugin entry with injectable local RPC I/O (as with the platform adapters).
+ * @param {any} ctx @param {Record<string, unknown>} [rawConfig]
+ * @param {{connect?:(socket:string)=>import('./gateway-worker.js').Rpc}} [io] */
+export function mount(ctx, rawConfig = {}, io={}) {
   // 兜底：patch 层已按启动参数关掉这些行；即便有人手工改了 patch，也不在 --once/--doctor 里起通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;
   if(ctx.get('assistantRuntime') && ctx.get('assistantRuntime').mode!=='daemon')return;
+  const workerConfig=gatewayWorkerConfig(process.env);
+  /** @type {ReturnType<typeof createGatewayWorker>|undefined} */
+  let gatewayWorker;
   const baseConfig = resolveCoreConfig(rawConfig);
   const ownerPolicy = createOwnerPolicy(baseConfig.owners);
   const config = Object.freeze({...baseConfig,owners:ownerPolicy.owners});
@@ -402,10 +413,10 @@ export function apply(ctx, rawConfig = {}) {
   const inbound = createInbound({
     sessionAllowed,config, isAuthorized, transformInbound:extensions.transformInbound,
     nativeReplies: {
-      open: (event, queued, options) => {
-        const reply = adapterFor(event.channel)?.openReply?.(event, queued, options);
-        if (reply === undefined) return undefined;
+      open: async (event, queued, options) => {
         const adapter = adapterFor(event.channel);
+        const reply = await adapter?.openReply?.(event, queued, options);
+        if (reply === undefined) return undefined;
         const allowed = () => adapterFor(event.channel) === adapter && isAuthorized(event);
         return { ...reply, presentation:options,
           update:(text,stage)=>{if(allowed())reply.update(text,stage);},
@@ -463,6 +474,7 @@ export function apply(ctx, rawConfig = {}) {
     const origin=resolveOrigin(id);
     const owned=origin ? registrations.get(origin.route.channel):undefined;
     // Unbound schedule sessions resolve through capability providers in outbound.
+    if(owned && !owned.active)return;
     if(!owned){void Promise.resolve().then(action).catch(error=>logger.warn('出站事件失败：'+String(error)));return;}
     const continuation=outbound.ownsSession(owned.adapter.id,id) || [...state.inFlight.values()].some(row=>row.sessionId===id);
     if(owned.lifecycle.phase!=='active' && !(owned.lifecycle.phase==='draining' && continuation))return;
@@ -481,9 +493,11 @@ export function apply(ctx, rawConfig = {}) {
   /**
    * 适配器注册入口。
    * @param {import('./protocol.js').ChannelAdapter} adapter
+   * @param {((activate:()=>void)=>void)} [defer] Private worker-only hook; a fenced
+   * successor mounts the slot, but exposes no adapter or I/O until acceptance.
    * @returns {import('./protocol.js').ChannelHost}
    */
-  function registerAdapter(adapter) {
+  function registerAdapter(adapter, defer) {
     if (stopping) throw new Error('channel-core 已停止');
     if (typeof adapter?.id !== 'string' || !adapter.id.trim()) throw new TypeError('adapter.id 必须非空');
     if (registrations.has(adapter.id) || runtime.channels.get(adapter.id)) throw new Error('通道 '+adapter.id+' 已注册或资源仍被隔离');
@@ -521,7 +535,7 @@ export function apply(ctx, rawConfig = {}) {
         changed:(/** @type {import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelSnapshot} */ snapshot)=>{heartbeat.report(adapter.id,{ok:snapshot.phase==='active',...snapshot});heartbeat.write();}
       });
     } catch(error){policy.dispose();throw error;}
-    const owned={adapter,active:true,closing:false,ready:false,menu:Promise.resolve(),lifecycle,pause:pauseOnce,stopping:/** @type {Promise<void>|undefined} */(undefined)};
+    const owned={adapter,active:!defer,closing:false,ready:false,menu:Promise.resolve(),lifecycle,pause:pauseOnce,stopping:/** @type {Promise<void>|undefined} */(undefined)};
     registrations.set(adapter.id,owned);
     // 同一进程内注销后重新注册（HMR / 重装）：解掉上一次停服留下的关闭标记，回执表情恢复受理。
     reactionHandles.reopenChannel(adapter.id);
@@ -561,13 +575,17 @@ export function apply(ctx, rawConfig = {}) {
       async updateOwners(owners){if(!active())throw new Error('通道已注销');assertOperationActive();policy.update(owners);audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});await outbound.revokeUnauthorized();},
       unregister(){return stopChannel(owned);}
     };
-    refreshCommandMenus();
-    void lifecycle.run(async()=>{
-      await outbound.recoverInterrupted(adapter.id);lifecycle.assertValid();
-      await questions.expireStale(store);lifecycle.assertValid();
-      await notifyIdentityChange(adapter.id);
-      if(active() && lifecycle.phase==='active'){owned.ready=true;for(const registration of adapterReadyListeners)dispatchAdapterReady(registration,adapter.id);}
-    }).catch(error=>{if(lifecycle.phase==='active')logger.warn('通道启动对账失败：'+String(error));});
+    const activate=()=>{
+      if(owned.closing || stopping)return;
+      owned.active=true;refreshCommandMenus();
+      void lifecycle.run(async()=>{
+        await outbound.recoverInterrupted(adapter.id);lifecycle.assertValid();
+        await questions.expireStale(store);lifecycle.assertValid();
+        await notifyIdentityChange(adapter.id);
+        if(active() && lifecycle.phase==='active'){owned.ready=true;for(const registration of adapterReadyListeners)dispatchAdapterReady(registration,adapter.id);}
+      }).catch(error=>{if(lifecycle.phase==='active')logger.warn('通道启动对账失败：'+String(error));});
+    };
+    if(defer)defer(activate);else activate();
     return host;
   }
 
@@ -577,28 +595,9 @@ export function apply(ctx, rawConfig = {}) {
    * @returns {Promise<string>}
    */
   async function saveAttachment(channel, { name: fileName, bytes, sourcePath }) {
-    const dir = inboxDirFor(join(config.workspaceDir, 'inbox'), clock.now());
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const safe = safeFileName(fileName ?? 'attachment');
-    const stem = safe.includes('.') ? safe.slice(0, safe.lastIndexOf('.')) : safe;
-    const extension = safe.includes('.') ? safe.slice(safe.lastIndexOf('.')) : '';
-    for (let index = 0; index < 1000; index += 1) {
-      const candidate = join(dir, index === 0 ? safe : `${stem}-${index}${extension}`);
-      try {
-        if (sourcePath !== undefined) {
-          copyFileSync(sourcePath, candidate, constants.COPYFILE_EXCL);
-          chmodSync(candidate, 0o600);
-        } else {
-          if (bytes === undefined) throw new TypeError('附件内容缺失');
-          writeFileSync(candidate, bytes, { flag: 'wx', mode: 0o600 });
-        }
-        audit.record('attachment-saved', { channel, path: candidate, bytes: statSync(candidate).size });
-        return candidate;
-      } catch (error) {
-        if (/** @type {any} */ (error)?.code !== 'EEXIST') throw error;
-      }
-    }
-    throw new Error(`channel-core: 附件目录 ${dir} 中无法分配唯一文件名`);
+    const path = storeAttachment(join(config.workspaceDir, 'inbox'), clock.now(), {name:fileName,bytes,sourcePath});
+    audit.record('attachment-saved', {channel,path,bytes:statSync(path).size});
+    return path;
   }
 
   /**
@@ -667,6 +666,7 @@ export function apply(ctx, rawConfig = {}) {
       版本: `channel-core ${VERSION} / DSH_HOME=${config.dshHome}`,
       进程: `pid ${process.pid}，已运行 ${Math.round((clock.now() - heartbeatSnapshot.startedAt) / 1000)}s`,
       通道: channels,
+      ...(gatewayWorker ? {独立入口工作进程: gatewayWorker.status().state} : {}),
       代理: proxy === undefined || proxy === '' ? '未设置（Telegram 需要出网代理）' : `${maskProxyUrl(proxy)}${process.env.NODE_USE_ENV_PROXY === '1' ? '' : '（NODE_USE_ENV_PROXY 未开）'}`,
       本会话: currentSession ?? '—',
       路由: `${routes.length} 条`,
@@ -696,6 +696,7 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('channelCore', {
     version: VERSION,
+    gatewayWorkerStatus:()=>gatewayWorker?.status(),
     config,
     registerAdapter,
     adapterLifecycles:()=>runtime.channels.snapshots(),
@@ -803,11 +804,14 @@ export function apply(ctx, rawConfig = {}) {
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
   teardownResources = async () => {
     stopping = true;
+    let workerError;
+    try { await gatewayWorker?.stop(); } catch(error) { workerError=error; }
     await Promise.allSettled([...registrations.values()].map(owned=>stopChannel(owned)));
     statusProviders.clear();adapterReadyListeners.clear();extensions.dispose();approvals.dispose();questions.dispose();
     outbound.dispose();
     await Promise.all([...stores.values()].map(async (store) => await store.settled()));
     await notify.settled();
+    if(workerError)throw workerError;
   };
 
   /** @param {import('./entry-settings.js').EntryRoute} route */
@@ -928,6 +932,31 @@ export function apply(ctx, rawConfig = {}) {
 
   // 刷新通道指标；心跳与看门狗由运行时统一持有。
   heartbeat.update({ inFlight: 0, queueDepth: 0 });
+  if(workerConfig) {
+    const {socket,generation}=workerConfig;
+    // Import the Unix transport only on the split path; direct mode stays self-contained.
+    const client=io.connect ? Promise.resolve(io.connect(socket)) : import('./gateway-rpc.js').then(({createGatewayClient})=>createGatewayClient(socket));
+    let retiring=false;
+    const retire=(/** @type {unknown} */ failure)=>{
+      if(retiring || stopping)return;retiring=true;
+      logger.error('独立 IM 入口失联或代次不可用，不回退直连。停稳后交由服务管理器恢复：'+String(failure));
+      // The loop that detects loss of ownership is itself part of the drain; never wait
+      // for shutdown from inside that loop. Do not request a restart on normal disposal.
+      void supervisor.dispose().catch(error=>logger.warn('消息工作进程未能确认排空：'+String(error)))
+        .finally(()=>ctx.get('appExit')?.(1));
+    };
+    gatewayWorker=createGatewayWorker({generation,rpc:async request=>(await client)(request),
+      registerAdapter,drainTimeoutMs:config.adapterDrainTimeoutMs,isReady:id=>registrations.get(id)?.ready===true,
+      onFence:fenced=>ctx.get('assistantTasks')?.setUpgradeFenced?.(fenced),
+      isIdle:()=>{
+        const tasks=ctx.get('assistantTasks');
+        return !state.inFlightCount && !inputQueue.size && !pacer.busy &&
+          (!tasks || tasks.upgradeIdle?.()===true) &&
+          [...registrations.values()].every(({adapter,lifecycle})=>!lifecycle.snapshot().leases && !outbound.hasPendingChannel(adapter.id));
+      },
+      onBlocked:retire,report:error=>logger.error('独立 IM 入口：'+String(error))});
+    void gatewayWorker.start().catch(retire);
+  }
 }
 
 /**

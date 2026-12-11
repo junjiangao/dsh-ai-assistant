@@ -1,3 +1,4 @@
+import { skipDirectTransport } from '@junjiangao/channel-core';
 import { join } from 'node:path';
 import { createTelegramAdapter } from './adapter.js';
 import { resolveTelegramConfig } from './config.js';
@@ -28,6 +29,7 @@ export { isPlaceholderToken, resolveTelegramConfig } from './config.js';
  * @returns {void}
  */
 export function apply(ctx, rawConfig = {}) {
+  if (skipDirectTransport(ctx)) return;
   // 兜底：patch 层已按启动参数关掉这些行；即便有人手工改了 patch，也不在 --once/--doctor 里起通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
   if (startup !== undefined && startup.mode !== 'daemon') return;

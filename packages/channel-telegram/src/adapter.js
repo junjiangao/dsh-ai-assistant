@@ -469,8 +469,8 @@ export function createTelegramAdapter({
     }
   }
 
-  /** @type {import('@junjiangao/channel-core').ChannelAdapter & {account:string,transport:any,setCommandMenu:typeof setCommandMenu,topicOverview:()=>{hasTopics:boolean,botId:string,created:any[]}}} */
-  const adapter = { id, account, transport, start, pause, stop, admit,
+  /** @type {import('@junjiangao/channel-core').ChannelAdapter & {account:string,transport:any,prepareAttachments:typeof attachFiles,setCommandMenu:typeof setCommandMenu,topicOverview:()=>{hasTopics:boolean,botId:string,created:any[]}}} */
+  const adapter = { id, account, transport, start, pause, stop, admit, prepareAttachments:attachFiles,
     topicOverview: () => ({ hasTopics, botId, created: topics?.list() ?? [] }), command: async (event) => await topics?.command(event),
     send: (chat, text, options) => required(budget.run(chat.chatId, 'send', () => send(chat, text, options))),
     edit: (chat, messageId, text, options) => required(budget.run(chat.chatId, 'send', () => edit(chat, messageId, text, options))),

@@ -8,6 +8,7 @@ mod uninstall;
 mod upgrade;
 mod upgrade_transaction;
 mod upgrade_target;
+mod upgrade_online;
 mod web;
 
 use std::env;
@@ -229,8 +230,18 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
 fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8, String> {
     let (sync, repo_url, repo_ref, to_version, explicit_channel, expected, mut forwarded) =
         parse_upgrade_sync_args(raw_args)?;
+    let online = has_flag(&forwarded, "--channel-online");
+    forwarded.retain(|arg| arg != "--channel-online");
     let home = home_dir(&forwarded)?;
     let dry_run = has_flag(&forwarded, "--dry-run");
+    if online && !(dry_run && has_flag(raw_args, "--check-target")
+        || expected.is_some() && has_flag(&forwarded, "--no-upgrade-dsh"))
+    {
+        return Err("分离通道升级只接受只读检查或相同 DSH 基线的已确认计划".into());
+    }
+    if online && has_flag(&forwarded, "--no-systemd") {
+        return Err("分离通道升级需要受管 worker 单元".into());
+    }
     if has_flag(raw_args, "--check-target") && !dry_run {
         return Err("--check-target 只能配合 --dry-run 使用".into());
     }
@@ -248,7 +259,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         let root = repo_root(explicit_repo, &home)?.ok_or("请在本地助手仓库中查看 upgrade --help")?;
-        return upgrade_transaction::run(&root, &forwarded, None, None, None, None);
+        return upgrade_transaction::run(&root, &forwarded, None, None, None, None, None);
     }
 
     if is_recover {
@@ -307,6 +318,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .unwrap_or(state.channel.as_str());
     let mut synced_release: Option<channel::ReleaseBundle> = None;
     let mut candidate = None;
+    let mut relay = None;
 
     let root = if sync || to_version.is_some() {
         let effective_url = repo_url
@@ -354,6 +366,13 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             println!("upgrade: 目标助手    {}", target.display());
             let current = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
             println!("upgrade: target-plan {}", target.plan(&current, active_assistant.as_deref()));
+            if online {
+                if !is_cache || current != target.pin {
+                    return Err("通道在线升级要求受管安装且 DSH pin 已匹配，请执行本地维护".into());
+                }
+                upgrade_online::inspect()?;
+                println!("upgrade: channel-online-ready 1");
+            }
             return Ok(0);
         }
 
@@ -367,12 +386,19 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 let mut probe_args = forwarded.clone();
                 probe_args.push("--dry-run".into());
                 let current = upgrade_target::inspect(root, &probe_args, pin, false)?;
+                if online {
+                    if current != pin || expected["target"]["kind"] == "local" {
+                        return Err("分离模式只允许同 DSH pin 的受管候选，未停服".into());
+                    }
+                    relay = Some(upgrade_online::inspect()?);
+                }
                 if current != expected["currentDsh"] {
                     return Err("当前服务的 DSH 版本已变化，未应用升级；请重新预检并确认".into());
                 }
                 forwarded.extend(["--expected-current-dsh".into(), current.into()]);
             }
             if let Some(root) = resolved.as_ref().filter(|root| cache.canonicalize().ok().as_ref() != Some(root)) {
+                if online { return Err("分离模式需要已安装的候选缓存，不升级本地开发仓库".into()); }
                 if is_git_dirty(root) {
                     return Err(format!(
                         "本地开发仓库 {} 存在未提交改动，拒绝 --sync 覆盖（请先提交/清理，或去掉 --sync）",
@@ -390,7 +416,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             }
             candidate = guard.as_ref().map(|guard| guard.stage()).transpose()?;
             let sync_home = candidate.as_ref().map_or(home.as_path(), |candidate| candidate.root());
-            if use_stable_release {
+            let staged = if use_stable_release {
                 sync_release_with_dsh_gate(
                     sync_home, &effective_url, to_version.as_deref(), dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
@@ -403,7 +429,9 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                     sync_home, &effective_url, &effective_ref, dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
                 )
-            }
+            }?;
+            if online { upgrade_online::smoke(&staged)?; }
+            Ok(staged)
         })();
         match sync_result {
             Ok(root) => root,
@@ -447,7 +475,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     });
     upgrade_transaction::run(
         &root, &forwarded, from_app_commit.as_deref(),
-        verified_release, guard.as_ref(), candidate.as_ref(),
+        verified_release, guard.as_ref(), candidate.as_ref(), relay.as_ref(),
     )
 }
 
