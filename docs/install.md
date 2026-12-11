@@ -251,7 +251,7 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 4. **日常升级、恢复与卸载**：
 
-   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
+   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。`--to <tag>` 只选择本次目标，不锁定后续更新；需要锁定时显式运行 `dsh-assistant pin --current`。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
    - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；只有 DSH 已匹配目标 pin 才给聊天确认，跨 DSH 版本改用本机终端。预检通过后，在 Telegram 点击「确认升级」按钮或在企微按提示发送 `/upgrade run <确认码>` 后，助理会通过独立的 `systemd-run --user` 单元执行已确认的维护升级，通道会短暂断开；目标版本或当前服务版本变化时需重新预检确认。若预检或执行失败且旧服务仍在线，会主动向发起升级的聊天或话题报告；已停服并回滚时，原服务恢复后再报告回滚结果。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
    - **恢复旧备份要配同版本的 checkout**：备份归档不记录助手与 DSH 的版本，`restore` 用**当前 checkout** 的基线重建 Profile。升级之后想回到升级前的备份，必须换回与备份同版本的旧 checkout：
@@ -271,6 +271,7 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
   dsh-assistant channel status
   ```
   一旦当前通道包含修复，先在这个终端执行一次 `dsh-assistant upgrade --maintenance --sync`，让运行中的旧版运维桥和服务单元一起更新。随后在 Telegram 发送 `/upgrade check`，通过后再确认升级。`stable` 取已发布的 GitHub Release，不会因修复合入 `main` 就自动获得；`dev` 跟随 `main`。自管 checkout 应先更新代码，再用 `dsh-assistant --repo <checkout> upgrade --maintenance`。若使用自定义数据根，为命令加上 `--home <数据根>`；若有版本锁定，先核对目标版本，不必反复重试。
+- **升级提示已锁定版本**：先用 `dsh-assistant channel status` 确认当前实例；如果不需要保留版本锁，运行 `dsh-assistant unpin`，再用原通道预检。旧版遗留的锁无法与手动锁区分，升级不会替你清掉。自定义实例请给两条命令加上相同的 `--home <数据根>`。
 - **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
 - **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。升级时的 `--no-systemd` 表示完全不读也不碰 systemd（隔离演练/容器里 `systemctl` 往往连得到宿主机），此时"实例还在跑"由数据根里的 `run/host.pid` 兜底拒绝写入。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。

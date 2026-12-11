@@ -2418,18 +2418,44 @@ touch "$ASSISTANT_HOME/upgrade-ran"
         .output()
         .unwrap();
     assert_success(pin);
+    write_upgrade_result_stub(&fixture, "last-active-commit");
+    let log_path = fixture.0.join("assistant data/logs/upgrade-pinned.log");
     let skipped = fixture
         .cli()
-        .args(["upgrade", "--maintenance"])
+        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
+        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh"])
         .output()
         .unwrap();
     let skipped_out = String::from_utf8_lossy(&skipped.stdout).into_owned();
     assert_success(skipped);
     assert!(skipped_out.contains("跳过升级"), "{skipped_out}");
+    let receipt = read_upgrade_result(&fixture);
+    assert_eq!(receipt["status"], "skipped");
+    assert_eq!(receipt["logPath"].as_str().map(Path::new), Some(log_path.as_path()));
+    assert_eq!(receipt["effectiveAppCommit"], "last-active-commit");
+    assert!(receipt["summary"].as_str().unwrap().contains("v2026.12.07"));
     assert!(
         !fixture.0.join("assistant data/upgrade-ran").exists(),
         "锁定版本时不得执行升级脚本"
     );
+    let plan = serde_json::json!({
+        "schema": 1,
+        "target": {"kind": "git", "commit": "a".repeat(40)},
+        "activeAssistant": null,
+        "currentDsh": "0.2.3-alpha.4",
+        "dshPin": "0.2.3-alpha.4"
+    });
+    let confirmed = fixture.cli()
+        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
+        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh", "--channel-online", "--expect-target"])
+        .arg(plan.to_string())
+        .output().unwrap();
+    assert!(!confirmed.status.success(), "版本锁在预检后出现，已确认的计划必须拒绝");
+    let receipt = read_upgrade_result(&fixture);
+    assert_eq!(receipt["status"], "skipped");
+    assert_eq!(receipt["logPath"].as_str().map(Path::new), Some(log_path.as_path()));
+    assert!(receipt["summary"].as_str().unwrap().contains("重新预检"));
+    assert!(!fixture.0.join("assistant data/upgrade-ran").exists());
 
     // 解除锁定后 upgrade 正常执行
     let unpin = fixture.cli().args(["unpin"]).output().unwrap();
@@ -2450,20 +2476,26 @@ touch "$ASSISTANT_HOME/upgrade-ran"
 /// 匹配时校验 tarball sha256 并解压替换后执行升级。
 #[test]
 fn upgrade_stable_release_checks_dsh_gate_and_verifies_tarball() {
-    stable_release_upgrade(false, true);
+    stable_release_upgrade(false, false, true, false);
 }
 
 #[test]
-fn recover_committed_release_publishes_verified_identity_and_explicit_pin() {
-    stable_release_upgrade(true, true);
-    stable_release_upgrade(true, false);
+fn upgrade_to_release_does_not_create_a_pin() {
+    stable_release_upgrade(true, false, true, false);
 }
 
-fn stable_release_upgrade(interrupt_after_commit: bool, manifest_has_commit: bool) {
-    let fixture = Fixture::new(match (interrupt_after_commit, manifest_has_commit) {
-        (false, _) => "stable-release-upgrade",
-        (true, true) => "stable-release-recover-commit",
-        (true, false) => "stable-release-recover-digest",
+#[test]
+fn recover_committed_release_does_not_create_or_replace_a_pin() {
+    stable_release_upgrade(true, true, true, true);
+    stable_release_upgrade(true, true, false, false);
+}
+
+fn stable_release_upgrade(explicit_target: bool, interrupt_after_commit: bool, manifest_has_commit: bool, already_pinned: bool) {
+    let fixture = Fixture::new(match (explicit_target, interrupt_after_commit, manifest_has_commit) {
+        (false, _, _) => "stable-release-upgrade",
+        (true, false, _) => "stable-release-explicit-target",
+        (true, true, true) => "stable-release-recover-commit",
+        (true, true, false) => "stable-release-recover-digest",
     });
     let home = fixture.0.join("assistant data");
     fs::create_dir_all(home.join("profiles/assistant")).unwrap();
@@ -2594,16 +2626,18 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
     // 2) DSH 版本匹配：校验 sha256、解压并提交升级，channel.json 记录版本号
     write_executable(&fixture, "bin/dsh-new", "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n");
     if interrupt_after_commit {
-        fixture.file("assistant data/run/channel.json", r#"{"currentVersion":"v2026.12.06","pinned":"v2026.12.06"}"#);
+        fixture.file("assistant data/run/channel.json", r#"{"currentVersion":"v2026.12.06"}"#);
         write_upgrade_result_stub(&fixture, "old-installed-commit");
+    }
+    if already_pinned {
+        assert_success(fixture.cli().args(["pin", "--current"]).output().unwrap());
     }
     let mut perform = fixture.cli();
     perform.env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", release_json_path.display()))
         .env("DSH_BIN", fixture.0.join("bin/dsh-new"))
         .args(["upgrade", "--sync", "--maintenance"]);
-    if interrupt_after_commit {
-        perform.env("RELEASE_FIXTURE_INTERRUPT", "yes").args(["--to", "v2026.12.07"]);
-    }
+    if interrupt_after_commit { perform.env("RELEASE_FIXTURE_INTERRUPT", "yes"); }
+    if explicit_target { perform.args(["--to", "v2026.12.07"]); }
     let outcome = perform.output().unwrap();
     if interrupt_after_commit {
         assert!(!outcome.status.success());
@@ -2611,6 +2645,11 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
         assert_eq!(read_upgrade_result(&fixture)["effectiveAppCommit"], "old-installed-commit");
         let pre_recover: serde_json::Value = serde_json::from_slice(&fs::read(home.join("run/channel.json")).unwrap()).unwrap();
         assert_eq!(pre_recover["currentVersion"], "v2026.12.06");
+        // A committed journal left behind by an older CLI must not restore its implicit pin.
+        let request_path = home.join("run/upgrade-transaction/request.json");
+        let mut request: serde_json::Value = serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
+        request["targetRelease"]["pin"] = serde_json::json!(true);
+        fs::write(&request_path, request.to_string()).unwrap();
         assert_success(fixture.cli().args(["upgrade", "--recover"]).output().unwrap());
         assert!(!journal_state_path(&fixture).exists());
     } else {
@@ -2625,7 +2664,7 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
     assert_eq!(channel_json["currentVersion"], "v2026.12.07");
     assert_eq!(channel_json["currentCommit"], manifest_commit);
     assert_eq!(channel_json["currentSha256"], sha);
-    let pin = serde_json::json!(interrupt_after_commit.then_some("v2026.12.07"));
+    let pin = serde_json::json!(already_pinned.then_some("v2026.12.06"));
     assert_eq!(channel_json["pinned"], pin);
     let result = read_upgrade_result(&fixture);
     assert_eq!(result["status"], "committed");
