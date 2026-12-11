@@ -1,4 +1,3 @@
-import { assertOperationActive } from '@junjiangao/assistant-runtime/operation-scope';
 import { join } from 'node:path';
 import { createTelegramAdapter } from './adapter.js';
 import { resolveTelegramConfig } from './config.js';
@@ -45,6 +44,7 @@ export function apply(ctx, rawConfig = {}) {
     stateDir: join(config.dshHome, 'channels', 'telegram'),
     groupTrigger: config.groupTrigger,
     allowedChats: config.allowedChats,
+    commandMenuCleanup: config.commandMenuCleanup,
     transport,
     pollIntervalMs: config.pollIntervalMs,
     streaming: config.streaming,
@@ -60,17 +60,7 @@ export function apply(ctx, rawConfig = {}) {
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
   const adapter = { ...transportAdapter,
     owners:(process.env.TELEGRAM_OWNER_ID ?? '').split(',').map(value=>value.trim()).filter(Boolean),
-    async setCommandMenu(commands) {
-      const count = await transportAdapter.setCommandMenu(commands);
-      assertOperationActive();
-      if (typeof transport.setMyCommands === 'function') {
-        const menu = commands.map(item=>({command:item.name,description:item.description}));
-        await transport.setMyCommands({commands:menu,scope:{type:'all_private_chats'}});
-        assertOperationActive();
-        await transport.setMyCommands({commands:menu.filter(item=>item.command !== 'topic'),scope:{type:'all_group_chats'}});
-      }
-      return count;
-    }, entryDefaults: () => {
+    entryDefaults: () => {
     const current = replies.read();
     return { streaming: true, selected: { reply: config.streaming === 'off' ? 'final' : 'stream',
       progress: current.showThinking ? 'on' : 'off', trigger: config.groupTrigger },

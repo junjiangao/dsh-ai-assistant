@@ -2,12 +2,13 @@ import { rm } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { writeJsonAtomicSync } from '@junjiangao/channel-core';
 import { extname, join } from 'node:path';
+import { createCommandMenuPublisher } from './command-menus.js';
 import { createTelegramBudget } from './budget.js';
 import { createTopicManager } from './topics.js';
 import { createReceiver } from './receiver.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { threadForAction, threadForSend } from './normalize.js';
-import { clampText, commandMenu, inlineKeyboard } from './render.js';
+import { clampText, inlineKeyboard } from './render.js';
 import { renderMarkdown, splitMarkdown } from './markdown.js';
 
 /**
@@ -25,6 +26,7 @@ import { renderMarkdown, splitMarkdown } from './markdown.js';
  * @param {string} [options.stateDir]
  * @param {'legacy'|'mention'|'all'|'off'} [options.groupTrigger]
  * @param {string[]} [options.allowedChats]
+ * @param {import('./command-menus.js').MenuTarget[]} [options.commandMenuCleanup]
  * @param {number} [options.pollIntervalMs]
  * @param {'auto'|'edit'|'off'} [options.streaming] 默认 auto：私聊先试原生草稿，群聊只用编辑
  * @param {() => boolean} [options.showProgress]
@@ -41,6 +43,7 @@ export function createTelegramAdapter({
   stateDir,
   groupTrigger = 'legacy',
   allowedChats = [],
+  commandMenuCleanup = [],
   pollIntervalMs = 1000,
   streaming = 'auto',
   showProgress,
@@ -293,18 +296,7 @@ export function createTelegramAdapter({
     }
   }
 
-  /**
-   * 注册客户端 `/` 菜单。启动时调一次；失败由调用方决定是否降级成日志。
-   * @param {Array<{ name: string, description: string }>} commands
-   * @returns {Promise<number>} 实际注册条数
-   */
-  async function setCommandMenu(commands) {
-    if (typeof transport.setMyCommands !== 'function') throw new Error('channel-telegram: 传输不支持命令菜单');
-    const menu = commandMenu(commands);
-    if (menu.length === 0) return 0;
-    await transport.setMyCommands({ commands: menu, scope: { type: 'default' } });
-    return menu.length;
-  }
+  const setCommandMenu = createCommandMenuPublisher(transport, commandMenuCleanup);
 
   /** @returns {Promise<{ ok: boolean, detail?: string }>} */
   async function probe() {

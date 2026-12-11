@@ -186,6 +186,16 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 
 现有实例沿用 `legacy` 触发。新环境模板使用 `DSH_TELEGRAM_GROUP_TRIGGER=mention`，群中通过 `@Bot` 或回复 Bot 触发。可选值为 `legacy/mention/all/off`，入口覆盖使用 `/display trigger <值>`，专属 Topic 可设为 `all`。仍按已有 owner 白名单校验。`DSH_TELEGRAM_ALLOWED_CHATS` 可用逗号分隔允许接入的聊天 ID，填写时一并包含需要使用的私聊 ID。
 
+**复用已有机器人时的旧命令菜单。** 助手用当前注册表替换默认、所有私聊和所有群组的无语言菜单，并移除旧的「所有群管理员」无语言覆盖，让管理员沿用新群菜单。每次启动重新同步；运行中只发送有变化的菜单。此操作只改客户端展示，不开放命令权限，也不会修改 Bot 的菜单按钮或聊天记录。
+
+Telegram [按范围及语言选择第一个匹配的菜单](https://core.telegram.org/bots/api#determining-list-of-commands)。例如某个群有自己的旧菜单，只更新所有群组不会覆盖它；语言专用菜单也可能优先。[getMyCommands](https://core.telegram.org/bots/api#getmycommands) 只能查看指定范围与语言，不能列出旧应用建过的全部组合。如果知道具体范围，可在实例环境文件中指定迁移清单（**以下 ID 仅为示例**）：
+
+```sh
+DSH_TELEGRAM_COMMAND_MENU_CLEANUP='[{"type":"all_private_chats","language_code":"zh"},{"type":"chat","chat_id":-1001234567890},{"type":"chat_member","chat_id":-1001234567890,"user_id":12345,"language_code":"en"}]'
+```
+
+重启助手后，它先用 [setMyCommands](https://core.telegram.org/bots/api#setmycommands) 发布当前菜单，再按清单调用 [deleteMyCommands](https://core.telegram.org/bots/api#deletemycommands)，让匹配的用户回落到当前菜单。要清同一聊天的无语言、中文两条旧记录，须分别列出。只填本实例明确接管的范围（最多 32 条）；不会从聊天白名单推断清理权限。确认后可从环境文件移除该清单。多应用共用同一 Bot 时，须约定由一个应用维护全局菜单，否则仍可被后写入的应用覆盖。
+
 Telegram 的 `/display typing off` 关闭当前入口的输入指示，`/display progress off` 关闭思考和工具阶段提示，`/display anchor off|first|all` 分别关闭引用、仅首段引用或每段引用。这些设置均可在「个人助手 → 消息通道 → 聊天与话题设置」修改和恢复默认。
 
 在 BotFather 启用私聊话题后，用 `/topic new 运维` 创建专席。进入该话题后可切换角色，或在 Web 的角色入口绑定中设为固定角色。Web「私聊角色话题」也可向已授权的私聊创建话题。`/topic list` 列出话题，`/topic restore <完整会话 ID>` 将同一私聊中符合 owner、角色工作区和空闲条件的会话迁移到当前话题。原目标绑定及新目标的历史在一次状态写入中调整。
