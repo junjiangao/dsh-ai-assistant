@@ -241,8 +241,8 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 4. **日常升级、恢复与卸载**：
 
-   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（使用默认 `$DSH_HOME/repo` 缓存时会先同步远端代码）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
-   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；在 Telegram 点击「确认升级」按钮或在企微发送 `/upgrade run` 后，助理会通过独立的 `systemd-run --user` 单元执行升级。若预检或执行失败且旧服务仍在线，会主动向发起升级的聊天或话题报告；已停服并回滚时，原服务恢复后再报告回滚结果。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
+   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
+   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；只有 DSH 已匹配目标 pin 才给聊天确认，跨 DSH 版本改用本机终端。预检通过后，在 Telegram 点击「确认升级」按钮或在企微按提示发送 `/upgrade run <确认码>` 后，助理会通过独立的 `systemd-run --user` 单元执行已确认的维护升级，通道会短暂断开；目标版本或当前服务版本变化时需重新预检确认。若预检或执行失败且旧服务仍在线，会主动向发起升级的聊天或话题报告；已停服并回滚时，原服务恢复后再报告回滚结果。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
    - **恢复旧备份要配同版本的 checkout**：备份归档不记录助手与 DSH 的版本，`restore` 用**当前 checkout** 的基线重建 Profile。升级之后想回到升级前的备份，必须换回与备份同版本的旧 checkout：
      `DSH_BIN=<旧版 dsh> dsh-assistant --repo <旧版 checkout> restore --input <archive.tar.gz> --home <数据根>`
@@ -257,13 +257,15 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 - **Telegram 升级反复提示找不到 pnpm 并回滚**：先别在聊天中重复确认。在运行助手的 Linux 用户终端执行：
   ```sh
   command -v pnpm && pnpm --version  # 应为 12 或更高主版本
+  dsh-assistant doctor          # 看「运行中单元工具链」及「下次启动单元工具链」
   dsh-assistant channel status
   ```
   一旦当前通道包含修复，先在这个终端执行一次 `dsh-assistant upgrade --maintenance --sync`，让运行中的旧版运维桥和服务单元一起更新。随后在 Telegram 发送 `/upgrade check`，通过后再确认升级。`stable` 取已发布的 GitHub Release，不会因修复合入 `main` 就自动获得；`dev` 跟随 `main`。自管 checkout 应先更新代码，再用 `dsh-assistant --repo <checkout> upgrade --maintenance`。若使用自定义数据根，为命令加上 `--home <数据根>`；若有版本锁定，先核对目标版本，不必反复重试。
 - **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
 - **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。升级时的 `--no-systemd` 表示完全不读也不碰 systemd（隔离演练/容器里 `systemctl` 往往连得到宿主机），此时"实例还在跑"由数据根里的 `run/host.pid` 兜底拒绝写入。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
-- **误删 `~/.dsh-assistant/repo` 缓存**：服务单元的 `ExecStartPre` 依赖该目录中的脚本；重新执行 `dsh-assistant install` 即可自动恢复缓存。
+- **维护升级中途退出**：先执行 `dsh-assistant upgrade --recover`，不要删除 `run/upgrade-transaction` 或手工覆盖助手目录。若提示旧助手的 DSH 基座不兼容，先用原包管理器恢复提示的 DSH 版本，再继续恢复。
+- **安装提示已使用版本化助手目录**：日常升级请用 `dsh-assistant upgrade --maintenance --sync`，而不是重新运行默认联网安装。已有 `assistant-releases/` 的实例不要把 `repo` 指针或版本目录当作可随意清理的下载缓存。
 - **Telegram 卡片缺失**：确认受管服务已读取真实的 `TELEGRAM_BOT_TOKEN`，修改后重启服务。使用占位值的默认 Profile 不会启动 Telegram。
 - **企业微信实例已连接但收不到消息**：先检查实例 `allowedUsers`，再检查 `channel-core.config.owners` 是否有同名覆盖；显式空覆盖仍会拒收。连接状态只反映传输。
 

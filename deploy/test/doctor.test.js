@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,7 +54,9 @@ function fixture() {
  * @param {Record<string, string>} [extra]
  */
 function runDoctor(box, args, extra = {}) {
-  return execFileSync('bash', [join(REPO_ROOT, 'deploy', 'bin', 'doctor.sh'), ...args], {
+  // 集成验证可以传入本地已构建的 Rust CLI，默认仍在 deploy 测试中跑其真实脚本入口。
+  const cli = process.env.DSH_DOCTOR_TEST_CLI;
+  return execFileSync(cli || 'bash', [...(cli ? ['--repo', REPO_ROOT, 'doctor'] : [join(REPO_ROOT, 'deploy', 'bin', 'doctor.sh')]), ...args], {
     env: box.env(extra),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
@@ -141,67 +143,6 @@ describe('doctor.sh：heartbeat.json 新鲜度与 systemd 单元 PATH 检查', (
     }
   });
 
-  it('检测已加载单元的 PATH 是否包含 node、pnpm 与 ~/.local/bin', () => {
-    const box = fixture();
-    try {
-      const fakeTools = join(box.root, 'tools');
-      const fakeLocalBin = join(box.root, 'fake-home', '.local', 'bin');
-      const fakeSysBin = join(box.root, 'sys-bin');
-      mkdirSync(fakeTools, { recursive: true });
-      mkdirSync(fakeLocalBin, { recursive: true });
-      mkdirSync(fakeSysBin, { recursive: true });
-      writeFileSync(join(fakeTools, 'node'), '#!/bin/sh\nexit 0\n');
-      writeFileSync(join(fakeTools, 'pnpm'), '#!/bin/sh\nexit 0\n');
-      chmodSync(join(fakeTools, 'node'), 0o755);
-      chmodSync(join(fakeTools, 'pnpm'), 0o755);
-
-      const unitEnvFile = join(box.root, 'unit-env.txt');
-      const fakeSystemctl = join(fakeSysBin, 'systemctl');
-      writeFileSync(
-        fakeSystemctl,
-        `#!/usr/bin/env bash
-if [ "$3" = "dsh-assistant.service" ] && [ "$5" = "LoadState" ]; then
-  echo "loaded"
-  exit 0
-fi
-if [ "$3" = "dsh-assistant.service" ] && [ "$5" = "Environment" ]; then
-  cat "${unitEnvFile}"
-  exit 0
-fi
-exit 0
-`
-      );
-      chmodSync(fakeSystemctl, 0o755);
-
-      const pathWithFakeSystemctl = `${fakeSysBin}:${process.env.PATH ?? ''}`;
-      writeFileSync(
-        unitEnvFile,
-        `DSH_HOME=${box.home} HOME=${join(box.root, 'fake-home')} PATH=${fakeTools}:${fakeLocalBin}\n`
-      );
-      const okOut = runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
-        PATH: pathWithFakeSystemctl
-      });
-      assert.match(okOut, /✅ 单元 PATH：包含 node、pnpm 与 ~\/\.local\/bin/u);
-
-      // 去掉 pnpm 后应失败并报缺少 pnpm
-      rmSync(join(fakeTools, 'pnpm'));
-      let failed = false;
-      let stderr = '';
-      try {
-        runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
-          PATH: pathWithFakeSystemctl
-        });
-      } catch (error) {
-        failed = true;
-        stderr = String(error.stderr ?? '');
-      }
-      assert.ok(failed, '单元 PATH 缺少 pnpm 时必须失败');
-      assert.match(stderr, /❌ 单元 PATH：缺少 pnpm/u);
-    } finally {
-      rmSync(box.root, { recursive: true, force: true });
-    }
-  });
-
   it('允许按 DSH_WECOM_* 显式配置的非 loopback 企微回调端口，同时拦截未授权非 loopback 端口', () => {
     const box = fixture();
     try {
@@ -272,6 +213,144 @@ exit 0
       assert.match(stderr, /❌ 监听：进程 .* 有未授权的非 loopback 监听端口/u);
       assert.match(stderr, /0\.0\.0\.0:18080/u);
     } finally {
+      rmSync(box.root, { recursive: true, force: true });
+    }
+  });
+});
+
+function serviceFixture() {
+  const box = fixture();
+  const client = join(box.root, 'client-bin');
+  const launchers = join(box.root, 'fnm default % version', 'bin');
+  const overrideTools = join(box.root, 'nvm new version', 'bin');
+  const customCli = join(launchers, 'custom-rust-cli');
+  const optionalEnv = join(box.root, 'optional file');
+  const overrides = join(box.root, 'custom environment.conf');
+  const systemd = join(box.root, 'systemd.json');
+
+  function fakeProgram(path, body = 'exit 0;\n') {
+    writeFileSync(path, '#!' + process.execPath + '\n' + body, { mode: 0o755 });
+  }
+  for (const directory of [client, launchers, overrideTools]) mkdirSync(directory, { recursive: true });
+  // doctor 绝不执行从服务环境找到的工具：这些桩如果被执行将写入标记文件。
+  const notInvoked = join(box.root, 'unexpected-tool-call');
+  const recordInvocation = "require('fs').writeFileSync(" + JSON.stringify(notInvoked) + ", 'unexpected');\n";
+  for (const name of ['node', 'pnpm']) fakeProgram(join(launchers, name), recordInvocation);
+  for (const name of ['node', 'pnpm']) fakeProgram(join(overrideTools, name), recordInvocation);
+  fakeProgram(customCli, recordInvocation);
+  fakeProgram(join(client, 'pnpm'), recordInvocation); // 终端 pnpm 不能遮盖服务缺失。
+  fakeProgram(join(client, 'systemctl'), [
+    "const data = require('fs').readFileSync(process.env.FAKE_UNIT, 'utf8');",
+    "const { state } = JSON.parse(data);",
+    "if (!state) process.exit(1);",
+    "const args = process.argv.slice(2);",
+    "for (const key of args.filter((value, i) => args[i - 1] === '-p')) console.log(key + '=' + (state[key] ?? ''));"
+  ].join('\n'));
+  fakeProgram(join(client, 'busctl'), [
+    "const { props, manager } = JSON.parse(require('fs').readFileSync(process.env.FAKE_UNIT, 'utf8'));",
+    "const sources = process.argv.at(-2).endsWith('.Manager') ? manager : props;",
+    "const name = process.argv.at(-1);",
+    "if (!(name in sources)) process.exit(1);",
+    "console.log(JSON.stringify({ data: sources[name] }));"
+  ].join('\n'));
+  const state = { LoadState: 'loaded', ActiveState: 'inactive', MainPID: 0, NeedDaemonReload: 'no' };
+  const props = {
+    Environment: ['DSH_HOME=' + box.home, 'PATH=' + launchers, 'DSH_ASSISTANT_BIN=' + customCli,
+      'SECRET_FROM_UNIT=never-display-unit-secret'],
+    EnvironmentFiles: [[optionalEnv, true], [overrides, false]],
+    UnsetEnvironment: [],
+    ExecStart: [[box.dsh, [box.dsh, '--profile', 'assistant'], false]]
+  };
+  const manager = { Environment: ['HOME=' + box.root] };
+  writeFileSync(overrides, '# override file exists even when it does not set PATH\nDEEPSEEK_API_KEY=never-display-file-secret\n');
+  function save() { writeFileSync(systemd, JSON.stringify({ state, props, manager })); }
+  function run(extra = {}) {
+    save();
+    return runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
+      PATH: client + ':' + process.env.PATH,
+      FAKE_UNIT: systemd,
+      ...extra
+    });
+  }
+  return { ...box, state, props, manager, launchers, overrideTools, overrides, customCli, notInvoked, run };
+}
+
+describe('doctor：服务工具链检查', () => {
+  it('以加载的单元和 EnvironmentFile 为准；无需 ~/.local/bin，不运行工具或显示环境凭据', () => {
+    const box = serviceFixture();
+    try {
+      const out = box.run();
+      assert.match(out, /单元未运行，无可核对的 MainPID/u);
+      assert.ok(out.includes('pnpm：' + JSON.stringify(join(box.launchers, 'pnpm'))));
+      assert.ok(out.includes('dsh：' + JSON.stringify(box.dsh)));
+      assert.ok(out.includes('dsh-assistant：' + JSON.stringify(box.customCli)));
+      assert.ok(!out.includes('never-display'));
+      assert.throws(() => readFileSync(box.notInvoked));
+      // 单元进程启动时按最后一个生效文件的 PATH，不按登录 shell 或 Environment=。
+      writeFileSync(box.overrides, 'OTHER_SECRET="begin\nPATH=/not-an-assignment\nend"\nPATH="' + box.overrideTools + '"\n');
+      const changed = box.run();
+      assert.ok(changed.includes('pnpm：' + JSON.stringify(join(box.overrideTools, 'pnpm'))));
+      assert.ok(!changed.includes('/not-an-assignment'));
+      rmSync(join(box.overrideTools, 'pnpm'));
+      assert.throws(() => box.run(), error => {
+        assert.equal(error.status, 1);
+        assert.match(error.stderr, /下次启动单元工具链：缺少或不可执行 pnpm/u);
+        return true;
+      });
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('缺 pnpm 的 PATH 单独提示可用 PNPM_HOME fallback；无法读取必需文件或 manager 时不猜测', () => {
+    const box = serviceFixture();
+    try {
+      const pnpmHome = join(box.root, 'configured pnpm');
+      mkdirSync(join(pnpmHome, 'bin'), { recursive: true });
+      writeFileSync(join(pnpmHome, 'bin', 'pnpm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      rmSync(join(box.launchers, 'pnpm'));
+      writeFileSync(box.overrides, "PNPM_HOME='" + pnpmHome + "'\n");
+      assert.match(box.run(), /PATH 缺少 pnpm，当前升级器会使用 PNPM_HOME/u);
+      rmSync(box.overrides);
+      assert.match(box.run(), /无法可靠读取已加载环境或 EnvironmentFile/u);
+      assert.match(box.run({ FAKE_UNIT: '/dev/null' }), /无法联系 systemd 用户管理器/u);
+      box.state.MainPID = 2147483647;
+      box.state.ActiveState = 'active';
+      assert.match(box.run(), /无法读取 MainPID 启动环境/u);
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('仅在单元未设置 PATH 时继承用户 manager，最终应用 UnsetEnvironment', () => {
+    const box = serviceFixture();
+    try {
+      box.props.Environment = box.props.Environment.filter(entry => !entry.startsWith('PATH='));
+      box.manager.Environment.push('PATH=' + box.launchers);
+      assert.ok(box.run().includes('pnpm：' + JSON.stringify(join(box.launchers, 'pnpm'))));
+      box.props.UnsetEnvironment = ['PATH=/other/value', 'PATH=' + box.launchers];
+      const out = box.run();
+      assert.match(out, /PATH 缺失或为空，无法确认工具链/u);
+      assert.doesNotMatch(out, /下次启动单元工具链 pnpm：/u);
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('从真实 Linux procfs 读取 MainPID 启动环境，独立报告下次启动的不同 PATH', { skip: process.platform !== 'linux' }, () => {
+    const box = serviceFixture();
+    const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+      env: { DSH_HOME: box.home, DSH_BIN: box.dsh, DSH_ASSISTANT_BIN: box.customCli,
+        PATH: box.launchers, PRIVATE_TOKEN: 'never-display-proc-secret' }
+    });
+    try {
+      box.state.ActiveState = 'active';
+      box.state.MainPID = worker.pid;
+      box.state.NeedDaemonReload = 'yes';
+      writeFileSync(box.overrides, 'PATH="' + box.overrideTools + '"\n');
+      const out = box.run();
+      assert.ok(out.includes('运行中单元工具链（进程启动环境） pnpm：' + JSON.stringify(join(box.launchers, 'pnpm'))));
+      assert.ok(out.includes('下次启动单元工具链 pnpm：' + JSON.stringify(join(box.overrideTools, 'pnpm'))));
+      assert.match(out, /PATH 不同于当前 MainPID/u);
+      assert.match(out, /磁盘单元有未加载改动/u);
+      assert.ok(!out.includes('never-display'));
+    } finally {
+      worker.kill();
       rmSync(box.root, { recursive: true, force: true });
     }
   });

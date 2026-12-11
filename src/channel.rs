@@ -37,6 +37,7 @@ pub struct ChannelState {
     pub pinned: Option<String>,
     pub current_version: Option<String>,
     pub current_commit: Option<String>,
+    pub current_sha256: Option<String>,
 }
 
 impl Default for ChannelState {
@@ -48,6 +49,7 @@ impl Default for ChannelState {
             pinned: None,
             current_version: None,
             current_commit: None,
+            current_sha256: None,
         }
     }
 }
@@ -104,6 +106,10 @@ pub fn load_state(home: &Path) -> ChannelState {
             .as_str()
             .filter(|v| !v.is_empty())
             .map(str::to_owned),
+        current_sha256: value["currentSha256"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_owned),
     }
 }
 
@@ -117,6 +123,7 @@ pub fn save_state(home: &Path, state: &ChannelState) -> Result<(), String> {
         "pinned": state.pinned,
         "currentVersion": state.current_version,
         "currentCommit": state.current_commit,
+        "currentSha256": state.current_sha256,
     });
     let tmp = run_dir.join(format!("channel.{}.tmp", std::process::id()));
     let target = state_path(home);
@@ -474,16 +481,25 @@ pub fn read_remote_git_target(url: &str, reference: &str) -> Result<(String, Str
                 return Err(format!("无法读取目标 Git 引用 {reference}；未更改本地助手或 DSH"));
             }
         }
-        let sha = Command::new("git")
-            .arg("-C").arg(&dir)
-            .args(["rev-parse", "--short=12", "FETCH_HEAD^{commit}"])
-            .output().map_err(|e| e.to_string())?;
-        if !sha.status.success() { return Err("无法确认目标 Git 提交".into()); }
-        Ok((format!("Git {}", String::from_utf8_lossy(&sha.stdout).trim()),
-            read_git_ref_baseline(&dir, "FETCH_HEAD")?))
+        let commit = read_git_commit(&dir, "FETCH_HEAD")?;
+        let baseline = read_git_ref_baseline(&dir, &commit)?;
+        Ok((commit, baseline))
     })();
     let _ = fs::remove_dir_all(dir);
     result
+}
+
+pub fn read_git_commit(repo: &Path, reference: &str) -> Result<String, String> {
+    let output = Command::new("git").arg("-C").arg(repo)
+        .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
+        .output().map_err(|e| format!("无法读取目标 Git 提交：{e}"))?;
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !matches!(commit.len(), 40 | 64)
+        || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("无法核实目标 Git 提交".into());
+    }
+    Ok(commit)
 }
 
 /// 从 git 仓库的某个提交对象（如 FETCH_HEAD）读取 deploy/gen-preset.mjs 的 BASELINE_VERSION，
@@ -584,6 +600,7 @@ mod tests {
             pinned: Some("v2026.12.07".to_owned()),
             current_version: Some("v2026.12.07".to_owned()),
             current_commit: Some("abc1234".to_owned()),
+            current_sha256: Some("a".repeat(64)),
         };
         save_state(&base, &updated).unwrap();
         assert_eq!(load_state(&base), updated);

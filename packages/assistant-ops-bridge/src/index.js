@@ -20,33 +20,36 @@ export function apply(ctx, rawConfig = {}) {
     try {
       disposers.push(core.registerCallback('im-upgrade:',async (/** @type {import('@junjiangao/channel-core').CallbackContext} */ context)=>{
         if (!core.canManageOperation(context.event)) return '无权执行升级操作。';
-        const action = /** @type {{action?:string}} */ (context.payload)?.action;
-        if (action === 'cancel') return '已取消升级。';
+        const { action, confirmation } = /** @type {{action?:string,confirmation?:string}} */ (context.payload ?? {});
+        if (typeof confirmation !== 'string') return '升级确认已失效，请重新查询。';
+        if (action === 'cancel') return manager.consumePlan(confirmation, context.routeKey, context.actor)
+          ? '已取消升级。' : '升级确认已失效，请重新查询。';
         if (action !== 'run') return '升级确认已失效，请重新查询。';
         const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
-        const result=await manager.run({chat,requestedBy:context.actor,onStarted:context.reply});
+        const result=await manager.run({chat,requestedBy:context.actor,routeKey:context.routeKey,confirmation,onStarted:context.reply});
         if (!result.started && result.text !== undefined) return result.text;
       }));
-      disposers.push(core.registerCommand({name:'upgrade',input:'[check|run|status]',description:'检查 DSH 版本并执行服务升级',permission:'owner',
+      disposers.push(core.registerCommand({name:'upgrade',input:'[check|run <确认码>|status]',description:'检查 DSH 版本并执行服务升级',permission:'owner',
         async handler(/** @type {import('@junjiangao/channel-core').ChannelCommandContext} */ context) {
-          const action=context.command.args.trim().toLowerCase() || 'check';
+          const [rawAction, confirmation, extra] = context.command.args.trim().split(/\s+/u);
+          const action=rawAction?.toLowerCase() || 'check';
           const allowed=core.canManageOperation(context.event);
           core.recordAudit('command-upgrade',{channel:context.route.channel,chatId:context.route.chatId,userId:context.event.userId,action,allowed});
           if (!allowed) return '无权执行 /upgrade。';
           if (action === 'check') {
-            const checked=await manager.check({channel:context.route.channel});
+            const checked=await manager.check({channel:context.route.channel,routeKey:context.routeKey,actor:context.event.userId});
             const group=randomBytes(12).toString('base64url');
-            const buttons=checked.canRun && context.event.channel === 'telegram' ? [[
-              {label:'确认升级',data:context.createCallback('im-upgrade:',{action:'run'},{group})},
-              {label:'取消',data:context.createCallback('im-upgrade:',{action:'cancel'},{group})}
+            const buttons=checked.confirmation !== undefined && context.event.channel === 'telegram' ? [[
+              {label:'确认升级',data:context.createCallback('im-upgrade:',{action:'run',confirmation:checked.confirmation},{group})},
+              {label:'取消',data:context.createCallback('im-upgrade:',{action:'cancel',confirmation:checked.confirmation},{group})}
             ]] : undefined;
             await context.reply(checked.text,buttons);
-          } else if (action === 'run') {
+          } else if (action === 'run' && extra === undefined) {
             const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
-            const result=await manager.run({chat,requestedBy:context.event.userId,onStarted:context.reply});
+            const result=await manager.run({chat,requestedBy:context.event.userId,routeKey:context.routeKey,confirmation:confirmation ?? '',onStarted:context.reply});
             if (!result.started && result.text !== undefined) return result.text;
           } else if (action === 'status') return await manager.status();
-          else return '用法：/upgrade [check|run|status]';
+          else return '用法：/upgrade [check|run <确认码>|status]';
         }
       }));
       disposers.push(core.onAdapterReady((/** @type {string} */ id)=>manager.reportPostRestart(id)));

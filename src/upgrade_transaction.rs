@@ -1,11 +1,11 @@
-use crate::{exit_status, UNIT};
+use crate::{channel, exit_status, UNIT};
 use serde_json::{json, Value};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
@@ -24,7 +24,124 @@ extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
-pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verified_release_pin: Option<&str>) -> Result<u8, String> {
+/// Holds the same per-instance lock across target resolution, activation and final status.
+pub struct UpgradeLock {
+    home: PathBuf,
+    journal: PathBuf,
+    _lock: File,
+}
+
+impl UpgradeLock {
+    pub fn acquire(home: &Path) -> Result<Self, String> {
+        let run_dir = home.join("run");
+        fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(run_dir.join("upgrade.lock"))
+            .map_err(|error| format!("无法打开升级锁：{error}"))?;
+        // 子脚本也持有同一把锁，避免 CLI 被终止后恢复流程与在途脚本重叠。
+        if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(format!("无法取得升级锁：{}", io::Error::last_os_error()));
+        }
+        if unsafe { fcntl(lock.as_raw_fd(), F_SETFD, 0i32) } < 0 {
+            let err = format!(
+                "无法保留子进程的升级锁：{}",
+                io::Error::last_os_error()
+            );
+            let _ = write_upgrade_result(&home, "failed", "", "", &err);
+            return Err(err);
+        }
+        let home = home.canonicalize().map_err(|error| error.to_string())?;
+        let journal = home.join("run/upgrade-transaction");
+        Ok(Self { home, journal, _lock: lock })
+    }
+
+    pub fn recover_if_pending(&self, repo: Option<&Path>) -> Result<(), String> {
+        if !self.journal.exists() {
+            return Ok(());
+        }
+        let record = read_journal(&self.journal)?;
+        let saved_repo = record.as_ref().and_then(|value| value["repo"].as_str());
+        let repo = saved_repo.map(Path::new).filter(|p| p.is_dir()).or(repo);
+        if repo.is_none() && record.as_ref().is_some_and(|r| {
+            !matches!(r["phase"].as_str(), Some("committed" | "recovered"))
+        }) {
+            return Err("升级中断且无法定位部署脚本；已保留事务恢复点".into());
+        }
+        recover_pending(repo.unwrap_or(&self.home), &self.home, &self.journal)
+    }
+
+    pub fn stage(&self) -> Result<Candidate, String> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+        let releases = self.home.join("assistant-releases");
+        fs::create_dir_all(&releases).map_err(|error| format!("无法建立助手升级暂存目录：{error}"))?;
+        let dir = releases.join(format!("{}-{stamp}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir)
+            .map_err(|error| format!("无法准备候选助手：{error}"))?;
+        sync_directory(&releases)?;
+        Ok(Candidate { dir, home: self.home.clone(), journal: self.journal.clone() })
+    }
+}
+
+pub struct Candidate {
+    dir: PathBuf,
+    home: PathBuf,
+    journal: PathBuf,
+}
+
+impl Candidate {
+    pub fn root(&self) -> &Path { &self.dir }
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        // Never remove a committed candidate (used by the live Profile/unit) or a
+        // candidate an interrupted transaction may still need for recovery.
+        if !self.journal.exists()
+            && fs::read_link(self.home.join("repo")).ok().as_deref() != Some(self.dir.join("repo").as_path())
+        {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+pub fn validate_recovery_args(args: &[OsString]) -> Result<(), String> {
+    arguments(args).map(|_| ())
+}
+
+/// Identity from the API manifest whose tarball the CLI has already verified.
+pub struct VerifiedRelease<'a> {
+    pub bundle: &'a channel::ReleaseBundle,
+    pub pin: bool,
+}
+
+impl VerifiedRelease<'_> {
+    fn journal_fields(&self) -> Value {
+        let bundle = self.bundle;
+        let commit = bundle.commit.as_deref().filter(|commit| {
+            matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        json!({
+            "tag":bundle.version,
+            "sha256":bundle.tarball_sha256,
+            "commit":commit,
+            "pin":self.pin,
+        })
+    }
+}
+
+pub fn run(
+    repo: &Path,
+    args: &[OsString],
+    from_app_commit: Option<&str>,
+    verified_release: Option<VerifiedRelease<'_>>,
+    guard: Option<&UpgradeLock>,
+    candidate: Option<&Candidate>,
+) -> Result<u8, String> {
     let current_exe = env::current_exe().map_err(|error| error.to_string())?;
     let mut legacy = Command::new("bash");
     legacy
@@ -33,8 +150,8 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
         .env("DSH_ASSISTANT_UPGRADE_PROBE", current_exe)
         .env_remove(TRANSACTION_ENV)
         .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
-    if let Some(pin) = verified_release_pin {
-        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", pin);
+    if let Some(release) = verified_release.as_ref() {
+        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", &release.bundle.dsh_baseline);
     }
     if args
         .iter()
@@ -42,36 +159,20 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
     {
         return exit_status(legacy.status(), "deploy/upgrade.sh");
     }
-    let (home, recover, dsh_bin) = arguments(args)?;
-    let run_dir = home.join("run");
-    fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(run_dir.join("upgrade.lock"))
-        .map_err(|error| format!("无法打开升级锁：{error}"))?;
-    // 子脚本也持有同一把锁，避免 CLI 被终止后恢复流程与在途脚本重叠。
-    if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-        return Err(format!("无法取得升级锁：{}", io::Error::last_os_error()));
+    let (_, _, dsh_bin) = arguments(args)?;
+    let guard = guard.ok_or("升级执行前缺少实例锁")?;
+    let home = guard.home.clone();
+    let journal = guard.journal.clone();
+    legacy.env_remove("DSH_ASSISTANT_UPGRADE_CANDIDATE")
+        .env_remove("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN");
+    if let Some(bin) = dsh_bin.as_ref().filter(|bin| bin.is_absolute()) {
+        legacy.env("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN", bin);
     }
-    if unsafe { fcntl(lock.as_raw_fd(), F_SETFD, 0i32) } < 0 {
-        let err = format!(
-            "无法保留子进程的升级锁：{}",
-            io::Error::last_os_error()
-        );
-        let _ = write_upgrade_result(&home, "failed", "", "", &err);
-        return Err(err);
-    }
-    let journal = run_dir.join("upgrade-transaction");
-    if journal.exists() {
-        rollback(repo, &home, &journal)?;
-    }
-    if recover {
-        println!("upgrade: 恢复检查完成");
-        return Ok(0);
+    if let Some(candidate) = candidate {
+        if repo != candidate.dir.join("repo") {
+            return Err("受管升级的候选路径与已解析仓库不一致".into());
+        }
+        legacy.env("DSH_ASSISTANT_UPGRADE_CANDIDATE", candidate.dir.join("repo"));
     }
     if !fs::symlink_metadata(home.join(PROFILE)).is_ok_and(|meta| meta.is_dir()) {
         let err = format!("{} 的 assistant Profile 必须是实际目录", home.display());
@@ -82,6 +183,7 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
     // checkpoint 会把预检核实过的 fromDshVersion 写进 journal，下面以 journal 为准。
     let probed_from_version = probe_dsh_version(dsh_bin.as_deref());
     let effective_before_prepare = previous_effective(&home);
+    let effective_identity_before = previous_effective_identity(&home);
     DirBuilder::new()
         .mode(0o700)
         .create(&journal)
@@ -90,6 +192,18 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
             let _ = write_upgrade_result(&home, "failed", &probed_from_version, "", &err);
             err
         })?;
+    // Worker 的 env 不会出现在日后手动执行的 --recover 中。切换之前先保留原请求关联。
+    let request = json!({
+        "logPath": env::var("DSH_ASSISTANT_UPGRADE_LOG").unwrap_or_default(),
+        "fromAppCommit": from_app_commit,
+        "fromDshVersion": probed_from_version,
+        "previousEffectiveAppCommit": effective_before_prepare,
+        "previousEffectiveAssistant": effective_identity_before,
+        "targetRelease": verified_release.as_ref().map(VerifiedRelease::journal_fields),
+        "candidateRepo": candidate.map(|candidate| candidate.dir.join("repo")),
+    });
+    write_journal_file(&journal, "request", &request)?;
+    sync_directory(journal.parent().ok_or("升级日志目录缺少父路径")?)?;
     let outcome = exit_status(
         legacy.env(TRANSACTION_ENV, &journal).status(),
         "deploy/upgrade.sh",
@@ -106,16 +220,6 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
         .filter(|version| !version.is_empty())
         .map(str::to_owned)
         .unwrap_or(probed_from_version);
-    let record_app_commit = record
-        .as_ref()
-        .and_then(|v| v["appCommit"].as_str())
-        .filter(|commit| !commit.is_empty())
-        .map(str::to_owned);
-    let previous_effective_app = record
-        .as_ref()
-        .and_then(|v| v["previousEffectiveAppCommit"].as_str())
-        .filter(|commit| !commit.is_empty())
-        .map(str::to_owned);
     // 只有"脚本成功 AND 事务已提交"才算升级成功；commit() 提交时会把 appCommit 更新为安装后的 HEAD。
     // 判定依据是事务里的阶段，不是脚本退出码：脚本可能在 __upgrade-commit 已经落盘之后
     // 才在收尾（例如最后一行输出）失败，此时 Profile 里就是这次装进去的代码。
@@ -123,61 +227,18 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
     let cold_rebuild = record.as_ref().and_then(|v| v["coldRebuild"].as_object().map(|_| v["coldRebuild"].clone()));
     match outcome {
         Ok(0) if phase_committed => {
-            let to_dsh_version = committed_version(record.as_ref(), dsh_bin.as_deref());
-            let facts = UpgradeFacts {
-                from_app_commit: from_app_commit.map(str::to_owned),
-                // 结束时重新读 HEAD：脚本自己也可能提交了代码。
-                to_app_commit: app_commit(repo),
-                // 提交：装进 Profile 的就是 commit 阶段记下的那个 HEAD。
-                effective_app_commit: record_app_commit,
-                cold_rebuild,
-            };
-            // 先把"已提交"的结果（含 effectiveAppCommit）原子落盘，**再**清理事务目录：
-            // 事务目录是唯一能说清"到底装了什么"的依据，顺序反了或吞掉写入错误都会丢掉它。
-            write_upgrade_result_with(
-                &home,
-                "committed",
-                &from_dsh_version,
-                &to_dsh_version,
-                "升级完成",
-                Some(&facts),
-                effective_dsh_bin(record.as_ref()),
-            )?;
-            remove_journal(&journal)?;
+            finish_committed_with(&home, &journal, "committed", "升级完成", Some(&from_dsh_version), dsh_bin.as_deref())?;
             Ok(0)
         }
         other if phase_committed => {
-            // 已提交但脚本收尾失败：绝不能走回滚分支——rollback 会按"回滚成功"把
-            // status 写成 rolled_back、effective 写成上一版，把已经生效的 B 覆盖丢掉。
-            let to_dsh_version = committed_version(record.as_ref(), dsh_bin.as_deref());
+            // The activation is already committed; publish its actual identity but keep the caller's error.
             let reason = match &other {
                 Ok(code) => format!("升级脚本退出码 {code}"),
                 Err(err) => format!("升级脚本失败（{err}）"),
             };
-            let facts = UpgradeFacts {
-                from_app_commit: from_app_commit.map(str::to_owned),
-                to_app_commit: app_commit(repo),
-                // Profile 里装的就是 commit 阶段记下的那个 HEAD。
-                effective_app_commit: record_app_commit,
-                cold_rebuild,
-            };
             let summary = format!("升级已提交生效，但提交后收尾失败：{reason}");
-            write_upgrade_result_with(
-                &home,
-                "failed",
-                &from_dsh_version,
-                &to_dsh_version,
-                &summary,
-                Some(&facts),
-                effective_dsh_bin(record.as_ref()),
-            )?;
-            // 结果落盘成功后才发现的事务目录才算"已经说清楚了"，顺序不能反。
-            remove_journal(&journal)?;
-            match other {
-                // 原样返回非零退出码：调用方看到的失败原因不变。
-                Ok(code) => Ok(code),
-                Err(err) => Err(err),
-            }
+            finish_committed_with(&home, &journal, "failed", &summary, Some(&from_dsh_version), dsh_bin.as_deref())?;
+            other
         }
         // checkpoint 先将 stopping 写入日志，才会停止服务或切换 Profile。
         // 没有记录时只有准备阶段的临时文件；不能把找不到 pnpm 等失败报成已回滚。
@@ -196,8 +257,9 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
             let summary = format!("升级准备失败（{reason}），未切换服务或 Profile");
             let facts = UpgradeFacts {
                 from_app_commit: from_app_commit.map(str::to_owned),
-                to_app_commit: app_commit(repo),
+                to_app_commit: attempted_app_commit(repo, Some(&request)),
                 effective_app_commit: effective_before_prepare,
+                effective_assistant: effective_identity_before,
                 cold_rebuild: None,
             };
             write_upgrade_result_with(
@@ -216,64 +278,30 @@ pub fn run(repo: &Path, args: &[OsString], from_app_commit: Option<&str>, verifi
             }
         }
         other => {
-            let rollback_result = rollback(repo, &home, &journal);
-            // 回滚成功时跑的是"切换前那一版"，版本取 journal 里 checkpoint 记下的 fromDshVersion；
-            // 回滚失败时状态未定：既不写 effectiveDshBin，也不拿 DSH_BIN/PATH 上那个无关的全局版本
-            // 冒充"已经恢复到的版本"。
-            let to_dsh_version = match &rollback_result {
-                Ok(()) => restored_version(record.as_ref(), dsh_bin.as_deref()),
-                Err(_) => String::new(),
+            let summary = match &other {
+                Ok(0) => "升级脚本缺少提交标记；已恢复原 Profile 与服务状态".to_owned(),
+                Ok(code) => format!("升级失败（退出码 {code}）；已恢复原 Profile 与服务状态"),
+                Err(err) => format!("升级失败（{err}）；已恢复原 Profile 与服务状态"),
             };
-            let to_app_commit = app_commit(repo);
-            match rollback_result {
-                Err(rb_err) => {
-                    // 回滚失败：Profile 与事务快照都还在原地，绝不能说"已恢复到某个 commit"。
-                    let facts = UpgradeFacts {
-                        from_app_commit: from_app_commit.map(str::to_owned),
-                        to_app_commit,
-                        effective_app_commit: None,
-                        cold_rebuild,
-                    };
-                    let summary = format!("升级失败且回滚失败：{rb_err}");
-                    let _ = write_upgrade_result_with(
-                        &home,
-                        "failed",
-                        &from_dsh_version,
-                        &to_dsh_version,
-                        &summary,
-                        Some(&facts),
-                        None,
-                    );
-                    return Err(rb_err);
-                }
-                Ok(()) => {
-                    let facts = UpgradeFacts {
-                        from_app_commit: from_app_commit.map(str::to_owned),
-                        to_app_commit,
-                        // 恢复出来的是"上一次升级确立的那个 commit"，不是本次的 from：
-                        // 连续两次失败回滚时 from 已经跟着 repo HEAD 变了（git pull / --sync）。
-                        effective_app_commit: previous_effective_app,
-                        cold_rebuild,
-                    };
-                    let summary = match &other {
-                        Ok(0) => "升级脚本缺少提交标记，已回滚到原安装".to_owned(),
-                        Ok(code) => format!("升级失败（退出码 {code}），已回滚到原安装"),
-                        Err(err) => format!("升级失败（{err}），已回滚到原安装"),
-                    };
-                    let _ = write_upgrade_result_with(
-                        &home,
-                        "rolled_back",
-                        &from_dsh_version,
-                        &to_dsh_version,
-                        &summary,
-                        Some(&facts),
-                        None,
-                    );
-                    match other {
-                        Ok(0) => Err("升级脚本缺少提交标记，已恢复原安装".into()),
-                        result => result,
-                    }
-                }
+            if let Err(rb_err) = rollback(repo, &home, &journal, &summary) {
+                // 回滚失败：状态未定，保留恢复点，不声称恢复了某个版本。
+                let facts = UpgradeFacts {
+                    from_app_commit: from_app_commit.map(str::to_owned),
+                    to_app_commit: attempted_app_commit(repo, Some(&request)),
+                    effective_app_commit: None,
+                    effective_assistant: None,
+                    cold_rebuild,
+                };
+                let summary = format!("升级失败且回滚失败：{rb_err}");
+                let _ = write_upgrade_result_with(
+                    &home, "failed", &from_dsh_version, "", &summary, Some(&facts), None,
+                );
+                return Err(rb_err);
+            }
+            finish_recovered(repo, &home, &journal)?;
+            match other {
+                Ok(0) => Err(summary),
+                result => result,
             }
         }
     }
@@ -324,7 +352,15 @@ pub(crate) fn probe_dsh_version(dsh_bin: Option<&Path>) -> String {
     let bin = dsh_bin
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("dsh"));
-    let Ok(output) = Command::new(&bin).arg("--version").output() else {
+    probe_dsh_version_with_path(&bin, None)
+}
+
+fn probe_dsh_version_with_path(bin: &Path, service_path: Option<&str>) -> String {
+    let mut command = Command::new(bin);
+    if let Some(path) = service_path.filter(|path| !path.is_empty()) {
+        command.env("PATH", path);
+    }
+    let Ok(output) = command.arg("--version").output() else {
         return String::new();
     };
     if !output.status.success() {
@@ -356,6 +392,7 @@ pub(crate) struct UpgradeFacts {
     pub from_app_commit: Option<String>,
     pub to_app_commit: Option<String>,
     pub effective_app_commit: Option<String>,
+    pub effective_assistant: Option<String>,
     pub cold_rebuild: Option<Value>,
 }
 
@@ -365,6 +402,7 @@ impl UpgradeFacts {
             "fromAppCommit": self.from_app_commit.as_deref(),
             "toAppCommit": self.to_app_commit.as_deref(),
             "effectiveAppCommit": self.effective_app_commit.as_deref(),
+            "effectiveAssistant": self.effective_assistant.as_deref(),
             "coldRebuild": self.cold_rebuild.clone().unwrap_or(Value::Null),
         })
     }
@@ -372,6 +410,11 @@ impl UpgradeFacts {
 
 /// repo 的 HEAD。git 不可用（例如 tarball 安装）或不在仓库里时返回 None，不当作错误。
 pub(crate) fn app_commit(repo: &Path) -> Option<String> {
+    // A file-based Release may live under another Git checkout. Its parent's
+    // revision is not the assistant's release identity.
+    if !repo.join(".git").exists() {
+        return None;
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -417,6 +460,45 @@ pub(crate) fn previous_effective(home: &Path) -> Option<String> {
     }
 }
 
+pub(crate) fn previous_effective_identity(home: &Path) -> Option<String> {
+    let journal = home.join("run/upgrade-transaction");
+    if journal.exists() && !is_current_journal(&journal) {
+        let record = read_journal(&journal).ok().flatten()?;
+        if record["phase"] != "committed" {
+            return None;
+        }
+        let request = read_journal_file(&journal, "request").ok().flatten();
+        return committed_identity(request.as_ref(), journal_string(&record, "appCommit"));
+    }
+    let result = fs::read(home.join("run/upgrade-result.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    result.as_ref().and_then(|result| journal_string(result, "effectiveAssistant")).map(str::to_owned)
+        .or_else(|| {
+            let state = channel::load_state(home);
+            Some(format!("release:{}@sha256:{}", state.current_version?, state.current_sha256?))
+        })
+}
+
+fn requested_release(request: Option<&Value>) -> Option<&Value> {
+    request.and_then(|value| value.get("targetRelease")).filter(|value| value.is_object())
+}
+
+fn committed_identity(request: Option<&Value>, commit: Option<&str>) -> Option<String> {
+    if let Some(release) = requested_release(request) {
+        let tag = journal_string(release, "tag")?;
+        let sha = journal_string(release, "sha256")?;
+        return Some(format!("release:{tag}@sha256:{sha}"));
+    }
+    commit.map(|commit| format!("commit:{commit}"))
+}
+
+fn attempted_app_commit(repo: &Path, request: Option<&Value>) -> Option<String> {
+    if let Some(release) = requested_release(request) {
+        return journal_string(release, "commit").map(str::to_owned);
+    }
+    app_commit(repo)
+}
+
 /// @returns 该事务目录是不是本进程正在执行的那一个（由 TRANSACTION_ENV 指定）。
 fn is_current_journal(journal: &Path) -> bool {
     let Some(current) = env::var_os(TRANSACTION_ENV).map(PathBuf::from) else {
@@ -428,41 +510,109 @@ fn is_current_journal(journal: &Path) -> bool {
     }
 }
 
+fn journal_string<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+    record[key].as_str().filter(|value| !value.is_empty())
+}
+
+fn recover_pending(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
+    match read_journal(journal)?.as_ref().and_then(|record| record["phase"].as_str()) {
+        Some("committed") => finish_committed(home, journal),
+        Some("recovered") | None => finish_recovered(repo, home, journal),
+        Some(_) => {
+            rollback(repo, home, journal, "升级意外中断；已恢复原 Profile 与服务状态")?;
+            finish_recovered(repo, home, journal)
+        }
+    }
+}
+
+/// 恢复已按原状态完成，或在 checkpoint 前中断、尚未切换。先持久化原请求终态，再清理。
+fn finish_recovered(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
+    let request = read_journal_file(journal, "request")?;
+    let record = read_journal(journal)?;
+    let facts = UpgradeFacts {
+        from_app_commit: request.as_ref().and_then(|value| journal_string(value, "fromAppCommit")).map(str::to_owned),
+        to_app_commit: attempted_app_commit(repo, request.as_ref()),
+        effective_app_commit: record.as_ref().or(request.as_ref())
+            .and_then(|value| journal_string(value, "previousEffectiveAppCommit")).map(str::to_owned),
+        effective_assistant: request.as_ref().and_then(|value| journal_string(value, "previousEffectiveAssistant")).map(str::to_owned),
+        cold_rebuild: record.as_ref().and_then(|value| value["coldRebuild"].as_object().map(|_| value["coldRebuild"].clone())),
+    };
+    let log_path = request.as_ref().and_then(|value| journal_string(value, "logPath"));
+    let (status, from, to, summary) = match record.as_ref() {
+        Some(record) if record["phase"] == "recovered" => (
+            "rolled_back",
+            journal_string(record, "fromDshVersion").unwrap_or(""),
+            // 旧事务只验证了 Profile、单元与进程状态，不假定全局 DSH 也被还原。
+            journal_string(record, "verifiedRecoveredDshVersion").unwrap_or(""),
+            journal_string(record, "recoverySummary").ok_or("升级恢复日志缺少结果摘要")?,
+        ),
+        Some(_) => return Err("升级恢复日志尚未进入可结束阶段".into()),
+        None if request.is_some() => (
+            "failed",
+            request.as_ref().and_then(|value| journal_string(value, "fromDshVersion")).unwrap_or(""),
+            "",
+            "升级在准备阶段意外中断，未切换服务或 Profile",
+        ),
+        // 旧版 worker 在 checkpoint 前未落任何请求或版本信息，不能抢占现有结果。
+        None => return remove_journal(journal),
+    };
+    write_upgrade_result_at(home, status, from, to, summary, Some(&facts), None, log_path.unwrap_or(""))?;
+    remove_journal(journal)
+}
+
 /// 残留的"已提交"事务：Profile 已经是新内容，只差结果文件没落盘（提交与清理之间崩溃）。
 /// 幂等补齐 upgrade-result.json（effectiveAppCommit = 事务里 commit 阶段记下的 HEAD），
 /// 写成功后才清理事务目录；写失败就保留事务目录作为唯一依据并报错。
 fn finish_committed(home: &Path, journal: &Path) -> Result<(), String> {
-    let record = read_journal(journal)?.ok_or_else(|| "缺少升级回滚点".to_owned())?;
-    let effective = record["appCommit"]
-        .as_str()
-        .filter(|commit| !commit.is_empty())
-        .map(str::to_owned);
-    let to_app_commit = record["repo"]
-        .as_str()
-        .and_then(|repo| app_commit(Path::new(repo)));
-    let cold_rebuild = record
-        .get("coldRebuild")
-        .filter(|value| value.is_object())
-        .cloned();
-    // 版本同样只信 journal：残留事务里的 targetDshVersion/targetDshBin 是提交时核实过的，
-    // 再去 probe(PATH) 可能读到另一个安装（隔离运行时与全局安装可以不是同一版本）。
-    let to_dsh_version = committed_version(Some(&record), None);
-    let from_dsh_version = record["fromDshVersion"].as_str().unwrap_or("");
-    let facts = UpgradeFacts {
-        // 补齐时已经无法知道这次升级从哪个 HEAD 开始：不猜，写 null。
-        from_app_commit: None,
-        to_app_commit,
-        effective_app_commit: effective,
-        cold_rebuild,
+    finish_committed_with(home, journal, "committed", "升级完成（残留事务补齐结果）", None, None)
+}
+
+fn finish_committed_with(
+    home: &Path,
+    journal: &Path,
+    status: &str,
+    summary: &str,
+    from_dsh_version: Option<&str>,
+    dsh_bin: Option<&Path>,
+) -> Result<(), String> {
+    let record = read_journal(journal)?.ok_or("缺少升级回滚点")?;
+    let request = read_journal_file(journal, "request")?;
+    let release = requested_release(request.as_ref());
+    let effective = if let Some(release) = release {
+        journal_string(release, "commit")
+    } else {
+        journal_string(&record, "appCommit")
     };
-    write_upgrade_result_with(
-        home,
-        "committed",
-        from_dsh_version,
-        &to_dsh_version,
-        "升级完成（残留事务补齐结果）",
-        Some(&facts),
-        record["targetDshBin"].as_str(),
+    let facts = UpgradeFacts {
+        from_app_commit: request.as_ref().and_then(|value| journal_string(value, "fromAppCommit")).map(str::to_owned),
+        to_app_commit: if release.is_some() {
+            effective.map(str::to_owned)
+        } else {
+            journal_string(&record, "repo").and_then(|repo| app_commit(Path::new(repo)))
+        },
+        effective_app_commit: effective.map(str::to_owned),
+        effective_assistant: committed_identity(request.as_ref(), effective),
+        cold_rebuild: record["coldRebuild"].as_object().map(|_| record["coldRebuild"].clone()),
+    };
+
+    // Reapply only activation-owned channel fields. Both state and terminal result
+    // must be durable before deleting the committed journal. Recovery is idempotent.
+    if release.is_some() || effective.is_some() {
+        let mut state = channel::load_state(home);
+        state.current_version = release.and_then(|value| journal_string(value, "tag")).map(str::to_owned);
+        state.current_commit = facts.effective_app_commit.clone();
+        state.current_sha256 = release.and_then(|value| journal_string(value, "sha256")).map(str::to_owned);
+        if release.is_some_and(|value| value["pin"] == true) {
+            state.pinned = state.current_version.clone();
+        }
+        channel::save_state(home, &state)?;
+    }
+    let to_dsh_version = committed_version(Some(&record), dsh_bin);
+    let from_dsh_version = from_dsh_version.unwrap_or_else(|| record["fromDshVersion"].as_str().unwrap_or(""));
+    write_upgrade_result_at(
+        home, status, from_dsh_version, &to_dsh_version, summary,
+        Some(&facts), effective_dsh_bin(Some(&record)),
+        request.as_ref().and_then(|value| journal_string(value, "logPath")).unwrap_or(""),
     )?;
     remove_journal(journal)
 }
@@ -490,13 +640,27 @@ pub(crate) fn write_upgrade_result_with(
     facts: Option<&UpgradeFacts>,
     effective_dsh_bin: Option<&str>,
 ) -> Result<(), String> {
+    let log_path = env::var("DSH_ASSISTANT_UPGRADE_LOG").unwrap_or_default();
+    write_upgrade_result_at(home, status, from_dsh_version, to_dsh_version, summary, facts, effective_dsh_bin, &log_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_upgrade_result_at(
+    home: &Path,
+    status: &str,
+    from_dsh_version: &str,
+    to_dsh_version: &str,
+    summary: &str,
+    facts: Option<&UpgradeFacts>,
+    effective_dsh_bin: Option<&str>,
+    log_path: &str,
+) -> Result<(), String> {
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
     let finished_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_millis() as u64;
-    let log_path = env::var("DSH_ASSISTANT_UPGRADE_LOG").unwrap_or_default();
     let mut payload = json!({
         "status": status,
         "finishedAt": finished_at,
@@ -595,13 +759,38 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     }
     // repo / appCommit 一起落盘：冷重建要按 repo 复核"确实停稳"，rollback 之后也要能说清
     // 恢复出来的 Profile 是哪个应用 commit 的内容。
+    let request = read_journal_file(&journal, "request")?;
     let mut record = json!({ "phase": "stopping", "managed": managed, "running": running,
         "unit": unit.to_str().ok_or("无法编码用户单元路径")?, "unitExists": unit_exists,
         "repo": repo.to_str().ok_or("无法编码仓库路径")?,
-        "appCommit": app_commit(Path::new(repo)),
+        "appCommit": attempted_app_commit(Path::new(repo), request.as_ref()),
         "fromDshVersion": declared_from_version(),
         "previousEffectiveAppCommit": previous_effective(home),
         "wait": wait.as_secs() });
+    let unit_facts = unit_exists.then(|| {
+        read_helper(Path::new(repo), &[OsStr::new("unit-effective"), OsStr::new("--unit"), OsStr::new(UNIT)])
+    }).and_then(Result::ok);
+    let key = |name| unit_facts.as_deref().and_then(|output| helper_field(output, name));
+    let bin = env::var_os("DSH_ASSISTANT_UPGRADE_FROM_BIN")
+        .map(PathBuf::from)
+        .or_else(|| key("dshBin").map(PathBuf::from))
+        .or_else(|| env::var_os("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN").map(PathBuf::from))
+        .filter(|bin| bin.is_absolute());
+    if let Some(bin) = bin {
+        if record["fromDshVersion"] == "" {
+            record["fromDshVersion"] = json!(probe_dsh_version_with_path(&bin, key("envPath")));
+        }
+        record["fromDshBin"] = json!(bin);
+        record["fromDshPath"] = json!(key("envPath"));
+    }
+    if let Some(candidate) = env::var_os("DSH_ASSISTANT_UPGRADE_CANDIDATE") {
+        let candidate = PathBuf::from(candidate);
+        if Path::new(repo).canonicalize().map_err(|error| error.to_string())? != candidate {
+            return Err("升级候选与事务仓库不一致".into());
+        }
+        record["candidateRepo"] = json!(candidate);
+        record["cacheExisted"] = json!(present(&home.join("repo"))?);
+    }
     write_journal(&journal, &record)?;
     if running {
         println!("upgrade: 停止用户服务，进入升级切换");
@@ -610,7 +799,54 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     wait_stopped(Path::new(repo), home, managed, wait)?;
     copy(&home.join(PROFILE), &journal.join("previous-profile"))?;
     record["phase"] = json!("protected");
-    write_journal(&journal, &record)
+    write_journal(&journal, &record)?;
+    activate_cache(home, &journal, &record)
+}
+
+fn activate_cache(home: &Path, journal: &Path, record: &Value) -> Result<(), String> {
+    let Some(candidate) = record["candidateRepo"].as_str() else {
+        return Ok(());
+    };
+    let active = home.join("repo");
+    let next = journal.join("candidate-repo");
+    symlink(candidate, &next).map_err(|error| format!("无法准备助手源码切换：{error}"))?;
+    if record["cacheExisted"] == true {
+        fs::rename(&active, journal.join("previous-repo"))
+            .map_err(|error| format!("无法保存活动助手源码：{error}"))?;
+        sync_directory(journal)?;
+        sync_directory(home)?;
+    }
+    fs::rename(next, active).map_err(|error| format!("无法发布候选助手源码：{error}"))?;
+    sync_directory(home)?;
+    sync_directory(journal)
+}
+
+fn restore_cache(home: &Path, journal: &Path, record: &Value) -> Result<(), String> {
+    let Some(candidate) = record["candidateRepo"].as_str() else {
+        return Ok(());
+    };
+    let active = home.join("repo");
+    let previous = journal.join("previous-repo");
+    let active_is_candidate = fs::read_link(&active).ok().as_deref() == Some(Path::new(candidate));
+    let previous_exists = present(&previous)?;
+    if active_is_candidate {
+        if record["cacheExisted"] == true && !previous_exists {
+            return Err("旧助手源码恢复点缺失；不会报告回滚成功".into());
+        }
+        fs::remove_file(&active).map_err(|error| format!("无法移除失败的候选源码：{error}"))?;
+        sync_directory(home)?;
+    }
+    if previous_exists {
+        if present(&active)? {
+            return Err("活动助手源码不再指向本次候选；不会覆盖其他 checkout".into());
+        }
+        fs::rename(&previous, &active).map_err(|error| format!("无法恢复旧助手源码：{error}"))?;
+        sync_directory(home)?;
+        sync_directory(journal)?;
+    } else if record["cacheExisted"] == true && !present(&active)? {
+        return Err("旧助手源码恢复点缺失；不会报告回滚成功".into());
+    }
+    Ok(())
 }
 
 pub fn commit(args: &[OsString]) -> Result<(), String> {
@@ -621,8 +857,9 @@ pub fn commit(args: &[OsString]) -> Result<(), String> {
     }
     // 提交前再记一次 HEAD：升级结果里的 effectiveAppCommit 就是它——repo 已同步的 commit
     // 与实际装进 Profile 的代码是否一致，靠这两个字段区分。
+    let request = read_journal_file(&journal, "request")?;
     if let Some(repo) = record["repo"].as_str() {
-        record["appCommit"] = json!(app_commit(Path::new(repo)));
+        record["appCommit"] = json!(attempted_app_commit(Path::new(repo), request.as_ref()));
     }
     // 目标运行时由调用方核实后给出：隔离运行时与全局 pnpm/npm 安装可以不是同一个版本，
     // 提交时再去 probe(DSH_BIN/PATH) 就会把旧版本写进 upgrade-result.json。
@@ -686,24 +923,14 @@ fn committed_version(record: Option<&Value>, dsh_bin: Option<&Path>) -> String {
     probe_dsh_version(dsh_bin)
 }
 
-/// 回滚成功后的 toDshVersion：跑的是切换前那一版，取 checkpoint 记下的 fromDshVersion。
-fn restored_version(record: Option<&Value>, dsh_bin: Option<&Path>) -> String {
-    record
-        .and_then(|value| value["fromDshVersion"].as_str())
-        .filter(|version| !version.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| probe_dsh_version(dsh_bin))
-}
 
-/// 结果文件里的 effectiveDshBin：只有"确实切换过去了"才有值。
-fn effective_dsh_bin(record: Option<&Value>) -> Option<&str> {
-    record
-        .and_then(|value| value["targetDshBin"].as_str())
-        .filter(|bin| !bin.is_empty())
-}
 
 /// 冷重建第一步：把 profile 的 node_modules 整份移进事务目录。
 ///
+fn effective_dsh_bin(record: Option<&Value>) -> Option<&str> {
+    record.and_then(|record| journal_string(record, "targetDshBin"))
+}
+
 /// 为什么必须先挪走再装：pnpm 的 file: 依赖是硬链接快照，同路径重装时可能整份沿用旧内容
 /// （pnpm 10 甚至会在非交互环境直接 abort 删除 modules 目录）。挪走是唯一确定有效的刷新方式，
 /// 而且原快照留在事务目录里，回滚时不需要联网、不需要 pnpm。
@@ -795,15 +1022,9 @@ fn is_cross_device(error: &io::Error) -> bool {
     error.raw_os_error() == Some(EXDEV)
 }
 
-fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
-    let Some(mut record) = read_journal(journal)? else {
-        return remove_journal(journal);
-    };
+fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(), String> {
+    let mut record = read_journal(journal)?.ok_or("缺少升级回滚点")?;
     let phase = record["phase"].as_str().ok_or("升级恢复日志缺少阶段")?;
-    if phase == "committed" {
-        // 已提交：Profile 就是新内容，不能回滚。补齐结果文件后再清理（顺序不能反）。
-        return finish_committed(home, journal);
-    }
     let managed = record["managed"]
         .as_bool()
         .ok_or("升级恢复日志缺少服务管理状态")?;
@@ -834,6 +1055,7 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
                 }
             }
             wait_stopped(repo, home, managed, wait)?;
+            restore_cache(home, journal, &record)?;
             restore(
                 &journal.join("previous-profile"),
                 &home.join(PROFILE),
@@ -854,6 +1076,21 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
         }
         "restored" | "stopping" => {}
         _ => return Err("升级恢复日志含未知阶段".into()),
+    }
+    // Restore does not downgrade the shared DSH installation: require proof
+    // that the old launcher's actual version still matches the old Profile.
+    if record["fromDshBin"].is_string() || record["candidateRepo"].is_string() {
+        let expected = record["fromDshVersion"].as_str().filter(|version| !version.is_empty());
+        let current = record["fromDshBin"].as_str()
+            .map(|bin| probe_dsh_version_with_path(Path::new(bin), record["fromDshPath"].as_str()))
+            .unwrap_or_default();
+        if expected != Some(current.as_str()) {
+            return Err(format!(
+                "助手源码与配置已恢复，但无法验证原全局 DSH {}（当前：{}）；请手工检查匹配基线后执行 upgrade --recover，不会自动降级 DSH",
+                expected.unwrap_or("未知"), if current.is_empty() { "不可用" } else { &current },
+            ));
+        }
+        record["verifiedRecoveredDshVersion"] = json!(current);
     }
     if running {
         let unit = unit.as_deref().ok_or("恢复运行状态需要用户单元")?;
@@ -877,7 +1114,10 @@ fn rollback(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
         wait_healthy(repo, home, wait, since)?;
         println!("upgrade: 回滚后旧服务与心跳已恢复");
     }
-    remove_journal(journal)
+    // 结果文件写入失败时重试只补结果，不再次搬 Profile 或覆盖之后的显式停服。
+    record["phase"] = json!("recovered");
+    record["recoverySummary"] = json!(summary);
+    write_journal(journal, &record)
 }
 
 fn wait_stopped(repo: &Path, home: &Path, managed: bool, wait: Duration) -> Result<(), String> {
@@ -985,6 +1225,11 @@ fn read_helper(repo: &Path, args: &[&OsStr]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|error| error.to_string())
 }
 
+fn helper_field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output.lines().filter_map(|line| line.split_once('\t'))
+        .find_map(|(key, value)| (key == name && !value.is_empty()).then_some(value))
+}
+
 fn has_field(output: &str, field: &str) -> bool {
     output.lines().any(|line| line == field)
 }
@@ -1058,7 +1303,11 @@ fn journal_path() -> Result<PathBuf, String> {
 }
 
 fn read_journal(dir: &Path) -> Result<Option<Value>, String> {
-    match fs::read(dir.join("state.json")) {
+    read_journal_file(dir, "state")
+}
+
+fn read_journal_file(dir: &Path, key: &str) -> Result<Option<Value>, String> {
+    match fs::read(dir.join(format!("{key}.json"))) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| format!("升级日志损坏：{error}")),
@@ -1068,7 +1317,11 @@ fn read_journal(dir: &Path) -> Result<Option<Value>, String> {
 }
 
 fn write_journal(dir: &Path, data: &Value) -> Result<(), String> {
-    let tmp = dir.join("state.tmp");
+    write_journal_file(dir, "state", data)
+}
+
+fn write_journal_file(dir: &Path, key: &str, data: &Value) -> Result<(), String> {
+    let tmp = dir.join(format!("{key}.tmp"));
     let outcome = (|| -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -1078,7 +1331,7 @@ fn write_journal(dir: &Path, data: &Value) -> Result<(), String> {
             .open(&tmp)?;
         file.write_all(data.to_string().as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, dir.join("state.json"))?;
+        fs::rename(&tmp, dir.join(format!("{key}.json")))?;
         File::open(dir)?.sync_all()
     })();
     outcome.map_err(|error| format!("保存升级恢复点失败：{error}"))
@@ -1092,7 +1345,67 @@ fn present(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Keep the previous source generation if it belongs to this installation.
+fn keep_previous_source(journal: &Path, home: &Path, record: &Value) -> Result<(), String> {
+    let Some(candidate) = record["candidateRepo"].as_str().map(Path::new) else {
+        return Ok(());
+    };
+    let releases = home.join("assistant-releases");
+    let backup = journal.join("previous-repo");
+    if record["phase"] != "committed"
+        || fs::read_link(home.join("repo")).ok().as_deref() != Some(candidate)
+        || !present(&backup)?
+    {
+        return Ok(());
+    }
+    let previous = releases.join("previous");
+    let old_target = fs::read_link(&previous).ok();
+    // The first previous generation can be a legacy checkout directory; all
+    // subsequent ones are symlinks to already-stable generation paths.
+    if present(&previous)? {
+        let metadata = fs::symlink_metadata(&previous).map_err(|error| error.to_string())?;
+        if metadata.is_dir() {
+            fs::remove_dir_all(&previous).map_err(|error| error.to_string())?;
+        }
+    }
+    fs::rename(backup, &previous).map_err(|error| format!("保留上一版助手源码失败：{error}"))?;
+    sync_directory(&releases)?;
+    sync_directory(journal)?;
+    let previous_target = fs::read_link(previous).ok();
+    if let Some(target) = old_target {
+        if target != candidate && Some(&target) != previous_target.as_ref() {
+            remove_generation(&releases, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_generation(releases: &Path, repo: &Path) -> Result<(), String> {
+    let Some(dir) = repo.parent() else { return Ok(()); };
+    if repo.file_name() == Some(OsStr::new("repo"))
+        && dir.parent() == Some(releases)
+        && dir.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+            name.split_once('-').is_some_and(|(pid, stamp)|
+                pid.parse::<u32>().is_ok() && stamp.parse::<u128>().is_ok())
+        })
+        && present(dir)?
+    {
+        fs::remove_dir_all(dir).map_err(|error| format!("清理旧版助手源码失败：{error}"))?;
+        sync_directory(releases)?;
+    }
+    Ok(())
+}
+
 fn remove_journal(dir: &Path) -> Result<(), String> {
+    let home = dir.parent().and_then(Path::parent).ok_or("升级日志目录缺少数据根")?;
+    let record = read_journal(dir)?;
+    let request = read_journal_file(dir, "request")?;
+    if let Some(record) = record.as_ref() {
+        // Best-effort release retention/cleanup must not replace a verified upgrade outcome.
+        if let Err(err) = keep_previous_source(dir, home, record) {
+            eprintln!("upgrade: {err}");
+        }
+    }
     // 冷重建把旧 node_modules 移进了事务目录：显式先删这一项，提交/回滚都不留残留，
     // 也不会因为一棵大目录树让 remove_dir_all 的失败看起来像"事务还开着"。
     let stale = dir.join("stale-node-modules");
@@ -1101,7 +1414,18 @@ fn remove_journal(dir: &Path) -> Result<(), String> {
             .map_err(|error| format!("清理冷重建备份失败：{error}"))?;
     }
     fs::remove_dir_all(dir).map_err(|error| format!("清理升级恢复点失败：{error}"))?;
-    sync_directory(dir.parent().ok_or("升级日志目录缺少父路径")?)
+    sync_directory(dir.parent().ok_or("升级日志目录缺少父路径")?)?;
+    if let Some(candidate) = record.as_ref().or(request.as_ref())
+        .filter(|record| record["phase"] != "committed")
+        .and_then(|record| record["candidateRepo"].as_str()).map(Path::new)
+    {
+        if fs::read_link(home.join("repo")).ok().as_deref() != Some(candidate) {
+            if let Err(err) = remove_generation(&home.join("assistant-releases"), candidate) {
+                eprintln!("upgrade: {err}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sync_directory(dir: &Path) -> Result<(), String> {
@@ -1128,6 +1452,7 @@ mod tests {
             from_app_commit: Some("synced".into()),
             to_app_commit: Some("synced".into()),
             effective_app_commit: Some("installed".into()),
+            effective_assistant: None,
             cold_rebuild: Some(json!({ "attempted": true, "state": "rebuilt" })),
         };
         let fields = facts.fields();
@@ -1159,7 +1484,6 @@ mod tests {
         // 提交路径：toDshVersion 用 journal 里核实过的目标版本，绝不跟着 DSH_BIN/PATH 走。
         assert_eq!(committed_version(Some(&record), None), "0.2.3-alpha.4");
         // 回滚路径：恢复的是切换前那一版。
-        assert_eq!(restored_version(Some(&record), None), "0.2.3-alpha.3");
         assert_eq!(
             effective_dsh_bin(Some(&record)),
             Some("/nonexistent/release/bin/dsh")

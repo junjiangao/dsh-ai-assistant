@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
-/** 单元已退出且没有本次结果的孤立通知最多保留 10 分钟；仍在运行或已有结果的不丢。 */
+/** 单元已退出且没有本次结果的孤立通知最多保留 10 分钟；仍在运行、等待恢复或已有结果的不丢。 */
 export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
 
 /**
@@ -27,6 +27,7 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
  * @property {number} startedAt
  * @property {string} [fromDshVersion]
  * @property {string} [targetBaseline]
+ * @property {boolean} [recoveryFailureReported]
  * @property {string} unitName
  * @property {string} logPath
  */
@@ -52,7 +53,6 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
  * @property {(chat: { channel: string, account?: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, owner?:string }) => Promise<{ messageId?: string }>} sendDirect
  * @property {CommandRunner} [runner]
  * @property {NodeJS.ProcessEnv} [env]
- * @property {string} [dshBin]
  * @property {string} [dshAssistantBin]
  * @property {number} [retryDelayMs]
  * @property {number} [pollIntervalMs]
@@ -104,7 +104,6 @@ export function createUpgradeManager(options) {
     sendDirect,
     runner = defaultCommandRunner,
     env = process.env,
-    dshBin = env.DSH_BIN && env.DSH_BIN.trim() !== '' ? env.DSH_BIN.trim() : 'dsh',
     dshAssistantBin = env.DSH_ASSISTANT_BIN && env.DSH_ASSISTANT_BIN.trim() !== '' ? env.DSH_ASSISTANT_BIN.trim() : 'dsh-assistant',
     retryDelayMs = 2000,
     pollIntervalMs = 2000,
@@ -119,23 +118,50 @@ export function createUpgradeManager(options) {
   /** @type {Set<string>} */
   const reportingUnits = new Set();
   let disposed = false;
+  let startingUpgrade = false;
+
+  const confirmTTL = 5 * 60 * 1000;
+  /** @type {Map<string,{ id: string, expires: number, plan?: ConfirmedPlan }>} */
+  const pending = new Map();
+  /** @param {string} id @param {string} routeKey @param {string} actor */
+  function consumePlan(id, routeKey, actor) {
+    const key = JSON.stringify([routeKey, actor]);
+    const entry = pending.get(key);
+    if (entry?.id !== id || entry.expires <= clock.now() || !entry.plan) return undefined;
+    pending.delete(key);
+    return entry.plan;
+  }
 
   /**
    * 阶段一：只读预检（`/upgrade` 或 `/upgrade check`）。
-   * @param {{ channel: string }} context
-   * @returns {Promise<{ ok: boolean, canRun: boolean, text: string, currentDshVersion?: string, targetBaseline?: string, needsDshUpdate?: boolean }>}
+   * @param {{ channel: string, routeKey: string, actor: string }} context
    */
-  async function check({ channel }) {
+  async function check({ channel, routeKey, actor }) {
+    for (const [key, entry] of pending) if (entry.expires <= clock.now()) pending.delete(key);
+    if (pending.size >= 1024) return { ok: false, canRun: false, text: '待确认升级计划过多，请稍后重试。' };
+    const key = JSON.stringify([routeKey, actor]);
+    /** @type {{ id: string, expires: number, plan?: ConfirmedPlan }} */
+    const entry = { id: randomBytes(12).toString('hex'), expires: clock.now() + confirmTTL };
+    pending.set(key, entry);
     // 不传 --sync：旧版 Rust CLI 会在 --sync --dry-run 下切换在用的缓存。
     const dryRun = await runner(dshAssistantBin, ['upgrade', '--dry-run', '--check-target', '--home', dshHome], { timeoutMs: 60_000 });
     const parsed = parseDryRunOutput(dryRun.stdout);
-    const { currentVersion: currentDshVersion, target } = parsed;
-    const targetBaseline = target === undefined ? undefined : parsed.targetBaseline;
-    const needsDshUpdate = currentDshVersion === undefined || targetBaseline === undefined
-      ? undefined : currentDshVersion !== targetBaseline;
-    const ok = dryRun.code === 0 && target !== undefined && needsDshUpdate !== undefined;
+    const { plan } = parsed;
+    const currentDshVersion = plan?.currentDsh;
+    const targetBaseline = plan?.dshPin;
+    const needsDshUpdate = plan === undefined ? undefined : plan.currentDsh !== plan.dshPin;
+    const ok = dryRun.code === 0 && plan !== undefined && pending.get(key) === entry;
+    const canRun = ok && needsDshUpdate === false;
+    if (canRun) {
+      entry.plan = plan;
+      entry.expires = clock.now() + confirmTTL;
+    } else if (pending.get(key) === entry) {
+      pending.delete(key);
+    }
     const lines = ['升级预检（只读）'];
-    if (target !== undefined) lines.push(`- 目标助手：${target}`);
+    if (plan?.target.kind === 'release') lines.push(`- 目标助手：Release ${plan.target.tag}（SHA-256 ${plan.target.sha256.slice(0, 12)}）`);
+    else if (plan !== undefined) lines.push(`- 目标助手：${plan.target.kind === 'local' ? '本地源码' : 'Git'} ${plan.target.commit.slice(0, 12)}`);
+    if (plan !== undefined) lines.push(`- 当前助手：${plan.activeAssistant?.replace(/^commit:(.{12}).*/u, '$1').replace(/^release:/u, '') ?? '未记录'}`);
     lines.push(`- 当前 DSH 版本：${currentDshVersion ?? '未知'}`);
     lines.push(`- 目标基线版本：${targetBaseline ?? '未知'}`);
     if (needsDshUpdate === true) {
@@ -149,12 +175,16 @@ export function createUpgradeManager(options) {
     if (parsed.presetCheck !== undefined) lines.push(`- preset 校验：${parsed.presetCheck}`);
     if (parsed.serviceState !== undefined) lines.push(`- 服务状态：${parsed.serviceState}`);
 
-    if (ok) {
+    if (canRun) {
       lines.push('- 预检结论：通过');
       lines.push('');
       lines.push(channel === 'telegram'
-        ? '请点击下方「确认升级」按钮开始维护升级，或点击「取消」。'
-        : '确认执行维护升级请发送：/upgrade run');
+        ? '请使用下方按钮确认或取消本次维护升级（5 分钟内有效）。'
+        : `确认本次维护升级请在 5 分钟内发送：/upgrade run ${entry.id}`);
+      if (channel === 'telegram') lines.push(`也可发送：/upgrade run ${entry.id}`);
+    } else if (ok) {
+      lines.push('- 预检结论：需要更新 DSH 基座，只能在本机终端维护。');
+      lines.push('请在终端执行：dsh-assistant upgrade --maintenance --sync');
     } else {
       const reason = dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
         ? '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本'
@@ -166,8 +196,9 @@ export function createUpgradeManager(options) {
 
     return {
       ok,
-      canRun: ok,
+      canRun,
       text: lines.join('\n'),
+      ...(canRun ? { confirmation: entry.id } : {}),
       ...(currentDshVersion === undefined ? {} : { currentDshVersion }),
       ...(targetBaseline === undefined ? {} : { targetBaseline }),
       ...(needsDshUpdate === undefined ? {} : { needsDshUpdate })
@@ -179,10 +210,31 @@ export function createUpgradeManager(options) {
    * @param {object} input
    * @param {{ channel: string, account?: string, chatId: string, threadId?: string }} input.chat
    * @param {string} input.requestedBy
+   * @param {string} input.routeKey
+   * @param {string} input.confirmation
    * @param {(text: string) => Promise<void>} input.onStarted
    * @returns {Promise<{ started: boolean, text?: string, unitName?: string, logPath?: string }>}
    */
-  async function run({ chat, requestedBy, onStarted }) {
+  async function run({ chat, requestedBy, routeKey, confirmation, onStarted }) {
+    if (startingUpgrade) return { started: false, text: '已有升级任务正在启动。发送 /upgrade status 查看进度。' };
+    const plan = consumePlan(confirmation, routeKey, requestedBy);
+    if (!plan) return { started: false, text: '升级确认已失效或缺少计划。请先发送 /upgrade check 获取新确认，再按提示执行。' };
+    startingUpgrade = true;
+    try {
+      return await startChecked(plan, chat, requestedBy, onStarted);
+    } finally {
+      startingUpgrade = false;
+    }
+  }
+
+  /**
+   * @param {ConfirmedPlan} plan
+   * @param {Parameters<typeof run>[0]['chat']} chat
+   * @param {string} requestedBy
+   * @param {Parameters<typeof run>[0]['onStarted']} onStarted
+   * @returns {ReturnType<typeof run>}
+   */
+  async function startChecked(plan, chat, requestedBy, onStarted) {
     // 1. 重入保护：检查活跃升级单元、事务目录与未结束的升级通知。
     const active = await detectActiveUpgrade();
     if (active !== undefined) {
@@ -201,8 +253,8 @@ export function createUpgradeManager(options) {
       };
     }
 
-    const fromDshVersion = await detectDshVersion();
-    // 目标由独立升级进程重新解析，不把当前 checkout 的旧基线记为目标。
+    const fromDshVersion = plan.currentDsh;
+    const targetBaseline = plan.dshPin;
     const startedAt = clock.now();
     const stamp = formatStamp(startedAt) + '-' + randomBytes(2).toString('hex');
     const unitName = `dsh-assistant-upgrade-${stamp}`;
@@ -219,7 +271,8 @@ export function createUpgradeManager(options) {
       },
       requestedBy,
       startedAt,
-      ...(fromDshVersion === undefined ? {} : { fromDshVersion }),
+      fromDshVersion,
+      targetBaseline,
       unitName,
       logPath
     };
@@ -230,11 +283,11 @@ export function createUpgradeManager(options) {
     // 4. 在拉起独立升级单元前立即回复聊天，避免服务停止后用户收不到启动回执。
     const startLines = [
       '🚀 已开始维护升级：',
-      '1. 检查并按需更新 DSH 版本',
+      '1. 复核 DSH 版本（聊天升级不更改基座）',
       '2. 执行维护升级与自检',
       '',
       `升级单元：${unitName}`,
-      '服务将短暂重启，恢复后会自动向本聊天回报最终结果。期间可用 /upgrade status 查看进度。'
+      '这是停机维护，升级时聊天通道会短暂断开。通道恢复后向本聊天回报结果；在线时可用 /upgrade status 查询。'
     ];
     await onStarted(startLines.join('\n'));
 
@@ -257,12 +310,15 @@ export function createUpgradeManager(options) {
       'upgrade',
       '--maintenance',
       '--sync',
+      '--no-upgrade-dsh',
+      '--expect-target',
+      JSON.stringify(plan),
       '--home',
       dshHome
     ];
     const launched = await runner('systemd-run', spawnArgs, { timeoutMs: 15_000 });
     if (launched.code !== 0) {
-      removeFileQuietly(noticePath);
+      if (readNotice()?.unitName === unitName) removeFileQuietly(noticePath);
       const reason = extractFailureReason(launched);
       audit.record('command-upgrade-spawn-failed', {
         channel: chat.channel,
@@ -316,12 +372,15 @@ export function createUpgradeManager(options) {
       }
 
       const fresh = readFreshResult(notice);
-      if (fresh !== undefined) {
+      const waitingForRecovery = existsSync(transactionDir) && (fresh === undefined || fresh.status === 'failed');
+      if (fresh !== undefined && !waitingForRecovery) {
         return formatResultReport(fresh, notice.logPath);
       }
 
       const lines = [
-        'ℹ️ 升级任务已结束，但尚未检测到结果记录',
+        waitingForRecovery ? '⚠️ 升级尚未恢复；请在本机运行 dsh-assistant upgrade --recover'
+          : 'ℹ️ 暂未收到本次升级的结果',
+        ...(fresh === undefined ? [] : [formatResultReport(fresh, notice.logPath)]),
         `- 升级单元：${notice.unitName}（${unitState}）`,
         `- 开始时间：${formatTime(notice.startedAt)}`
       ];
@@ -358,13 +417,29 @@ export function createUpgradeManager(options) {
       // 单元在运行就继续等；只有“单元已退出却无结果”才有短暂的收尾等待。
       while (!disposed && readNotice()?.unitName === notice.unitName) {
         result = readFreshResult(notice);
+        if (existsSync(transactionDir) && (result === undefined || result.status === 'failed')) {
+          // 回滚失败也要通知，但保留本次请求供 --recover 的最终结果接着回推。
+          const current = readNotice();
+          if (result?.status === 'failed' && current?.unitName === notice.unitName && !current.recoveryFailureReported) {
+            const text = formatResultReport(result, notice.logPath, false)
+              + '\n恢复尚未完成。请在本机运行 dsh-assistant upgrade --recover。';
+            if (!await deliverWithRetry(notice.chat, text, notice.requestedBy)) return false;
+            const latest = readNotice();
+            if (latest?.unitName !== notice.unitName) return false;
+            writeJsonAtomicSync(noticePath, { ...latest, recoveryFailureReported: true });
+          }
+          terminalChecks = 0;
+          await sleep(pollIntervalMs);
+          continue;
+        }
         if (result !== undefined) break;
         unitState = await queryUnitState(notice.unitName);
         if (unitState === 'active' || unitState === 'activating') {
           terminalChecks = 0;
         } else {
           result = readFreshResult(notice); // 查询单元期间可能刚写入最终结果。
-          if (result !== undefined) break;
+          if (existsSync(transactionDir)) continue;
+          if (result !== undefined) break; // 查询时升级器可能刚建立事务。
           if (clock.now() - notice.startedAt > UPGRADE_NOTICE_TTL_MS) {
             if (readNotice()?.unitName === notice.unitName) removeFileQuietly(noticePath);
             return false;
@@ -400,6 +475,7 @@ export function createUpgradeManager(options) {
   /** @returns {void} */
   function dispose() {
     disposed = true;
+    pending.clear();
   }
 
   /**
@@ -420,14 +496,6 @@ export function createUpgradeManager(options) {
       }
     }
     return false;
-  }
-
-  /** @returns {Promise<string | undefined>} */
-  async function detectDshVersion() {
-    const res = await runner(dshBin, ['--version'], { timeoutMs: 10_000 });
-    if (res.code !== 0) return undefined;
-    const lines = res.stdout.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
-    return lines.at(-1);
   }
 
   /** @returns {Promise<string | undefined>} */
@@ -505,6 +573,7 @@ export function createUpgradeManager(options) {
       startedAt: value.startedAt,
       ...(typeof value.fromDshVersion === 'string' ? { fromDshVersion: value.fromDshVersion } : {}),
       ...(typeof value.targetBaseline === 'string' ? { targetBaseline: value.targetBaseline } : {}),
+      ...(value.recoveryFailureReported === true ? { recoveryFailureReported: true } : {}),
       unitName: value.unitName,
       logPath: value.logPath
     };
@@ -531,7 +600,7 @@ export function createUpgradeManager(options) {
       summary: value.summary,
       ...(typeof value.fromDshVersion === 'string' && value.fromDshVersion !== '' ? { fromDshVersion: value.fromDshVersion } : {}),
       ...(typeof value.toDshVersion === 'string' && value.toDshVersion !== '' ? { toDshVersion: value.toDshVersion } : {}),
-      ...(typeof value.logPath === 'string' && value.logPath !== '' ? { logPath: value.logPath } : {})
+      ...(typeof value.logPath === 'string' ? { logPath: value.logPath } : {})
     };
   }
 
@@ -541,34 +610,48 @@ export function createUpgradeManager(options) {
    */
   function readFreshResult(notice) {
     const result = readResult();
-    if (result === undefined || result.finishedAt < notice.startedAt) return undefined;
-    if (result.logPath !== undefined && result.logPath !== notice.logPath) return undefined;
-    return result;
+    if (result === undefined) return undefined;
+    // 明确记录路径的 worker 用原请求标识匹配；掉电后的系统时间可能倒退。
+    if (result.logPath !== undefined) return result.logPath === notice.logPath ? result : undefined;
+    return result.finishedAt >= notice.startedAt ? result : undefined;
   }
 
-  return { check, run, status, reportPostRestart, dispose };
+  return { check, run, status, reportPostRestart, dispose, consumePlan };
+}
+
+/** @typedef {{schema:1,target:{kind:'git'|'local',commit:string}|{kind:'release',tag:string,sha256:string},dshPin:string,currentDsh:string,activeAssistant:string|null}} ConfirmedPlan */
+
+/** @param {string} json @returns {ConfirmedPlan | undefined} */
+function parseConfirmedPlan(json) {
+  try {
+    const plan = JSON.parse(json);
+    const target = plan?.target;
+    if (plan?.schema !== 1 || typeof plan.dshPin !== 'string' || !plan.dshPin ||
+        typeof plan.currentDsh !== 'string' || !plan.currentDsh ||
+        !(plan.activeAssistant === null || typeof plan.activeAssistant === 'string')) return undefined;
+    if (target?.kind === 'release') {
+      if (typeof target.tag !== 'string' || !target.tag || typeof target.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(target.sha256)) return undefined;
+    } else if (target?.kind === 'git' || target?.kind === 'local') {
+      if (typeof target.commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(target.commit)) return undefined;
+    } else return undefined;
+    return plan;
+  } catch { return undefined; }
 }
 
 /**
  * 解析 `dsh-assistant upgrade --dry-run` 输出里的关键字段。
  * @param {string} output
- * @returns {{ target?: string, targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }}
+ * @returns {{ plan?: ConfirmedPlan, source?: string, presetCheck?: string, serviceState?: string }}
  */
 export function parseDryRunOutput(output) {
-  /** @type {{ target?: string, targetBaseline?: string, currentVersion?: string, needsDshUpdate?: boolean, source?: string, presetCheck?: string, serviceState?: string }} */
+  /** @type {{ plan?: ConfirmedPlan, source?: string, presetCheck?: string, serviceState?: string }} */
   const parsed = {};
   for (const rawLine of output.split(/\r?\n/u)) {
     const line = rawLine.trim();
-    const targetMatch = /^upgrade: 目标助手\s+(.+)$/u.exec(line);
-    if (targetMatch?.[1]) parsed.target = targetMatch[1];
-    const baselineMatch = /项目基线\s+(\S+)/u.exec(line);
-    if (baselineMatch?.[1]) parsed.targetBaseline = baselineMatch[1];
-
-    const versionMatch = /当前版本\s+([^\s（(]+)/u.exec(line);
-    if (versionMatch?.[1]) parsed.currentVersion = versionMatch[1];
-    if (line.includes('当前版本')) {
-      if (line.includes('需要安装')) parsed.needsDshUpdate = true;
-      else if (line.includes('已匹配')) parsed.needsDshUpdate = false;
+    const planMatch = /^upgrade: target-plan (.+)$/u.exec(line);
+    if (planMatch?.[1]) {
+      const plan = parseConfirmedPlan(planMatch[1]);
+      if (plan) parsed.plan = plan;
     }
 
     const sourceMatch = /DSH 来源\s+(.+)$/u.exec(line);

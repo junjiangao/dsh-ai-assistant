@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ const HELP: &str = "\
 
 更新 dsh-assistant CLI 本身（默认安装到 ~/.local/bin/dsh-assistant）。
   --from-release  从 GitHub Releases 下载匹配当前架构的预编译二进制，校验 --version 后原子替换
-  --from-source   使用或同步源码仓库，运行 cargo install --root <bin-dir 上级> --path <仓库> --locked
+  --from-source   使用本地源码，或在独立临时目录拉取源码；不会同步助手实例的 repo 缓存
 默认优先检查 Release，若无匹配产物则自动回退到 --from-source。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,27 +313,22 @@ fn update_from_source(
     repo_ref: &str,
     explicit_remote: bool,
 ) -> Result<(), String> {
-    let cache = home.join("repo");
-    let repo = if let Some(dir) = explicit_repo {
-        let root = repo_root(Some(dir), home)?
-            .ok_or_else(|| format!("{} 不是有效的项目 checkout", dir.display()))?;
-        root
+    let cache = home.join("repo").canonicalize().ok();
+    let local = if let Some(dir) = explicit_repo {
+        repo_root(Some(dir), home)?
     } else if explicit_remote {
-        sync_repo_cache(home, repo_url, repo_ref)?
+        None
     } else {
-        match repo_root(None, home)? {
-            Some(root) => {
-                let is_cache = cache
-                    .canonicalize()
-                    .ok()
-                    .is_some_and(|c| c == root);
-                if is_cache {
-                    sync_repo_cache(home, repo_url, repo_ref)?
-                } else {
-                    root
-                }
-            }
-            None => sync_repo_cache(home, repo_url, repo_ref)?,
+        repo_root(None, home)?.filter(|root| Some(root) != cache.as_ref())
+    };
+    let temporary;
+    let repo = match local {
+        Some(root) => root,
+        None => {
+            // CLI 更新与聊天服务版本独立。无论服务缓存是不是活动版本指针，
+            // 都不在其中执行 fetch/checkout，也不把临时源码发布为服务配置。
+            temporary = SourceCheckout::create()?;
+            sync_repo_cache(&temporary.0, repo_url, repo_ref)?
         }
     };
 
@@ -365,6 +360,29 @@ fn update_from_source(
         install_root.join("bin/dsh-assistant").display()
     );
     Ok(())
+}
+
+struct SourceCheckout(PathBuf);
+
+impl SourceCheckout {
+    fn create() -> Result<Self, String> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("无法读取当前时间：{error}"))?
+            .as_nanos();
+        let path = env::temp_dir().join(format!("dsh-assistant-source-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| format!("无法创建 self-update 的临时源码目录：{error}"))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for SourceCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn github_slug(repo_url: &str) -> Option<String> {
