@@ -146,6 +146,12 @@ sync_repository() {
     say "install: --offline 复用本地缓存 $REPO_ROOT（跳过 Git 同步）"
     return 0
   fi
+  # 版本化部署的 repo 指向当前运行代，不能在其目录里 fetch/checkout。
+  # 也拦住断开的链接；要部署新版本应走带回滚的升级事务。
+  if [ -L "$REPO_ROOT" ]; then
+    echo "install: repo 是已安装版本的符号链接；更新请使用 dsh-assistant upgrade --maintenance --sync" >&2
+    exit 1
+  fi
   if [ "$DRY_RUN" -eq 1 ] && [ ! -d "$REPO_ROOT" ]; then
     say "  + 同步 $REPO_URL（$REPO_REF）到 $REPO_ROOT（dry-run 不执行；后续计划按当前 checkout 打印）"
     REPO_ROOT="$SOURCE_ROOT"

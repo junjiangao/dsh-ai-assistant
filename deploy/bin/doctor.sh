@@ -2,13 +2,15 @@
 # 一页诊断：先跑插件的 --doctor，再补一条"仅监听 loopback"检查（插件看不到端口）。
 set -uo pipefail
 
+# 单元诊断客户端使用初始工具路径，避免被实例的 env 配置遮蔽。
+DIAGNOSTIC_PATH="$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # 固定助理数据根：从 dsh 进程里跑这些脚本时环境常带 DSH_HOME=~/.dsh（桌面 Web 的数据根），
 # 沿用它会读错/写错目录。--home / --dsh-bin 或同名环境变量可覆盖。
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
-      printf '%s\n' '用法：doctor.sh [--home <数据根>] [--dsh-bin <dsh 路径>]'
+      printf '%s\n' '用法：doctor.sh [--home <数据根>] [--dsh-bin <dsh 路径>]（含运行中与下次启动的服务工具链检查）'
       exit 0 ;;
     --home)
       [ "$#" -ge 2 ] || { echo "doctor: --home 需要目录参数" >&2; exit 2; }
@@ -226,84 +228,11 @@ else
   fi
 fi
 
-# systemd 单元有效 PATH 检查：确认包含可执行 node、pnpm 及 ~/.local/bin。
-if command -v systemctl >/dev/null 2>&1; then
-  unit_load="$(systemctl --user show dsh-assistant.service -p LoadState --value 2>/dev/null || true)"
-  if [ "$unit_load" = "loaded" ]; then
-    unit_env="$(systemctl --user show dsh-assistant.service -p Environment --value 2>/dev/null || true)"
-    if command -v node >/dev/null 2>&1; then
-      path_check="$(node -e '
-        const fs = require("node:fs");
-        const path = require("node:path");
-        const raw = process.argv[1] || "";
-        const targetHome = process.argv[2] || "";
-        const fallbackUserHome = process.argv[3] || "";
-        const envMap = {};
-        let i = 0;
-        while (i < raw.length) {
-          while (i < raw.length && /\s/.test(raw[i])) i++;
-          if (i >= raw.length) break;
-          let token = "";
-          let inQuotes = false;
-          while (i < raw.length) {
-            const ch = raw[i++];
-            if (ch === "\"") { inQuotes = !inQuotes; continue; }
-            if (ch === "\\" && inQuotes && i < raw.length) { token += raw[i++]; continue; }
-            if (/\s/.test(ch) && !inQuotes) break;
-            token += ch;
-          }
-          const eq = token.indexOf("=");
-          if (eq > 0) envMap[token.slice(0, eq)] = token.slice(eq + 1);
-        }
-        if (envMap.DSH_HOME && targetHome && path.resolve(envMap.DSH_HOME) !== path.resolve(targetHome)) {
-          process.stdout.write("OTHER_INSTANCE\n");
-          process.exit(0);
-        }
-        const pathVal = envMap.PATH || "";
-        const dirs = pathVal.split(":").filter(Boolean);
-        const isExec = (p) => {
-          try {
-            const st = fs.statSync(p);
-            return st.isFile() && (st.mode & 0o111) !== 0;
-          } catch { return false; }
-        };
-        const hasNode = dirs.some((d) => isExec(path.join(d, "node")));
-        const hasPnpm = dirs.some((d) => isExec(path.join(d, "pnpm")));
-        const userHome = envMap.HOME || fallbackUserHome;
-        const expectedLocalBin = userHome ? path.resolve(path.join(userHome, ".local", "bin")) : "";
-        const hasLocalBin = dirs.some((d) => {
-          if (expectedLocalBin && path.resolve(d) === expectedLocalBin) return true;
-          try {
-            return expectedLocalBin && fs.realpathSync(d) === fs.realpathSync(expectedLocalBin);
-          } catch { return false; }
-        });
-        const missing = [];
-        if (!hasNode) missing.push("node");
-        if (!hasPnpm) missing.push("pnpm");
-        if (!hasLocalBin) missing.push("~/.local/bin");
-        if (missing.length === 0) process.stdout.write("OK\n");
-        else process.stdout.write(`MISSING\t${missing.join(", ")}\n`);
-      ' "$unit_env" "$DSH_HOME" "$HOME" 2>/dev/null || echo "SKIP")"
-      case "$path_check" in
-        OK)
-          echo "✅ 单元 PATH：包含 node、pnpm 与 ~/.local/bin" ;;
-        OTHER_INSTANCE)
-          echo "⚠️ 单元 PATH：已加载的 dsh-assistant.service 指向其他数据根，跳过检查" ;;
-        MISSING*)
-          missing_items="${path_check#MISSING	}"
-          echo "❌ 单元 PATH：缺少 ${missing_items}" >&2
-          status=1 ;;
-        *)
-          echo "⚠️ 单元 PATH：无法解析单元环境，跳过检查" ;;
-      esac
-    else
-      echo "⚠️ 单元 PATH：node 不可用，跳过检查"
-    fi
-  else
-    echo "⚠️ 单元 PATH：未检测到已加载的 dsh-assistant.service，跳过检查"
-  fi
+# 只核验工具可执行路径；不启动工具、不引入服务以外的 PATH。
+if PATH="$DIAGNOSTIC_PATH" command -v node >/dev/null 2>&1; then
+  PATH="$DIAGNOSTIC_PATH" node "$REPO_ROOT/deploy/doctor-toolchain.mjs" "$DSH_HOME" || status=1
 else
-  echo "⚠️ 单元 PATH：systemctl 不可用，跳过检查"
+  echo "⚠️ 单元工具链：诊断端 node 不可用，无法核对服务环境"
 fi
 
 exit "$status"

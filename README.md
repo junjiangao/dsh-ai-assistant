@@ -130,7 +130,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 - `/usage [turn|session]` 查看最近已完成回合或当前会话的用量
 - `/retry`：重试最近一次失败或中断的请求
 - `/notify [here|off|auto|status]` 管理定时任务结果的默认 IM 推送目标
-- `/upgrade [check|run|status]`：两阶段升级（仅限私聊 owner 或单 owner / 群管理员）。默认 `/upgrade` 或 `/upgrade check` 只读检查 DSH 版本与 `upgrade --dry-run` 预检；确认后（Telegram 内联按钮或 `/upgrade run`）通过独立 `systemd-run --user` 单元脱离服务 cgroup 执行维护升级，服务重启后自动向原聊天回报结果，期间可用 `/upgrade status` 查看进度与日志尾部
+- `/upgrade [check|run <确认码>|status]`：两阶段升级（仅限私聊 owner 或单 owner / 群管理员）。默认 `/upgrade` 或 `/upgrade check` 只读预检当前 DSH 及升级目标（DSH pin 不一致时只允许本地终端维护）；只有确认同一目标（Telegram 内联按钮或 `/upgrade run <确认码>`）后才通过独立 `systemd-run --user` 单元脱离服务 cgroup 执行维护升级，服务重启后自动向原聊天回报结果，期间可用 `/upgrade status` 查看进度与日志尾部
 
 完整命令、作用范围与 Telegram／企微兼容规则见[消息通道命令与设置](docs/design/im-command-and-settings-plan.md)。
 

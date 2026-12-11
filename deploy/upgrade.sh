@@ -39,6 +39,7 @@ UNIT_NAME="dsh-assistant.service"
 WAIT_SECONDS="${UPGRADE_WAIT_SECONDS:-60}"
 DRY_RUN=0
 CHECK_TARGET_BASELINE=""
+EXPECTED_CURRENT_DSH=""
 MAINTENANCE=0
 NO_RESTART=0
 NO_SYSTEMD=0
@@ -59,6 +60,9 @@ while [ "$#" -gt 0 ]; do
     --check-target-baseline)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "--check-target-baseline 缺少目标版本"
       CHECK_TARGET_BASELINE="$2"; shift ;;
+    --expected-current-dsh)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--expected-current-dsh 缺少预检版本"
+      EXPECTED_CURRENT_DSH="$2"; shift ;;
     --maintenance) MAINTENANCE=1 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-systemd) NO_SYSTEMD=1 ;;
@@ -269,6 +273,9 @@ fi
 KIND="$(kv "$plan_out" kind)"
 DSHBIN="$(kv "$plan_out" dshbin)"
 DSHVERSION="$(kv "$plan_out" dshversion)"
+if [ -n "$EXPECTED_CURRENT_DSH" ] && [ "$DSHVERSION" != "$EXPECTED_CURRENT_DSH" ]; then
+  die "当前服务的 DSH 版本已变化；请重新预检并确认"
+fi
 VERSIONMATCH="$(kv "$plan_out" versionmatch)"
 TREE="$(kv "$plan_out" tree)"
 WEBAPP="$(kv "$plan_out" webapp)"
@@ -287,6 +294,7 @@ SOURCETARGETFROM="$(kv "$plan_out" sourcetargetfrom)"
 # journal 里的 fromDshVersion 用预检核实过的当前版本：提交、收尾失败与残留事务补全都从
 # journal 读，不再等到那时去盲探 DSH_BIN/PATH（隔离运行时与全局安装可以不是同一个版本）。
 export DSH_ASSISTANT_UPGRADE_FROM_VERSION="$DSHVERSION"
+export DSH_ASSISTANT_UPGRADE_FROM_BIN="$DSHBIN"
 
 [ -n "$DSHBIN" ] || die "预检没有给出 dsh 路径"
 case "$KIND" in
