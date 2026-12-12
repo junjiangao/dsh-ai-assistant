@@ -337,3 +337,20 @@ DSH 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中
 停止超时或清理失败会显示 `quarantined` 并保留该 ID，避免新连接与旧资源争用。此时使用 `dsh-assistant service restart` 恢复；迟到的 stop 返回也不会自动解除隔离。单通道热停用不会停止 Web、其他通道或进程 watchdog。
 
 JavaScript 代码版本更新受 Node.js ESM 缓存影响，仍使用 `dsh-assistant upgrade --maintenance` 完成受管重启。热启停与配置重载不替代升级事务和失败回滚。
+
+## 消息通道临时权限
+
+`/permission` 查询及原有会话权限切换不变。若需要从 Telegram、企业微信或 Discord 私聊临时切换，将预设和任务写在同一条消息，例如：
+
+```text
+/permission temp read-only 整理这个工作区的配置差异，不修改文件
+/permission temp workspace-write 把本次整理结果保存为工作区里的 notes.md
+```
+
+此功能默认关闭。在实例的 Profile 为 `channel-core` 原有 `config` 增加
+`temporaryPermissionPresets: [read-only, workspace-write]`（按所需选其中一项或两项），保留原有配置。只接受宿主当前目录中名称、沙箱模式匹配且审批为 `ask` 的原生预设；不支持 Full access 或 Auto。不自动调整宿主的审批策略。
+
+- 仅白名单本人在当前已有会话的私聊使用，绑定原账号、聊天、话题及会话。不会转给群聊、其他角色、定时任务或其他会话。普通消息、Web 和原生权限设置不继承该授权。
+- 这条消息按独立回合排队，5 分钟内开始才有效；一轮结束或取消后权利失效。重启或授权失效后，尚未开始的临时任务不会退回原模式执行。混入插话的后续步骤不会继承临时权限。
+- `workspace-write` 不附带额外可写目录。临时权限只用于本机，不适用于已经选定远端的会话或本轮的跨主机工具调用。临时回合不启动后台 Bash 或持久终端，依旧遵守 DSH 单次显式审批。
+- 按 DSH 0.3.0-rc.1 的执行主机契约核对并做模拟回归，未连接真实消息平台或远程主机。

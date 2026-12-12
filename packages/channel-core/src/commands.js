@@ -1,3 +1,4 @@
+import { isTemporaryRequestId } from './temporary-permission.js';
 import { deliveryCode } from './stores.js';
 import { roleWorkspaceDir } from './entry-session.js';
 import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
@@ -38,7 +39,7 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'queue', input: '<消息>', description: '将本条消息排队提交' },
   { name: 'steer', input: '<消息>', description: '将本条消息插入当前回合' },
   { name: 'plan', input: '[off|消息]', description: '切换 Harness 计划模式' },
-  { name: 'permission', input: '[预设]', description: '查询或切换允许的会话权限' },
+  { name: 'permission', input: '[预设 | temp 预设 任务]', description: '查询或切换会话权限；temp 只用于当前私聊的一轮' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
   { name: 'goal', input: '[目标|clear|edit 目标|pause|resume]', description: '查看、创建或管理 Harness 目标' },
@@ -751,7 +752,9 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
     const agent = resolved.agent;
     if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
-    const last = lastUserMessage(agent);
+    const entry = lastUserEntry(agent);
+    if (isTemporaryRequestId(entry?.source?.rpcId)) return '上一条是临时权限任务，请用 /permission temp 重新提交。';
+    const last = entry?.content;
     if (last === undefined) return '这个会话里还没有可以重放的消息。';
     const oldRequest = 'retry:' + event.channel + ':' + event.rawId;
     if ((agent.session?.snapshotEvents?.() ?? []).some((/** @type {any} */ item) =>
@@ -999,6 +1002,11 @@ export function sessionUsage(agent, /** @type {number|undefined} */ turn = undef
  * @returns {any[] | undefined}
  */
 export function lastUserMessage(agent) {
+  return lastUserEntry(agent)?.content;
+}
+
+/** @param {{ session?: any }} agent */
+function lastUserEntry(agent) {
   const session = agent?.session;
   const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : [];
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -1007,7 +1015,7 @@ export function lastUserMessage(agent) {
     if (event.data?.source?.kind !== 'user') continue;
     const content = event.data?.content;
     if (!Array.isArray(content) || content.length === 0) continue;
-    return content;
+    return event.data;
   }
   return undefined;
 }

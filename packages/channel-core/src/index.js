@@ -27,6 +27,7 @@ import { createQuestions } from './questions.js';
 import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { createSessionControls } from './session-controls.js';
+import { mountTemporaryPermissions } from './temporary-permission.js';
 import { ChannelStores } from './stores.js';
 import { parseRouteKey, routeKey as routeKeyOf, systemClock } from './util.js';
 import { canonicalWorkspacePath, ensureWorkspace, createSessionInWorkspace, attachSessionWorkspace } from './workspace.js';
@@ -298,6 +299,9 @@ export function mount(ctx, rawConfig = {}, io={}) {
   const roleWorkspaces=serviceFacade(()=>roleService()?.workspaces,defaultWorkspaces);
   const entrySettings = createEntrySettings(join(config.channelsDir, 'entry-settings.json'), logger.warn);
   const sessionControls = createSessionControls(ctx);
+  const temporaryPermissions = mountTemporaryPermissions(ctx, {
+    presets: rawConfig.temporaryPermissionPresets ?? [], now: clock.now, warn: logger.warn
+  });
   /** @param {import('./entry-settings.js').EntryRoute} route */
   function entryPolicy(route) {
     const adapter = adapterFor(route.channel);
@@ -411,7 +415,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
     notify
   });
   const inbound = createInbound({
-    sessionAllowed,config, isAuthorized, transformInbound:extensions.transformInbound,
+    sessionAllowed,config, isAuthorized, temporaryPermissions, transformInbound:extensions.transformInbound,
     nativeReplies: {
       open: async (event, queued, options) => {
         const adapter = adapterFor(event.channel);
@@ -480,7 +484,14 @@ export function mount(ctx, rawConfig = {}, io={}) {
     if(owned.lifecycle.phase!=='active' && !(owned.lifecycle.phase==='draining' && continuation))return;
     void owned.lifecycle.run(action,{continuation}).catch(error=>{if(owned.lifecycle.phase==='active')logger.warn('出站事件失败：'+String(error));});
   }
-  ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ event)=>dispatchSession(session?.id,()=>outbound.onSessionEvent(session,event)),{global:true});
+  ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
+    const notice = event?.type === 'turn/end' && event.data?.reason?.kind === 'blocked' && session
+      ? temporaryPermissions.takeBlock(session,event.data.turn) : undefined;
+    // The native Session still records "blocked"; only the owner-facing
+    // result explains why the transient request was refused.
+    const delivery = notice ? {...event,data:{...event.data,reason:{kind:'error',error:{code:'TEMP_PERMISSION',message:notice}}}} : event;
+    dispatchSession(session?.id,()=>outbound.onSessionEvent(session,delivery));
+  }, {global:true});
   ctx.on('agent/assistant-stream',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id ?? payload?.agent?.session?.id,()=>outbound.onAssistantStream(payload)),{global:true});
   ctx.on('agent/inbox/claimed',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputClaim(payload)),{global:true});
   ctx.on('agent/inbox/discarded',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputDiscard(payload)),{global:true});
