@@ -311,13 +311,13 @@ export function createWecomBotTransport({
     sendMessage({ chatId, text, proactive }) {
       return send(chatId, async () => ({ msgtype: 'markdown', markdown: { content: text } }), proactive);
     },
-    /** @param {{chatId:string,path:string,proactive?:boolean}} input */
-    sendDocument({ chatId, path, proactive }) {
+    /** @param {{chatId:string,path:string,proactive?:boolean,sha256?:string}} input */
+    sendDocument({ chatId, path, proactive, sha256 }) {
       return send(chatId, async (ws) => {
         const mediaId = await uploadBotFile(path, (cmd, body) => {
           if (socket !== ws || !subscribed) throw new Error('channel-wecom: 上传期间智能机器人连接已更换');
           return request(ws, cmd, body);
-        });
+        }, sha256);
         return { msgtype: 'file', file: { media_id: mediaId } };
       }, proactive);
     },

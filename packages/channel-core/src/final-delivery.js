@@ -1,4 +1,4 @@
-/** @typedef {{kind:'text'|'file'|'album',text?:string,path?:string,caption?:string,editId?:string,replyTo?:string|null,status:'pending'|'sending'|'sent'|'unknown',messageId?:string,messageIds?:string[],files?:Array<{path:string,caption?:string}>,error?:string}} Segment */
+/** @typedef {{kind:'text'|'file'|'album',text?:string,path?:string,caption?:string,editId?:string,replyTo?:string|null,status:'pending'|'sending'|'sent'|'unknown',messageId?:string,messageIds?:string[],files?:Array<{path:string,caption?:string}>,error?:string,confirmedByOwner?:boolean,sha256?:string,ownerId?:string,proactive?:boolean}} Segment */
 
 /** Persist each platform operation before starting it. Retrying an edit uses the same message id.
  * @param {{segments:Segment[],save:()=>Promise<void>,send:(part:Segment)=>Promise<{messageId:string}>}} options */

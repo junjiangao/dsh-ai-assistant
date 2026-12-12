@@ -87,9 +87,12 @@ async function readBoundedFile(path) {
   } finally { await handle.close(); }
 }
 
-/** @param {string} path @param {(cmd:string, body:object)=>Promise<{body?:any}>} request */
-export async function uploadBotFile(path, request) {
+/** @param {string} path @param {(cmd:string, body:object)=>Promise<{body?:any}>} request @param {string} [sha256] */
+export async function uploadBotFile(path, request, sha256) {
   const bytes = await readBoundedFile(path);
+  if (sha256 && createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    throw Object.assign(Error('channel-wecom: 附件内容已变更'), { published: 'no', code: 'WECOM_DOCUMENT_CHANGED' });
+  }
   const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE);
   const init = await request('aibot_upload_media_init', {
     type: 'file', filename: basename(path), total_size: bytes.length, total_chunks: totalChunks,

@@ -60,13 +60,27 @@ pub(crate) fn inspect(
     repo: &Path, args: &[OsString], pin: &str, print_output: bool,
 ) -> Result<String, String> {
     let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut cmd = Command::new("bash");
-    cmd.arg(repo.join("deploy/upgrade.sh")).args(args)
-        .args(["--check-target-baseline", pin])
-        .env("DSH_ASSISTANT_UPGRADE_PROBE", current_exe)
-        .env_remove("DSH_ASSISTANT_UPGRADE_TRANSACTION")
-        .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
-    let result = cmd.output().map_err(|e| format!("无法执行部署脚本预检：{e}"))?;
+    let script = repo.join("deploy/upgrade.sh");
+    let probe = |embedded: bool| {
+        let mut cmd = Command::new("bash");
+        if embedded {
+            // v2026.12.07.1 的脚本不识别目标 pin；用新版 CLI 自带的预检逻辑，
+            // $0 指向原脚本以复用本机部署库。只读，不下载、执行候选或改写旧缓存。
+            cmd.args(["-c", include_str!("../deploy/upgrade.sh")]);
+        }
+        cmd.arg(&script).args(args)
+            .args(["--check-target-baseline", pin])
+            .env("DSH_ASSISTANT_UPGRADE_PROBE", &current_exe)
+            .env_remove("DSH_ASSISTANT_UPGRADE_TRANSACTION")
+            .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN")
+            .output().map_err(|e| format!("无法执行部署脚本预检：{e}"))
+    };
+    let mut result = probe(false)?;
+    if result.status.code() == Some(2)
+        && result.stderr.starts_with("upgrade: 未知参数 --check-target-baseline\n".as_bytes())
+    {
+        result = probe(true)?;
+    }
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     if print_output { print!("{stdout}"); }

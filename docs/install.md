@@ -202,7 +202,13 @@ Telegram 的 `/display typing off` 关闭当前入口的输入指示，`/display
 
 Telegram 更新先写入有界接收队列，再推进接收游标。相册按同一发送者与 Topic 合并提交，迟到项作为追加附件处理。语音继续使用现有 STT；静态贴纸、动画和视频便笺也可接收。交付物按类型显示为图片、视频、音频、语音或文件，纯图片组可作为相册投递。
 
-长回复和附件按分段保存送达状态。`/delivery` 查看当前会话待处理的投递，`/delivery retry` 续发可确认的待发段，发送回执为 `unknown` 的段需要核对 Telegram 聊天记录。`/retry` 会重新执行模型请求。网络不明时原始记录保持可查。
+长回复和附件按分段保存送达状态。用 `/delivery status` 查看当前会话的待发终稿。`unknown` 表示平台没有返回明确回执，重启和续发都不会重发该段。请用原账号在原聊天或话题中核对记录，复制状态里对应回合、分段的命令：
+
+- 已看到该段：`/delivery resolve <核对码> <段号> received`。还有待发段时，再用 `/delivery retry` 续发。
+- 不再需要这份终稿：`/delivery resolve <核对码> <段号> discard`。放弃的是**整份终稿**，不会删除已收到的消息。
+- 还不能确认：保持原状。待核对期间该会话不会自动按闲置时间切换。
+
+以上操作都不会重新调用模型。`/retry` 是另一条命令，会重新执行模型请求。
 
 详细范围和验收见 [Telegram 对标与完善计划](design/telegram-hermes-improvement-plan.md)。
 
@@ -251,6 +257,7 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 4. **日常升级、恢复与卸载**：
 
+   - **从 v2026.12.07.1 稳定包首次迁移**：等包含此改动的稳定版发布后，在本机终端先执行 `dsh-assistant self-update --from-release`，确认 `command -v dsh-assistant` 指向更新后的 CLI，再按下方步骤预检和维护升级。旧服务首次迁移不能按分离网关在线交接。若先用了旧 CLI，且因缺少 Release 校验标记已中止，缓存可能已被覆盖、缺少部署依赖。此时请在更新 CLI 后改用 `dsh-assistant upgrade --channel stable --maintenance --sync`，由新版 CLI 重新取得并校验候选。已有版本锁不会自动清除。
    - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。受管实例的 `--to <tag>` 仅选择本次 GitHub Release，不改变更新通道或版本锁；源码路线用 `--sync --ref <ref>` 或显式本地 checkout；需要锁定时显式运行 `dsh-assistant pin --current`。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
    - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；只有 DSH 已匹配目标 pin 才给聊天确认，跨 DSH 版本改用本机终端。预检通过后，在 Telegram 点击「确认升级」按钮，或在支持的通道发送 `/upgrade run <确认码>` 后，助理会通过独立的用户服务单元执行已确认的升级。默认一体化部署会短暂断连；启用[共享消息入口](notes/shared-im-gateway.md)后，Telegram、企微和 Discord 走同一在线交接路径，任何已启用账号未就绪都不会改走停机升级。目标或当前运行版本变化后须重新确认。只要聊天通道仍可用，升级结案会主动向原聊天或话题报告成功、跳过、失败、回滚或结果未知。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。

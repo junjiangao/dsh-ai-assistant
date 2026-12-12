@@ -646,6 +646,29 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     let stable_plan = plan_from(&stdout);
     assert_eq!(stable_plan["target"]["tag"], "v1");
     assert_eq!(stable_plan["target"]["sha256"], "0".repeat(64));
+    // 旧 stable 无 .git 且拒绝新参数。仅此用法错误可走 CLI 内置预检；
+    // 同路径的普通预检失败仍须原样返回。两者都不写缓存、不调用包管理器。
+    let script = cache.join("deploy/upgrade.sh");
+    let original = fs::read(&script).unwrap();
+    fs::rename(cache.join(".git"), f.0.join("saved-git")).unwrap();
+    let legacy_check = || f.cli().env("PATH", std::env::join_paths(&paths).unwrap())
+        .env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
+        .env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", api.display()))
+        .args(["upgrade", "--dry-run", "--check-target", "--channel", "stable", "--no-systemd"])
+        .output().unwrap();
+    let legacy = "echo 'upgrade: 未知参数 --check-target-baseline' >&2; exit 2\n";
+    fs::write(&script, legacy).unwrap();
+    let hop = legacy_check();
+    let first_plan = String::from_utf8_lossy(&hop.stdout).into_owned();
+    assert_success(hop);
+    assert_eq!(plan_from(&first_plan), stable_plan);
+    assert_eq!(fs::read_to_string(&script).unwrap(), legacy);
+    fs::write(&script, "echo 'upgrade: 服务未就绪' >&2; exit 2\n").unwrap();
+    let refused = legacy_check();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("服务未就绪"));
+    fs::write(&script, original).unwrap();
+    fs::rename(f.0.join("saved-git"), cache.join(".git")).unwrap();
     // 指定一次性发布标签时，即使旧缓存是 Git、通道为 dev 也不能改用分支。
     let check_tag = |tag: &str| {
         f.cli().env("PATH", std::env::join_paths(&paths).unwrap())

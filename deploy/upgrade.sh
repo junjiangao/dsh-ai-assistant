@@ -28,7 +28,7 @@
 # 退出码：0 成功（或 dry-run 打印完计划）；1 预检/执行/验收失败；2 用法错误。
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 ASSISTANT_HOME="${ASSISTANT_HOME:-$HOME/.dsh-assistant}"
 CONFIG_DIR="${ASSISTANT_CONFIG_DIR:-$HOME/.config/dsh-assistant}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -107,6 +107,11 @@ NATIVE_TRANSACTION=0
 if [ "$DRY_RUN" -eq 0 ] && [ -n "${DSH_ASSISTANT_UPGRADE_TRANSACTION:-}" ] \
     && [ -x "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ]; then
   NATIVE_TRANSACTION=1
+  # 旧 CLI 在执行本脚本前已替换缓存，但不传已验证的 Release 标记。
+  # 不把无 .git 的目录当成可信发布包，也不让它触发依赖安装或停服。
+  if [ ! -e "$REPO_ROOT/.git" ] && [ -z "${DSH_ASSISTANT_VERIFIED_RELEASE_PIN:-}" ]; then
+    die "未收到 CLI 的 Release 校验标记，未停服。请先在本机执行 dsh-assistant self-update --from-release，确认使用新版 CLI 后，在维护窗口内运行 dsh-assistant upgrade --channel stable --maintenance --sync"
+  fi
 fi
 # 从 lib 的 key<TAB>value 输出里取一个字段（缺失时给空串）。
 kv() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; found=1} END{if(!found) print ""}'; }
