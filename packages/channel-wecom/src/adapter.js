@@ -437,12 +437,12 @@ export function createWecomAdapter({
 
   /**
    * @param {{ chatId: string }} chat
-   * @param {{ path: string, caption?: string, proactive?:boolean }} input
+   * @param {{ path: string, caption?: string, proactive?:boolean, sha256?:string }} input
    * @returns {Promise<{ messageId: string }>}
    */
-  async function sendDocument(chat, { path, caption, proactive }) {
+  async function sendDocument(chat, { path, caption, proactive, sha256 }) {
     if (transport.sendDocument === undefined) throw new Error('channel-wecom: 此传输不支持发送文件');
-    const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(caption === undefined ? {} : { caption }), ...(proactive === true ? { proactive: true } : {}) });
+    const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(sha256 ? { sha256 } : {}), ...(caption === undefined ? {} : { caption }), ...(proactive === true ? { proactive: true } : {}) });
     return { messageId: String(sent.message_id) };
   }
 
@@ -498,7 +498,7 @@ export function createWecomAdapter({
     pause,
     prepareAttachments:attachFiles,
     // core 据此决定"不流式编辑、只发终稿"，以及按钮不当键盘渲染。
-    capabilities: { edit: false, buttons: false, typing: false },
+    capabilities: { edit: false, buttons: false, typing: false, documentRetry: transport.id === 'wecom' || transport.id === 'bot' },
     transport,
     ...(transport.openReply === undefined ? {} : {
       openReply: transport.openReply,

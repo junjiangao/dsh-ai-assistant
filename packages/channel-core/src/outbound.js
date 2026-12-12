@@ -1,3 +1,5 @@
+import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
+import { sendDocuments } from './attachment-delivery.js';
 import { authorizedAdapter } from './authorized-adapter.js';
 import { parseRouteKey } from './util.js';
 import { deliverSegments, sendSegment } from './final-delivery.js';
@@ -1101,13 +1103,28 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       // 交付物：present 产出的文件在终稿之后作为附件发出；通道不支持附件时只列文件名，不发送宿主路径或文件描述。
       if (current.deliverables.length > 0) {
         if (typeof adapter.sendDocument === 'function') {
-          for (const file of current.deliverables) {
-            try {
-              await pacer.run(`${chatKey}:doc`, async () => await /** @type {any} */ (adapter).sendDocument(chat, { path: file.path, ...(file.description === undefined ? {} : { caption: file.description }), ...(options.proactive ? { proactive: true } : {}) }));
-              audit.record('outbound-deliverable', { channel: current.channel, chatId: current.chatId, sessionId, turn, path: file.path });
-            } catch (error) {
-              logger.warn(`channel-core: 交付物发送失败（${file.path}）：${messageOf(error)}`);
+          const messageIds = [current.messageId, ...current.extraMessageIds];
+          /** @type {import('./final-delivery.js').Segment[]} */
+          const segments = [{ kind: 'text', status: 'sent', messageIds },
+            ...current.deliverables.map(file => ({
+              kind: /** @type {const} */ ('file'), status: /** @type {const} */ ('pending'),
+              path: file.path, caption: file.description, ownerId: current.kind === 'user' ? current.owner : undefined,
+              proactive: options.proactive
+            }))];
+          const ledger = current.stores.ledger;
+          await ledger.draft(ledgerEntry.id, { messageId: current.messageId, messageIds, segments, text: finalText, finalPending: false });
+          await sendDocuments({ segments, adapter, chat, pacer, key: chatKey + ':doc', retry: false,
+            save: () => ledger.draft(ledgerEntry.id, { segments }) });
+          if (segments.some(part => part.status !== 'sent')) {
+            await ledger.abandon(ledgerEntry.id, 'attachment-incomplete');
+            audit.record('outbound-partial', { channel: current.channel, sessionId, turn, attachments: segments.slice(1).map(part => part.status) });
+            const receipt = ledger.findByTurn(sessionId, turn);
+            if (receipt && !receipt.tombstone) {
+              const notice = describePartialAttachments(receipt);
+              await pacer.run(chatKey, () => adapter.send(chat, notice, options))
+                .catch(() => logger.warn('channel-core: 附件投递提示发送失败，请使用 /delivery status 核对'));
             }
+            return;
           }
         } else {
           const listing = current.deliverables.map((file) => `- ${win32.basename(file.path)}`).join('\n');
@@ -1165,24 +1182,87 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     }
   }
 
+  /** @param {string} sessionId @param {string} routeKey @param {string} [actor] */
+  async function retryPending(sessionId, routeKey, actor) {
+    if (parseRouteKey(routeKey).channel === 'telegram') return recoverInterrupted('telegram', { sessionId, routeKey });
+    const target = resolveRoute(sessionId);
+    if (!actor || !target || target.routeKey !== routeKey || target.entry.userId !== actor) return 0;
+    const { stores, route } = target;
+    const { ledger } = stores;
+    const entry = latestPartialAttachments(ledger.all(), sessionId, routeKey, actor);
+    if (!entry?.segments || entry.turn === null || !entry.segments.some(part => part.status === 'pending' && part.sha256 && part.path)) return 0;
+    const turn = entry.turn;
+    const key = finalKey(sessionId, turn);
+    const raw = adapterFor(route.channel);
+    const allowed = () => {
+      const binding = stores.routes.get(routeKey);
+      const current = ledger.findByTurn(sessionId, turn);
+      return sessionAllowed(sessionId) && binding?.sessionId === sessionId && binding.userId === actor &&
+        adapterFor(route.channel) === raw && (raw?.account ?? 'default') === route.account &&
+        (!authorize || authorize(route, actor)) && current?.id === entry.id && !current.tombstone && current.state === 'aborted';
+    };
+    const adapter = authorizedAdapter(raw, allowed);
+    if (finalizing.has(key) || !adapter?.sendDocument || adapter.capabilities?.documentRetry !== true || !allowed()) return 0;
+    finalizing.add(key);
+    try {
+      const segments = structuredClone(entry.segments);
+      await sendDocuments({ segments, adapter, chat: { chatId: route.chatId, threadId: route.threadId },
+        pacer, key: chatKeyOf(route) + ':doc', retry: true, save: () => ledger.draft(entry.id, { segments }) });
+      if (segments.every(part => part.status === 'sent')) {
+        await ledger.finalize(entry.id, { messageId: entry.messageId ?? '', messageIds: entry.messageIds,
+          text: entry.text, finalHash: hashText(entry.text) });
+      }
+      audit.record('outbound-attachment-retry', { channel: route.channel, sessionId, turn: entry.turn, attachments: segments.slice(1).map(part => part.status) });
+      return 1;
+    } finally { finalizing.delete(key); }
+  }
+
   /**
-   * 重启恢复：账本里仍 open 的条目说明进程在回合中途死亡。
-   * 把可见草稿补一句中断提示后封口，**不重放**，也不新发第二条终稿。
+   * 启动恢复可封口遗留草稿；手动续发只能触碰当前入口、当前会话的已有终稿分段。
    * @param {string} [onlyChannel] 只处理该通道（未注册适配器的通道留到它注册时再处理）
+   * @param {{sessionId:string,routeKey:string}} [retry] 仅供 /delivery retry，不能按进程重启处理。
    * @returns {Promise<number>} 处理条数
    */
-  async function recoverInterrupted(onlyChannel, /** @type {string|undefined} */ onlySession = undefined) {
+  async function recoverInterrupted(onlyChannel, retry) {
     let handled = 0;
     // 默认通知路由不是"会话绑定"，不在 allRoutes() 里；它的账本同样可能停在 open，
     // 漏掉就会在下次启动后留一条永远不会封口的中断记录。
-    const notify = resolveNotify();
+    const notify = retry ? undefined : resolveNotify();
     const candidates = [...allRoutes(), ...(notify === undefined ? [] : [notify])];
     for (const candidate of candidates) {
       if (onlyChannel !== undefined && candidate.route.channel !== onlyChannel) continue;
+      if (retry && candidate.routeKey !== retry.routeKey) continue;
       for (const entry of candidate.stores.ledger.all()) {
-        if (entry.state !== 'open' || entry.routeKey !== candidate.routeKey || (onlySession !== undefined && entry.sessionId !== onlySession)) continue;
+        if (entry.routeKey !== candidate.routeKey) continue;
+        // An interrupted document operation never repeats itself or the already delivered body.
+        if (!retry && candidate.route.channel !== 'telegram' && !entry.tombstone &&
+            (entry.state === 'open' || (entry.state === 'aborted' && entry.abandonReason === 'attachment-incomplete')) &&
+            entry.segments?.[0]?.status === 'sent' && entry.segments[1]?.kind === 'file') {
+          const segments = structuredClone(entry.segments);
+          if (segments.every(part => part.status === 'sent')) {
+            await candidate.stores.ledger.finalize(entry.id, { messageId: entry.messageId ?? '', messageIds: entry.messageIds,
+              text: entry.text, finalHash: hashText(entry.text) });
+          } else {
+            if (segments.some(part => part.status === 'sending')) {
+              for (const part of segments) if (part.status === 'sending') {
+                part.status = 'unknown';
+                delete part.path;
+                delete part.caption;
+                delete part.sha256;
+              }
+              await candidate.stores.ledger.draft(entry.id, { segments });
+            }
+            if (entry.state === 'open') await candidate.stores.ledger.abandon(entry.id, 'attachment-incomplete');
+          }
+          continue;
+        }
+        if (entry.state !== 'open') continue;
+        if (retry && (entry.sessionId !== retry.sessionId || !entry.segments?.length ||
+          (entry.turn !== null && finalizing.has(finalKey(entry.sessionId, entry.turn))))) continue;
         handled += 1;
         if (entry.segments && candidate.route.channel === 'telegram') {
+          // 未核对的段不重发；人工确认后由 owner 显式续发剩余段，重启不代为决定。
+          if (entry.segments.some(part => part.status === 'unknown' || (!retry && part.confirmedByOwner))) continue;
           const owner = candidate.stores.routes.get(entry.routeKey)?.userId;
           if (owner && !(config.owners?.telegram ?? []).includes(owner)) continue;
           const rawAdapter = adapterFor('telegram');
@@ -1190,10 +1270,12 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
           if (!adapter) continue;
           const chat = { chatId: candidate.route.chatId, threadId: candidate.route.threadId };
           try {
-            await deliverSegments({ segments: entry.segments,
-              save: () => candidate.stores.ledger.draft(entry.id, { segments: entry.segments }),
+            // 每次 draft 都会用快照替换 entry.segments，投递与回执汇总须持有同一个工作数组。
+            const segments = entry.segments;
+            await deliverSegments({ segments,
+              save: () => candidate.stores.ledger.draft(entry.id, { segments }),
               send: (part) => sendSegment(adapter, chat, pacer, chatKeyOf({ channel: 'telegram', ...chat }), part) });
-            const ids = entry.segments.flatMap((part) => part.messageIds ?? [part.messageId]).filter((id) => id !== undefined);
+            const ids = segments.flatMap((part) => part.messageIds ?? [part.messageId]).filter((id) => id !== undefined);
             await candidate.stores.ledger.finalize(entry.id, { messageId: ids[0] ?? '', messageIds: ids, text: entry.text, finalHash: hashText(entry.text) });
           } catch (error) { logger.warn('Telegram 终稿恢复待处理 · ' + messageOf(error)); }
           continue;
@@ -1218,7 +1300,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         audit.record('interrupted-sealed', { channel: candidate.route.channel, sessionId: entry.sessionId, ledger: entry.id });
       }
     }
-    if (handled > 0) logger.info(`channel-core: 重启恢复已封口 ${handled} 条中断投递`);
+    if (!retry && handled > 0) logger.info(`channel-core: 重启恢复检查了 ${handled} 条中断投递`);
     return handled;
   }
 
@@ -1311,7 +1393,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     revokeUnauthorized,
     onAssistantStream,
     onSessionEvent,
-    retryPending: (/** @type {string} */ id) => recoverInterrupted('telegram', id),
+    retryPending,
     rememberInput,
     onInputClaim,
     onInputDiscard,

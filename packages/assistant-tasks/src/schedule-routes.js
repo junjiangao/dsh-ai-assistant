@@ -129,6 +129,7 @@ function messageOf(error) {
  * @param {() => any} [deps.schedule] `ctx.schedule`
  * @param {() => readonly string[]} [deps.archivedSessionIds]
  * @param {(sessionId: string) => string | undefined} [deps.cwdOf]
+ * @param {(sessionId: string) => string | undefined} [deps.workspaceRoleId]
  * @param {(sessionId: string) => { cwd?: string, agentPreset?: string } | Promise<{ cwd?: string, agentPreset?: string }>} [deps.sessionMeta]
  *   原会话的实际元数据（header 里的 cwd / agentPreset），归档迁移优先用它
  * @param {(roleId: string) => { cwd?: string, preset?: string } | undefined} [deps.roleOf]
@@ -136,7 +137,7 @@ function messageOf(error) {
  * @returns {ScheduleRoutes}
  */
 export function createScheduleRoutes({
-  dir, clock, logger, resolveOrigin, owners, schedule, archivedSessionIds, cwdOf, sessionMeta, roleOf, send
+  dir, clock, logger, resolveOrigin, owners, schedule, archivedSessionIds, cwdOf, workspaceRoleId, sessionMeta, roleOf, send
 }) {
   const store = new JsonStore({ path: join(dir, 'schedule-routes.json'), initial: () => ({ version: 1, routes: {} }), logger });
   if (store.load().recovered) logger.warn('channel-core: 定时任务路由状态文件损坏，已隔离并从空状态继续');
@@ -357,7 +358,8 @@ export function createScheduleRoutes({
         continue;
       }
       const [{ origin, sessionId }] = candidates;
-      const roleId = roleOfSessionId(sessionId);
+      // 与新建时一致，优先读源会话的工作区角色；源本身是调度会话时保留原回溯。
+      const roleId = workspaceRoleId?.(sessionId) ?? forSession(sessionId)?.roleId;
       const meta = await metaOf(sessionId);
       await bind(id, {
         channel: origin.route.channel,
@@ -374,12 +376,6 @@ export function createScheduleRoutes({
     }
     await store.settled();
     return { bound, ambiguous, removed: stale.length };
-  }
-
-  /** @param {string} sessionId @returns {string | undefined} */
-  function roleOfSessionId(sessionId) {
-    const row = forSession(sessionId);
-    return row?.roleId;
   }
 
   /**

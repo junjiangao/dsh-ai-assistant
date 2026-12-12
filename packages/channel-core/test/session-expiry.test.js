@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveCoreConfig } from '../src/config.js';
 import { inboundEvent, startCore } from './support/core.js';
@@ -88,4 +89,33 @@ test('换绑时宿主刚开始运行，保留旧会话；自动建会话失败�
   });
   assert.equal((await send('宿主正在运行时仍然继续')).sessionId, sessionId);
   assert.equal(core.resolveMessageBinding(sessionId).route.chatId, '42');
+});
+
+test('Telegram 回执未知时保留原会话，逐份核对后恢复闲置轮换', async (t) => {
+  const { send, finish, advance, fake, adapter } = await fixture(t);
+  const ledger = () => fake.readJson(join(fake.home, 'channels', 'telegram', 'ledger.json')).entries;
+  const { sessionId } = await send('第一份报告');
+  for (const turn of [1, 2]) {
+    if (turn === 2) {
+      advance(ttl + 1);
+      assert.equal((await send('第二份报告')).sessionId, sessionId);
+    }
+    fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn } });
+    adapter.failNextSend(Object.assign(Error('未收到回执'), { published: 'unknown' }));
+    await finish(sessionId, turn);
+  }
+  await send('/delivery status');
+  const [first, second] = adapter.lastText().match(/\/delivery resolve \w+ 1 received/gu);
+  assert.notEqual(first, second);
+  await send(first.replace('received', 'discard'));
+  await send(first);
+  assert.deepEqual(ledger().map(row => row.state), ['aborted', 'open']);
+  await send(second);
+  assert.deepEqual(ledger().map(row => row.state), ['aborted', 'final']);
+  assert.equal(ledger()[1].messageId, null);
+  assert.deepEqual(ledger()[1].messageIds, []);
+  assert.equal(fake.prompts.length, 2);
+  assert.ok(!adapter.outbox.some(row => row.text === '完成'));
+  advance(ttl + 1);
+  assert.notEqual((await send('新问题')).sessionId, sessionId);
 });

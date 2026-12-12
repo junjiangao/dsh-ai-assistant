@@ -82,6 +82,12 @@ export function apply(ctx) {
 
 传输调用前重新检查目标、owner 和当前适配器，覆盖限速排队期间的撤销；已有草稿、终稿、附件和企微原生回复沿用同一授权边界。
 
+### 正文与附件回执
+
+非 Telegram 通道的正文全部提交后，核心先保存正文回执，再逐个调用 `sendDocument`。成功指适配器已确认平台受理，不代表用户已读；企微上传素材本身不算发送成功。只有 `published: 'no'` 表明明确未发布。发送超时、回执不明、重启时仍在发送的附件记为 `unknown`，不自动重发。任一附件未确认时会在原入口提示，账本标记 `aborted / attachment-incomplete` 并保留逐项状态，不阻止会话闲置轮换。
+
+`/delivery status` 查看当前绑定会话最近一条未完整交付的附件回执；`/delivery retry` 仅由原 owner 在同一实例、账号、聊天与话题补发该回合明确未送达且 SHA-256 一致的附件。不重发正文、已送达或回执不明的附件，不重新运行模型。仅本地可核验的绝对路径普通文件（≤50 MiB）支持此操作。企微自建应用和智能机器人会在上传前再次校验待发字节；仅显式声明 `capabilities.documentRetry: true` 的入口可以补发，旧网关和仅转交路径的桥接传输不提供此能力。已结算历史按原账本上限保留（默认 200 条），淘汰后不可补发。真实企微服务的最终投递仍须在目标环境验收。
+
 ## 能力插件接线（M2）
 
 `sendMessage(chat, text, options?)` 使用同一出站授权与限速；传入 `options.owner` 可明确关联发起者。`recordAudit(kind, data)` 写入既有审计日志。`canManageOperation(event)` 重用 owner 管理谓词。

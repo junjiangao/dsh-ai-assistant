@@ -10,20 +10,20 @@ Discord 机器人可选接入：[私聊、频道及线程的配置说明](docs/n
 
 | 能力 | 说明 |
 |---|---|
-| **多通道接入** | 按配置启用 **Telegram**（Bot API 长轮询、群话题与流式回复）和 **企业微信 / 微信**（支持同进程多实例）。各通道按适配器 ID 应用 owner 白名单。 |
+| **多通道接入** | 按配置启用 **Telegram**（Bot API 长轮询、群话题与流式回复）、**企业微信 / 微信**（支持多实例）及 **Discord**（可选，当前仅文本）。各通道按适配器 ID 应用 owner 白名单。 |
 | **本机 Web 控制台** | daemon 模式下同步提供 DSH Web UI，仅绑定回环地址，远程维护通过 SSH 端口转发访问；IM 与 Web 会话审批自动隔离分流。 |
 | **跨会话长期记忆** | 默认在本地 Markdown 保存事实与偏好；可选[接入 Hindsight](docs/notes/hindsight-memory.md)，按工作区、IM 聊天和角色跨会话记住或查找项目决定。 |
 | **会话全文检索** | 默认启用 sqlite 会话索引（`openAt: first-search`，首次搜索才打开），跨重启可检索历史会话内容。 |
 | **会话日志不上传** | 默认关闭官方 API 的额外 Session Log 上传（`session-log-deepseek`）。模型请求仍按 DSH 规则发送当前上下文。 |
 | **定时推送与指令** | 支持将独立定时任务的产出推送至指定聊天，提供 `/status`、`/usage`、`/retry`、`/notify` 等快捷命令。 |
 | **语音消息转写** | 可选接入兼容的外部转写接口或本地命令，自动转写语音内容并保留原始附件。 |
-| **常驻与自愈** | 单一 systemd 用户服务托管，内置进程健康监测与异常自动恢复机制。 |
+| **常驻与自愈** | 默认由一个 systemd 用户服务托管，内置进程监测；可另设独立的[共享消息入口](docs/notes/shared-im-gateway.md)，在助手切换期间保持通道连接。 |
 | **独立插件与通道热重载** | 支持纯 Web / 全功能组合；原生插件行启停和配置重载按通道排空，超时封口并隔离停止失败的实例，其他通道及 Web 继续运行。代码升级仍使用受管重启。详见[安装指南](docs/install.md#通道热启停与配置重载)。 |
 
 ## 环境要求
 
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
-- **运行时**：Node.js >= 22.18、pnpm >= 12（npm 安装来源同样要求 >= 12）
+- **运行时**：Node.js `^24.22.3 || >=26.13.1`、pnpm 12+（使用 npm 安装全局 DSH 时要求 npm 12+）
 - **运维 CLI 构建**：Rust >= 1.74
 - **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装脚本会校验本机 DSH 版本与项目基线一致）
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
@@ -40,22 +40,19 @@ dsh-assistant install
 
 预编译二进制分发与上述 `--root ~/.local` 安装均将 `dsh-assistant` 放到 `~/.local/bin`（请确保 `~/.local/bin` 在 shell 的 `PATH` 中）；若使用默认 `cargo install` 本地编译安装到 `~/.cargo/bin`，请确保 `~/.cargo/bin` 在用户 `PATH` 中。
 
-安装默认从 GitHub 拉取代码：把 `--repo-url`（默认 `https://github.com/junjiangao/dsh-ai-assistant.git`）的
-`--ref`（默认 `main`）同步到数据根内的本地缓存 `~/.dsh-assistant/repo`（首次 `git clone --depth 1`，
-之后 `git fetch` 后强制对齐）。安装、preset 生成与 systemd 单元渲染都用这份缓存，
-单元里的 `ExecStartPre` 因此指向 `~/.dsh-assistant/repo/deploy/bin/identity-snapshot.sh`。
+在空白数据根中由 CLI 安装时，默认优先使用 GitHub Release；若获取失败，未显式指定通道的首次安装可以回退到 Git。只接受稳定版时用 `dsh-assistant install --channel stable`。日常使用 `stable` 跟踪已经发布的版本，使用 `dev` 跟踪开发分支。
 
 | 场景 | 用法 |
 |---|---|
 | 纯 Web、角色与记忆 | `dsh-assistant install --bundle core` |
-| 默认（从 GitHub 安装/更新） | `dsh-assistant install` |
+| 首次安装（优先稳定版） | `dsh-assistant install` |
+| 按当前通道更新已安装实例（允许停服务） | `dsh-assistant upgrade --maintenance --sync` |
 | 用当前 checkout | 在 checkout 内运行 `dsh-assistant install --local`，或用 `dsh-assistant --repo <目录> install --local` |
 | 跳过仓库同步并复用已有缓存 | `dsh-assistant install --offline`。所需包应已缓存，见[安装选项](docs/install.md#常用安装选项速查) |
 | 本地开发（`link:` 挂载） | 在本地 checkout 运行 `dsh-assistant install --link`，修改运行时代码后重启服务 |
 | 指定仓库和版本 | `dsh-assistant install --repo-url <url> --ref <tag-or-branch>`，或设置 `DSH_ASSISTANT_REPO_URL` 和 `DSH_ASSISTANT_REPO_REF` |
 
-> `dsh-assistant upgrade` 使用 CLI 选中的本地 checkout，通常是数据根下的 `repo` 缓存。要升级到指定代码版本，先选好对应的 checkout，再运行升级。
-> 缓存目录由安装器维护（会被强制对齐到远端 ref），不要在里面改代码；删除它会让单元的 `ExecStartPre` 找不到脚本，重跑一次安装即可恢复。
+> 版本化实例的 `repo` 是当前运行版本的指针。不要在指向的目录里改代码或删除它，也不要把 `install` 当成升级命令。同步升级先准备独立候选，再切换；受管实例可用 `upgrade --to <tag>` 指定本次 GitHub Release，不改变更新通道。只有显式 `pin` 才锁定后续更新。
 
 ### 组合与独立能力
 
@@ -118,7 +115,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 - `/help [命令]` 查看当前命令及用法。用 `/status` 查看入口、角色、当前会话和投递状态
 - `/topic [new 名称|list|status|restore ID]` 创建私聊话题、查看或迁移同一私聊内的会话
-- `/delivery [status|retry]` 查看或续发当前会话尚未送达的终稿
+- `/delivery [status|retry]` 查看投递状态，只补发明确未送达的分段或附件；Telegram 的未知回执可按状态提示在原话题核对
 - `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
 - `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
 - `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能
@@ -168,7 +165,7 @@ Telegram 新发的 Markdown 终稿可用 `sendRichMessage` 渲染表格，接口
 
 ### 默认工作区与新建会话
 
-Telegram 和企业微信默认闲置 **6 小时**后，在同一个聊天或话题收到下一条普通消息时新开 DSH 会话；不会创建平台话题，也不会删除旧记录。各机器人实例、聊天、话题和已绑定角色分别计算。可用 `/sessions` 查看、`/resume` 接回旧会话，或继续用 `/new` 手动切换。正在运行、排队、待答或终稿尚未结算时不会自动切换；Telegram 未结算的分段终稿可用 `/delivery retry` 处理。
+Telegram 和企业微信默认闲置 **6 小时**后，在同一个聊天或话题收到下一条普通消息时新开 DSH 会话；不会创建平台话题，也不会删除旧记录。各机器人实例、聊天、话题和已绑定角色分别计算。可用 `/sessions` 查看、`/resume` 接回旧会话，或继续用 `/new` 手动切换。正在运行、排队、待答或终稿尚未结算时不会自动切换；Telegram 的未知回执先按 `/delivery status` 提示在原聊天核对，再确认或放弃；`/delivery retry` 不重发未知分段。企微正文已达、附件未达时，可在原会话查看部分结果并补发明确失败的原附件，不重发正文。
 
 在实例 Profile 的 `cordis.patch.yml` 中给已有 `channel-core` 行的 `config` 加 `sessionIdleTimeoutMs`（毫秒，例如 `21600000`），设为 `0` 可关闭。补丁的 `config` 整段覆盖，需保留同一行原有配置。历史对话仍可在 Web 检索；工作区和长期记忆不随会话过期重置。
 
@@ -199,14 +196,14 @@ dsh-assistant health                  # 聚合检查 systemd 状态、心跳新�
 dsh-assistant logs -f                 # 包装 journalctl 查看服务日志（支持 -n / --since / --priority）
 dsh-assistant doctor                  # 检查实例配置、心跳新鲜度、单元 PATH 与通道状态
 dsh-assistant web
-dsh-assistant upgrade --dry-run
+dsh-assistant upgrade --dry-run --check-target  # 预检当前通道的远端目标
 dsh-assistant upgrade --maintenance --sync
 dsh-assistant self-update             # 更新 dsh-assistant CLI（支持 --from-release / --from-source）
 ```
 
 在 checkout 外执行安装、升级或诊断时，CLI 可查找数据根下的 `repo` 缓存。也可用 `dsh-assistant --repo <checkout> <命令>` 或 `DSH_ASSISTANT_REPO` 显式指定。
-Rust CLI 管理升级切换和回滚，部署脚本负责准备依赖、安装 Profile 和渲染用户服务。传入 `--sync` 时仅同步数据根下的仓库缓存，不覆盖本地开发 checkout。安装和实际升级需要 pnpm 12+；`dsh-assistant upgrade --dry-run` 只检查启动器是否可找到，并从磁盘读取 DSH 安装来源和版本。
-升级会在切换前预检，切换后用新进程的心跳和 doctor 验收。切换后失败会尝试恢复旧 Profile 与用户单元；中断后可执行 `dsh-assistant upgrade --recover`。聊天触发的升级失败或回滚后，助理在线时会主动回报到发起的聊天或话题。旧版若在 Telegram 里找不到 pnpm，见[安装指南中的过渡步骤](docs/install.md#6-常见问题与排错)。
+Rust CLI 管理升级切换和回滚，部署脚本负责准备依赖、安装 Profile 和渲染用户服务。传入 `--sync` 时按通道准备候选助手，不覆盖在用版本或本地开发 checkout。安装和实际升级需要 pnpm 12+；`dsh-assistant upgrade --dry-run` 只检查启动器是否可找到，并从磁盘读取 DSH 安装来源和版本。
+升级会在切换前预检，切换后用新进程的心跳和 doctor 验收。切换后失败会尝试恢复旧 Profile 与用户单元；中断后可执行 `dsh-assistant upgrade --recover`。聊天触发的升级结束后，助理可用时会向原聊天或话题回报成功、跳过、失败、回滚或结果未知。旧版若在 Telegram 里找不到 pnpm，见[安装指南中的过渡步骤](docs/install.md#6-常见问题与排错)。
 日志可用 `dsh-assistant logs` 或 `journalctl --user -u dsh-assistant.service` 查看。
 
 先停止目标实例及同一数据根的一次性任务，再使用 GNU tar 备份。示例使用默认数据根，备份目标目录须已存在。
@@ -229,6 +226,7 @@ packages/
   channel-core/       # 通道无关的会话路由、投递治理、审批与健康监测
   channel-telegram/   # Telegram 适配器
   channel-wecom/      # 企业微信 / 微信适配器（可选）
+  channel-discord/    # Discord 文本适配器（可选）
   assistant-startup/  # 启动器、身份装配与诊断入口
   assistant-memory/   # 长期记忆管理与读写工具
   assistant-bundle/   # DSH bundle 与 preset 快照

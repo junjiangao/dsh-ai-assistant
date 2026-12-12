@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parseCommand } from '../src/commands.js';
 import { inboundEvent, startCore } from './support/core.js';
-import { eventually } from './support/wait.js';
+import { eventually, settle } from './support/wait.js';
 
 /**
  * 建立"chat → 会话"的绑定，并让该回合正常结束（命令面要求没有在途回合）。
@@ -370,6 +370,87 @@ describe('用量 / 重试 / 通知命令', () => {
       assert.match(core.adapter.lastText(), /还没有模型调用的用量记录/u);
       assert.match(core.adapter.lastText(), /模型：未选择/u);
     });
+  });
+
+  it('/delivery retry 只续发已拒收的旧终稿，不把当前生成中的回合当成重启中断', async () => {
+    await withCore(async ({ host, fake, core, adapter }) => {
+      await host.ingest(inboundEvent({ text: '先总结第一份文件' }));
+      const { sessionId } = fake.prompts[0];
+      const ledger = () => fake.readJson(join(fake.home, 'channels', 'telegram', 'ledger.json')).entries;
+      const finish = (turn, text) => {
+        fake.appendSessionEvent(sessionId, { type: 'assistant/message', data: {
+          turn, step: 0, message: { content: [{ type: 'text', text }] }
+        } });
+        fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+      };
+      fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 1 } });
+      adapter.failNextSend(Object.assign(new Error('平台明确未发布'), { published: 'no' }));
+      finish(1, '第一份的结论');
+      await eventually(() => core.inFlightCount() === 0);
+      assert.equal(ledger()[0].segments[0].status, 'pending');
+
+      await host.ingest(inboundEvent({ text: '再总结第二份文件' }));
+      fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 2 } });
+      await eventually(() => ledger()[1]?.state === 'open');
+      assert.equal((await host.ingest(inboundEvent({ text: '/delivery retry' }))).status, 'command');
+      assert.deepEqual(ledger().map(entry => entry.state), ['final', 'open']);
+      finish(2, '第二份的结论');
+      await eventually(() => core.inFlightCount() === 0);
+      assert.deepEqual(ledger().map(entry => entry.state), ['final', 'final']);
+      assert.deepEqual(adapter.outbox.filter(row => row.text.endsWith('的结论')).map(row => row.text),
+        ['第一份的结论', '第二份的结论']);
+      assert.equal(fake.prompts.length, 2);
+    });
+  });
+
+  it('Telegram 只允许原绑定用户核对 unknown，重启后显式续发剩余段', async () => {
+    const owners = { telegram: ['7', '8'] };
+    const { host, fake, core, adapter } = await startCore({ owners, config: { rate: { burst: 16 } } });
+    const event = (text, changes = {}) => inboundEvent({ threadId: '10', text, ...changes });
+    const ledger = () => fake.readJson(join(fake.home, 'channels', 'telegram', 'ledger.json')).entries[0];
+    try {
+      const { sessionId } = await host.ingest(event('生成两段总结'));
+      adapter.adapter.splitFinal = () => ['总结上半段', '总结下半段'];
+      adapter.failNextSend(Object.assign(Error('未收到回执'), { published: 'unknown' }));
+      fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 1 } });
+      fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      await eventually(() => core.inFlightCount() === 0);
+      await host.ingest(event('/delivery retry'));
+      const [confirm] = adapter.lastText().match(/\/delivery resolve \w+ 1 received/u);
+      await host.ingest(event(confirm, { userId: '8' }));
+      await host.ingest(event(confirm, { threadId: '11' }));
+      await host.ingest(event(confirm, { chatId: '43' }));
+      assert.equal((await host.ingest(event(confirm, { account: 'other' }))).status, 'denied');
+      await host.ingest(event(confirm.replace('1 received', '2 discard')));
+      await host.ingest(event('/new'));
+      await host.ingest(event(confirm));
+      assert.match(adapter.lastText(), /未找到匹配/u);
+      await host.ingest(event('/resume ' + sessionId));
+      assert.deepEqual(ledger().segments.map(s => s.status), ['unknown', 'pending']);
+      await host.ingest(event(confirm));
+      assert.equal(ledger().segments[0].confirmedByOwner, true);
+      assert.equal(ledger().segments[0].messageId, undefined);
+      assert.ok(!adapter.outbox.some(row => row.text.includes('总结')));
+      assert.equal(fake.prompts.length, 1);
+    } finally {
+      await fake.dispose();
+    }
+    const restarted = await startCore({ owners, config: { home: fake.home } });
+    try {
+      await settle();
+      assert.equal(ledger().state, 'open');
+      assert.ok(!restarted.adapter.outbox.some(row => row.text.includes('总结')));
+      await restarted.host.ingest(event('/delivery retry'));
+      await restarted.host.ingest(event('/delivery retry'));
+      assert.equal(ledger().state, 'final');
+      const sent = restarted.adapter.outbox.filter(row => row.text.includes('总结'));
+      assert.deepEqual(sent.map(row => [row.threadId, row.text]), [['10', '（2/2）\n总结下半段']]);
+      assert.deepEqual(ledger().segments.map(s => s.status), ['sent', 'sent']);
+      assert.deepEqual(ledger().messageIds, [sent[0].messageId]);
+      assert.equal(restarted.fake.prompts.length, 0);
+    } finally {
+      await restarted.fake.dispose();
+    }
   });
 
   it('/retry 重放最后一条人类消息；运行中与无历史时都有明确提示', async () => {

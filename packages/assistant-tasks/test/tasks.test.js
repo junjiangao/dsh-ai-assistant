@@ -34,12 +34,18 @@ test('任务按请求去重，重启后把在途执行和投递留给人工核�
     const record = JSON.parse(readFileSync(path, 'utf8'))[0];
     writeFileSync(path, JSON.stringify([
       { ...record, state: 'running' },
+      { ...record, id: 'web-before-crash', owner: 'web-owner', route: { channel: 'web', account: 'default', chatId: 'parent' },
+        state: 'completed', delivery: 'pending', result: '已保存' },
+      { ...record, id: 'im-before-crash', state: 'completed', delivery: 'pending' },
       { ...record, id: 'sent-before-crash', state: 'completed', delivery: 'sending' },
       { ...record, id: 'queued-before-crash', childId: 'queued-child', state: 'queued' }
     ]));
     const restarted = createTasks(dependencies);
     try {
       assert.equal(restarted.get(id).state, 'unknown');
+      assert.equal(restarted.get('web-before-crash').delivery, 'readback');
+      assert.equal(restarted.get('web-before-crash').result, '已保存');
+      assert.equal(restarted.get('im-before-crash').delivery, 'pending');
       assert.equal(restarted.get('sent-before-crash').delivery, 'unknown');
       assert.equal(restarted.get('queued-before-crash').state, 'queued');
       assert.equal(restarted.runningChild(record.childId), undefined);

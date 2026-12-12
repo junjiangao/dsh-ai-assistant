@@ -1,4 +1,6 @@
+import { deliveryCode } from './stores.js';
 import { roleWorkspaceDir } from './entry-session.js';
+import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
 import { readonlyCopy } from './extensions.js';
 import { randomBytes } from 'node:crypto';
 import { createImControls } from './im-controls.js';
@@ -27,7 +29,7 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'sessions', input: '[条数]', description: '列出最近会话' },
   { name: 'resume', input: '<序号|session-id>', description: '把当前聊天接回已有会话' },
   { name: 'model', input: '[模型] [档位]', description: '查看或切换当前会话的模型' },
-  { name: 'delivery', input: '[status|retry]', description: '查看或续发当前会话未送达的终稿' },
+  { name: 'delivery', input: '[status|retry|resolve 核对码 段号 received|discard]', description: '查看、续发或核对当前会话的终稿' },
   { name: 'topic', input: '[new 名称|list|status|restore ID]', description: '管理 Telegram 私聊话题' },
   { name: 'think', input: '[档位|reset]', description: '查看或调整当前模型的推理强度' },
   { name: 'team_mode', input: '[on|off|status]', description: '切换当前会话的智能体团队' },
@@ -93,7 +95,7 @@ export function parseCommand(text, additional = () => false) {
  * @param {(request: any, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
  * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
  *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
- * @param {(id:string)=>Promise<number>} [deps.retryDelivery]
+ * @param {(sessionId:string,routeKey:string,actor?:string)=>Promise<number>} [deps.retryDelivery]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
  * @param {ReturnType<import('./session-controls.js').createSessionControls>} deps.sessionControls
@@ -210,10 +212,47 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
         case 'delivery': {
           const binding = context.stores.routes.get(context.routeKey);
           if (!binding || (binding.userId && binding.userId !== event.userId)) { await reply('当前没有可管理的会话投递。'); return { handled: true }; }
-          if (event.command.args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId);
-          else if (!['', 'status'].includes(event.command.args)) { await reply('用法 · /delivery [status|retry]'); return { handled: true }; }
-          const pending = context.stores.ledger.all().filter((entry) => entry.sessionId === binding.sessionId && entry.routeKey === context.routeKey && entry.segments && entry.state === 'open');
-          await reply(pending.length ? pending.map((entry) => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => (index + 1) + ' · ' + part.kind + ' · ' + part.status + (part.error ? ' · ' + part.error : '')).join('\n')).join('\n\n') + '\n/delivery retry 续发可确认的待发分段。unknown 表示平台回执未确认，需到该聊天的消息记录里核对后再续发。' : '当前没有待续发的终稿。');
+          if (context.role && roleWorkspaceDir(context.role, workspaceDir) !== undefined && roleSessionMatches &&
+              !(await roleSessionMatches(binding.sessionId, context.role, binding.cwd))) {
+            await reply('当前会话不属于该角色工作区。');
+            return { handled: true };
+          }
+          const args = event.command.args;
+          const resolve = /^resolve\s+([a-f0-9]{10})\s+([1-9]\d*)\s+(received|discard)$/u.exec(args);
+          if (resolve && event.channel === 'telegram') {
+            const result = await context.stores.ledger.resolveUnknown({
+              routeKey: context.routeKey, sessionId: binding.sessionId, userId: event.userId,
+              code: resolve[1], part: Number(resolve[2]), action: resolve[3] === 'received' ? 'received' : 'discard'
+            });
+            await reply(result === 'aborted' ? '已放弃这份终稿，不再续发。'
+              : result === 'final' ? '已确认收到，这份终稿已结算。'
+              : result === 'pending' ? '已确认收到该段。用 /delivery retry 续发其余待发段。'
+              : '未找到匹配的待核对分段，请在原会话查看 /delivery status。');
+            return { handled: true };
+          }
+          const receipt = latestPartialAttachments(context.stores.ledger.all(), binding.sessionId, context.routeKey, event.userId);
+          if (receipt !== undefined && ['', 'status', 'retry'].includes(event.command.args)) {
+            if (event.command.args === 'retry' && retryDelivery) {
+              await retryDelivery(binding.sessionId, context.routeKey, event.userId);
+              const result = context.stores.ledger.all().find((entry) => entry.id === receipt.id);
+              if (result?.state === 'final') {
+                await reply('附件已补发，正文未重发。');
+              } else {
+                await reply(result === undefined ? '该回合的附件记录已不在账本中，无法确认最新状态。' : describePartialAttachments(result));
+              }
+            } else await reply(describePartialAttachments(receipt));
+            return { handled: true };
+          }
+          if (args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId, context.routeKey, event.userId);
+          else if (!['', 'status'].includes(args)) { await reply('用法见 /help delivery'); return { handled: true }; }
+          const pending = context.stores.ledger.openFor(context.routeKey).filter(entry => entry.sessionId === binding.sessionId && entry.segments);
+          const rows = pending.map(entry => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => {
+            const line = (index + 1) + ' · ' + part.kind + ' · ' + (part.confirmedByOwner ? '已人工确认' : part.status) + (part.error ? ' · ' + part.error : '');
+            if (part.status !== 'unknown' || event.channel !== 'telegram') return line;
+            const command = '/delivery resolve ' + deliveryCode(entry) + ' ' + (index + 1);
+            return line + '\n核对本聊天后，已收到该段：' + command + ' received\n放弃整份终稿：' + command + ' discard';
+          }).join('\n'));
+          await reply(rows.length ? rows.join('\n\n') + '\n/delivery retry 仅续发待发段，unknown 不会重发。' : '当前没有待续发的终稿。');
           return { handled: true };
         }
         case 'topic':

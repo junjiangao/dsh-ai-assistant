@@ -564,6 +564,18 @@ fn upgrade_dry_run_reads_npm_and_pnpm_without_running_them() {
 }
 
 #[test]
+fn upgrade_help_lists_cli_target_options_before_install() {
+    let f = Fixture::new("upgrade-help");
+    let out = f.cli().args(["upgrade", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for flag in ["--dry-run --check-target", "--sync", "--ref", "--to <tag>"] {
+        assert!(help.contains(flag), "{help}");
+    }
+    assert_success(out);
+    assert!(!f.0.join("assistant data").exists());
+}
+
+#[test]
 fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     let f = Fixture::new("check-target");
     prepare_upgrade_checkout(&f);
@@ -634,6 +646,44 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     let stable_plan = plan_from(&stdout);
     assert_eq!(stable_plan["target"]["tag"], "v1");
     assert_eq!(stable_plan["target"]["sha256"], "0".repeat(64));
+    // 旧 stable 无 .git 且拒绝新参数。仅此用法错误可走 CLI 内置预检；
+    // 同路径的普通预检失败仍须原样返回。两者都不写缓存、不调用包管理器。
+    let script = cache.join("deploy/upgrade.sh");
+    let original = fs::read(&script).unwrap();
+    fs::rename(cache.join(".git"), f.0.join("saved-git")).unwrap();
+    let legacy_check = || f.cli().env("PATH", std::env::join_paths(&paths).unwrap())
+        .env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
+        .env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", api.display()))
+        .args(["upgrade", "--dry-run", "--check-target", "--channel", "stable", "--no-systemd"])
+        .output().unwrap();
+    let legacy = "echo 'upgrade: 未知参数 --check-target-baseline' >&2; exit 2\n";
+    fs::write(&script, legacy).unwrap();
+    let hop = legacy_check();
+    let first_plan = String::from_utf8_lossy(&hop.stdout).into_owned();
+    assert_success(hop);
+    assert_eq!(plan_from(&first_plan), stable_plan);
+    assert_eq!(fs::read_to_string(&script).unwrap(), legacy);
+    fs::write(&script, "echo 'upgrade: 服务未就绪' >&2; exit 2\n").unwrap();
+    let refused = legacy_check();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("服务未就绪"));
+    fs::write(&script, original).unwrap();
+    fs::rename(f.0.join("saved-git"), cache.join(".git")).unwrap();
+    // 指定一次性发布标签时，即使旧缓存是 Git、通道为 dev 也不能改用分支。
+    let check_tag = |tag: &str| {
+        f.cli().env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
+            .env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", api.display()))
+            .args(["upgrade", "--dry-run", "--to", tag, "--channel", "dev",
+                "--no-systemd", "--repo-url", remote.to_str().unwrap()]).output().unwrap()
+    };
+    let tagged = check_tag("v1");
+    let tagged_stdout = String::from_utf8_lossy(&tagged.stdout).into_owned();
+    assert_success(tagged);
+    assert_eq!(plan_from(&tagged_stdout)["target"], stable_plan["target"]);
+    let wrong_tag = check_tag("v2");
+    assert!(!wrong_tag.status.success());
+    assert!(String::from_utf8_lossy(&wrong_tag.stderr).contains("请求的版本"));
     let unavailable=check(&["--check-target","--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","unknown-fixture-ref"]);
     assert!(!unavailable.status.success());
     assert!(!String::from_utf8_lossy(&unavailable.stdout).contains("已匹配"));
@@ -2457,6 +2507,21 @@ touch "$ASSISTANT_HOME/upgrade-ran"
     assert!(receipt["summary"].as_str().unwrap().contains("重新预检"));
     assert!(!fixture.0.join("assistant data/upgrade-ran").exists());
 
+    // 用户在自管 checkout 内点名 Release 时，不能绕过锁后改装本地 HEAD。
+    let local = fixture.cli()
+        .args(["upgrade", "--maintenance", "--to", "v2026.12.08"])
+        .output().unwrap();
+    assert!(!local.status.success());
+    assert!(String::from_utf8_lossy(&local.stderr).contains("自管"));
+    assert!(!fixture.0.join("assistant data/upgrade-ran").exists());
+
+    assert_eq!(read_upgrade_result(&fixture)["status"], "failed");
+    let conflict = fixture.cli()
+        .args(["upgrade", "--dry-run", "--to=v1", "--ref=main"])
+        .output().unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--ref"));
+
     // 解除锁定后 upgrade 正常执行
     let unpin = fixture.cli().args(["unpin"]).output().unwrap();
     assert_success(unpin);
@@ -2630,6 +2695,7 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
         write_upgrade_result_stub(&fixture, "old-installed-commit");
     }
     if already_pinned {
+        assert_success(fixture.cli().args(["channel", "set", "dev"]).output().unwrap());
         assert_success(fixture.cli().args(["pin", "--current"]).output().unwrap());
     }
     let mut perform = fixture.cli();
@@ -2638,6 +2704,10 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
         .args(["upgrade", "--sync", "--maintenance"]);
     if interrupt_after_commit { perform.env("RELEASE_FIXTURE_INTERRUPT", "yes"); }
     if explicit_target { perform.args(["--to", "v2026.12.07"]); }
+    if already_pinned {
+        // 即使错误地选择 Git，也只会访问夹具内的本地路径。
+        perform.arg("--repo-url").arg(fixture.0.join("no-git-repo"));
+    }
     let outcome = perform.output().unwrap();
     if interrupt_after_commit {
         assert!(!outcome.status.success());
@@ -2666,6 +2736,7 @@ if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
     assert_eq!(channel_json["currentSha256"], sha);
     let pin = serde_json::json!(already_pinned.then_some("v2026.12.06"));
     assert_eq!(channel_json["pinned"], pin);
+    if already_pinned { assert_eq!(channel_json["channel"], "dev"); }
     let result = read_upgrade_result(&fixture);
     assert_eq!(result["status"], "committed");
     assert_eq!(result["effectiveAppCommit"], manifest_commit);

@@ -15,7 +15,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 - `session-controller.config.nativeOpen` 移除，原生打开迁到 `workspace-files`。
 - pi-ai 的 `CONTEXT_WINDOW_EXCEEDED` 只来自溢出判定，纯 HTTP 413 落 `INVALID_REQUEST`：备用模型只对前者回退。
 - Cordis 监听器同步异常汇总成 `AggregateError` 且不阻断其余监听器；行卸载后不接收已开始 dispatch 的事件。
-- 宿主 CLI 的 `engines.node` 是 `^24.22.3 || >=26.13.1`（两个 tag 相同），本仓库开发依赖仍只需 Node.js 22.18+。
+- 宿主 CLI 的 `engines.node` 是 `^24.22.3 || >=26.13.1`（两个 tag 相同）；当前仓库的 Node.js 开发要求与宿主对齐，见 [package.json](../../package.json)。
 - 验收缺口：宿主 HMR 夹具需要完整安装树，本机缺 `DSH_INSTALL_ROOT` 时以 `t.skip` 跳过（`DSH_HOST_HMR_REQUIRED=1` 可把跳过改成失败）；真实 IM 与 systemd 行为仍以目标环境验收为准。
 
 ### 插件化重构 M1a（2026-12-02）

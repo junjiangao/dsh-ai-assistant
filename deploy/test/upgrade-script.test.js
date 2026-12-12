@@ -26,6 +26,15 @@ after(() => {
 
 const FAST = { UPGRADE_WAIT_SECONDS: '2' };
 
+it('旧 CLI 未传 Release 标记时，提示先更新 CLI，不停服或执行包管理器', () => {
+  const box = sandbox({ running: true, native: true });
+  rmSync(join(box.repo, '.git'), { recursive: true });
+  const result = box.runExpectFailure(['--maintenance'], FAST);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /self-update --from-release/u);
+  assert.deepEqual(box.logLines(), []);
+});
+
 describe('pnpm 全局：正常升级与顺序', () => {
   it('版本已匹配时跳过 DSH 安装，但重装 profile、拉起并验收', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, protocol: 'file' });

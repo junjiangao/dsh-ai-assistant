@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
@@ -23,7 +24,7 @@ const TOKEN_ERRCODES = new Set([40014, 42001, 40001]);
  * @property {string} id
  * @property {(event: import('@junjiangao/channel-core').InboundEvent, queued:boolean) => import('@junjiangao/channel-core').NativeReply | undefined} [openReply]
  * @property {(input: { chatId: string, text: string, proactive?:boolean }) => Promise<{ message_id: string }>} sendMessage
- * @property {(input: { chatId: string, path: string, caption?: string, proactive?:boolean }) => Promise<{ message_id: string }>} [sendDocument]
+ * @property {(input: { chatId: string, path: string, caption?: string, proactive?:boolean, sha256?:string }) => Promise<{ message_id: string }>} [sendDocument]
  * @property {(input: { fileId: string }) => Promise<{ bytes: Buffer, name?: string }>} downloadFile
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  * @property {(() => Promise<any[]>) | undefined} [pull]
@@ -250,8 +251,11 @@ export function createWecomTransport({ config, fetchImpl, clock = { now: () => D
       });
       return { message_id: String(result.msgid ?? 'wecom-' + String(clock.now())) };
     },
-    async sendDocument({ chatId, path }) {
+    async sendDocument({ chatId, path, sha256 }) {
       const bytes = readFileSync(path);
+      if (sha256 && createHash('sha256').update(bytes).digest('hex') !== sha256) {
+        throw Object.assign(Error('channel-wecom: 附件内容已变更'), { published: 'no', code: 'WECOM_DOCUMENT_CHANGED' });
+      }
       const FormDataCtor = /** @type {any} */ (globalThis).FormData;
       const BlobCtor = /** @type {any} */ (globalThis).Blob;
       const token = await getToken();

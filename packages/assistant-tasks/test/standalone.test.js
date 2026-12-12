@@ -23,6 +23,8 @@ test('纯 Web 单独加载任务能力，委派、结果与调度角色均无需
  await eventually(()=>service.get(task)?.state==='completed',{timeoutMs:3500});
  const result=tools.get('assistant_task_results').execute({tasks:[task]},{agent:{id:parent.sessionId}});
  assert.equal(result.results[0].result,'WEB-TASK-RESULT');
+ assert.equal(result.results[0].delivery,'readback');
+ assert.equal(service.recentRuns().find(row=>row.id===task).delivery,'readback');
  const child=service.get(task).childId;
  assert.equal(roleService.resolveSessionScope(child).memoryScope,JSON.stringify(['task',task]));
  assert.equal(service.get(task).route.channel,'web');
@@ -43,4 +45,21 @@ test('纯 Web 单独加载任务能力，委派、结果与调度角色均无需
  fake.services.delete('assistantTasks');
  assert.equal(roleService.resolveSessionScope('new-im-child').memoryScope,scope,'调度能力卸载后仍沿用观察到的会话作用域');
  await settle();
+});
+
+test('启动对账从源工作区恢复专属调度会话的角色与记忆范围，保留原 Web 入口',async t=>{
+ const fake=createFakeDsh();t.after(()=>fake.dispose());
+ runtime(fake.ctx,{home:fake.home,watchdog:{enabled:false}});
+ roles(fake.ctx,{agents:{ops:{persona:'WEB-ROLE'}}});
+ const roleService=fake.ctx.get('assistantRoles');
+ const parent=await roleService.createSessionForRole('ops');
+ // 只有宿主日程，没有历史 tool/result 事件或本地路由。
+ fake.seedSchedule({id:'web-reminder',target:{kind:'new_once',sessionId:'web-schedule'},status:'active',involvedSessionIds:[parent.sessionId]});
+ apply(fake.ctx);
+ const service=fake.ctx.get('assistantTasks');
+ await eventually(()=>service.forSession('web-schedule'));
+ const row=service.forSession('web-schedule');
+ assert.deepEqual([row.channel,row.account,row.chatId,row.owner],['web','default',parent.sessionId,'web-owner']);
+ assert.equal(row.roleId,'ops');
+ assert.equal(roleService.resolveSessionScope('web-schedule').memoryScope,roleService.resolveSessionScope(parent.sessionId).memoryScope);
 });
