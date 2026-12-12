@@ -2,7 +2,7 @@
 
 本仓库为 DeepSeek Harness（DSH）提供 `assistant` Profile。DSH 提供模型、工具、会话、调度、权限和 Web 控制台。本项目负责助理身份、长期记忆、IM 通道、消息治理和 Linux 部署运维。
 
-宿主基线为 DSH `0.2.3-alpha.4`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 Node.js 22.18+、ESM 与 JSDoc，pnpm 版本见 [package.json](package.json)。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
+宿主基线为 DSH `0.2.3-alpha.4`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 ESM 与 JSDoc，Node.js 与包管理器要求以 [package.json](package.json) 的 `engines` 为准。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
 
 ## 架构与源码入口
 

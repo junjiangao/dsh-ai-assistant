@@ -73,7 +73,7 @@
    dsh-assistant install
    ```
 
-   该命令会自动将仓库同步至 `~/.dsh-assistant/repo`，随后执行其中的 `deploy/install.sh` 完成目录初始化、bundle 快照安装、preset 生成和 `systemd --user` 单元注册。
+   在空白数据根中，默认优先获取 GitHub 稳定版并核对 DSH 基线；未指定通道且获取失败时可以回退到 Git。用 `install --channel stable` 可要求仅使用稳定版。CLI 准备 `~/.dsh-assistant/repo` 后再执行安装脚本，初始化数据、安装 bundle、生成 preset 并注册用户单元。日常升级不要重新运行默认联网安装。
 
 ### 方式 B：不使用 Rust CLI，直接运行 `deploy/install.sh`
 
@@ -251,8 +251,8 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 4. **日常升级、恢复与卸载**：
 
-   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。`--to <tag>` 只选择本次目标，不锁定后续更新；需要锁定时显式运行 `dsh-assistant pin --current`。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
-   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；只有 DSH 已匹配目标 pin 才给聊天确认，跨 DSH 版本改用本机终端。预检通过后，在 Telegram 点击「确认升级」按钮或在企微按提示发送 `/upgrade run <确认码>` 后，助理会通过独立的 `systemd-run --user` 单元执行已确认的维护升级，通道会短暂断开；目标版本或当前服务版本变化时需重新预检确认。若预检或执行失败且旧服务仍在线，会主动向发起升级的聊天或话题报告；已停服并回滚时，原服务恢复后再报告回滚结果。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
+   - **CLI 升级**：先执行 `dsh-assistant upgrade --dry-run --check-target` 预检同步目标（仅检查当前本地 checkout 可用 `--dry-run`），再执行 `dsh-assistant upgrade --maintenance --sync`（先准备独立候选，不覆盖在用代码；正式切换会停服务再启动）。受管实例的 `--to <tag>` 仅选择本次 GitHub Release，不改变更新通道或版本锁；源码路线用 `--sync --ref <ref>` 或显式本地 checkout；需要锁定时显式运行 `dsh-assistant pin --current`。更新 CLI 本身可运行 `dsh-assistant self-update`（支持 `--from-release` / `--from-source`）。
+   - **IM 聊天内升级**：仅限私聊 owner 或单 owner / 群管理员。发送 `/upgrade`（或 `/upgrade check`）只读检查版本与预检；只有 DSH 已匹配目标 pin 才给聊天确认，跨 DSH 版本改用本机终端。预检通过后，在 Telegram 点击「确认升级」按钮，或在支持的通道发送 `/upgrade run <确认码>` 后，助理会通过独立的用户服务单元执行已确认的升级。默认一体化部署会短暂断连；启用[共享消息入口](notes/shared-im-gateway.md)后，Telegram、企微和 Discord 走同一在线交接路径，任何已启用账号未就绪都不会改走停机升级。目标或当前运行版本变化后须重新确认。只要聊天通道仍可用，升级结案会主动向原聊天或话题报告成功、跳过、失败、回滚或结果未知。自动通知不附升级日志全文。若服务未能恢复，无法立即从聊天通道通知，请在终端查看服务状态和升级日志。通道在线时也可用 `/upgrade status` 查询。
    - **归档恢复与卸载**：使用 `dsh-assistant restore --input <archive.tar.gz>`（可选 `--include-env`、`--force`）从备份恢复并重建 Profile；使用 `dsh-assistant uninstall` 停用并移除用户单元（默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`，仅同时传入 `--purge --yes` 时一并清理）。
    - **恢复旧备份要配同版本的 checkout**：备份归档不记录助手与 DSH 的版本，`restore` 用**当前 checkout** 的基线重建 Profile。升级之后想回到升级前的备份，必须换回与备份同版本的旧 checkout：
      `DSH_BIN=<旧版 dsh> dsh-assistant --repo <旧版 checkout> restore --input <archive.tar.gz> --home <数据根>`

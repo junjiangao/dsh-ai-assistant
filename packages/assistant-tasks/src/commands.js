@@ -23,7 +23,7 @@ export function createTaskCommand({tasks,roles,core}) {
     const task = owned.find((item) => item.id === reference);
     if (task === undefined) return '当前话题未找到该任务。';
     if (action === 'status') {
-      const delivery = { pending: '待投递', sending: '投递中', sent: '已投递', unknown: '投递待核对' };
+      const delivery = { readback: '原会话可回读', pending: '待投递', sending: '投递中', sent: '已投递', unknown: '投递待核对' };
       const deliveryText = task.delivery === undefined ? '' : ' · ' + delivery[task.delivery];
       return [task.id, task.role.id, task.state].join(' · ') + deliveryText +
         (task.role.cwd ? '\n工作区 ' + task.role.cwd : '') + (task.result ? '\n' + task.result : '');

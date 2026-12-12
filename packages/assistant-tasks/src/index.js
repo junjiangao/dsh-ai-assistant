@@ -68,6 +68,7 @@ export function apply(ctx) {
     schedule: () => /** @type {any} */ (ctx.get('schedule')),
     archivedSessionIds: () => /** @type {any} */ (ctx.get('workspaceRegistry'))?.archivedSessionIds ?? [],
     cwdOf: (sessionId) => roleWorkspaces.get(sessionId)?.cwd,
+    workspaceRoleId: (sessionId) => roleWorkspaces.get(sessionId)?.roleId,
     sessionMeta: sessionMetaOf,
     roleOf: (roleId) => agentRouting.roles.get(roleId),
     send: (chat, text, owner) => core()?.sendMessage(chat,text,{owner}) ?? Promise.resolve()

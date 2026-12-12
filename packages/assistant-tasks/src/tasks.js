@@ -8,12 +8,24 @@ import { truncate } from '@junjiangao/assistant-runtime/util';
 
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'}} Task */
+/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'}} Task */
 /** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>,diagnostic?:string}} TaskOutcome */
 /** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>,reply?:(text:string)=>void}} TaskActivation */
 /** @typedef {{controller:AbortController, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed-out', 'unknown']);
+
+// A Web delegate is read back by its parent; there is no IM delivery to retry.
+/** @param {Task} task @returns {'readback'|'pending'} */
+function resultDelivery(task) {
+  return task.route?.channel === 'web' && task.owner === 'web-owner' && task.route.chatId === task.parentId
+    ? 'readback' : 'pending';
+}
+
+/** @param {Task} task */
+function pendingWebResult(task) {
+  return task.delivery === 'pending' && TERMINAL.has(task.state) && resultDelivery(task) === 'readback';
+}
 
 /** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,prepareWorkspace?:(role:Task['role'])=>string,attachWorkspace?:(childId:string,role:Task['role'],cwd:string)=>Promise<void>,logger:{warn:(text:string)=>void}}} deps */
 export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger, prepareWorkspace, attachWorkspace }) {
@@ -41,11 +53,12 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   /** @param {unknown} childId */
   const findChild = (childId) => typeof childId === 'string' ? tasks.find((task) => task.childId === childId) : undefined;
 
-  if (tasks.some((task) => task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
+  if (tasks.some((task) => pendingWebResult(task) || task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
     save(tasks.map((task) => {
+      if (pendingWebResult(task)) return { ...task, delivery: 'readback' };
       if (task.delivery === 'sending') return { ...task, delivery: 'unknown' };
       if (['starting', 'running', 'cancelling'].includes(task.state)) {
-        return { ...task, state: 'unknown', result: '重启前执行结果未确认，请核对原会话和工作区。', delivery: 'pending' };
+        return { ...task, state: 'unknown', result: '重启前执行结果未确认，请核对原会话和工作区。', delivery: resultDelivery(task) };
       }
       return task;
     }));
@@ -164,7 +177,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
         state = 'unknown';
         result = 'DSH 未确认任务已停止，请核对原会话和工作区。';
       }
-      try { set(task.id, { state, result, delivery: 'pending' }); }
+      try { set(task.id, { state, result, delivery: resultDelivery(task) }); }
       finally { active.delete(task.id); }
     }
   }
@@ -177,7 +190,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (task.state !== 'queued' || active.size >= 3) continue;
       const dependencies = task.dependsOn?.map(get) ?? [];
       if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && prior.state !== 'completed'))) {
-        set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: 'pending' });
+        set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: resultDelivery(task) });
         continue;
       }
       if (dependencies.some((prior) => prior?.state !== 'completed')) continue;
@@ -241,7 +254,11 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     async cancel(task) {
       const current = get(task.id);
       if (current === undefined || TERMINAL.has(current.state)) return false;
-      if (current.state === 'queued') { set(task.id, { state: 'cancelled', result: '排队任务已取消。' }); return true; }
+      if (current.state === 'queued') {
+        set(task.id, { state: 'cancelled', result: '排队任务已取消。',
+          ...(resultDelivery(current) === 'readback' ? { delivery: 'readback' } : {}) });
+        return true;
+      }
       const run = active.get(task.id);
       if (run === undefined) return false;
       if (!run.controller.signal.aborted) {

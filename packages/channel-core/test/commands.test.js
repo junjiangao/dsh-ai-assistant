@@ -372,6 +372,37 @@ describe('用量 / 重试 / 通知命令', () => {
     });
   });
 
+  it('/delivery retry 只续发已拒收的旧终稿，不把当前生成中的回合当成重启中断', async () => {
+    await withCore(async ({ host, fake, core, adapter }) => {
+      await host.ingest(inboundEvent({ text: '先总结第一份文件' }));
+      const { sessionId } = fake.prompts[0];
+      const ledger = () => fake.readJson(join(fake.home, 'channels', 'telegram', 'ledger.json')).entries;
+      const finish = (turn, text) => {
+        fake.appendSessionEvent(sessionId, { type: 'assistant/message', data: {
+          turn, step: 0, message: { content: [{ type: 'text', text }] }
+        } });
+        fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+      };
+      fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 1 } });
+      adapter.failNextSend(Object.assign(new Error('平台明确未发布'), { published: 'no' }));
+      finish(1, '第一份的结论');
+      await eventually(() => core.inFlightCount() === 0);
+      assert.equal(ledger()[0].segments[0].status, 'pending');
+
+      await host.ingest(inboundEvent({ text: '再总结第二份文件' }));
+      fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 2 } });
+      await eventually(() => ledger()[1]?.state === 'open');
+      assert.equal((await host.ingest(inboundEvent({ text: '/delivery retry' }))).status, 'command');
+      assert.deepEqual(ledger().map(entry => entry.state), ['final', 'open']);
+      finish(2, '第二份的结论');
+      await eventually(() => core.inFlightCount() === 0);
+      assert.deepEqual(ledger().map(entry => entry.state), ['final', 'final']);
+      assert.deepEqual(adapter.outbox.filter(row => row.text.endsWith('的结论')).map(row => row.text),
+        ['第一份的结论', '第二份的结论']);
+      assert.equal(fake.prompts.length, 2);
+    });
+  });
+
   it('/retry 重放最后一条人类消息；运行中与无历史时都有明确提示', async () => {
     await withCore(async (core) => {
       const sessionId = await bindAndFinish(core);

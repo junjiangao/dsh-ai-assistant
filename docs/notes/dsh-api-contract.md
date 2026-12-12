@@ -611,7 +611,7 @@ daemon 仍只由 `dsh-assistant.service` 管理。升级恢复 oneshot 只在已
 
 Telegram `receiver-<botId>.json` 负责接收游标与尚未提交的更新，core 的 `offset.json` 保留执行游标兼容性。`bot-identity.json` 记录首个迁移 Bot 和当前 Bot，轮换同一 Bot 的 Token 复用原状态，更换 Bot 时使用新的接收文件与请求命名空间。接收和回合请求的幂等键各自持久化。
 
-终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递，保持原回合语义。旧版可继续读取原账本字段。
+终稿账本的可选 `segments` 保存文字、文件或相册，以及 `pending/sending/sent/unknown` 状态。每个操作前后各写一次。已确认的消息 ID 可用于安全编辑，原始发送的回执未知时保留待核对。后台恢复和 `/delivery retry` 只处理授权路由中的既有投递。手动续发只检查当前入口所绑定会话的终稿分段，跳过仍在发送的回合，不对正在生成的草稿执行重启封口，也不重跑模型。旧版可继续读取原账本字段。
 
 通道可以可选实现 `react(chat, messageId, emoji)`，core 用一次性句柄（`reactions.js`）驱动：入站确定要提交模型时贴一次 👀，随后由终稿、异常结束、排队取消、通道撤销或"根本没提交成功"（建会话失败、角色不可用、空内容、prompt 被拒）任一路径撤掉。
 

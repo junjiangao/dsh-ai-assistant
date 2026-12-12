@@ -258,7 +258,15 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .map(PathBuf::from);
 
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
-        let root = repo_root(explicit_repo, &home)?.ok_or("请在本地助手仓库中查看 upgrade --help")?;
+        println!("用法：dsh-assistant upgrade [参数]
+  --dry-run --check-target  只读检查目标版本和 DSH 基线
+  --maintenance --sync      在维护窗口同步并升级
+  --channel stable|dev      选择本次更新通道
+  --repo-url <url>          指定同步仓库
+  --ref <ref>               指定 Git 引用（配合 --sync）
+  --to <tag>                受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
+  --recover                 恢复未完成的升级事务");
+        let Some(root) = repo_root(explicit_repo, &home)? else { return Ok(0); };
         return upgrade_transaction::run(&root, &forwarded, None, None, None, None, None);
     }
 
@@ -342,12 +350,20 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
 
         let cache = home.join("repo");
-        let use_stable_release = effective_channel == "stable"
-            && (to_version.is_some()
-                || env::var_os("DSH_ASSISTANT_RELEASE_API_URL").is_some()
-                || (repo_ref.is_none()
-                    && channel::github_slug(&effective_url).is_some()
-                    && !cache.join(".git").is_dir()));
+        // --to 已绕过本次版本锁，绝不能退回开发分支或本地 HEAD。
+        let local_checkout = || -> Result<Option<&PathBuf>, String> {
+            let local = resolved.as_ref().filter(|root| cache.canonicalize().ok().as_ref() != Some(root));
+            if local.is_some() && to_version.is_some() {
+                return Err("--to 仅适用于受管安装；当前是自管开发仓库，请离开该目录并去掉 --repo 后重试".into());
+            }
+            Ok(local)
+        };
+        let use_stable_release = to_version.is_some()
+            || (effective_channel == "stable"
+                && (env::var_os("DSH_ASSISTANT_RELEASE_API_URL").is_some()
+                    || (repo_ref.is_none()
+                        && channel::github_slug(&effective_url).is_some()
+                        && !cache.join(".git").is_dir())));
 
         if dry_run {
             // 旧 CLI 遇到 --check-target --dry-run 只会报告未知参数，不会误切生产 checkout。
@@ -355,7 +371,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             if let Some(pin) = state.pinned.as_ref().filter(|_| to_version.is_none()) {
                 return Err(format!("当前助手已锁定在 {pin}，不会自动升级"));
             }
-            let is_cache = cache.canonicalize().ok().as_deref() == Some(root);
+            let is_cache = local_checkout()?.is_none();
             let target = if !is_cache {
                 if is_git_dirty(root) {
                     return Err("本地开发仓库有未提交的改动；实际升级不会同步此 checkout".into());
@@ -401,7 +417,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 }
                 forwarded.extend(["--expected-current-dsh".into(), current.into()]);
             }
-            if let Some(root) = resolved.as_ref().filter(|root| cache.canonicalize().ok().as_ref() != Some(root)) {
+            if let Some(root) = local_checkout()? {
                 if online { return Err("分离模式需要已安装的候选缓存，不升级本地开发仓库".into()); }
                 if is_git_dirty(root) {
                     return Err(format!(
@@ -703,6 +719,9 @@ fn parse_upgrade_sync_args(
             }
             _ => forwarded.push(arg.clone()),
         }
+    }
+    if to_version.is_some() && repo_ref.is_some() {
+        return Err("--to 指定 Release 标签，不能与 Git --ref 同用".into());
     }
     Ok((
         sync,

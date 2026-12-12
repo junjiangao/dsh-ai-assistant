@@ -479,7 +479,7 @@ window.__ModuleLoader__.load({
 
     const taskStates = { queued: '排队', starting: '启动中', running: '执行中', cancelling: '取消中',
       completed: '已完成', failed: '失败', cancelled: '已取消', 'timed-out': '超时', unknown: '待核对' };
-    const taskDelivery = { pending: '待投递', sending: '投递中', sent: '已投递', unknown: '待核对' };
+    const taskDelivery = { readback: '原会话可回读', pending: '待投递', sending: '投递中', sent: '已投递', unknown: '待核对' };
 
     // 通道卡片只在真的配置了对应变量时出现：404 表示后端根本没有注册这个接口
     // （Telegram 缺 TELEGRAM_BOT_TOKEN、企业微信一个实例都没启用），此时整张卡片隐藏。

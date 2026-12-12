@@ -305,6 +305,11 @@ pub fn fetch_release_manifest(repo_url: &str, tag: Option<&str>) -> Result<Relea
     let release_bytes = curl_bytes(&api_url, true)?;
     let release_json: Value = serde_json::from_slice(&release_bytes)
         .map_err(|error| format!("无法解析 GitHub Release JSON：{error}"))?;
+    if let Some(expected) = tag.filter(|tag| !tag.is_empty()) {
+        if release_json["tag_name"].as_str() != Some(expected) {
+            return Err(format!("Release 标签与请求的版本 {expected} 不匹配，未应用升级"));
+        }
+    }
     parse_release_bundle(&release_json)
 }
 

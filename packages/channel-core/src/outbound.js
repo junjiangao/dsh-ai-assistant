@@ -1166,21 +1166,24 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   }
 
   /**
-   * 重启恢复：账本里仍 open 的条目说明进程在回合中途死亡。
-   * 把可见草稿补一句中断提示后封口，**不重放**，也不新发第二条终稿。
+   * 启动恢复可封口遗留草稿；手动续发只能触碰当前入口、当前会话的已有终稿分段。
    * @param {string} [onlyChannel] 只处理该通道（未注册适配器的通道留到它注册时再处理）
+   * @param {{sessionId:string,routeKey:string}} [retry] 仅供 /delivery retry，不能按进程重启处理。
    * @returns {Promise<number>} 处理条数
    */
-  async function recoverInterrupted(onlyChannel, /** @type {string|undefined} */ onlySession = undefined) {
+  async function recoverInterrupted(onlyChannel, retry) {
     let handled = 0;
     // 默认通知路由不是"会话绑定"，不在 allRoutes() 里；它的账本同样可能停在 open，
     // 漏掉就会在下次启动后留一条永远不会封口的中断记录。
-    const notify = resolveNotify();
+    const notify = retry ? undefined : resolveNotify();
     const candidates = [...allRoutes(), ...(notify === undefined ? [] : [notify])];
     for (const candidate of candidates) {
       if (onlyChannel !== undefined && candidate.route.channel !== onlyChannel) continue;
+      if (retry && candidate.routeKey !== retry.routeKey) continue;
       for (const entry of candidate.stores.ledger.all()) {
-        if (entry.state !== 'open' || entry.routeKey !== candidate.routeKey || (onlySession !== undefined && entry.sessionId !== onlySession)) continue;
+        if (entry.state !== 'open' || entry.routeKey !== candidate.routeKey) continue;
+        if (retry && (entry.sessionId !== retry.sessionId || !entry.segments?.length ||
+          (entry.turn !== null && finalizing.has(finalKey(entry.sessionId, entry.turn))))) continue;
         handled += 1;
         if (entry.segments && candidate.route.channel === 'telegram') {
           const owner = candidate.stores.routes.get(entry.routeKey)?.userId;
@@ -1218,7 +1221,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         audit.record('interrupted-sealed', { channel: candidate.route.channel, sessionId: entry.sessionId, ledger: entry.id });
       }
     }
-    if (handled > 0) logger.info(`channel-core: 重启恢复已封口 ${handled} 条中断投递`);
+    if (!retry && handled > 0) logger.info(`channel-core: 重启恢复检查了 ${handled} 条中断投递`);
     return handled;
   }
 
@@ -1311,7 +1314,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     revokeUnauthorized,
     onAssistantStream,
     onSessionEvent,
-    retryPending: (/** @type {string} */ id) => recoverInterrupted('telegram', id),
+    retryPending: (/** @type {string} */ sessionId, /** @type {string} */ routeKey) => recoverInterrupted('telegram', { sessionId, routeKey }),
     rememberInput,
     onInputClaim,
     onInputDiscard,

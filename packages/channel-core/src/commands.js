@@ -93,7 +93,7 @@ export function parseCommand(text, additional = () => false) {
  * @param {(request: any, role?: import('@junjiangao/assistant-runtime/role-types').AssistantRole) => Promise<{sessionId: string, agentPreset?: string, cwd?:string}>} [deps.createRoleSession]
  * @param {(sessionId: string, cwd: string) => Promise<void>} [deps.attachWorkspace]
  *   把接回/新建的会话幂等登记到它实际 cwd 对应的工作区（Web 侧归组用）；失败只记日志
- * @param {(id:string)=>Promise<number>} [deps.retryDelivery]
+ * @param {(sessionId:string,routeKey:string)=>Promise<number>} [deps.retryDelivery]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
  * @param {ReturnType<import('./session-controls.js').createSessionControls>} deps.sessionControls
@@ -210,7 +210,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
         case 'delivery': {
           const binding = context.stores.routes.get(context.routeKey);
           if (!binding || (binding.userId && binding.userId !== event.userId)) { await reply('当前没有可管理的会话投递。'); return { handled: true }; }
-          if (event.command.args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId);
+          if (event.command.args === 'retry' && retryDelivery) await retryDelivery(binding.sessionId, context.routeKey);
           else if (!['', 'status'].includes(event.command.args)) { await reply('用法 · /delivery [status|retry]'); return { handled: true }; }
           const pending = context.stores.ledger.all().filter((entry) => entry.sessionId === binding.sessionId && entry.routeKey === context.routeKey && entry.segments && entry.state === 'open');
           await reply(pending.length ? pending.map((entry) => '回合 ' + entry.turn + '\n' + entry.segments?.map((part, index) => (index + 1) + ' · ' + part.kind + ' · ' + part.status + (part.error ? ' · ' + part.error : '')).join('\n')).join('\n\n') + '\n/delivery retry 续发可确认的待发分段。unknown 表示平台回执未确认，需到该聊天的消息记录里核对后再续发。' : '当前没有待续发的终稿。');
