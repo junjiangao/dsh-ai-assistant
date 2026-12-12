@@ -1,10 +1,16 @@
 import { assertOperationActive } from '@junjiangao/assistant-runtime/operation-scope';
 import { join } from 'node:path';
 import { JsonStore } from './json-store.js';
-import { systemClock } from './util.js';
+import { hashText, systemClock } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
 /** @typedef {import('./json-store.js').LoggerLike} LoggerLike */
+
+/** 同一聊天切换会话后回合号会复用；核对码必须绑定具体终稿。
+ * @param {LedgerEntry} entry */
+export function deliveryCode(entry) {
+  return hashText(JSON.stringify([entry.routeKey, entry.sessionId, entry.id])).slice(0, 10);
+}
 
 /**
  * 通道级持久状态。文件布局对应设计文档 §10：
@@ -279,6 +285,40 @@ export class ChannelStores {
           entry.updatedAt = self.#clock.now();
         });
       },
+      /** 只结算当前绑定 owner 核对过的 Telegram 终稿，不生成平台回执。
+       * @param {{routeKey:string,sessionId:string,userId:string,code:string,part:number,action:'received'|'discard'}} input */
+      async resolveUnknown(input) {
+        return await self.#ledgerStore.update((data) => {
+          const binding = self.routes.get(input.routeKey);
+          if (self.channel !== 'telegram' || !binding?.userId || binding.userId !== input.userId ||
+              binding.sessionId !== input.sessionId) return;
+          const matches = self.ledger.openFor(input.routeKey).filter(entry =>
+            entry.sessionId === input.sessionId && deliveryCode(entry) === input.code);
+          if (matches.length !== 1) return;
+          const entry = matches[0];
+          const segments = entry.segments;
+          const part = segments?.[input.part - 1];
+          if (!segments || part?.status !== 'unknown' || entry.tombstone) return;
+          entry.updatedAt = self.#clock.now();
+          if (input.action === 'discard') {
+            entry.state = 'aborted';
+            entry.abandonReason = 'owner-discarded';
+          } else {
+            // 沿用 sent 让旧版也能跳过人工确认的段；没有真实消息 ID 时保持为空。
+            part.status = 'sent';
+            part.confirmedByOwner = true;
+            delete part.error;
+            if (!segments.every(item => item.status === 'sent')) return 'pending';
+            entry.state = 'final';
+            entry.finalHash = hashText(entry.text);
+            entry.messageIds = segments.flatMap(item => item.messageIds ?? (item.messageId ? [item.messageId] : []));
+            entry.messageId = entry.messageIds[0] ?? null;
+            delete entry.finalPending;
+          }
+          trimClosedHistory(data, self.#ledgerLimit, entry);
+          return entry.state;
+        });
+      },
       /**
        * 写终稿；已 final 且哈希相同则幂等返回 false。
        * @param {string} id
@@ -292,6 +332,7 @@ export class ChannelStores {
           if (entry.state === 'final' && entry.finalHash === final.finalHash) return { written: false, entry };
           entry.state = 'final';
           delete entry.finalPending;
+          delete entry.abandonReason;
           entry.messageId = final.messageId;
           if (final.messageIds !== undefined) entry.messageIds = final.messageIds;
           entry.text = final.text;

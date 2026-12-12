@@ -79,7 +79,7 @@
  * @property {string} [account] 默认 default；host 只接受该账号的事件
  * @property {readonly string[]} [owners] 仅核心 owners 缺少该通道键时采纳
  * @property {(commands:Array<{name:string,description:string}>)=>Promise<number|void>} [setCommandMenu]
- * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean, streaming?: boolean }} [capabilities]
+ * @property {{ edit?: boolean, buttons?: boolean, typing?: boolean, streaming?: boolean, documentRetry?: boolean }} [capabilities]
  *   平台能力声明；缺省视为全支持。`edit: false` 的通道（企业微信/微信）不会收到流式草稿编辑，
  *   core 只在回合结束时发一条终稿。
  * @property {(host: ChannelHost) => Promise<void>} start 开始收事件（长轮询/订阅/回调推送）
@@ -98,7 +98,7 @@
  * @property {(callbackId: string, text?: string) => Promise<void>} [ackCallback]
  * @property {(chat: ChatRef, messageId: string, emoji: string|null) => Promise<void>} [react]
  *   给入站消息贴一次性表情回执（受理时贴 👀，终稿/取消时传 null 撤掉）；不支持或调用失败时 core 静默跳过
- * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；不支持时 core 会退回文字路径
+ * @property {(chat: ChatRef, input: { path: string, caption?: string, proactive?: boolean, sha256?: string }) => Promise<{ messageId: string }>} [sendDocument] 发送 `present` 产出的交付物；续发可携带原件摘要，不支持附件时 core 仅列文件名
  * @property {(chat:ChatRef,files:Array<{path:string,caption?:string}>)=>Promise<{messageId:string,messageIds:string[]}>} [sendAlbum]
  * @property {() => Promise<{ ok: boolean, detail?: string }>} probe
  */

@@ -165,6 +165,7 @@ export function makeSandbox(options = {}) {
 
   // ── 仓库副本 ──────────────────────────────────────────────────────────────
   mkdirSync(join(repo, 'deploy', 'bin'), { recursive: true });
+  mkdirSync(join(repo, '.git')); // 默认模拟 Git 源码安装；Release 用例移除此标记。
   const realDeploy = join(import.meta.dirname, '..', '..');
   for (const file of ['upgrade.sh', 'upgrade-lib.mjs', 'local-packages.mjs']) cpSync(join(realDeploy, file), join(repo, 'deploy', file));
   chmodSync(join(repo, 'deploy', 'upgrade.sh'), 0o755);

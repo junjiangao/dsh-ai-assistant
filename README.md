@@ -115,7 +115,7 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 - `/help [命令]` 查看当前命令及用法。用 `/status` 查看入口、角色、当前会话和投递状态
 - `/topic [new 名称|list|status|restore ID]` 创建私聊话题、查看或迁移同一私聊内的会话
-- `/delivery [status|retry]` 查看或续发当前会话尚未送达的终稿
+- `/delivery [status|retry]` 查看投递状态，只补发明确未送达的分段或附件；Telegram 的未知回执可按状态提示在原话题核对
 - `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
 - `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
 - `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能
@@ -165,7 +165,7 @@ Telegram 新发的 Markdown 终稿可用 `sendRichMessage` 渲染表格，接口
 
 ### 默认工作区与新建会话
 
-Telegram 和企业微信默认闲置 **6 小时**后，在同一个聊天或话题收到下一条普通消息时新开 DSH 会话；不会创建平台话题，也不会删除旧记录。各机器人实例、聊天、话题和已绑定角色分别计算。可用 `/sessions` 查看、`/resume` 接回旧会话，或继续用 `/new` 手动切换。正在运行、排队、待答或终稿尚未结算时不会自动切换；Telegram 未结算的分段终稿可用 `/delivery retry` 处理。
+Telegram 和企业微信默认闲置 **6 小时**后，在同一个聊天或话题收到下一条普通消息时新开 DSH 会话；不会创建平台话题，也不会删除旧记录。各机器人实例、聊天、话题和已绑定角色分别计算。可用 `/sessions` 查看、`/resume` 接回旧会话，或继续用 `/new` 手动切换。正在运行、排队、待答或终稿尚未结算时不会自动切换；Telegram 的未知回执先按 `/delivery status` 提示在原聊天核对，再确认或放弃；`/delivery retry` 不重发未知分段。企微正文已达、附件未达时，可在原会话查看部分结果并补发明确失败的原附件，不重发正文。
 
 在实例 Profile 的 `cordis.patch.yml` 中给已有 `channel-core` 行的 `config` 加 `sessionIdleTimeoutMs`（毫秒，例如 `21600000`），设为 `0` 可关闭。补丁的 `config` 整段覆盖，需保留同一行原有配置。历史对话仍可在 Web 检索；工作区和长期记忆不随会话过期重置。
 
