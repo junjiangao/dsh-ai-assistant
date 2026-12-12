@@ -155,6 +155,42 @@ describe('/upgrade 命令与权限门控', () => {
 });
 
 describe('/upgrade 阶段一：只读预检与平台按钮', () => {
+  it('结构化预检不依赖展示文案，不接受已拒绝、模式错配或多份计划', async () => {
+    const plan = { ...MATCHED_PLAN, mode: 'channel-online', executable: true, reason: null,
+      source: 'pnpm', unitRunning: true };
+    const line = (value) => 'upgrade: target-plan ' + JSON.stringify(value);
+    let stdout = line(plan);
+    const env = { DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET: '/example/control.sock' };
+    const { calls, runner } = makeRunner(() => ({ code: 0, stdout }));
+    const core = await startCore({ config: { upgrade: { runner, env } } });
+    try {
+      const check = async (rawId) => {
+        await core.host.ingest(inboundEvent({ text: '/upgrade check', rawId }));
+        return core.adapter.lastText();
+      };
+      const ready = await check('plan-ok');
+      assert.match(ready, /DSH 来源：pnpm/u);
+      assert.match(ready, /已启用的通道入口通过预检/u);
+      const confirmation = ready.match(/\/upgrade run [a-f0-9]{24}/u)?.[0];
+      assert.ok(confirmation);
+      env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET = '';
+      await core.host.ingest(inboundEvent({ text: confirmation, rawId: 'mode-drift' }));
+      assert.equal(calls.length, 1);
+      env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET = '/example/control.sock';
+      for (const [index, row] of [
+        line({ ...plan, executable: false, reason: 'accounts_not_ready' }),
+        line({ ...plan, mode: 'maintenance' }),
+        line({ ...plan, executable: undefined }),
+        line(plan) + '\n' + line(plan)
+      ].entries()) {
+        stdout = row + '\nupgrade: channel-online-ready 1';
+        const response = await check('plan-no-' + index);
+        assert.doesNotMatch(response, /\/upgrade run/u);
+        if (!index) assert.match(response, /未就绪的消息通道或账号/u);
+      }
+    } finally { await core.fake.dispose(); }
+  });
+
   it('共享入口：任一启用通道未就绪就不签发确认，三个平台共用同一预检', async () => {
     for (const channel of ['telegram', 'wecom', 'discord']) {
       let ready = false;

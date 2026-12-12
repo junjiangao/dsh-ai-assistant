@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
-import { startRoleTaskSession } from './role-task-session.js';
+import { roleTaskPolicy, startRoleTaskSession } from './role-task-session.js';
 import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
 import { truncate } from '@junjiangao/assistant-runtime/util';
 
@@ -122,17 +122,23 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       ].filter(Boolean).join('\n\n');
       const agents = ctx.get('agents');
       const parentCwd = resolved.agent.session?.header?.cwd;
-      const scoped = role.cwd !== undefined && agents?.create !== undefined &&
-        (typeof parentCwd !== 'string' || canonicalWorkspacePath(parentCwd) !== role.cwd);
+      const policy = roleTaskPolicy(resolved.agent, task.route.channel !== 'web');
+      const cwd = role.cwd ?? parentCwd;
+      if (policy.isolated && (!agents?.create || !cwd)) {
+        throw Object.assign(new Error('无法建立独立任务会话'), { code: 'TASK_SCOPE_UNAVAILABLE' });
+      }
+      const maxDepth = subagents?.resolveMaxDepth?.();
+      const scoped = policy.isolated || (role.cwd !== undefined && agents?.create !== undefined &&
+        (typeof parentCwd !== 'string' || canonicalWorkspacePath(parentCwd) !== role.cwd));
       if (!scoped && !subagents?.startActivation) throw new Error('DSH 委派服务不可用');
       /** @type {TaskActivation} */
-      const activation = scoped && role.cwd !== undefined
-        ? await startRoleTaskSession({ agents, parent: resolved.agent, task, cwd: role.cwd, prompt, signal })
+      const activation = scoped
+        ? await startRoleTaskSession({ agents, parent: resolved.agent, task, cwd, prompt, signal, policy, maxDepth })
         : await subagents.startActivation({
           provider: 'spawn', childId: task.childId, parent: resolved.agent,
           prompt: [{ type: 'text', text: prompt }],
           label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
-          signal,
+          signal, ...(maxDepth === undefined ? {} : { maxDepth }),
           // 存量任务可能没有目录快照，保持 DSH 的父目录继承行为。
           ...(role.cwd === undefined ? {} : { cwd: role.cwd }),
           ...(role.preset === undefined ? {} : { agentPreset: role.preset }),

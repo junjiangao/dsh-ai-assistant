@@ -112,17 +112,18 @@ async function harness({ notify, owners = { telegram: ['7'] }, scheduleRoute } =
     allRoutes: () => stores.routes.keys().map((key) => ({ routeKey: key, route: parseRouteKey(key), entry: /** @type {any} */ (stores.routes.get(key)), stores })),
     resolveNotify,
     storeFor: (channel) => (channel === 'telegram' ? stores : undefined),
-    ...(scheduleRoute === undefined ? {} : {
-      resolveExtensionRoute: context => {
-        if(context.source!=='schedule')return {status:'not-applicable'};
-        for(const id of context.scheduleIds) {
-          routeOfCalls.push(id);
-          if(!scheduleRoute.owner || !(owners[scheduleRoute.channel] ?? []).includes(scheduleRoute.owner))return {status:'denied',reason:'schedule-owner-denied'};
-          return {status:'resolved',route:scheduleRoute};
-        }
-        return {status:'not-applicable'};
-      }
-    })
+    // Only the registered reminder has an authorised route. Plain notify settings
+    // are not an implicit delivery destination when an ID cannot be resolved.
+    resolveExtensionRoute(context) {
+      if (context.source !== 'schedule') return { status: 'not-applicable' };
+      routeOfCalls.push(...context.scheduleIds);
+      const route = scheduleRoute ?? (context.scheduleIds[0] === 'water'
+        ? resolveRoute(context.sessionId)?.route ?? notifyRoute : undefined);
+      if (!route) return { status: 'not-applicable' };
+      const owner = route.owner ?? '7';
+      if (!(owners[route.channel] ?? []).includes(owner)) return { status: 'denied', reason: 'schedule-owner-denied' };
+      return { status: 'resolved', route: { ...route, owner } };
+    }
   });
 
   /** @param {string} sessionId @param {any[]} events */
@@ -134,7 +135,7 @@ async function harness({ notify, owners = { telegram: ['7'] }, scheduleRoute } =
 }
 
 /** 调度注入的用户消息（与 dsh-schedule 的 createUserMessage 形状一致）。 */
-const scheduleMessage = { type: 'user/message', seq: 0, data: { role: 'user', content: [{ type: 'text', text: '[SCHEDULE REMINDER] 该喝水了' }], source: { kind: 'schedule' } } };
+const scheduleMessage = { type: 'user/message', seq: 0, data: { role: 'user', content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "water"\noccurrence_at: 2026-01-01T00:00:00.000Z\nreminder_prompt_json: "提醒"' }], source: { kind: 'schedule' } } };
 /** 普通助手消息（不带调度来源）。 */
 function scheduleless(text) {
   return { type: 'assistant/message', seq: 1, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text }] } } };
@@ -154,7 +155,7 @@ function auditRecordsOf(dir) {
 }
 
 describe('通知路由：调度输出主动推送', () => {
-  it('没有聊天绑定的调度回合，终稿推到默认通知路由', async () => {
+  it('没有聊天绑定的调度回合，终稿推到调度指定的聊天', async () => {
     const h = await harness({ notify: 'telegram:99' });
     const events = [scheduleMessage, { type: 'assistant/message', seq: 1, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: '该喝水了 💧' }] } } }];
     const s = h.session('session-sched', events);
@@ -207,7 +208,7 @@ describe('通知路由：调度输出主动推送', () => {
     assert.equal(h.adapter.outbox.filter((entry) => entry.text.includes('网页里的第二轮')).length, 0);
   });
 
-  it('没配置默认通知路由时保持"记为未投递"，并在审计里说明原因', async () => {
+  it('未匹配调度路由时保持"记为未投递"，并在审计里说明原因', async () => {
     const h = await harness();
     const events = [scheduleMessage, { type: 'assistant/message', seq: 1, data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: '没人接' }] } } }];
     const s = h.session('session-sched', events);
@@ -217,7 +218,7 @@ describe('通知路由：调度输出主动推送', () => {
     assert.ok(h.state.droppedCount >= 1);
     // 审计按天分文件：把整个目录读成一段文本，确认记下了具体原因。
     const auditText = readdirSync(join(h.dir, 'audit')).map((name) => readFileSync(join(h.dir, 'audit', name), 'utf8')).join('');
-    assert.match(auditText, /schedule-no-notify/u);
+    assert.match(auditText, /schedule-route-needs-review/u);
   });
 
   it('不同会话在同一聊天同时 turn=0：投递互不覆盖，调度回合不扣日常在途名额', async () => {
@@ -292,7 +293,7 @@ describe('通知路由：调度输出主动推送', () => {
       seq: 0,
       data: {
         role: 'user',
-        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: "sched-ops-1"\n巡检完成' }],
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "sched-ops-1"\noccurrence_at: 2026-01-01T00:00:00.000Z\nreminder_prompt_json: "提醒"' }],
         source: { kind: 'schedule' }
       }
     };
@@ -342,7 +343,7 @@ describe('通知路由：调度输出主动推送', () => {
 
   // 真机顺序：dsh-schedule 先发 turn/start，带 source.kind 的用户消息晚一步到。
   // 早先把这两条事件按 no-route 记账的后果是：真的推成功也照样显示"丢了 2 条"，
-  // 而没配通知路由时又会被去重键吞掉唯一能指出 /notify here 的那条原因。
+  // 而没配通知路由时又会被去重键吞掉唯一能标明待核对的那条原因。
   it('turn/start 早于调度消息到达：投递成功时不留 outbound-dropped', async () => {
     const h = await harness({ notify: 'telegram:99' });
     const start = { type: 'turn/start', data: { turn: 3 } };
@@ -357,7 +358,7 @@ describe('通知路由：调度输出主动推送', () => {
     assert.doesNotMatch(auditTextOf(h.dir), /outbound-dropped/u);
   });
 
-  it('turn/start 早于调度消息且没有通知路由：只记一条 schedule-no-notify', async () => {
+  it('turn/start 早于调度消息且没有通知路由：只记一条 schedule-route-needs-review', async () => {
     const h = await harness();
     const start = { type: 'turn/start', data: { turn: 4 } };
     const answer = { type: 'assistant/message', seq: 2, data: { turn: 4, step: 0, message: { content: [{ type: 'text', text: '没人接的调度输出' }] } } };
@@ -371,7 +372,7 @@ describe('通知路由：调度输出主动推送', () => {
     assert.equal(h.state.droppedCount, 1, '同一回合只记一次，不按事件数膨胀');
     const drops = auditRecordsOf(h.dir).filter((record) => record.kind === 'outbound-dropped');
     assert.equal(drops.length, 1);
-    assert.equal(drops[0].reason, 'schedule-no-notify', '调度来源要能指出 /notify here');
+    assert.equal(drops[0].reason, 'schedule-route-needs-review', '调度归属待核对');
     assert.equal(drops[0].turn, 4);
   });
 });

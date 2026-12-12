@@ -119,3 +119,32 @@ test('Telegram 回执未知时保留原会话，逐份核对后恢复闲置轮�
   advance(ttl + 1);
   assert.notEqual((await send('新问题')).sessionId, sessionId);
 });
+
+test('宿主预设投影优先于历史绑定和话题默认；闲置轮换延续真实选择', async t => {
+  const { send, advance, fake, adapter, core } = await fixture(t);
+  const topic = { name: '测试', preset: 'standard' };
+  await send('/new', { topic });
+  await send('/preset minimal', { topic });
+  assert.equal(core.resolveMessageBinding('session-1').entry.agentPreset, 'minimal');
+  const presets = fake.ctx.get('agentPresets');
+  presets.presetForSession = session => session.id === 'session-1' ? 'chat' : session.header.agentPreset;
+  await send('/whoami', { topic });
+  assert.match(adapter.lastText(), /预设 chat/u);
+  advance(ttl + 1);
+  await send('新问题', { topic });
+  assert.equal(fake.creates.at(-1).agentPreset, 'chat');
+});
+
+test('读取归档预设只读投影，不恢复 Agent 并释放读取句柄', async t => {
+  const { send, fake, adapter } = await fixture(t);
+  await send('/new standard');
+  let disposed = false;
+  fake.ctx.get('sessions').get = () => undefined;
+  fake.ctx.provide('sessionQuery', { async observeSession() {
+    return { projections: { values: { agentPreset: 'minimal' } }, [Symbol.dispose]() { disposed = true; } };
+  } });
+  fake.sessionController.resolveAgent = () => assert.fail('查询不应恢复 Agent');
+  await send('/whoami');
+  assert.match(adapter.lastText(), /预设 minimal/u);
+  assert.equal(disposed, true);
+});

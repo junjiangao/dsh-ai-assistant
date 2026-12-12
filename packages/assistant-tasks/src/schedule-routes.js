@@ -109,8 +109,10 @@ function messageOf(error) {
  * @property {(scheduleId: string) => ScheduleRoute | undefined} get
  * @property {() => Record<string, ScheduleRoute>} all
  * @property {(scheduleId: string) => ScheduleRoute | undefined} routeOf
+ * @property {(sessionId: string, ids: readonly string[]) => (ScheduleRoute & { id: string }) | undefined} deliveryOf
  * @property {(sessionId: string) => (ScheduleRoute & { id: string }) | undefined} forSession
  * @property {(sessionId: string, scheduleIds: readonly string[]) => void} noteDelivery
+ * @property {(route: Origin['route'], owner:string, roleId?:string) => number} reviewCount
  * @property {(scheduleId: string, patch: Partial<ScheduleRoute> & { targetKind: string }, options: { source: 'created' | 'migrated' }) => Promise<void>} bind
  * @property {(scheduleId: string, target: { targetKind: string, targetSessionId?: string }) => Promise<void>} syncTarget
  * @property {(scheduleId: string) => Promise<void>} remove
@@ -159,7 +161,7 @@ export function createScheduleRoutes({
   }
 
   /**
-   * 可投递的物理入口：`ambiguous` 与残缺记录一律返回 undefined（调用方继续往下回退）。
+   * 可投递的物理入口：`ambiguous` 与残缺记录一律返回 undefined（待核对，不能回退）。
    * @param {string} scheduleId
    * @returns {ScheduleRoute | undefined}
    */
@@ -171,21 +173,50 @@ export function createScheduleRoutes({
   }
 
   /**
-   * 会话所属的定时任务记录：`new_once` 直接命中 `targetSessionId`；
-   * `new` 由投递时观察到的会话 id 命中。
+   * 一个宿主回合只有一份正文。所有任务必须共同证明同一个出口，不能挑第一条或拆分正文。
+   * new 每次创建新会话，记录中的 targetSessionId 可能仍是上次投递，不能参加同会话批次。
+   * new_once 在建任务时就预留了会话 ID，与 session 一样必须精确匹配。
    * @param {string} sessionId
-   * @returns {ScheduleRoute & { id: string } | undefined}
+   * @param {readonly string[]} ids
+   * @returns {(ScheduleRoute & {id:string}) | undefined}
    */
+  function deliveryOf(sessionId, ids) {
+    if (!sessionId || !ids.length) return undefined;
+    const first = routeOf(ids[0]);
+    if (!first?.channel || !first.account || !first.chatId || !first.owner) return undefined;
+    for (const id of ids) {
+      const row = routeOf(id);
+      if (!row || row.channel !== first.channel || row.account !== first.account ||
+          row.chatId !== first.chatId || row.threadId !== first.threadId ||
+          row.owner !== first.owner || row.roleId !== first.roleId) return undefined;
+      if (row.targetKind === 'new' && ids.length === 1) continue;
+      if ((row.targetKind !== 'session' && row.targetKind !== 'new_once') ||
+          row.targetSessionId !== sessionId) return undefined;
+    }
+    return { ...first, id: ids[0] };
+  }
+
+  /** @param {string} sessionId */
   function forSession(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined;
-    for (const [id, row] of Object.entries(all())) {
-      if (row.targetSessionId === sessionId) return { ...row, id };
+    const ids = seenDeliveries.get(sessionId) ??
+      Object.keys(all()).filter(id => all()[id].targetSessionId === sessionId);
+    return deliveryOf(sessionId, ids);
+  }
+
+  // Only a count is shown in /task list, scoped to the original owner, role and
+  // topic. The durable audit holds message IDs and occurrence times, not prompts.
+  /** @type {Map<string, ScheduleRoute>} */
+  const review = new Map();
+
+  /** @param {Origin['route']} route @param {string} owner @param {string} [roleId] */
+  function reviewCount(route, owner, roleId) {
+    let count = 0;
+    for (const row of review.values()) {
+      if (row.owner === owner && row.roleId === roleId && row.channel === route.channel &&
+          row.account === route.account && row.chatId === route.chatId && row.threadId === route.threadId) count++;
     }
-    for (const id of seenDeliveries.get(sessionId) ?? []) {
-      const row = get(id);
-      if (row !== undefined) return { ...row, id };
-    }
-    return undefined;
+    return count;
   }
 
   /**
@@ -195,9 +226,17 @@ export function createScheduleRoutes({
    * @returns {void}
    */
   function noteDelivery(sessionId, scheduleIds) {
-    if (typeof sessionId !== 'string' || sessionId === '' || scheduleIds.length === 0) return;
+    if (typeof sessionId !== 'string' || sessionId === '') return;
     if (!seenDeliveries.has(sessionId) && seenDeliveries.size >= 500) seenDeliveries.clear();
     seenDeliveries.set(sessionId, [...new Set(scheduleIds)]);
+    const matched = deliveryOf(sessionId, scheduleIds);
+    for (const id of scheduleIds) {
+      review.delete(id);
+      const row = routeOf(id);
+      if (matched || !row?.owner || row.channel === 'web') continue;
+      if (review.size >= 500) review.delete(review.keys().next().value ?? '');
+      review.set(id, row);
+    }
   }
 
   /**
@@ -263,6 +302,7 @@ export function createScheduleRoutes({
 
   /** @param {string} scheduleId @returns {Promise<void>} */
   async function remove(scheduleId) {
+    review.delete(scheduleId);
     if (get(scheduleId) === undefined) return;
     await store.update((data) => {
       delete /** @type {Record<string, ScheduleRoute>} */ ((data.routes ??= {}))[scheduleId];
@@ -312,7 +352,7 @@ export function createScheduleRoutes({
    * 启动对账与 `schedule/changed` 共用的收敛逻辑。
    *
    * 三条规则：已删任务清记录；`created` 绑定保持物理入口不动，只同步目标形态；
-   * 没有记录的任务按 `involvedSessionIds` 反查——唯一命中建档，零命中不绑定（走默认通知路由），
+   * 没有记录的任务按 `involvedSessionIds` 反查——唯一命中建档，零命中不绑定（待核对），
    * 多命中标 `ambiguous` 并告警，绝不猜一个。
    *
    * @param {() => Promise<{ items?: any[], complete?: boolean }>} list 拉全量任务；`complete === false` 表示没拉全
@@ -353,7 +393,7 @@ export function createScheduleRoutes({
       if (candidates.length > 1) {
         await bind(id, { ...target, status: 'ambiguous' }, { source: 'migrated' });
         logger.warn('channel-core: 定时任务 ' + id + ' 关联了 ' + String(candidates.length) +
-          ' 个聊天入口，无法确定投递目标，已标记 ambiguous（改走默认通知路由）');
+          ' 个聊天入口，无法确定投递目标，已标记 ambiguous（待核对，不外发）');
         ambiguous += 1;
         continue;
       }
@@ -477,8 +517,10 @@ export function createScheduleRoutes({
     get,
     all,
     routeOf,
+    deliveryOf,
     forSession,
     noteDelivery,
+    reviewCount,
     bind,
     syncTarget,
     remove,

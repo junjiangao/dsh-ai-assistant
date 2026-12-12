@@ -58,7 +58,7 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     try {
       await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
       if (await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
-        save(sessionId, { ...snapshot, pending: false });
+        save(sessionId, { ...records[sessionId], pending: false });
       }
     } catch (error) {
       warn('会话工作区待关联：' + (error instanceof Error ? error.message : String(error)));
@@ -71,6 +71,12 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     prepare,
     /** @param {string} sessionId */
     get(sessionId) { return Object.hasOwn(records, sessionId) ? records[sessionId] : undefined; },
+    /** 仅更新归档用的预设投影，保留创建时的人格与目录快照。
+     * @param {string} sessionId @param {string} preset */
+    updatePreset(sessionId, preset) {
+      const saved = records[sessionId];
+      if (saved && saved.preset !== preset) save(sessionId, { ...saved, preset });
+    },
     /**
      * 幂等登记会话所属角色与目录。
      *

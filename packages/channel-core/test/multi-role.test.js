@@ -251,3 +251,50 @@ test('角色清除显式 cwd 后，/model 不修改旧目录的会话，也不�
   assert.deepEqual(fake.modelSelections, previous);
   assert.equal(fake.creates.length, 1);
 });
+
+test('角色和 IM 的模型选择只落目标会话，持久化失败不宣称成功', async (t) => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  const flushed = [];
+  fake.ctx.get('sessions').flush = async session => { flushed.push(session.id); return true; };
+  fake.ctx.get('sessionController').selectModel = () => assert.fail('不应修改全局默认模型');
+  const model = { provider: 'provider-a', model: 'model-b' };
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] }, agents: { ops: { model } } });
+  const { host, adapter } = await attach(fake, 'telegram');
+  const event = { chatType: 'private', chatId: '7', topic: { role: 'ops' } };
+  await host.ingest(inboundEvent({ ...event, text: '/new' }));
+  assert.deepEqual(fake.modelSelections, [{ sessionId: 'session-1', ...model }]);
+  await host.ingest(inboundEvent({ ...event, text: '/think high' }));
+  assert.deepEqual(fake.modelSelections.at(-1), { sessionId: 'session-1', ...model, reasoningEffort: 'high' });
+  assert.deepEqual(flushed, ['session-1', 'session-1']);
+  fake.ctx.get('sessions').flush = async () => false;
+  await host.ingest(inboundEvent({ ...event, text: '/new' }));
+  assert.match(adapter.lastText(), /持久化未获确认/u);
+  await host.ingest(inboundEvent({ ...event, text: '/whoami' }));
+  assert.match(adapter.lastText(), /session-1/u);
+});
+
+test('默认角色预设可显式覆盖，固定角色与固定预设是两件事', async t => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  apply(fake.ctx, { home: fake.home, owners: { telegram: ['7'] },
+    agents: { writer: { preset: 'standard' }, ops: { preset: 'standard', presetLocked: true } },
+    roleBindings: [{ channel: 'telegram', account: 'default', chatId, threadId: '42', roleId: 'writer', mode: 'fixed' }]
+  });
+  const { host, adapter } = await attach(fake, 'telegram');
+  await host.ingest(inboundEvent({ ...topic, text: '/new minimal' }));
+  assert.equal(fake.creates.at(-1).agentPreset, 'minimal');
+  await host.ingest(inboundEvent({ ...topic, text: '/preset chat' }));
+  assert.equal(fake.ctx.get('assistantRoles').workspaces.get('session-1').preset, 'chat');
+  await host.ingest(inboundEvent({ ...topic, text: '/whoami' }));
+  assert.match(adapter.lastText(), /预设 chat.*\n.*自动记忆/u);
+  const ops = { chatId: '7', chatType: 'private', topic: { role: 'ops' } };
+  await host.ingest(inboundEvent({ ...ops, text: '/new' }));
+  assert.equal(fake.creates.at(-1).agentPreset, 'standard');
+  for (const text of ['/new minimal', '/preset minimal']) {
+    await host.ingest(inboundEvent({ ...ops, text }));
+    assert.match(adapter.lastText(), /已固定预设 standard/u);
+  }
+  assert.equal(fake.creates.length, 2);
+  assert.equal(fake.presetSelections.length, 1);
+});

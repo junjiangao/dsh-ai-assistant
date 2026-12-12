@@ -4,7 +4,7 @@ import { configuredRoleBindings } from './role-bindings.js';
 
 const PATH = '/assistant-settings/agent';
 const MAX_BODY_BYTES = 131072;
-const ROLE_FIELDS = ['name', 'description', 'persona', 'preset', 'cwd', 'model'];
+const ROLE_FIELDS = ['name', 'description', 'persona', 'preset', 'presetLocked', 'cwd', 'model'];
 
 /** @typedef {ReturnType<import('./agent-settings.js').createAgentSettings>} AgentSettings */
 /** @typedef {Parameters<AgentSettings['save']>[0]} Update */

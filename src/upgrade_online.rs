@@ -24,7 +24,18 @@ pub(crate) fn smoke(candidate: &Path) -> Result<(), String> {
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub(crate) fn inspect() -> Result<Value, String> {
+pub(crate) fn inspect() -> Result<Value, (&'static str, String)> {
+    let plan = snapshot().map_err(|err| ("gateway_unavailable", err))?;
+    match plan.get("refusal").and_then(Value::as_str) {
+        Some("worker_inactive") => Err(("worker_inactive", "共享入口的业务进程尚未激活".into())),
+        Some("accounts_not_ready") => Err(("accounts_not_ready", "网关没有证明全部已配置通道/账号就绪".into())),
+        Some("handover_pending") => Err(("handover_pending", "网关上次交接仍待处理".into())),
+        None if plan["routes"].as_array().is_some_and(|routes| !routes.is_empty()) => Ok(plan),
+        _ => Err(("gateway_unavailable", "网关检查没有返回有效计划".into())),
+    }
+}
+
+fn snapshot() -> Result<Value, String> {
     let socket = env::var("DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET")
         .map_err(|_| "分离模式缺少网关 socket；未进入停机维护")?;
     let text = transition("snapshot", &json!({"socket":socket}), Duration::ZERO, None)?;

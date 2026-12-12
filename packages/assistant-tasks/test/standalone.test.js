@@ -39,7 +39,7 @@ test('纯 Web 单独加载任务能力，委派、结果与调度角色均无需
  assert.equal(persisted.version,1);assert.equal(persisted.routes['web-reminder'].channel,'web');
  await service.schedules.bind('new-im-schedule',{channel:'telegram',account:'default',chatId:'42',owner:'7',roleId:'ops',cwd:join(fake.home,'workspace'),targetKind:'new'},{source:'created'});
  fake.makeSession('new-im-child',join(fake.home,'workspace'));
- fake.appendSessionEvent('new-im-child',{type:'user/message',data:{source:{kind:'schedule'},content:[{type:'text',text:'schedule_id_json: "new-im-schedule"'}]}});
+ fake.appendSessionEvent('new-im-child',{type:'user/message',data:{source:{kind:'schedule'},content:[{type:'text',text:'[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "new-im-schedule"\noccurrence_at: 2026-01-01T00:00:00.000Z\nreminder_prompt_json: "提醒"'}]}});
  const scope=roleService.resolveSessionScope('new-im-child').memoryScope;
  assert.equal(scope,JSON.stringify(['telegram','default','Nw','ops']));
  fake.services.delete('assistantTasks');

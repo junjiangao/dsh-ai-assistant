@@ -1,10 +1,11 @@
 import { join, resolve } from 'node:path';
+import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { JsonStore } from '@junjiangao/assistant-runtime/json-store';
 import { routeKey } from '@junjiangao/assistant-runtime/util';
 import { matchRoleBinding } from './role-bindings.js';
 import { createSessionInWorkspace, defaultWorkspaceTitle } from '@junjiangao/assistant-runtime/workspace';
 
-/** @typedef {{id: string, name?: string, description?: string, persona?: string, preset?: string, cwd?: string, model?: {provider: string, model: string, reasoningEffort?: string}}} AgentRole */
+/** @typedef {import('@junjiangao/assistant-runtime/role-types').AssistantRole} AgentRole */
 
 /** @param {AgentRole} role */
 export function describeRole(role) {
@@ -28,7 +29,7 @@ export function configuredRoles(raw, workspaceDir) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('agents 包含无效角色');
     }
-    const { name, description, persona, preset, cwd, model } = value;
+    const { name, description, persona, preset, presetLocked, cwd, model } = value;
     if (!optionalLabel(name, 60) || !optionalLabel(description, 240)) {
       throw new Error('角色 ' + id + ' 的显示名或职责无效');
     }
@@ -36,6 +37,7 @@ export function configuredRoles(raw, workspaceDir) {
       throw new Error('角色 ' + id + ' 的人格无效，最多 12000 字符');
     }
     if ((preset !== undefined && (typeof preset !== 'string' || !preset.trim())) ||
+      (presetLocked !== undefined && (typeof presetLocked !== 'boolean' || (presetLocked && !preset))) ||
       (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim() || /[\x00\r\n]/u.test(cwd))) ||
       (model !== undefined && (!model || typeof model.provider !== 'string' || !model.provider ||
         typeof model.model !== 'string' || !model.model ||
@@ -50,7 +52,8 @@ export function configuredRoles(raw, workspaceDir) {
       ...(name === undefined ? {} : { name: name.trim() }),
       ...(description === undefined ? {} : { description: description.trim() }),
       ...(persona?.trim() ? { persona: persona.trim() } : {}),
-      ...(preset === undefined ? {} : { preset }),
+      ...(preset === undefined ? {} : { preset: preset.trim() }),
+      ...(presetLocked === true ? { presetLocked } : {}),
       ...(directory === undefined ? {} : { cwd: directory }),
       ...(model === undefined ? {} : { model: {
         provider: model.provider, model: model.model,
@@ -142,8 +145,12 @@ export function createAgentRouting({ policy, dir, workspaceDir, owners, logger }
  */
 export async function createRoleSession(ctx, request, role, options = {}) {
   const controller = ctx.get('sessionController');
+  if (role?.presetLocked && request.agentPreset !== undefined && request.agentPreset !== role.preset) {
+    throw Object.assign(new Error('角色 ' + role.id + ' 已固定预设 ' + role.preset + '，不能使用 ' + request.agentPreset), { code: 'role/preset' });
+  }
   const selection = role?.model;
-  if (selection !== undefined) await ctx.get('llm').resolveCallConfig(selection);
+  const model = createSessionModel(ctx);
+  if (selection !== undefined) await model.validate(selection);
   // cwd 的优先级：角色配置 > 请求（入站/命令已把"话题显式 cwd 或默认工作区"写进 request）。
   const cwd = role?.cwd ?? request.cwd;
   const { cwd: _ignored, workspaceId: _ignoredWorkspace, ...rest } = request ?? {};
@@ -153,14 +160,14 @@ export async function createRoleSession(ctx, request, role, options = {}) {
     cwd,
     title: cwd === undefined ? undefined : defaultWorkspaceTitle({ role, cwd,
       ...(options.defaultWorkspaceDir === undefined ? {} : { defaultWorkspaceDir: options.defaultWorkspaceDir }) }),
-    request: { ...rest, ...(role?.preset === undefined ? {} : { agentPreset: role.preset }) },
+    request: { ...(role?.preset === undefined ? {} : { agentPreset: role.preset }), ...rest },
     ...(options.warn === undefined ? {} : { warn: options.warn })
   });
   const created = bound.created;
   if (selection !== undefined) {
     const resolved = await controller.resolveAgent(created.sessionId);
     if (resolved.agent === undefined) throw new Error('无法为新会话设置角色模型');
-    resolved.agent.model.select(selection);
+    await model.select(resolved.agent, selection);
   }
   return { ...created, ...(bound.cwd === undefined ? {} : { cwd: bound.cwd }), ...(bound.linked ? { linked: true } : {}) };
 }

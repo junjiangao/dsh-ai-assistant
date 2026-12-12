@@ -47,7 +47,7 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'skip', input: '[编号|all]', description: '跳过当前待答提问或拒绝审批' },
   { name: 'usage', input: '[turn|session]', description: '当前会话的模型、轮次与 token 用量' },
   { name: 'retry', description: '重放上一条消息并重新生成' },
-  { name: 'notify', input: '[here|off|status|auto]', description: '定时任务的默认推送目标' }
+  { name: 'notify', input: '[here|off|status|auto]', description: '设置默认通知目标' }
 ]);
 
 const KNOWN = new Set(BUILTIN_COMMANDS.map((command) => command.name));
@@ -266,7 +266,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           await reply(await statusText(event, context));
           return { handled: true };
         case 'whoami':
-          await reply(identityText(event, context, !['group', 'supergroup'].includes(event.chatType ?? '')));
+          await reply(await identityText(event, context, !['group', 'supergroup'].includes(event.chatType ?? '')));
           return { handled: true };
         case 'sessions': {
           const text = await sessionsText(event, context);
@@ -392,7 +392,8 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     const binding = context.stores.routes.get(context.routeKey);
     // 无参时优先用**当前配置**里的话题角色，其次才是路由记录：
     // 改了 settings.json 之后，正是靠这一条让老话题的 /new 采纳新 preset/cwd。
-    const preset = args === '' ? (event.topic?.preset ?? binding?.agentPreset) : args.split(/\s+/u)[0];
+    const preset = args !== '' ? args.split(/\s+/u)[0] : event.topic?.preset ??
+      (context.role?.presetLocked ? context.role.preset : binding && await sessionControls.preset(binding.sessionId, binding.agentPreset));
     // 与入站建会话同一条口径：话题/绑定都没指定 cwd 时，落在默认工作区。
     // 具名角色以**当前角色**的有效目录为准：清空显式 cwd 之后不能再被旧 binding.cwd 拉回旧项目目录。
     // `default` 角色没有角色目录语义，保持话题/绑定/默认工作区的顺序。
@@ -430,6 +431,8 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     if (presetId === '') return await presetListText();
     const binding = context.stores.routes.get(context.routeKey);
     if (binding === undefined) return '这个聊天还没有会话；直接发消息即可开始。';
+    if (binding.userId !== undefined && binding.userId !== event.userId) return '仅当前会话的绑定用户可切换预设。';
+    if (context.role?.presetLocked && context.role.preset !== presetId) return '当前角色已固定预设 ' + context.role.preset + '。';
     const presets = agentPresets();
     if (presets === undefined) return '当前组合没有挂载预设注册表。';
     /** @type {{ agent?: any, error?: any }} */
@@ -437,7 +440,14 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     if (resolved.agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
     try {
       const selected = await presets.select(resolved.agent, presetId);
-      return `✅ 已切换到预设 ${selected}（仅在该会话首轮之前有效）。`;
+      await sessionControls.flush(resolved.agent);
+      const actual = await sessionControls.preset(binding.sessionId, selected);
+      if (!actual || actual !== selected) return '预设切换未获宿主确认，请用 /whoami 核对。';
+      sessionControls.recordPreset(binding.sessionId, actual);
+      const updated = await context.stores.routes.bind(context.routeKey, { ...binding, agentPreset: actual },
+        current => current?.sessionId === binding.sessionId && current.userId === binding.userId);
+      if (!updated) return '原会话预设已更新，当前入口已切换；请用 /whoami 核对。';
+      return `✅ 已切换到预设 ${actual}（仅在该会话首轮之前有效）。`;
     } catch (error) {
       const code = /** @type {any} */ (error)?.code;
       if (code === 'agent-preset/locked') return `这个会话已经开始过回合，不能再换预设。用 /new ${presetId} 开一个带该预设的新会话。`;
@@ -465,12 +475,13 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
   /**
    * @param {import('./protocol.js').InboundEvent} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
-   * @returns {string}
+   * @returns {Promise<string>}
    */
-  function identityText(event, context, /** @type {boolean} */ full) {
+  async function identityText(event, context, /** @type {boolean} */ full) {
     const binding = context.stores.routes.get(context.routeKey);
     const chatType = typeof event.chatType === 'string' ? event.chatType : undefined;
     const cwd = binding?.cwd ?? workspaceDir;
+    const preset = binding && await sessionControls.preset(binding.sessionId, binding.agentPreset);
     return [
       '当前聊天：',
       `- 通道：${context.route.channel}/${context.route.account}`,
@@ -478,7 +489,8 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
       `- 话题：${context.route.threadId ?? '无（非 topic 消息）'}${binding?.topic === undefined ? '' : `（${binding.topic}）`}`,
       `- 用户：${event.userId}`,
       ...(full ? [`- 目录：${cwd}`] : []),
-      `- 会话：${binding?.sessionId ?? '尚未建立'}${binding?.agentPreset === undefined ? '' : `（预设 ${binding.agentPreset}）`}`
+      `- 会话：${binding?.sessionId ?? '尚未建立'}${preset === undefined ? '' : `（预设 ${preset}）`}`,
+      ...(['chat', 'minimal'].includes(preset ?? '') ? ['- 此预设可能跳过 SOUL/SYSTEM、角色人格和自动记忆。'] : [])
     ].join('\n');
   }
 
@@ -559,10 +571,14 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     if (context.role !== undefined && roleWorkspaceDir(context.role, workspaceDir) !== undefined && roleSessionMatches !== undefined &&
         !(await roleSessionMatches(target.sessionId, context.role, target.cwd))) return '该会话不属于当前角色工作区。';
     if (target.userId !== undefined && target.userId !== event.userId) return '目标会话不属于当前用户。';
+    const preset = await sessionControls.preset(target.sessionId, target.agentPreset);
+    if (context.role?.presetLocked && context.role.preset !== preset) return '当前角色已固定预设 ' + context.role.preset + '，不能接回其他预设的会话。';
+    if (preset) sessionControls.recordPreset(target.sessionId, preset);
     const cwd = target.cwd ?? context.role?.cwd ?? event.topic?.cwd ?? current?.cwd;
     const topicName = event.topic?.name ?? current?.topic;
     await context.stores.routes.bind(context.routeKey, {
       sessionId: target.sessionId,
+      ...(preset === undefined ? {} : { agentPreset: preset }),
       userId: event.userId,
       ...(cwd === undefined ? {} : { cwd }),
       ...(topicName === undefined ? {} : { topic: topicName })
@@ -798,12 +814,12 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
         ...(context.route.threadId === undefined ? {} : { threadId: context.route.threadId })
       });
       audit.record('command-notify', { channel: context.route.channel, chatId: context.route.chatId, userId: event.userId, action: 'here', route: effective.route });
-      return '✅ 定时任务的输出将推送到这里。每次任务只推一轮结果；同一个回合不会重复投递。';
+      return '✅ 默认通知将推送到这里。定时任务只投回已核对的原入口。';
     }
     if (arg === 'off') {
       await notify.off();
       audit.record('command-notify', { channel: context.route.channel, chatId: context.route.chatId, userId: event.userId, action: 'off' });
-      return '✅ 已关闭默认推送。没有聊天绑定的会话（例如定时任务新建的会话）输出只记录为未投递。';
+      return '✅ 已关闭默认推送。不影响已绑定的定时任务。';
     }
     if (arg === 'auto') {
       const effective = await notify.reset();
@@ -818,7 +834,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
   /** @returns {string} */
   function notifyStatusText() {
     const effective = notify.effective();
-    const lines = ['默认通知路由（定时任务等无聊天绑定会话的推送目标）：'];
+    const lines = ['默认通知路由（不代收归属不明的定时任务）：'];
     if (effective.mode === 'on' && effective.route !== undefined) {
       lines.push('- 目标：' + describeRoute(effective.route));
       lines.push('- 来源：' + (effective.source === 'chat' ? '聊天里的 /notify here' : '环境变量 DSH_ASSISTANT_NOTIFY_ROUTE'));

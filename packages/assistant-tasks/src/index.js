@@ -1,7 +1,8 @@
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { join } from 'node:path';
 import { createTasks } from './tasks.js';
-import { createScheduleRoutes,listAllSchedules,parseReminderScheduleIds } from './schedule-routes.js';
+import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
+import { createScheduleRoutes,listAllSchedules } from './schedule-routes.js';
 import { registerTaskTools } from './tools.js';
 import { createTaskCommand } from './commands.js';
 import { systemClock,routeKey as routeKeyOf } from '@junjiangao/assistant-runtime/util';
@@ -43,7 +44,7 @@ export function apply(ctx) {
     tasks.setUpgradeFenced(core()?.gatewayWorkerStatus?.()?.state!=='active');
   }
   /**
-   * 会话自身的元数据：header 里的 `cwd` 与 `agentPreset`（`dsh-session/src/types.ts` 的 SessionWireHeader）。
+   * 会话自身的元数据：header 里的 `cwd` 与宿主的当前 preset 投影（`dsh-session/src/types.ts` 的 SessionWireHeader）。
    * 归档迁移靠它保留原会话的实际目录与 preset，而不是回退到角色配置的默认值。
    * @param {string} sessionId
    * @returns {{ cwd?: string, agentPreset?: string }}
@@ -52,9 +53,10 @@ export function apply(ctx) {
     const session = /** @type {any} */ (ctx.get('sessions'))?.get?.(sessionId);
     const header = session?.header;
     if (header === undefined || header === null) return {};
+    const preset = ctx.get('agentPresets')?.presetForSession?.(session) ?? header.agentPreset;
     return {
       ...(typeof header.cwd === 'string' && header.cwd !== '' ? { cwd: header.cwd } : {}),
-      ...(typeof header.agentPreset === 'string' && header.agentPreset !== '' ? { agentPreset: header.agentPreset } : {})
+      ...(typeof preset === 'string' && preset !== '' ? { agentPreset: preset } : {})
     };
   }
 
@@ -203,9 +205,9 @@ export function apply(ctx) {
   const toolCallNames=new Map();
   ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ event)=>{
     const id=session?.id;if(closing || typeof id!=='string')return;
-    if(event.type==='user/message' && (event.data?.source?.kind==='schedule' || event.data?.source==='schedule')) {
-      const text=(event.data?.content ?? []).filter((/** @type {any} */ block)=>block.type==='text').map((/** @type {any} */ block)=>block.text).join('');
-      scheduleRoutes.noteDelivery(id,parseReminderScheduleIds(text));
+    const receipt=event.type==='user/message' ? scheduleReceipt(event.data) : undefined;
+    if(receipt) {
+      scheduleRoutes.noteDelivery(id,receipt.scheduleIds);
       const binding=scheduleRoutes.forSession(id);
       if(binding?.roleId) {
         // Persist the observed scope without changing the existing schedule ledger schema.
@@ -244,17 +246,14 @@ export function apply(ctx) {
       try {const page=await schedule.list({});return String(page?.total ?? (page?.items ?? page ?? []).length);}
       catch {return '读取失败';}
     }}),'assistant-tasks: schedule status');
-    child.effect(()=>channel.registerCommand({name:'task',input:'start | list | status | reply | cancel',description:'管理后台任务',handler:createTaskCommand({tasks,roles,core:channel})}),'assistant-tasks: command');
+    child.effect(()=>channel.registerCommand({name:'task',input:'start | list | status | reply | cancel',description:'管理后台任务',handler:createTaskCommand({tasks,roles,core:channel,reviewCount:scheduleRoutes.reviewCount})}),'assistant-tasks: command');
     child.effect(()=>channel.registerOutboundRouteResolver({id:'assistant-tasks.schedule-routes',order:0,resolve:(/** @type {any} */ context)=>{
       if(context.source!=='schedule')return {status:'not-applicable'};
-      scheduleRoutes.noteDelivery(context.sessionId,context.scheduleIds);
-      for(const id of context.scheduleIds) {
-        const row=scheduleRoutes.routeOf(id);if(!row?.channel || !row.account || !row.chatId)continue;
-        if(row.channel==='web')return {status:'denied',reason:'web-schedule-stays-in-web'};
-        if(!row.owner || !channel.isOwnerAuthorized(row,row.owner))return {status:'denied',reason:'schedule-owner-denied'};
-        return {status:'resolved',route:{channel:row.channel,account:row.account,chatId:row.chatId,owner:row.owner,...(row.threadId ? {threadId:row.threadId}:{})}};
-      }
-      return {status:'not-applicable'};
+      const row=scheduleRoutes.deliveryOf(context.sessionId,context.scheduleIds);
+      if(!row)return {status:'denied',reason:'schedule-route-needs-review'};
+      if(row.channel==='web')return {status:'denied',reason:'web-schedule-stays-in-web'};
+      if(!row.owner || !channel.isOwnerAuthorized(row,row.owner))return {status:'denied',reason:'schedule-owner-denied'};
+      return {status:'resolved',route:{channel:row.channel,account:row.account,chatId:row.chatId,owner:row.owner,...(row.threadId ? {threadId:row.threadId}:{})}};
     }}),'assistant-tasks: outbound resolver');
     child.effect(()=>channel.registerSessionPolicy({id:'assistant-tasks.children',suppress:(/** @type {string} */ id)=>tasks.findChild(id)!==undefined,
       interaction:(/** @type {string} */ id)=>{const task=tasks.runningChild(id);if(!task || task.route.channel==='web')return undefined;

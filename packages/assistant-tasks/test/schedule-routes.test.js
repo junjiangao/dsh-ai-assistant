@@ -263,7 +263,7 @@ describe('调度回合的投递路由', () => {
     assert.equal(core.inFlightCount(), 1, '调度回合不得消耗日常在途名额');
   });
 
-  it('未建档的 this_session 任务靠 history 回溯投回原聊天', async (t) => {
+  it('未建档的 this_session 任务不借 history 投给原聊天', async (t) => {
     const { fake, core, adapter, host } = await startCore();
     t.after(() => fake.dispose());
     const first = await host.ingest(inboundEvent({ rawId: 'hs-1', text: '你好', nextCursor: 2 }));
@@ -272,10 +272,86 @@ describe('调度回合的投递路由', () => {
     await eventually(() => core.inFlightCount() === 0, { label: 'turn finished' });
     await host.ingest(inboundEvent({ rawId: 'hs-2', text: '/new', nextCursor: 3 }));
     await settle(5);
-    // 没有 schedule-routes 记录：只能靠 routes.json 的 history 还原聊天。
+    // 即使存在 routes.json 历史记录也不能证明任务归属。
     await deliver(fake, old, reminderFraming('schedule-unbound'), '历史会话的提醒');
-    const sent = await eventually(() => adapter.outbox.find((entry) => entry.text.includes('历史会话的提醒')), { label: 'history delivery' });
-    assert.equal(sent.chatId, '42');
+    assert.equal(adapter.outbox.some(entry => entry.text.includes('历史会话的提醒')), false);
+    assert.match(auditTextOf(fake.home), /schedule-route-needs-review/u);
+  });
+
+  it('CHANGE 插入普通回合不取得调度路由，不改变在途计数及角色', async (t) => {
+    const { fake, core, adapter, host } = await startCore({ config: { notifyRoute: 'telegram:99' } });
+    t.after(() => fake.dispose());
+    const first = await host.ingest(inboundEvent({ rawId: 'change', nextCursor: 2 }));
+    const id = first.sessionId;
+    const tasks = fake.ctx.get('assistantTasks');
+    await tasks.schedules.bind('modified', { channel: 'telegram', account: 'default', chatId: '66',
+      owner: '7', targetKind: 'new', roleId: 'ops' }, { source: 'created' });
+    const change = { id:'edit-message', source:{kind:'schedule'},
+      content:[{type:'text',text:'[SCHEDULE CHANGE]\nThis is not a delivery.\nschedule_id_json: "modified"'}] };
+    fake.appendSessionEvent(id, { type: 'turn/start', data: { turn: 0 } });
+    fake.dispatch('agent/inbox/claimed', { agent:{id}, turn:0, message:change });
+    fake.appendSessionEvent(id, { type: 'user/message', data:change });
+    fake.appendSessionEvent(id, { type:'assistant/message', data:{turn:0, message:{content:[{type:'text',text:'已修改时间'}]}} });
+    fake.appendSessionEvent(id, { type:'turn/end', data:{turn:0, reason:{kind:'completed'}} });
+    await eventually(() => core.inFlightCount() === 0 && adapter.outbox.some(e => e.text.includes('已修改时间')));
+    assert.deepEqual(adapter.outbox.filter(e => e.text.includes('已修改时间')).map(e => e.chatId), ['42']);
+    assert.equal(tasks.forSession(id), undefined);
+  });
+
+  it('同入口同话题合批只发一次；异话题、未知或不完整批次不得选取首条或默认出口', async (t) => {
+    const { fake, adapter, host } = await startCore({ config: { notifyRoute:'telegram:99' } });
+    t.after(() => fake.dispose());
+    const { schedules } = fake.ctx.get('assistantTasks');
+    await settle(10); // Wait for the startup reconciliation of the initially empty fake store.
+    const sessionId = 'recurring-session';
+    fake.makeSession(sessionId, join(fake.home, 'workspace'));
+    const base = { channel:'telegram',account:'default',chatId:'42',threadId:'8',owner:'7',
+      targetKind:'session',targetSessionId:sessionId };
+    for (const [id, patch] of Object.entries({ a:{}, b:{}, other:{threadId:'9'}, web:{channel:'web',owner:'web-owner'},
+        otherRole:{roleId:'other'}, otherOwner:{owner:'9'}, otherAccount:{account:'other'}, otherTarget:{targetSessionId:'elsewhere'} })) {
+      await schedules.bind(id, { ...base, ...patch }, { source:'created' });
+    }
+    await deliver(fake,sessionId,batchFraming(['a','b']),'一份提醒');
+    await eventually(() => adapter.outbox.some(e => e.text.includes('一份提醒')));
+    const sent=adapter.outbox.filter(e => e.text.includes('一份提醒'));
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].chatId,'42');
+    assert.equal(sent[0].threadId,'8');
+    for (const id of ['otherRole','otherOwner','otherAccount','otherTarget']) {
+      assert.equal(schedules.deliveryOf(sessionId,['a',id]),undefined);
+    }
+    for (const [index, framing] of [
+      batchFraming(['a','other']),batchFraming(['missing','b']),batchFraming(['a','b']).replace('"schedule_id":"b"', '"schedule_id":null'),
+      reminderFraming('web'),batchFraming(['a','web'])
+    ].entries()) {
+      await deliver(fake,sessionId,framing,'不可投递',index+1);
+      assert.equal(schedules.forSession(sessionId)?.channel === 'telegram', false);
+    }
+    assert.equal(adapter.outbox.some(e => e.text.includes('不可投递')),false);
+    assert.match(auditTextOf(fake.home), /schedule-route-needs-review/u);
+    assert.match(auditTextOf(fake.home), /web-schedule-stays-in-web/u);
+    await host.ingest(inboundEvent({text:'/task list',threadId:'8'}));
+    assert.match(adapter.lastText(),/投递待核对/u);
+    await host.ingest(inboundEvent({text:'/task list',threadId:'10'}));
+    assert.doesNotMatch(adapter.lastText(),/投递待核对/u);
+  });
+
+  it('领取的调度只属于该回合：消息回放不抹掉 turn，下一轮不能继承出口', async (t) => {
+    const { fake, adapter } = await startCore({config:{notifyRoute:'telegram:99'}});
+    t.after(() => fake.dispose());
+    const id='claimed-session';
+    await settle(10);
+    fake.makeSession(id,join(fake.home,'workspace'));
+    await fake.ctx.get('assistantTasks').schedules.bind('claimed', {channel:'telegram',account:'default',
+      chatId:'42',owner:'7',targetKind:'session',targetSessionId:id}, {source:'created'});
+    const message={id:'claim-id',source:{kind:'schedule'},content:[{type:'text',text:reminderFraming('claimed')}]};
+    fake.dispatch('agent/inbox/claimed',{agent:{id},message,turn:5});
+    fake.appendSessionEvent(id,{type:'user/message',data:message});
+    fake.appendSessionEvent(id,{type:'turn/start',data:{turn:6}});
+    fake.appendSessionEvent(id,{type:'assistant/message',data:{turn:6,message:{content:[{type:'text',text:'非调度后续'}]}}});
+    fake.appendSessionEvent(id,{type:'turn/end',data:{turn:6,reason:{kind:'completed'}}});
+    await settle(10);
+    assert.equal(adapter.outbox.length,0);
   });
 
   it('多聊天各投各的，不串台', async (t) => {
@@ -330,7 +406,7 @@ describe('调度回合的投递路由', () => {
     assert.match(auditTextOf(home), /schedule-owner-denied/u);
   });
 
-  it('ambiguous 任务不投给任何具体聊天，退回默认通知路由', async (t) => {
+  it('ambiguous 任务不投给任何聊天，包括默认通知路由', async (t) => {
     const { fake, core, adapter, host } = await startCore({ config: { notifyRoute: 'telegram:99' } });
     t.after(() => fake.dispose());
     const a = await host.ingest(inboundEvent({ rawId: 'am-1', text: '聊天 A', chatId: '42', nextCursor: 2 }));
@@ -341,9 +417,8 @@ describe('调度回合的投递路由', () => {
     await eventually(() => readRoutes(fake)?.['schedule-amb']?.status === 'ambiguous', { label: 'ambiguous' });
     fake.makeSession('schedule-session-amb', join(fake.home, 'workspace'));
     await deliver(fake, 'schedule-session-amb', reminderFraming('schedule-amb'), '群发提醒');
-    const sent = await eventually(() => adapter.outbox.find((entry) => entry.text.includes('群发提醒')), { label: 'notify fallback' });
-    assert.equal(sent.chatId, '99', 'ambiguous 走全局默认通知路由，不猜聊天');
-    assert.ok(core.inFlightCount() >= 0);
+    assert.equal(adapter.outbox.some(entry => entry.text.includes('群发提醒')), false);
+    assert.match(auditTextOf(fake.home), /schedule-route-needs-review/u);
   });
 });
 
@@ -443,8 +518,9 @@ describe('归档会话的定时任务迁移', () => {
     const chat = { chatId: '-1001234', threadId: '42', chatType: 'supergroup', isForum: true };
     const created = await hostRef.ingest(inboundEvent({ ...chat, rawId: 'ar-4', text: '每天提醒我', nextCursor: 2 }));
     const sessionId = /** @type {string} */ (created.sessionId);
-    // 会话实际跑的 preset 与角色配置不同（历史会话/话题指定过）：header 才是事实来源。
-    fake.sessions.get(sessionId).header.agentPreset = 'topic-tools';
+    // 切换 preset 后，当前投影优先于创建时的 header。
+    fake.sessions.get(sessionId).header.agentPreset = 'stale-tools';
+    fake.services.get('agentPresets').presetForSession = () => 'topic-tools';
     await captureSchedule(fake, sessionId, { ...message, id: 'schedule-arch4', target: { kind: 'session', sessionId } });
     await eventually(() => readRoutes(fake)?.['schedule-arch4'], { label: 'route captured' });
     fake.seedSchedule({ ...message, id: 'schedule-arch4', target: { kind: 'session', sessionId }, involvedSessionIds: [sessionId] });

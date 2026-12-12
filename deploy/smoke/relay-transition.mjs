@@ -52,9 +52,12 @@ async function wait(test, label) {
 try {
   let s = await status();
   if (step === 'snapshot') {
-    if (!attached(s) || s.workerActive !== true || !routes(s) || s.fenced !== false || s.quarantined !== 0)
-      throw Error('网关没有证明全部已配置通道/账号就绪，或上次交接仍待处理');
-    console.log(JSON.stringify({ socket, generation:s.generation, routes:routes(s), fenceId:randomUUID() }));
+    const readyRoutes = routes(s);
+    const refusal = !attached(s) || s.workerActive !== true ? 'worker_inactive'
+      : !readyRoutes ? 'accounts_not_ready'
+      : s.fenced !== false || s.quarantined !== 0 ? 'handover_pending' : null;
+    console.log(JSON.stringify(refusal ? { refusal }
+      : { socket, generation:s.generation, routes:readyRoutes, fenceId:randomUUID() }));
   } else if (step === 'drain') {
     if (!matches(s) || s.generation !== generation || s.workerActive !== true || s.fenced !== false || s.quarantined !== 0)
       throw Error('在用 worker/入口已变化，未停服');

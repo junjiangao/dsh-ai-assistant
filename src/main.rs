@@ -232,6 +232,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         parse_upgrade_sync_args(raw_args)?;
     let online = has_flag(&forwarded, "--channel-online");
     forwarded.retain(|arg| arg != "--channel-online");
+    let mode = if online { upgrade_target::Mode::ChannelOnline } else { upgrade_target::Mode::Maintenance };
+    if let Some(plan) = &expected { mode.verify(plan)?; }
     let home = home_dir(&forwarded)?;
     let dry_run = has_flag(&forwarded, "--dry-run");
     if online && !(dry_run && has_flag(raw_args, "--check-target")
@@ -384,15 +386,10 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 upgrade_target::Target::source(commit, pin, false)
             };
             println!("upgrade: 目标助手    {}", target.display());
-            let current = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
-            println!("upgrade: target-plan {}", target.plan(&current, active_assistant.as_deref()));
-            if online {
-                if !is_cache || current != target.pin {
-                    return Err("通道在线升级要求受管安装且 DSH pin 已匹配，请执行本地维护".into());
-                }
-                upgrade_online::inspect()?;
-                println!("upgrade: channel-online-ready 1");
-            }
+            let probe = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
+            upgrade_target::UpgradePlan {
+                target: &target, probe: &probe, active: active_assistant.as_deref(), mode,
+            }.report()?;
             return Ok(0);
         }
 
@@ -405,12 +402,12 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 let pin = expected["dshPin"].as_str().ok_or("确认计划缺少 DSH pin")?;
                 let mut probe_args = forwarded.clone();
                 probe_args.push("--dry-run".into());
-                let current = upgrade_target::inspect(root, &probe_args, pin, false)?;
+                let current = upgrade_target::inspect(root, &probe_args, pin, false)?.current;
                 if online {
                     if current != pin || expected["target"]["kind"] == "local" {
                         return Err("分离模式只允许同 DSH pin 的受管候选，未停服".into());
                     }
-                    relay = Some(upgrade_online::inspect()?);
+                    relay = Some(upgrade_online::inspect().map_err(|(_, message)| message)?);
                 }
                 if current != expected["currentDsh"] {
                     return Err("当前服务的 DSH 版本已变化，未应用升级；请重新预检并确认".into());

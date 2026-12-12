@@ -14,6 +14,7 @@ import { parseTemporaryPermission, temporaryRequestId, TEMP_PERMISSION_USAGE } f
  * 2. 收据先落盘、游标后落盘：崩溃在两者之间时，重投会命中收据而不会二次提交。
  *
  * @param {object} deps
+ * @param {(sessionId:string,fallback?:string)=>Promise<string|undefined>} [deps.sessionPreset]
  * @param {(sessionId:string)=>boolean} [deps.sessionAllowed]
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
  * @param {ReturnType<import('./temporary-permission.js').mountTemporaryPermissions>} [deps.temporaryPermissions]
@@ -48,7 +49,7 @@ import { parseTemporaryPermission, temporaryRequestId, TEMP_PERMISSION_USAGE } f
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, temporaryPermissions, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
+export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, temporaryPermissions, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, sessionPreset, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
   /** 已经因为 typing 失败记过 warn 的路由（同一路由只记一次，最多 200 条）。 @type {Set<string>} */
   const typingWarned = new Set();
 
@@ -301,8 +302,11 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
         // 群聊由另一位白名单成员触发时，不改变既有历史的归属；已撤销的 owner 则不继承。
         const owner = binding.userId !== undefined && (!isAuthorized || isAuthorized({ ...event, userId: binding.userId }))
           ? binding.userId : event.userId;
+        const preset = selected?.role.presetLocked ? selected.role.preset : sessionPreset
+          ? await sessionPreset(binding.sessionId, binding.agentPreset).catch(() => binding.agentPreset)
+          : binding.agentPreset;
         const topic = { name: event.topic?.name ?? binding.topic,
-          cwd: roleCwd ?? event.topic?.cwd ?? binding.cwd, preset: event.topic?.preset ?? binding.agentPreset };
+          cwd: roleCwd ?? event.topic?.cwd ?? binding.cwd, preset: preset ?? event.topic?.preset };
         const created = await createSession(topic, selected?.role, false);
         if ('error' in created) {
           // 自动换会话失败时，保持旧会话可用，不让闲置检查阻断入站。
@@ -325,7 +329,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
       if (sessionId === undefined) {
         const created = await createSession(event.topic, selected?.role);
         if ('error' in created) {
-          if (codeOf(created.error) === 'role/workspace') return await rejectRole(event, route, messageOf(created.error), digest);
+          if (['role/workspace', 'role/preset'].includes(codeOf(created.error) ?? '')) return await rejectRole(event, route, messageOf(created.error), digest);
           state.recordError(created.error);
           audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, stage: 'create-session', error: String(created.error) });
           return { status: 'failed', error: created.error };
