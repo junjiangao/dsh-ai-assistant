@@ -118,7 +118,8 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 - `/delivery [status|retry]` 查看投递状态，只补发明确未送达的分段或附件；Telegram 的未知回执可按状态提示在原话题核对
 - `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
 - `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
-- `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能
+- `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能。
+- `/permission temp <read-only|workspace-write> <任务>`：本人私聊的一次任务临时使用指定沙箱模式，不更改原权限。需在 [Profile 启用](docs/install.md#消息通道临时权限)。
 - `/display` 查看聊天或 Topic 的投递设置。`/display progress off` 关闭等待、分析与工具进度提示，`/display replies final` 只保留最后回答
 - `/input [queue|steer]` 设置当前入口的忙时输入方式。`/queue <消息>` 和 `/steer <消息>` 仅对这一条输入生效
 - `/agent list`、`/agent use <角色>`、`/agent reset`：查看、切换或恢复当前入口的默认角色
