@@ -1,6 +1,6 @@
-# DSH 接口契约（本项目实际依赖的部分，基线 0.2.3-alpha.4）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.1）
 
-> 本文只记录**本项目代码实际调用**的接口，以及从随包源码核对到的事实。关键条给出源码位置；升级 DSH 后按当前设计 §9.7 重新核对。
+> 当前基线的源码差异见 §24。旧版行号及实测结果保留原版本标注，不代表已在 RC 上复测。
 > 正文源码行号采集自 `0.2.2-rc.1`；升到 `0.2.3-alpha.2` 时复核了 preset 新增行的插件包是否存在、两处构建的行清单是否一致（§11.1）；
 > 升到 `0.2.3-alpha.4` 时新增 §15（Web 表现层与启动审计），行号取自桌面随包构建（`app.asar.unpacked/dsh`），定位以符号名为准。
 > `$DSH_NM` 表示当前 DSH 安装树下的 `node_modules/@deepseek-ai`；以下源码位置均相对于该目录。
@@ -103,6 +103,7 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 - 应答方注册：`ctx.on('user-questions/request', async (request, next) => …)`，**必须 `{ global: true, prepend: true }`**（保证排在 `api-remotes` 之前）；不认领就 `return next()`（`cordis/lib/index.js:903-918`）。
   `request = { questions, agent?, signal?, wait?: { callId, timed } }`；`questions[i] = { id, question, detail?, header?, options?: [{label, description?}], multiSelect?, intent? }`
   （`dsh-user-questions/lib/index.js:680-711`）。
+- [阻塞式审批问题](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/interaction/user-questions/src/index.ts#L327-L366)（`intent.kind === 'approval'`）不带 `wait`，只有一道单选题。通道保留本次同意、拒绝及可选的 `remember.approve` / `remember.reject` 标签，也兼容旧版 `always`。仅接受原题列出的一个选项（按钮或短号），不把自由文本当成审批；`/skip` 返回本次拒绝，不记住决定。没有 `callId` 的过期问题不能补答，也不再拦截新消息。
 - 迟到补答：`ctx.userQuestions.answer(agent, callId, { answers: [{id, selected: string[], custom?}] })` → `true` 表示仍是 continued 并可补入；`false` 表示问题已不再等待（`:560-596`）。
   约束：`answers` 必须**逐题各一条**（`:568`）；已有排队应答时抛 `REPLY_QUEUED`（`:566`）。
 - 超时：`tool-ask-user` 用 `{mode:'timed',timeout:600}` 时，到时返回 `{pending:true, callId}`，**不是错误**（`:648-651`）。
@@ -237,7 +238,7 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
 
 ## 14. 权限审批
 
-- `approval/request` 是独立 waterfall，监听需 `{ global: true }`。
+- `approval/request` 是独立 waterfall，不是 §6 的审批问题，不提供持久授权。监听需 `{ global: true, prepend: true }`。
 - 请求为 `{ agent, toolName, callId?, reason?, displayReason?, signal? }`；`displayReason` 是按语言索引的文本对象。
 - 返回 `allowed-once`、`rejected`、`cancelled`、`unavailable`，不认领时调用 `next()`。
 - DSH 在开放回合中写入 `approval/asked` 与 `approval/decided`。只有 `allowed-once` 授权原操作一次。
@@ -333,7 +334,7 @@ M1b 已提供动态命令、受控回调票据、入站转换、三态出站解�
 ### 17.1 调度投递的标识特征
 
 - `schedule` 到点后把指令**注入**为普通用户消息：`createUserMessage({ content, source: { kind: 'schedule' } })`，然后 `agent.inject(...)`（`dsh-schedule/src/runtime.ts:386`、`src/index.ts:766`）。落到会话里就是 `user/message` 事件，`data = UserMessage`（`role`/`content`/`source`），**没有** `turn` 字段。
-- `session.header.origin` 只有 `'subagent' | 'side'`（`dsh-session/src/types.ts:144`）；`new` / `new_once` 目标用 `controller.create(...)` 建会话时不写 origin（`dsh-schedule/src/runtime.ts:506-512`）。
+- `session.header.origin` 在 0.2.3-alpha.4 为 `'subagent' | 'side'`，0.3.0-rc.1 还可读取 `'rewind'`；`new` / `new_once` 目标用 `controller.create(...)` 建会话时不写 origin（`dsh-schedule/src/runtime.ts:506-512`）。
   ⇒ **不能用 origin 或"会话是新建的"来识别调度会话**，唯一可靠判据是那条 `user/message` 的 `source.kind`。
 - `user/message` 的 `data` 就是消息本体（`adoptSessionEvent` 对 `user/message` 深冻结的是 `event.data` 而非 `event.data.message`，`dsh-session/src/index.ts:120-121`）。
   `assistant/message` / `tool/result` 才是 `{ turn, step, message }` 形状。
@@ -692,3 +693,12 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 ### 23.5 Cordis 监听器异常与行卸载语义
 
 同步监听器抛错时 Cordis 收集后抛一个 `AggregateError`，其余监听器照常执行；卸载中的行不再接收已开始 dispatch 的事件。通道 seal 阶段按通道撤销回调票据、提问与审批（未结算提问按 `ASK_ABORTED` 结算），未绑定本通道的会话事件必须经 `next()` 交还宿主。
+
+## 24. 0.3.0-rc.1 迁移核对
+
+上游 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)（`bb6cdc3`）与 [`dsh-v0.2.3-alpha.4` 的差异](https://github.com/deepseek-ai/deepseek-harness/compare/dsh-v0.2.3-alpha.4...dsh-v0.3.0-rc.1)：
+
+- **Profile**：上游 `presets/standard.patch.yml` 内容不变，仍由生成器写入两个同源快照。[工作目录上下文](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/working-directory-context-plugin/guide.zh.md)已由 `dsh-base` 加载；[会话导入](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/deepseek-chat-import-bundle-retired/guide.zh.md)改由 `dsh-web-app` 挂载，勿再手工追加旧 bundle。原来未启用导入、需要保持关闭的实例可在补丁里覆盖 `- {id: deepseek-chat-import, disabled: true}`。
+- **通道**：审批选择见 §6，与 §14 的一次性工具审批分开。[投影发布](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/session-projection-publication/guide.zh.md)可合并一批事件的视图通知；终稿仍从 `session/event` 和 `agent/assistant-stream` 获取，不靠投影帧数结算。
+- **角色和委派**：[助手委派](../../packages/assistant-tasks/src/tasks.js)继续调用 `subagents.startActivation`，内置 [`spawn`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/subagent/subagent-spawn-in-process/src/index.ts) 已声明 `continuable = true`；独立工作区使用 `ctx.agents.create`。自定义本地子代理提供方用 `continuable: true` 取代 `prepareContinuable()`，一次性提供方仍实现 `start`；原先声明式创建 Agent 的插件改用 `ctx.agents.create` 和 `ctx.agents.resume`。
+- **可选执行主机**：工具改用 `host`、`exec.host` 和 `ctx.tools.setHosts`；[工作目录投影](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/session/working-directory/src/index.ts#L126-L151)保留本地 `cwd`，仅从 `workspace-root/change.data.host` 恢复远端选择。旧配置与会话处理见[跨基座迁移](../install.md#跨基座迁移)。

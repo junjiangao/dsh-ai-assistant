@@ -2,10 +2,12 @@
 
 ## 1. 宿主兼容性
 
-接口基线是 DSH npm `0.2.3-alpha.4`。生成器自动查找**与基线版本一致**的 `dsh-web-app`。显式传入 `--web-app` 时只提示版本差异。
+接口基线是 DSH npm `0.3.0-rc.1`。生成器自动查找**与基线版本一致**的 `dsh-web-app`。显式传入 `--web-app` 时只提示版本差异。
 `0.2.2-rc.1` 曾有两处行差异（npm 版缺 `mcp-manager`、`ui-agent-team`，且 `dsh-mcp-manager` 包不存在）。
 `0.2.3-alpha.4` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
 bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁引用的 row id 与插入包名是否仍存在。
+
+本次迁移以两个上游标签和插件调用点为依据，见 [DSH 接口契约 §24](dsh-api-contract.md) 与[跨基座迁移](../install.md#跨基座迁移)。未在 RC 上实装或联调真实消息通道、systemd 和 SSH；下文旧版本的实测记录仅用于说明历史行为。
 
 ### 1.1 升级到 0.2.3-alpha.4 的影响面（2026-12-06）
 
@@ -287,7 +289,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 | Web 控制台 | 上游表现层整层保留，只钉 loopback；浏览器侧能力（话题、菜单、SSE 重连）与 `api-remotes` 协同需真实浏览器验收。`--host` 被有意忽略；`DSH_ASSISTANT_WEB_PORT` 未做端口占用/权限失败的专项回归。 |
 | 会话归属分流 | waterfall 只认领有 IM 路由的会话（单测覆盖提问与审批的 `next()` 放行）；真实 Web 会话与 IM 会话并存、同一会话两边切换的交互需环境验收。 |
 | `deploy/upgrade.sh` 真机验收 | 来源识别（pnpm/npm/源码/未知/双安装、pnpm shim 无全局记录、npm shim 与清单不一致）、执行顺序、失败保护（脏树、缺 tag、tag 冲突、构建失败、preset 手改、插件安装失败、跨树链接、全局目录不可写、工具链不符）、过渡态（`activating`/`deactivating`/查询失败）拒写、运行中的发布目录不重建、连续两次源码升级、`--link` 保持、`file:` 快照三种脏法与冷重建（成功、二次仍不一致、事务拒绝移走目录、非受管入口拒绝、清单损坏不误判）、`--no-restart`/`--no-systemd`、心跳/PID 验收失败与 doctor 后复查失败都在沙盒里用假 pnpm/npm/systemctl/git 覆盖；冷重建的中断断点（`moving` 未 rename / 已 rename 仍 `moving`）与提交后清理在 `cargo test` 集成用例里用真实 CLI 覆盖；真实机器上的一次完整升级（源码模式的 `pnpm install && pnpm run build` 耗时、真实 `git worktree`、systemd Stop 与 `ControlPID` 时序、真实 pnpm 的硬链接刷新）仍需部署环境验收。 |
-| 跨版本运行时准备 | Rust 用 npm 安装到数据根下的独立前缀，保留原全局运行时。此前用真实 DSH `0.2.3-alpha.4` 在隔离实例验证过版本切换。实际托管实例的停启、回滚耗时及通道重连仍需验收。旧脚本直接运行时的全局包更新由模拟用例覆盖。 |
+| 跨版本运行时准备 | 仅在维护窗口按目标 pin 原位更新全局 DSH，助手回滚不自动降级 DSH。此前在 DSH `0.2.3-alpha.4` 隔离实例验证的是旧版独立前缀方案；当前托管实例的停启、回滚耗时及通道重连仍需验收。 |
 | 升级的写入门禁与单元核对 | 过渡态/PID 缺失或非纯数字/`--no-systemd` 下的 pid 锁、`EnvironmentFile` 多份或自定义文件名、env 里覆盖数据根或 `DSH_BIN`、安装后 `ExecStart`/数据根/node 不一致，都在沙盒里用假 systemctl 覆盖；真实 systemd 的 `ControlPID` 时序与 drop-in 覆盖情况仍需部署环境确认。 |
 | `--dry-run` 的探测副作用 | Rust CLI 读取 npm、pnpm 10/11 和源码树的安装记录。直接调用旧 `deploy/upgrade.sh` 仍可能运行 pnpm 或 Corepack 的全局探测。 |
 | 包管理器版本基线与预检脱敏 | 仓库不再在 `package.json` 里写死 pnpm 补丁号，只声明 `engines.pnpm >= 12` 与 `engines.npm >= 12`（最低主版本要求）；依赖版本由 `pnpm-lock.yaml`（本仓库）与 Profile 自己的锁文件锁定，并由 `pnpm install --frozen-lockfile` 校验。预检探测 pnpm 与 npm 的路径/版本（`--dry-run` 零执行），主版本 < 12 时分别告警（pnpm 10 非交互无 TTY 会 abort 刷新 `node_modules`；npm 的告警只在本次来源是 npm 时附注影响）。脱敏按白名单实现：URL 只输出协议 + 主机端口（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段根本不出现，解析失败统一给 `已设置（已隐藏）` 而不回退原文；`NO_PROXY` 单独按主机/IP/CIDR 字符集校验，不符合就整份隐藏；大小写同名变量值不同时附注提示。运行期这些变量仍原样透传给子进程。沙盒与 `deploy/test/upgrade-lib.test.js` 覆盖 pnpm<12、npm<12 告警与 URL/NO_PROXY 白名单；真实环境的 npm 全局安装来源与私有 registry 仍需部署环境验收。 |

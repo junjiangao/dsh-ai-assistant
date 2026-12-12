@@ -1,7 +1,7 @@
 # 第三方许可声明
 
 `generated/preset-standard.patch.yml` 派生自 DeepSeek Harness 的
-`@deepseek-ai/dsh-web-app@0.2.3-alpha.2/presets/standard.patch.yml`。
+`@deepseek-ai/dsh-web-app/presets/standard.patch.yml`，具体版本见生成文件头部的来源标记。
 上游项目：https://github.com/deepseek-ai/deepseek-harness
 
 上游版权和许可全文如下：

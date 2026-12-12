@@ -81,6 +81,22 @@ describe('npm 全局', () => {
 });
 
 describe('失败保护：预检失败不碰服务', () => {
+  it('RC 不兼容补丁在换基座、停服和 checkpoint 前被拦截', () => {
+    const box = sandbox({ kind: 'pnpm', version: '0.2.3-alpha.4', running: true, native: true });
+    const file = join(box.home, 'cordis.patch.yml');
+    const content = "- id: agent-loop\n  config: { agents: [] }\n";
+    writeFileSync(file, content);
+    for (const action of ['--dry-run', '--maintenance']) {
+      const result = box.runExpectFailure(['--home', box.home, action], FAST);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /agent-loop\.config\.agents/u);
+    }
+    assert.equal(readFileSync(file, 'utf8'), content);
+    for (const command of ['__upgrade-checkpoint', 'systemctl --user stop', 'pnpm add -g', 'install.sh']) {
+      assert.equal(box.logIndex(command), -1, command);
+    }
+  });
+
   it('无交互 PATH：从 PNPM_HOME/bin 找回启动器，预检不执行它，升级前后使用同一份', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true });
     const pnpmHome = join(box.root, 'custom pnpm');

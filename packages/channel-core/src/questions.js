@@ -9,7 +9,7 @@ import { shortId } from './util.js';
  * @property {string} [header]
  * @property {{ label: string, description?: string }[]} [options]
  * @property {boolean} [multiSelect]
- * @property {{ kind: string, approve: string, reject?: string, always?: string }} [intent]
+ * @property {{ kind: string, approve: string, reject?: string, always?: string, remember?: { approve: string, reject: string } }} [intent]
  */
 
 /**
@@ -180,7 +180,8 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
       await sendDirect(route.route, '当前有多个待答问题，请用原消息上的按钮或短号选择。');
       return { handled: true, detail: 'multiple-questions' };
     }
-    const record = open[0] ?? owned.find((item) => item.routeKey === route.routeKey);
+    // 阻塞式审批不带 callId，过期后不能补答，更不能截留下一条正常指令。
+    const record = open[0] ?? owned.find((item) => item.routeKey === route.routeKey && item.callId !== undefined);
     if (record === undefined) return { handled: false };
     const matchedRoute = { ...route, routeKey: record.routeKey };
     if (record.state === 'expired') return await answerLate(event, record, matchedRoute);
@@ -204,6 +205,10 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
     if (event.callback !== undefined) return await answerWithCallback(record, event.callback, route);
     const text = event.text.trim();
     if (text === '') return { handled: true, detail: 'empty' };
+    if (record.questions[0]?.intent?.kind === 'approval') {
+      await sendDirect(chatOf(record), '请使用原消息中的选项作出决定，或发 /skip 拒绝本次请求。');
+      return { handled: true, detail: 'needs-buttons' };
+    }
     if (record.questions.length !== 1) {
       await sendDirect(chatOf(record), '这个问题包含多个子问题，请用消息上的按钮逐个选择；或先发 /skip 跳过。');
       return { handled: true, detail: 'needs-buttons' };
@@ -370,7 +375,13 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
     for (const record of stores.approvals.pendingForRoute(routeKey)) {
       if (!sessionAllowed(record.sessionId) || record.state === 'expired' || (owner !== undefined && record.owner !== undefined && record.owner !== owner) ||
           (ref !== undefined && ref !== record.shortId && ref !== 'q-' + record.shortId)) continue;
-      const answers = record.questions.map((question) => ({ id: question.id, selected: [], custom: '（用户跳过该提问）' }));
+      const answers = record.questions.map(({ id, intent }) => {
+        if (intent?.kind === 'approval') {
+          // 只拒绝本次请求，不选择 remember.reject 或旧版 always。
+          return { id, selected: intent.reject === undefined ? [] : [intent.reject] };
+        }
+        return { id, selected: [], custom: '（用户跳过该提问）' };
+      });
       record.state = 'skipped';
       record.updatedAt = clock.now();
       await stores.approvals.settle(record.id, { state: 'skipped' });
@@ -493,7 +504,10 @@ export function normalizeQuestions(questions) {
           kind: question.intent.kind,
           approve: String(question.intent.approve),
           ...(question.intent.reject === undefined ? {} : { reject: String(question.intent.reject) }),
-          ...(question.intent.always === undefined ? {} : { always: String(question.intent.always) })
+          ...(question.intent.always === undefined ? {} : { always: String(question.intent.always) }),
+          ...(question.intent.kind === 'approval' &&
+            typeof question.intent.remember?.approve === 'string' && typeof question.intent.remember?.reject === 'string'
+            ? { remember: { approve: question.intent.remember.approve, reject: question.intent.remember.reject } } : {})
         }
       } : {})
     }))
@@ -529,7 +543,14 @@ export function renderQuestions(record) {
     }
   });
   lines.push('');
-  lines.push(record.timed ? '（600 秒内没有回答会自动继续；之后回复文字仍可补答）' : '（回复文字也可以作为答案）');
+  const intent = record.questions[0]?.intent;
+  if (intent?.kind === 'approval') {
+    // 只展示宿主已提供的选项；回传原始 label，不代替用户选择是否记住。
+    if (intent.remember) lines.push(`“${intent.remember.approve}”和“${intent.remember.reject}”会记住此决定。`);
+    lines.push('（请使用消息中的选项，或发 /skip 拒绝本次请求）');
+  } else {
+    lines.push(record.timed ? '（600 秒内没有回答会自动继续；之后回复文字仍可补答）' : '（回复文字也可以作为答案）');
+  }
   return { text: lines.join('\n'), buttons };
 }
 

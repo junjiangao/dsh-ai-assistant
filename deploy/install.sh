@@ -336,6 +336,9 @@ say "install: dsh=$DSH_BIN（$DSH_VERSION）"
 say "install: dsh-web-app=$WEB_APP_DIR"
 say "install: node=$NODE_BIN_DIR"
 
+# 先只读核对实际参与组合的用户层；不自动改写旧 Profile。
+node "$REPO_ROOT/deploy/profile-preflight.mjs" "$PROFILE_DIR" "$DSH_HOME"
+
 # ── 1. 目录骨架 ────────────────────────────────────────────────────────────────
 for dir in "$DSH_HOME" "$DSH_HOME/identity" "$DSH_HOME/identity-history" "$DSH_HOME/skills" \
            "$DSH_HOME/memory" \
@@ -401,7 +404,6 @@ BUNDLE_NAME="@junjiangao/$BUNDLE_PACKAGE"
 # Source closure must be complete before package-manager or Profile mutations.
 LOCAL_PACKAGES="$(node "$REPO_ROOT/deploy/local-packages.mjs" "$BUNDLE_DIR")"
 BUNDLE_SPEC="$BUNDLE_PROTOCOL:$BUNDLE_DIR"
-node "$REPO_ROOT/deploy/profile-preflight.mjs" "$PROFILE_DIR"
 if [ ! -f "$PROFILE_DIR/package.json" ]; then
   say "install: 初始化 profile assistant（首次会创建 package.json 与 pnpm 工作区设置）"
   run "$DSH_BIN" plugin --profile assistant add "$BUNDLE_SPEC"

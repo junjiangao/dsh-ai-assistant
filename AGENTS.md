@@ -2,7 +2,7 @@
 
 本仓库为 DeepSeek Harness（DSH）提供 `assistant` Profile。DSH 提供模型、工具、会话、调度、权限和 Web 控制台。本项目负责助理身份、长期记忆、IM 通道、消息治理和 Linux 部署运维。
 
-宿主基线为 DSH `0.2.3-alpha.4`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 ESM 与 JSDoc，Node.js 与包管理器要求以 [package.json](package.json) 的 `engines` 为准。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
+宿主基线为 DSH `0.3.0-rc.1`，版本由 [preset 生成器](deploy/gen-preset.mjs)定义，安装与升级据此核对 DSH 版本及安装树。JavaScript 使用 ESM 与 JSDoc，Node.js 与包管理器要求以 [package.json](package.json) 的 `engines` 为准。插件服务端运行时依赖限于 Node.js 内建模块与本仓库包。Rust 运维 CLI 的最低版本见 [Cargo.toml](Cargo.toml)。
 
 ## 架构与源码入口
 
@@ -20,7 +20,7 @@
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从可选角色服务获取角色或任务记忆作用域。 |
 | `src/` / `deploy/` | [Rust CLI](src/main.rs)提供运维入口，[升级事务](src/upgrade_transaction.rs)负责切换、回滚和恢复。[安装脚本](deploy/install.sh)装配 Profile、实例文件与 [systemd 用户单元](deploy/systemd/dsh-assistant.service.in)，[升级脚本](deploy/upgrade.sh)负责运行时准备及 Profile 安装等步骤。 |
 
-`assistant` Profile 按 `dsh-base` → `dsh-web-app` → `assistant-core-bundle` → 按需能力包 / `assistant-bundle` 加载，实例的 Profile 补丁最后应用。daemon 在同一 DSH 进程内运行 Web、调度和启用的通道。`--once` 和 `--doctor` 保留身份与记忆装配，关闭 Web 服务、调度和通道。
+`assistant` Profile 按 `dsh-base` → `dsh-web-app` → `assistant-core-bundle` → 按需能力包 / `assistant-bundle` 加载，随后应用 Profile 补丁、`$DSH_HOME/cordis.patch.yml` 和显式 `--patch` 覆盖。daemon 在同一 DSH 进程内运行 Web、调度和启用的通道。`--once` 和 `--doctor` 保留身份与记忆装配，关闭 Web 服务、调度和通道。
 
 仓库根 `AGENTS.md` 供维护本仓库的开发代理使用。[部署模板](deploy/templates/AGENTS.md.tmpl)由安装器在文件缺失时写入实例的 `$DSH_HOME/AGENTS.md`。实例数据、身份、用户配置和凭据留在各实例目录，凭据环境文件权限为 `600`。实例补丁写入对应 Profile。
 
@@ -32,7 +32,7 @@
 | 插件化扩展点与适配器注销 | [消息通道扩展契约](docs/notes/channel-extension-contract.md)和[重构计划](docs/design/plugin-architecture-plan.md) §4.3–4.4，M4b 生命周期协议与超时封口。 |
 | 通道适配器、入站回调和平台降级 | [ChannelAdapter 契约](packages/channel-core/src/protocol.js)、DSH 接口契约 §18 和[消息通道设计](docs/design/reliable-upgrade-and-messaging.md)。 |
 | 工具、动态提示词、角色委派和 Web 设置 | DSH 接口契约 §16、§20–21 和[角色与后台任务设计](docs/design/agent-delegation.md)。 |
-| Bundle、preset 或宿主版本 | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)顶部说明、[生成器](deploy/gen-preset.mjs)的替换次数与引用校验，以及 DSH 接口契约 §2、§9、§15。 |
+| Bundle、preset 或宿主版本 | [Cordis 补丁](packages/assistant-bundle/cordis.patch.yml)顶部说明、[生成器](deploy/gen-preset.mjs)的替换次数与引用校验，以及 DSH 接口契约 §2、§9、§15、§24。 |
 | 安装、服务生命周期、升级或备份 | [运维 CLI 设计](docs/design/rust-operations-cli.md)、[升级事务设计](docs/design/reliable-upgrade-and-messaging.md)和 DSH 接口契约 §19。 |
 
 [实现说明](docs/notes/implementation-notes.md)记录已知限制与真实环境验收缺口，[Backlog](docs/design/backlog.md)记录待办。当前设计以对应的设计文档、接口契约和源码为准。改动行为或接口时同步更新对应文档，记录与变更直接相关的验证缺口。

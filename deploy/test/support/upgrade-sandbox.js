@@ -169,6 +169,10 @@ export function makeSandbox(options = {}) {
   const realDeploy = join(import.meta.dirname, '..', '..');
   for (const file of ['upgrade.sh', 'upgrade-lib.mjs', 'local-packages.mjs']) cpSync(join(realDeploy, file), join(repo, 'deploy', file));
   chmodSync(join(repo, 'deploy', 'upgrade.sh'), 0o755);
+  // 使用真实只读预检，依赖取自测试仓库，独立于下面模拟缺失/补齐的 js-yaml。
+  writeFileSync(join(repo, 'deploy', 'profile-preflight.mjs'),
+    'import { checkProfileRows } from ' + JSON.stringify(join(realDeploy, 'profile-preflight.mjs')) + ';\n'
+    + 'checkProfileRows(process.argv[2], process.argv[3]);\n');
   const bundleDir = join(repo, 'packages', 'assistant-bundle');
   json(join(bundleDir, 'package.json'), {
     name: '@junjiangao/assistant-bundle',

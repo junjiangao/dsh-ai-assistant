@@ -39,7 +39,7 @@ const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', '
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
 
 /** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
-const BASELINE_VERSION = '0.2.3-alpha.4';
+const BASELINE_VERSION = '0.3.0-rc.1';
 
 /** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
 const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
