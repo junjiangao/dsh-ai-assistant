@@ -127,7 +127,7 @@ it('只读绑定查询与出站解析扩展支持注册、拒投和注销后的�
   await eventually(()=>transport.outbox.some(row=>row.text.includes('恢复后输出')));
 });
 
-it('调度解析器可选择独立入口，注销后回退通知，且始终保留 unattended 分类',async t=>{
+it('调度解析器可选择独立入口，注销后不再改投默认通知，且始终保留 unattended 分类',async t=>{
   const {core,host,transport,fake}=await harness(t,{config:{notifyRoute:'telegram:42'}});
   await host.ingest(inboundEvent());
   assert.equal(core.inFlightCount(),1);
@@ -135,17 +135,18 @@ it('调度解析器可选择独立入口，注销后回退通知，且始终保�
   const remove=core.registerOutboundRouteResolver({id:'sample',resolve:context=>context.source==='schedule'
     ? {status:'resolved',route:{channel:'telegram',account:'default',chatId:'99',owner:'7'}} : {status:'not-applicable'}});
   async function scheduledTurn(turn,text) {
-    fake.appendSessionEvent('scheduled',{type:'user/message',data:{source:{kind:'schedule'},content:[{type:'text',text:'提醒'}]}});
+    fake.appendSessionEvent('scheduled',{type:'user/message',data:{source:{kind:'schedule'},content:[{type:'text',text:'[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "task"\noccurrence_at: 2026-01-01T00:00:00.000Z\nreminder_prompt_json: "提醒"'}]}});
     fake.appendSessionEvent('scheduled',{type:'turn/start',data:{turn}});
     fake.appendSessionEvent('scheduled',{type:'assistant/message',data:{turn,message:{content:[{type:'text',text}]}}});
     fake.appendSessionEvent('scheduled',{type:'turn/end',data:{turn,reason:{kind:'completed'}}});
-    await eventually(()=>transport.outbox.some(row=>row.text.includes(text)));
+    if(turn===0)await eventually(()=>transport.outbox.some(row=>row.text.includes(text)));
+    else await settle(8);
   }
   await scheduledTurn(0,'扩展入口输出');
   assert.equal(transport.outbox.find(row=>row.text.includes('扩展入口输出')).chatId,'99');
   assert.equal(core.inFlightCount(),1);
   remove();await scheduledTurn(1,'默认通知输出');
-  assert.equal(transport.outbox.find(row=>row.text.includes('默认通知输出')).chatId,'42');
+  assert.equal(transport.outbox.some(row=>row.text.includes('默认通知输出')),false);
   assert.equal(core.inFlightCount(),1);
 });
 
@@ -153,7 +154,7 @@ it('解析器拒投时不会降级至已设置的默认通知',async t=>{
   const {core,host,transport,fake}=await harness(t,{config:{notifyRoute:'telegram:42'}});
   await host.ingest(inboundEvent());fake.makeSession('scheduled');
   core.registerOutboundRouteResolver({id:'paused',resolve:()=>({status:'denied',reason:'任务已暂停'})});
-  fake.appendSessionEvent('scheduled',{type:'user/message',data:{source:{kind:'schedule'},content:[]}});
+  fake.appendSessionEvent('scheduled',{type:'user/message',data:{source:{kind:'schedule'},content:[{type:'text',text:'[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "task"\noccurrence_at: 2026-01-01T00:00:00.000Z\nreminder_prompt_json: "提醒"'}]}});
   fake.appendSessionEvent('scheduled',{type:'turn/start',data:{turn:0}});
   fake.appendSessionEvent('scheduled',{type:'assistant/message',data:{turn:0,message:{content:[{type:'text',text:'暂停输出'}]}}});
   fake.appendSessionEvent('scheduled',{type:'turn/end',data:{turn:0,reason:{kind:'completed'}}});

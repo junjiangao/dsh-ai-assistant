@@ -121,7 +121,7 @@ export function createUpgradeManager(options) {
   let startingUpgrade = false;
 
   const confirmTTL = 5 * 60 * 1000;
-  /** @type {Map<string,{ id: string, expires: number, plan?: ConfirmedPlan }>} */
+  /** @type {Map<string,{ id: string, expires: number, split?: boolean, plan?: ConfirmedPlan }>} */
   const pending = new Map();
   /** @param {string} id @param {string} routeKey @param {string} actor */
   function consumePlan(id, routeKey, actor) {
@@ -129,6 +129,7 @@ export function createUpgradeManager(options) {
     const entry = pending.get(key);
     if (entry?.id !== id || entry.expires <= clock.now() || !entry.plan) return undefined;
     pending.delete(key);
+    if (entry.split !== Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim())) return undefined;
     return entry.plan;
   }
 
@@ -140,7 +141,7 @@ export function createUpgradeManager(options) {
     for (const [key, entry] of pending) if (entry.expires <= clock.now()) pending.delete(key);
     if (pending.size >= 1024) return { ok: false, canRun: false, text: '待确认升级计划过多，请稍后重试。' };
     const key = JSON.stringify([routeKey, actor]);
-    /** @type {{ id: string, expires: number, plan?: ConfirmedPlan }} */
+    /** @type {{ id: string, expires: number, split?: boolean, plan?: ConfirmedPlan }} */
     const entry = { id: randomBytes(12).toString('hex'), expires: clock.now() + confirmTTL };
     pending.set(key, entry);
     // 不传 --sync：旧版 Rust CLI 会在 --sync --dry-run 下切换在用的缓存。
@@ -153,11 +154,15 @@ export function createUpgradeManager(options) {
     const currentDshVersion = plan?.currentDsh;
     const targetBaseline = plan?.dshPin;
     const needsDshUpdate = plan === undefined ? undefined : plan.currentDsh !== plan.dshPin;
-    const onlineReady = /^upgrade: channel-online-ready 1\s*$/mu.test(dryRun.stdout);
-    const ok = dryRun.code === 0 && plan !== undefined && pending.get(key) === entry && (!split || onlineReady);
+    // 仅旧版协议读取单独的 ready 标记；新协议必须由同一计划明确放行本模式。
+    const allowed = plan?.mode === undefined
+      ? !split || /^upgrade: channel-online-ready 1\s*$/mu.test(dryRun.stdout)
+      : plan.mode === (split ? 'channel-online' : 'maintenance') && plan.executable === true;
+    const ok = dryRun.code === 0 && plan !== undefined && pending.get(key) === entry && allowed;
     const canRun = ok && needsDshUpdate === false;
     if (canRun) {
       entry.plan = plan;
+      entry.split = split;
       entry.expires = clock.now() + confirmTTL;
     } else if (pending.get(key) === entry) {
       pending.delete(key);
@@ -194,7 +199,8 @@ export function createUpgradeManager(options) {
       lines.push('- 预检结论：需要更新 DSH 基座，只能在本机终端维护。');
       lines.push('请在终端执行：dsh-assistant upgrade --maintenance --sync');
     } else {
-      const reason = dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
+      const reason = plan?.reason ? refusalMessages.get(plan.reason)
+        : dryRun.code === 0 || /未知参数.*--check-target/u.test(dryRun.stdout + dryRun.stderr)
         ? (split ? '未核实共享入口和业务进程就绪，请检查入口配置与 CLI 版本'
           : '当前 CLI 或本地脚本不支持只读目标预检，请先更新 dsh-assistant CLI 与部署脚本')
         : extractFailureReason(dryRun);
@@ -244,6 +250,7 @@ export function createUpgradeManager(options) {
    * @returns {ReturnType<typeof run>}
    */
   async function startChecked(plan, chat, requestedBy, onStarted) {
+    const split = Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim());
     // 1. 重入保护：检查活跃升级单元、事务目录与未结束的升级通知。
     const active = await detectActiveUpgrade();
     if (active !== undefined) {
@@ -320,7 +327,7 @@ export function createUpgradeManager(options) {
       '--maintenance',
       '--sync',
       '--no-upgrade-dsh',
-      ...(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim() ? ['--channel-online'] : []),
+      ...(split ? ['--channel-online'] : []),
       '--expect-target',
       JSON.stringify(plan),
       '--home',
@@ -626,7 +633,16 @@ export function createUpgradeManager(options) {
   return { check, run, status, reportPostRestart, dispose, consumePlan };
 }
 
-/** @typedef {{schema:1,target:{kind:'git'|'local',commit:string}|{kind:'release',tag:string,sha256:string},dshPin:string,currentDsh:string,activeAssistant:string|null}} ConfirmedPlan */
+/** @typedef {{schema:1,target:{kind:'git'|'local',commit:string}|{kind:'release',tag:string,sha256:string},dshPin:string,currentDsh:string,activeAssistant:string|null,mode?:'maintenance'|'channel-online',executable?:boolean,reason?:string|null,source?:'npm'|'pnpm',unitRunning?:boolean}} ConfirmedPlan */
+
+const refusalMessages = new Map([
+  ['unmanaged_checkout', '非受管安装，请在本机维护'],
+  ['dsh_pin_mismatch', 'DSH 基线不匹配，请在本机维护'],
+  ['gateway_unavailable', '无法核实共享入口，请检查网关状态'],
+  ['worker_inactive', '业务进程尚未激活，请检查 worker 状态'],
+  ['accounts_not_ready', '存在未就绪的消息通道或账号，请检查入口状态'],
+  ['handover_pending', '上次交接尚未完成，请先检查升级恢复状态']
+]);
 
 /** @param {string} json @returns {ConfirmedPlan | undefined} */
 function parseConfirmedPlan(json) {
@@ -636,6 +652,12 @@ function parseConfirmedPlan(json) {
     if (plan?.schema !== 1 || typeof plan.dshPin !== 'string' || !plan.dshPin ||
         typeof plan.currentDsh !== 'string' || !plan.currentDsh ||
         !(plan.activeAssistant === null || typeof plan.activeAssistant === 'string')) return undefined;
+    if ('mode' in plan || 'executable' in plan || 'reason' in plan) {
+      if (!['maintenance','channel-online'].includes(plan.mode) || typeof plan.executable !== 'boolean' ||
+          (plan.executable ? plan.reason !== null : !refusalMessages.has(plan.reason)) ||
+          !['npm','pnpm'].includes(plan.source) || typeof plan.unitRunning !== 'boolean' ||
+          (plan.mode === 'channel-online' && plan.executable && target?.kind === 'local')) return undefined;
+    }
     if (target?.kind === 'release') {
       if (typeof target.tag !== 'string' || !target.tag || typeof target.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(target.sha256)) return undefined;
     } else if (target?.kind === 'git' || target?.kind === 'local') {
@@ -653,10 +675,13 @@ function parseConfirmedPlan(json) {
 export function parseDryRunOutput(output) {
   /** @type {{ plan?: ConfirmedPlan, source?: string, presetCheck?: string, serviceState?: string }} */
   const parsed = {};
+  let seen = false;
   for (const rawLine of output.split(/\r?\n/u)) {
     const line = rawLine.trim();
     const planMatch = /^upgrade: target-plan (.+)$/u.exec(line);
     if (planMatch?.[1]) {
+      if (seen) return {};
+      seen = true;
       const plan = parseConfirmedPlan(planMatch[1]);
       if (plan) parsed.plan = plan;
     }
@@ -669,6 +694,9 @@ export function parseDryRunOutput(output) {
 
     const serviceMatch = /服务状态\s+(.+)$/u.exec(line);
     if (serviceMatch?.[1]) parsed.serviceState = serviceMatch[1].trim();
+  }
+  if (parsed.plan?.mode !== undefined) {
+    return { plan: parsed.plan, source: parsed.plan.source, serviceState: parsed.plan.unitRunning ? '运行中' : '已停止' };
   }
   return parsed;
 }

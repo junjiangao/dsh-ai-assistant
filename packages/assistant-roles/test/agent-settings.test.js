@@ -75,8 +75,9 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
     return { status: response.status, body: await response.json() };
   }
   const putRoles = (roles) => put({ section: 'roles', revision: first.roleRevision, roles });
-  const newRole = { id: 'ops', preset: 'standard', model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
+  const newRole = { id: 'ops', preset: 'standard', presetLocked: true, model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
   assert.equal((await putRoles([newRole, newRole])).status, 400);
+  assert.equal((await putRoles([{ id: 'ops', presetLocked: true }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, preset: 'missing' }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, model: { ...newRole.model, reasoningEffort: 'missing' } }])).status, 400);
   assert.equal((await put({ section: 'tasks', revision: first.taskRevision, taskTimeoutMs: 86400001 })).status, 400);
@@ -91,6 +92,7 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.equal(settings.read().taskTimeoutMs, 90000);
   assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), existing);
   assert.deepEqual(settings.read().roles.find(({ id }) => id === newRole.id)?.model, newRole.model);
+  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.presetLocked, true);
 });
 
 test('绑定按入口精确度匹配，覆盖与角色引用使用当前配置快照', async (t) => {

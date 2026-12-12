@@ -620,6 +620,12 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
         assert_eq!(plan["target"]["commit"], git_stdout(&remote,&["rev-parse","HEAD"]).trim());
         assert_eq!(plan["dshPin"], pin);
         assert_eq!(plan["currentDsh"], "1.0.0");
+        assert_eq!(plan["mode"], "maintenance");
+        assert_eq!(plan["executable"], true);
+        assert!(plan["reason"].is_null());
+        assert_eq!(plan["source"], "npm");
+        assert_eq!(plan["unitRunning"], false);
+        assert!(!stdout.contains("probe-v1"));
         git_plan = plan;
         assert!(stdout.contains(result), "{stdout}");
         assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
@@ -663,6 +669,18 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     assert_success(hop);
     assert_eq!(plan_from(&first_plan), stable_plan);
     assert_eq!(fs::read_to_string(&script).unwrap(), legacy);
+    fs::write(&script, "echo 'upgrade: 未知参数 --report-probe-v1' >&2; exit 2\n").unwrap();
+    let interim = legacy_check();
+    assert_eq!(plan_from(&String::from_utf8_lossy(&interim.stdout)), stable_plan);
+    assert_success(interim);
+    fs::write(&script, String::from_utf8_lossy(&original).replace("当前版本", "installed version")).unwrap();
+    let localized = legacy_check();
+    assert_eq!(plan_from(&String::from_utf8_lossy(&localized.stdout)), stable_plan);
+    assert_success(localized);
+    fs::write(&script, "echo 'upgrade: 当前版本    1.0.0'\n").unwrap();
+    let missing = legacy_check();
+    assert!(!missing.status.success());
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("target-plan"));
     fs::write(&script, "echo 'upgrade: 服务未就绪' >&2; exit 2\n").unwrap();
     let refused = legacy_check();
     assert!(!refused.status.success());
@@ -2924,7 +2942,10 @@ fn channel_online_upgrade_keeps_ingress_and_requires_all_accounts() {
         f.file("source/packages/channel-core/worker.js","export function createGatewayWorker() {}");
         f.file("source/deploy/upgrade.sh",r#"
 set -eu
-case " $* " in *' --dry-run '*) echo "upgrade: 当前版本    1.0.0"; exit 0;; esac
+case " $* " in *' --dry-run '*)
+  version=1.0.0
+  if [ -f "$FIXTURE/mismatched" ]; then version=0.9.0; fi
+  printf 'upgrade: probe-v1\t%s\t1.0.0\tnpm\t1\n' "$version"; exit 0;; esac
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 export DSH_ASSISTANT_UPGRADE_FROM_BIN="$DSH_BIN" DSH_ASSISTANT_UPGRADE_FROM_VERSION=1.0.0
 "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$repo" "$ASSISTANT_HOME" "$FIXTURE/unit" yes yes 2
@@ -2977,7 +2998,30 @@ esac
         };
         let apply=|p:&str|call(&["--maintenance","--sync","--no-upgrade-dsh","--expect-target",p]);
         let p=plan();
+        let accepted: serde_json::Value = serde_json::from_str(&p).unwrap();
+        assert_eq!(accepted["mode"], "channel-online");
+        assert_eq!(accepted["executable"], true);
+        let rejected = |reason: &str| {
+            let output = call(&["--dry-run","--check-target"]);
+            assert!(!output.status.success());
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(!text.contains("channel-online-ready") && !text.contains("control.sock"));
+            let json = text.lines().find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap();
+            let denied: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(denied["executable"], false);
+            assert_eq!(denied["reason"], reason);
+            assert!(!apply(json).status.success());
+        };
+        if scenario == "rollback" {
+            f.file("mismatched","old pin");
+            rejected("dsh_pin_mismatch");
+            fs::remove_file(f.0.join("mismatched")).unwrap();
+            f.file("standby","worker not active");
+            rejected("worker_inactive");
+            fs::remove_file(f.0.join("standby")).unwrap();
+        }
         f.file("missing","worker b unavailable");
+        rejected("accounts_not_ready");
         assert!(!apply(&p).status.success());
         assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
         fs::remove_file(f.0.join("missing")).unwrap();

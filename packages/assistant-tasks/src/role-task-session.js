@@ -1,21 +1,46 @@
 import { randomUUID } from 'node:crypto';
 
 /**
- * DSH 0.2.3-alpha.4（与 alpha.3 相同）：spawn 只更新子代理的**活动** cwd，持久化页头
- * 仍继承父会话的 cwd，原生 workspaceRegistry.attachSession 会校验页头。
- * 因此跨工作区任务改用原生 agents.create 显式写入 meta.cwd 再驱动，
- * 同目录任务才继续走 spawn。
- * @param {{agents:any,parent:any,task:import('./tasks.js').Task,cwd:string,prompt:string,signal:AbortSignal}} options
+ * DSH 0.3.0-rc.1 的 spawn 会捕获父级 Auto/Full access 和显式沙箱覆盖。
+ * 仅已持久化的限制可以进入独立 IM 任务，不把 resolve() 的运行时授权写进子会话。
+ * @param {any} parent @param {boolean} im
+ */
+export function roleTaskPolicy(parent, im) {
+  const sandbox = parent.ctx?.get('sandboxPolicy');
+  const mode = sandbox?.overrideOf?.(parent.session);
+  const permission = parent.ctx?.get('permissionPresets')?.current(parent.session);
+  const full = mode === 'danger-full-access' || permission === 'danger-full-access' || permission === 'auto' ||
+    (im && sandbox?.resolve?.({ session: parent.session })?.mode === 'danger-full-access');
+  if (im && (full || (mode === 'workspace-write' && sandbox?.defaultMode === 'read-only'))) {
+    // 对已提权入口，绕开继承式 spawn；宿主缺少可核对的默认策略时只读。
+    return { isolated: true, mode: mode === 'read-only' || sandbox?.defaultMode !== 'workspace-write'
+      ? 'read-only' : 'workspace-write' };
+  }
+  return { isolated: false, mode, permission: full ? permission : undefined };
+}
+
+/**
+ * 跨目录场景需要持久 cwd；同目录的 IM 提权会话也需要独立策略。
+ * 原生子代理包的私有安装树不可作为插件依赖，使用同版宿主公开服务。
+ * @param {{agents:any,parent:any,task:import('./tasks.js').Task,cwd:string,prompt:string,signal:AbortSignal,
+ *   policy:ReturnType<typeof roleTaskPolicy>,maxDepth?:number}} options
  * @returns {Promise<import('./tasks.js').TaskActivation>}
  */
-export async function startRoleTaskSession({ agents, parent, task, cwd, prompt, signal }) {
+export async function startRoleTaskSession({ agents, parent, task, cwd, prompt, signal, policy, maxDepth }) {
   const role = task.role;
   const presets = parent.ctx.get('agentPresets');
   const preset = role.preset ?? presets?.composedPreset(parent.ctx);
-  const selection = role.model ?? parent.model.current();
-  const sandbox = parent.ctx.get('sandboxPolicy')?.resolve({ session: parent.session }).mode;
-  const permission = parent.ctx.get('permissionPresets')?.current(parent.session);
-  const depth = (parent.session.header.delegationDepth ?? 0) + 1;
+  const depth = Math.max(parent.session.header.delegationDepth ?? 0, parent.options?.subagentDepth ?? 0) + 1;
+  if (!Number.isSafeInteger(depth) || (maxDepth !== undefined && depth > maxDepth)) {
+    throw Object.assign(new Error('委派深度已达宿主上限'), { code: 'DEPTH_EXCEEDED' });
+  }
+  const current = parent.model.current();
+  const selection = { ...current, ...role.model, subagentDepth: depth,
+    ...(parent.options?.maxTokens === undefined ? {} : { maxTokens: parent.options.maxTokens }) };
+  if (role.model && role.model.reasoningEffort === undefined &&
+      (role.model.provider !== current?.provider || role.model.model !== current?.model)) delete selection.reasoningEffort;
+  if (role.model) await parent.ctx.get('llm').resolveCallConfig(role.model);
+  signal.throwIfAborted();
   const handle = await agents.create({
     sessionId: task.childId, signal,
     meta: { cwd, parentSession: parent.id, origin: 'subagent', delegationDepth: depth,
@@ -29,10 +54,13 @@ export async function startRoleTaskSession({ agents, parent, task, cwd, prompt, 
       } else {
         childPresets?.composeFrom(childCtx, parent.ctx);
       }
-      if (sandbox !== undefined) child.session.append('sandbox/mode', { mode: sandbox, source: 'delegation' });
+      if (policy.mode !== undefined) child.session.append('sandbox/mode', { mode: policy.mode, source: 'delegation' });
+      if (policy.isolated && childCtx.get('sandboxPolicy')?.resolve({ session: child.session }).mode !== policy.mode) {
+        throw Object.assign(new Error('无法核对子会话沙箱'), { code: 'TASK_SCOPE_UNAVAILABLE' });
+      }
       if (childCtx.get('approval') !== undefined) child.session.append('approval/policy', { policy: 'never', source: 'delegation' });
-      if (permission === 'auto' || permission === 'danger-full-access') {
-        child.session.append('permission/preset', { preset: permission });
+      if (policy.permission === 'auto' || policy.permission === 'danger-full-access') {
+        child.session.append('permission/preset', { preset: policy.permission });
       }
       childCtx.get('systemPrompt')?.context({
         name: 'assistant-role-task', order: 100,

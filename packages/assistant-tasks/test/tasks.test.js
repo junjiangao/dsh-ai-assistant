@@ -232,3 +232,74 @@ test('结构化委派等待前置任务、获取交付并隔离其他会话', as
     await tasks.stop();
   }
 });
+
+test('独立 IM 任务按宿主目录与深度启动，同目录和跨目录均不传播 Full access', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-task-scope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const other = join(dir, 'research');
+  mkdirSync(other);
+  const children = [];
+  const spawned = [];
+  const parent = {
+    id: input.parentId, session: { header: { cwd: dir, delegationDepth: 0 } },
+    options: { subagentDepth: 1, maxTokens: 1024 },
+    model: { current: () => ({ provider: 'test', model: 'first', reasoningEffort: 'high' }) },
+    ctx: { get: name => services[name] }
+  };
+  let override = 'danger-full-access';
+  const services = {
+    sessionController: { async resolveAgent() { return { agent: parent }; } },
+    sandboxPolicy: {
+      defaultMode: 'workspace-write',
+      overrideOf: session => session === parent.session ? override : session.mode,
+      resolve: ({ session }) => ({ mode: session === parent.session ? override : session.mode })
+    },
+    permissionPresets: { current: () => override },
+    approval: {},
+    llm: { resolveCallConfig: async selection => selection },
+    agents: { async create(spec) {
+      const events = [];
+      const child = { session: {
+        append(type, data) {
+          if (type === 'sandbox/mode') this.mode = data.mode;
+          events.push({ type, data });
+        },
+        snapshotEvents: () => [{ type: 'turn/end', data: { reason: { kind: 'completed' } } }]
+      }, followup() { children.push({ spec, events }); }, whenIdle: async () => {} };
+      await spec.setup(parent.ctx, child);
+      return { agent: child, dispose() {} };
+    } },
+    subagents: {
+      resolveMaxDepth: () => 2,
+      async startActivation(spec) {
+        spawned.push(spec);
+        return { result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} };
+      }
+    }
+  };
+  const tasks = createTasks({ dir, ctx: parent.ctx, timeoutMs: 0, authorized: () => true,
+    isReachable: async () => false, send: async () => ({}), logger: { warn: assert.fail } });
+  t.after(() => tasks.stop());
+  const role = cwd => ({ id: 'ops', cwd, model: { provider: 'test', model: 'second' } });
+  const submit = (cwd, requestId) => tasks.enqueue({ ...input, role: role(cwd), requestId });
+  const ids = [submit(dir, 'same'), submit(other, 'cross')];
+  await eventually(() => ids.every(id => tasks.get(id).state === 'completed'), { timeoutMs: 4000 });
+  assert.deepEqual(children.map(({ spec }) => spec.meta.cwd), [dir, other]);
+  for (const { spec, events } of children) {
+    assert.deepEqual(spec.agentOptions, { provider: 'test', model: 'second', subagentDepth: 2, maxTokens: 1024 });
+    assert.equal(spec.meta.delegationDepth, 2);
+    assert.deepEqual(events, [
+      { type: 'sandbox/mode', data: { mode: 'workspace-write', source: 'delegation' } },
+      { type: 'approval/policy', data: { policy: 'never', source: 'delegation' } }
+    ]);
+  }
+  assert.equal(spawned.length, 0);
+  assert.equal(override, 'danger-full-access');
+  override = 'read-only';
+  const normal = submit(dir, 'normal');
+  const cross = submit(other, 'restricted');
+  await eventually(() => [normal, cross].every(id => tasks.get(id).state === 'completed'), { timeoutMs: 4000 });
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].maxDepth, 2);
+  assert.equal(children[2].events[0].data.mode, 'read-only');
+});

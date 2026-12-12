@@ -6,7 +6,7 @@ import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
 import { win32 } from 'node:path';
-import { parseReminderScheduleIds } from '@junjiangao/assistant-runtime/schedule-source';
+import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
 import { hashText, routeKey } from './util.js';
 
 /** @typedef {import('./util.js').Clock} Clock */
@@ -25,7 +25,7 @@ const FIRST_DRAFT_WINDOW_MS = 200;
 const FIRST_DRAFT_MIN_CHARS = 40;
 
 /**
- * 这次投递的目标：要么是会话已绑定的聊天，要么是默认通知路由（调度会话）。
+ * 这次投递的目标：要么是会话已绑定的聊天，要么是已核对的调度出口。
  * @typedef {object} DeliveryRoute
  * @property {string} routeKey
  * @property {{ channel: string, account: string, chatId: string, threadId?: string }} route
@@ -69,7 +69,7 @@ const FIRST_DRAFT_MIN_CHARS = 40;
  * @param {(event: import('./protocol.js').InboundEvent) => boolean} [deps.isAuthorized]
  *   入站授权判定（与 inbound 同一口径）：撤权时用它筛掉还没被认领的排队句柄
  */
-export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,sealSession=()=>{},config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, resolveOrigin, storeFor, reactions, isAuthorized }) {
+export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,sealSession=()=>{},config, resolveExtensionRoute, authorize, clock, logger, audit, state, heartbeat, pacer, resolveRoute, adapterFor, allRoutes, entryPolicy, resolveNotify = () => undefined, storeFor, reactions, isAuthorized }) {
   /**
    * 以 `(routeKey, sessionId, turn)` 为键。
    *
@@ -117,6 +117,10 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   /** @param {{agent?:{id?:string},message?:{source?:{rpcId?:string,kind?:string}},turn?:number}} payload */
   function onInputClaim({ agent, message, turn }) {
     const sessionId = agent?.id;
+    if (message?.source?.kind === 'schedule' && typeof sessionId === 'string' && typeof turn === 'number') {
+      if (sessionAllowed(sessionId)) observeSchedule(sessionId, message, turn);
+      return;
+    }
     const requestId = message?.source?.rpcId;
     if (message?.source?.kind !== 'user' || typeof sessionId !== 'string' ||
         typeof requestId !== 'string' || typeof turn !== 'number') return;
@@ -227,42 +231,38 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
    *
    * 只记内存、不落审计：调度来源的 `user/message` 可能晚于 `turn/start` 到达，
    * 判定原因必须等到回合真正产出内容或结束时再定，否则会把整轮误标成 `no-route`，
-   * 并用去重键把随后正确的 `schedule-no-notify` 一起吞掉。
+   * 并用去重键把随后正确的 `schedule-route-needs-review` 一起吞掉。
    * @type {Map<string, { turn?: number }>}
    */
   const pendingDrops = new Map();
 
-  /**
-   * 最近的用户输入来自调度器的会话（设计文档 §7.6），带这一轮的 schedule id。
-   *
-   * 判据只能是**这一轮的用户消息**来源：user/message 的 data.source.kind === 'schedule'。
-   * 不能用 session header 的 origin（它只有 subagent/side），也不能用"会话是新建的"——
-   * Web 控制台里用户自己开的会话同样没有聊天绑定，把它们推到 IM 就是骚扰。
-   * 人类输入（source.kind === 'user'）会把标记清掉，因此同一个会话后来在 Web 里继续聊不会继续推送。
-   * @type {Map<string, { at: number, scheduleIds: string[] }>}
-   */
+  /** @type {Map<string, NonNullable<ReturnType<typeof scheduleReceipt>> & {turn?:number}>} */
   const scheduledSessions = new Map();
 
-  /** 已经报过"调度来源但 owner 已撤销"的 (session, scheduleId)：一轮只留一条痕迹。 @type {Set<string>} */
-  const deniedSchedules = new Set();
+  /** @param {string} sessionId @param {any} message @param {number} [turn] */
+  function observeSchedule(sessionId, message, turn) {
+    const receipt = scheduleReceipt(message);
+    if (!receipt) return; // CHANGE may be injected into an existing turn.
+    const current = scheduledSessions.get(sessionId);
+    // DSH claims before appending the same message; retain the turn from the claim.
+    if (current && current.messageId === receipt.messageId && turn === undefined && current.turn !== undefined) return;
+    scheduledSessions.set(sessionId, { ...receipt, turn });
+    adoptScheduleSource(sessionId);
+  }
 
-  /** @param {string} sessionId @returns {boolean} */
+  /** @param {string} sessionId */
   function isScheduled(sessionId) {
     return scheduledSessions.has(sessionId);
   }
 
   /**
-   * 调度回合的投递目标，按优先级：
-   *
-   * 1. schedule-routes.json 里该任务绑定的物理聊天入口（owner 仍需在白名单内；撤销即拒绝，不回落）；
-   * 2. 会话来源回溯 resolveOrigin（活跃路由 + routes.json 的 history，覆盖未建档的 this_session 任务）；
-   * 3. 全局默认通知路由（无 IM 来源或 ambiguous 的任务）。
-   *
+   * 调度回合只接受经过完整批次校验的显式出口。解析器缺席、记录缺失或冲突都不应改投。
    * @param {string} sessionId
    * @returns {DeliveryRoute | undefined}
    */
   function resolveDelivery(sessionId) {
     const scheduled = scheduledSessions.get(sessionId);
+    if (scheduled && !scheduled.scheduleIds.length) return undefined;
     const extended = resolveExtensionRoute?.({sessionId,source:scheduled ? 'schedule':'user',scheduleIds:scheduled?.scheduleIds ?? []});
     if (extended?.status === 'denied') {
       audit.record('route-resolver-denied',{sessionId,reason:extended.reason});
@@ -276,18 +276,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       const {owner,...route} = target;
       return {routeKey:routeKey(route),route,stores,owner};
     }
-    if (scheduled === undefined) return permitted(resolveRoute(sessionId));
-    // 没有来源回溯依赖时退回当前绑定：行为与加入 history 回溯之前一致。
-    const origin = resolveOrigin === undefined ? resolveRoute(sessionId) : resolveOrigin(sessionId);
-    if (origin !== undefined) {
-      const owner = origin.entry?.userId;
-      if (owner !== undefined && !authorizedOwner(origin.route.channel, owner)) {
-        noteOwnerDenied(sessionId, scheduled.scheduleIds[0], origin.route.channel, owner);
-        return undefined;
-      }
-      return permitted(origin);
-    }
-    return permitted(resolveNotify());
+    return scheduled ? undefined : permitted(resolveRoute(sessionId));
   }
 
   /** @param {DeliveryRoute|undefined} resolved */
@@ -343,55 +332,6 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   }
 
   /**
-   * 入口所有者是否仍被授权。
-   *
-   * 与入站白名单（`inbound.js`：`owners.includes(userId)`）同一口径：**空列表拒绝所有人**。
-   * 移除最后一个 owner 之后，旧任务不能再往那个聊天投递——否则"删除唯一 owner"看起来生效了
-   * （新消息进不来），实际定时产出还在往那个聊天发。没有记录 owner 的历史记录按放行处理：
-   * 它来自本进程的路由表，入站时已经校验过一次。
-   * @param {string} channel
-   * @param {string | undefined} owner
-   * @returns {boolean}
-   */
-  function authorizedOwner(channel, owner) {
-    if (typeof owner !== 'string' || owner === '') return true;
-    return (config.owners[channel] ?? []).includes(owner);
-  }
-
-  /**
-   * 调度来源的聊天入口已不在白名单：拒绝投递并留审计（**不**回落到别的聊天，
-   * 否则提醒会漂到一个没人认领的地方）。
-   * @param {string} sessionId
-   * @param {string | undefined} scheduleId
-   * @param {string} channel
-   * @param {string | undefined} owner
-   * @returns {void}
-   */
-  function noteOwnerDenied(sessionId, scheduleId, channel, owner) {
-    const key = sessionId + ':' + (scheduleId ?? '');
-    if (deniedSchedules.has(key)) return;
-    if (deniedSchedules.size >= 500) deniedSchedules.clear();
-    deniedSchedules.add(key);
-    audit.record('schedule-owner-denied', {
-      sessionId, channel, ...(scheduleId === undefined ? {} : { scheduleId }), ...(owner === undefined ? {} : { owner })
-    });
-    logger.warn('channel-core: 定时任务的聊天入口已不在 owner 白名单，本轮输出不投递（' +
-      channel + (scheduleId === undefined ? '' : '，任务 ' + scheduleId) + '）');
-  }
-
-  /**
-   * 一条消息的可见正文（调度提醒的 framing 就在文本块里）。
-   * @param {any} message
-   * @returns {string}
-   */
-  function textOf(message) {
-    return (message?.content ?? [])
-      .filter((/** @type {any} */ block) => block?.type === 'text' && typeof block.text === 'string')
-      .map((/** @type {any} */ block) => block.text)
-      .join('\n');
-  }
-
-  /**
    * 平台能不能编辑已发出的消息。企业微信/微信声明 `capabilities.edit === false`：
    * 对它们**不发流式草稿**（每条草稿都会变成一条撤不回的独立消息），只在回合结束时发终稿。
    * @param {string} channel
@@ -421,8 +361,21 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     const resolved = resolveDelivery(sessionId);
     for (const delivery of [...deliveries.values()]) {
       if (delivery.sessionId !== sessionId || delivery.finalized) continue;
+      const turn = scheduledSessions.get(sessionId)?.turn;
+      if (turn !== undefined && delivery.turn !== turn) continue;
       if (delivery.reply !== undefined) continue;
-      if (resolved !== undefined && resolved.routeKey !== delivery.routeKey) {
+      if (!resolved) {
+        // A late, unrouteable reminder must not leave a draft open on the ordinary route.
+        delivery.sealed = delivery.finalized = true;
+        stopTyping(delivery);
+        if (delivery.timer) clearTimeout(delivery.timer);
+        clearReactions(delivery.reactions);
+        deliveries.delete(keyOf(delivery.routeKey, sessionId, delivery.turn));
+        void delivery.ledgerReady.then(entry => delivery.stores.ledger.abandon(entry.id, 'schedule-route-needs-review'))
+          .catch(error => logger.warn('调度回合封口失败：' + messageOf(error)));
+        continue;
+      }
+      if (resolved.routeKey !== delivery.routeKey) {
         adoptRoute(delivery, resolved);
         continue;
       }
@@ -485,12 +438,12 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   }
 
   /**
-   * 这一回合此刻该记成哪种未投递原因：调度发起且没配默认通知路由时，要指出可修的动作。
+   * 这一回合此刻该记成哪种未投递原因：调度归属不明时待核对。
    * @param {string} sessionId
-   * @returns {'no-route'|'schedule-no-notify'}
+   * @returns {'no-route'|'schedule-route-needs-review'}
    */
   function dropReason(sessionId) {
-    return isScheduled(sessionId) ? 'schedule-no-notify' : 'no-route';
+    return isScheduled(sessionId) ? 'schedule-route-needs-review' : 'no-route';
   }
 
   /**
@@ -516,7 +469,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
    * 这类会话通常来自 `schedule` 的 `new`/`new_once` 目标：宿主侧创建、路由表里没有它。
    * 早先这里直接 `return`，于是"消息蒸发"在审计、心跳、日志里都看不到。
    * 现在分两种原因：没有绑定也没有默认通知路由（`no-route`），
-   * 以及本轮是调度发起但没配置默认通知路由（`schedule-no-notify`，用户可 /notify here 修）。
+   * 以及本轮是调度发起但归属待核对（`schedule-route-needs-review`）。
    * @param {string} sessionId
    * @param {unknown} turn
    * @returns {void}
@@ -529,13 +482,15 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     if (droppedTurns.size >= 500) droppedTurns.clear();
     droppedTurns.add(key);
     state.noteDrop();
+    const receipt = scheduledSessions.get(sessionId);
     audit.record('outbound-dropped', {
+      ...(receipt ? {messageId:receipt.messageId, occurrences:receipt.occurrences} : {}),
       sessionId,
       ...(typeof turn === 'number' ? { turn } : {}),
       reason
     });
-    const hint = reason === 'schedule-no-notify'
-      ? '本轮来自定时任务，但没有配置默认通知路由（在任意聊天发 /notify here 即可开启）'
+    const hint = reason === 'schedule-route-needs-review'
+      ? '定时任务投递待核对，请检查各任务的归属、目标会话和入口授权'
       : '会话没有聊天绑定，也没有默认通知路由';
     logger.warn(`channel-core: 会话 ${sessionId} 第 ${typeof turn === 'number' ? turn : '?'} 回合的输出没有投递：${hint}`);
     heartbeat.update({ dropped: state.droppedCount });
@@ -908,21 +863,28 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     if (event.type === 'user/message') {
       const source = typeof event.data?.source?.kind === 'string' ? event.data.source.kind : typeof event.data?.source === 'string' ? event.data.source : undefined;
       if (source === 'schedule') {
-        const scheduleIds = parseReminderScheduleIds(textOf(event.data));
-        scheduledSessions.set(sessionId, { at: clock.now(), scheduleIds });
-        // new 目标的会话 id 只在投递时才由宿主分配：记下来，角色人格与记忆作用域才找得到它。
-        // turn/start 可能已经先到：把这一轮的投递改判为无人值守。
-        adoptScheduleSource(sessionId);
-      } else if (source === 'user') {
+        observeSchedule(sessionId, event.data);
+        return;
+      }
+      if (source === 'user') scheduledSessions.delete(sessionId);
+    }
+
+    const receipt = scheduledSessions.get(sessionId);
+    // A replayed end cannot revive a dropped reminder on the ordinary chat binding.
+    if (!receipt && typeof event.data?.turn === 'number' && droppedTurns.has(finalKey(sessionId,event.data.turn))) return;
+    if (receipt && typeof event.data?.turn === 'number') {
+      if (receipt.turn === undefined) receipt.turn = event.data.turn;
+      else if (receipt.turn !== event.data.turn) {
+        if (event.type !== 'turn/start' || event.data.turn < receipt.turn) return;
         scheduledSessions.delete(sessionId);
       }
     }
-
     const resolved = resolveDelivery(sessionId);
     if (resolved === undefined) {
       // 调度回合的 turn/start 常常早于带 source.kind 的用户消息：真正有输出或回合结束时才算账。
       if (event.type === 'turn/end' || (event.type === 'assistant/message' && hasText(event.data?.message))) {
         flushDrop(sessionId, event.data?.turn);
+        if (event.type === 'turn/end') scheduledSessions.delete(sessionId);
       } else {
         notePendingDrop(sessionId, event.data?.turn);
       }
@@ -1177,7 +1139,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       current.reactions.length = 0;
       // 一次调度投递只推一轮：之后同一会话若在 Web 里继续聊，不该再进 IM。
       // （人类输入本来就会清标记，这里是调度自身多步回合的兜底。）
-      if (isScheduled(sessionId)) scheduledSessions.delete(sessionId);
+      if (scheduledSessions.get(sessionId) === receipt) scheduledSessions.delete(sessionId);
       heartbeat.update({ inFlight: state.inFlightCount, queueDepth: pacer.totalDepth });
     }
   }

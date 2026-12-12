@@ -39,6 +39,7 @@ UNIT_NAME="dsh-assistant.service"
 WAIT_SECONDS="${UPGRADE_WAIT_SECONDS:-60}"
 DRY_RUN=0
 CHECK_TARGET_BASELINE=""
+REPORT_PROBE_V1=0
 EXPECTED_CURRENT_DSH=""
 MAINTENANCE=0
 NO_RESTART=0
@@ -57,6 +58,7 @@ usage() { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}/
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --report-probe-v1) REPORT_PROBE_V1=1 ;;
     --check-target-baseline)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "--check-target-baseline 缺少目标版本"
       CHECK_TARGET_BASELINE="$2"; shift ;;
@@ -163,6 +165,9 @@ commit_transaction() {
 BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"
 [ -n "$BASELINE" ] || die "无法从 deploy/gen-preset.mjs 读出 BASELINE_VERSION"
 
+if [ "$REPORT_PROBE_V1" -eq 1 ] && [ -z "$CHECK_TARGET_BASELINE" ]; then
+  die "--report-probe-v1 仅用于目标预检"
+fi
 REPO_BASELINE="$BASELINE"
 if [ -n "$CHECK_TARGET_BASELINE" ]; then
   [ "$DRY_RUN" -eq 1 ] || die "--check-target-baseline 只允许在只读预检中使用"
@@ -515,6 +520,10 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   say "upgrade: [dry-run] 计划如上；未安装、未停启服务、脚本未联网查询 Git、未调用 doctor"
+  # 仅供 Rust 读取，沿用部署库的 TAB 分隔字段；不传路径、环境或日志。
+  if [ "$REPORT_PROBE_V1" -eq 1 ]; then
+    printf 'upgrade: probe-v1\t%s\t%s\t%s\t%s\n' "$DSHVERSION" "$BASELINE" "$KIND" "$UNIT_RUNNING"
+  fi
   exit 0
 fi
 

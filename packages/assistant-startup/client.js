@@ -283,6 +283,11 @@ window.__ModuleLoader__.load({
           preset && !presets?.some((item) => item.id === preset) ? choice(preset, preset + '（目录未列出）') : null,
           presets?.map(({ id, name }) => choice(id, name || id))
         )),
+        field('预设策略', h('select', { value: preset && role.presetLocked ? 'locked' : 'default', disabled: !preset,
+          onChange: (event) => onChange({ presetLocked: event.target.value === 'locked' }) },
+          choice('default', '默认，允许会话指定'), choice('locked', '固定，不允许切换'))),
+        ['chat', 'minimal'].includes(preset) ? h('p', { className: 'assistant-policy-note assistant-field-wide' },
+          '该预设可能跳过 SOUL/SYSTEM、角色人格和自动记忆。需要这些能力时请选择 standard。') : null,
         field('初始模型', h('select', { value: modelValue, onChange(event) {
           const value = event.target.value;
           if (!value) return onChange({ model: undefined });
@@ -307,9 +312,10 @@ window.__ModuleLoader__.load({
     const roleDraft = (data) => data.roles.map((role) => ({ ...role, key: role.id, locked: true }));
 
     function normalizeRoles(roles) {
-      return roles.map(({ id, name, description, persona, cwd, preset, model }) => ({
+      return roles.map(({ id, name, description, persona, cwd, preset, presetLocked, model }) => ({
         id: id.trim(),
         ...Object.fromEntries(Object.entries({ name, description, persona, cwd, preset }).filter(([, value]) => value?.trim())),
+        ...(preset && presetLocked ? { presetLocked: true } : {}),
         ...(model === undefined ? {} : { model })
       }));
     }
@@ -339,7 +345,7 @@ window.__ModuleLoader__.load({
 
       function addRole() {
         const key = 'new:' + ++editSequence.current;
-        editor.change([...draft, { key, id: '', locked: false }]);
+        editor.change([...draft, { key, id: '', locked: false, preset: 'standard' }]);
         setExpanded(key);
         setInvalid(null);
       }

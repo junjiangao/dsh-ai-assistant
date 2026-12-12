@@ -33,7 +33,7 @@ http.request=(options, cb)=>{
     }
     const value={version:1,gatewayPid:9999,channels,generation:pid?gen:null,workerPid:pid,
       workerReady:!!pid && !(pid===222 && existsSync(file('candidate-not-ready'))),
-      workerActive:!!pid&&!fence && !(pid===222&&existsSync(file('recovering-ledger'))),workerDrained:!!fence,fenceId:fence,fenced:!!fence,inFlight:0,quarantined:0};
+      workerActive:!!pid&&!fence && !existsSync(file('standby')) && !(pid===222&&existsSync(file('recovering-ledger'))),workerDrained:!!fence,fenceId:fence,fenced:!!fence,inFlight:0,quarantined:0};
     const res=Readable.from([JSON.stringify({ok,value})]);
     res.statusCode=200; cb(res);
   };

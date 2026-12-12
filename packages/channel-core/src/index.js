@@ -456,6 +456,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
     heartbeat,
     storeFor,
     sessionController: /** @type {any} */ (ctx.get('sessionController')),
+    sessionPreset: sessionControls.preset,
     agentRouting,
     createRoleSession: createForRole,
     roleSessionMatches,
