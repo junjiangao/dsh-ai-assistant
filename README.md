@@ -25,18 +25,22 @@ Discord 机器人可选接入：[私聊、频道及线程的配置说明](docs/n
 - **操作系统**：Linux（常驻运行需可用的 `systemd --user` 会话）
 - **运行时**：Node.js `^24.22.3 || >=26.13.1`、pnpm 12+（使用 npm 安装全局 DSH 时要求 npm 12+）
 - **运维 CLI 构建**：Rust >= 1.74
-- **DSH 基线**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装脚本会校验本机 DSH 版本与项目基线一致）
+- **DSH 基线**：本份源码为 `@deepseek-ai/dsh@0.3.0-rc.1`（预发布版）；已发布的助手以各自 `release-manifest.json` 中的 `dshBaseline` 为准。
 - **网络**：启用真实 IM 通道时需具备对应平台的连通性
 
 ## 快速开始
 
 ### 1. 安装依赖与 Profile
 
+**首次安装稳定版**：先查看[最新稳定版清单](https://github.com/junjiangao/dsh-ai-assistant/releases/latest/download/release-manifest.json)，将下方 `<dshBaseline>` 替换为清单中的版本号。不要把开发分支的 DSH 版本套用到旧发布包。
+
 ```sh
-pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
+pnpm add -g "@deepseek-ai/dsh@<dshBaseline>"
 cargo install --root ~/.local --git https://github.com/junjiangao/dsh-ai-assistant.git --locked
-dsh-assistant install
+dsh-assistant install --channel stable
 ```
+
+使用当前源码或从旧版跨基座升级时，先看[版本选择与迁移说明](docs/install.md#跨基座迁移)。曾使用实验性 SSH 插件的会话，升级后须重新选择执行主机，避免在本机执行远程任务。
 
 预编译二进制分发与上述 `--root ~/.local` 安装均将 `dsh-assistant` 放到 `~/.local/bin`（请确保 `~/.local/bin` 在 shell 的 `PATH` 中）；若使用默认 `cargo install` 本地编译安装到 `~/.cargo/bin`，请确保 `~/.cargo/bin` 在用户 `PATH` 中。
 

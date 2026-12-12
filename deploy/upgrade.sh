@@ -391,6 +391,13 @@ esac
 # 后续提示掩盖成"Cordis 结构不匹配"。
 ensure_repo_deps
 
+# 只有候选自身才能判定 Profile 是否适配目标基线。旧脚本桥接或纯预检时
+# 不下载候选或安装依赖；正式升级必须通过此门禁才允许 checkpoint、停服和更换 DSH。
+if [ "$DRY_RUN" -eq 0 ] || { [ "$BASELINE" = "$REPO_BASELINE" ] &&
+    [ -f "$REPO_ROOT/deploy/profile-preflight.mjs" ] && [ -d "$REPO_ROOT/node_modules/js-yaml" ]; }; then
+  "$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" "$ASSISTANT_HOME/profiles/assistant" "$ASSISTANT_HOME"
+fi
+
 # 生成的 preset 是否被本地手改：用 Git 判断，与当前 DSH 版本无关（版本不匹配时同样要查）。
 if [ -n "${DSH_ASSISTANT_VERIFIED_RELEASE_PIN:-}" ] && [ ! -e "$REPO_ROOT/.git" ] && [ "$REPO_BASELINE" = "$DSH_ASSISTANT_VERIFIED_RELEASE_PIN" ]; then
   PRESET_CHECK="通过（Rust 已校验 Release 压缩包 SHA256 和 pin）"

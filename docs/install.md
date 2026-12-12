@@ -40,11 +40,11 @@
 
 - **操作系统**：Linux（支持 `systemd --user`；容器或无 systemd 环境可用 `--no-systemd`）
 - **基础工具**：`bash`、`git`、`tar`（GNU tar，用于备份/恢复）
-- **Node.js 运行时**：跟随当前 `@deepseek-ai/dsh` 基线的 `engines.node` 要求（`0.2.3-alpha.4` 要求 `^24.22.3 || >=26.13.1`），安装与升级预检会自动校验。
+- **Node.js 运行时**：跟随当前 `@deepseek-ai/dsh` 基线的 `engines.node` 要求（`0.3.0-rc.1` 要求 `^24.22.3 || >=26.13.1`），安装与升级预检会自动校验。
 - **pnpm 启动器**：即使用 npm 安装全局 DSH，助手仓库依赖和 Profile 仍需可执行的 pnpm 12 或更高主版本，不锁补丁号。请使用持久的启动器目录，而非仅在当前终端有效的临时目录。若使用自定义 `PNPM_HOME`，请设为绝对路径；安装器会在服务单元中保留它。
 - **包管理器与全局 DSH**：仅支持宿主机已通过 `npm >= 12` 或 `pnpm >= 12` 全局安装的 `@deepseek-ai/dsh`（本项目不自带全局 DSH 副本，也不再支持官方 DSH 源码构建模式）。升级时以目标助手锁定的版本为准；已匹配则跳过 DSH 包操作，不匹配才由宿主机原包管理器更新 DSH（`npm 12` 自动放行 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`protobufjs` 的 install 脚本），严格校验版本匹配后才更新本项目。
 - **代理与 registry**：`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（含小写变体）与 `npm_config_registry` 原样透传给 pnpm/npm 子进程。升级预检只展示 URL 的**协议与主机端口**（`http://proxy:8080（已脱敏）`），userinfo、路径、查询参数与片段一律不输出；无法解析的值只显示 `已设置（已隐藏）`，`NO_PROXY` 仅在整份列表都符合主机/IP/CIDR 写法时才原样展示。
-- **DSH 基线版本**：`@deepseek-ai/dsh@0.2.3-alpha.4`（安装前提：宿主机已安装并可执行 `dsh`）
+- **DSH 基线版本**：安装前需有可执行的 `dsh`。本份源码锁定 `0.3.0-rc.1`（预发布版）；安装助手稳定包时以该包的 `release-manifest.json` 为准。
 - **Rust / Cargo（可选）**：Rust >= 1.74，仅构建或安装 `dsh-assistant` CLI 时需要
 
 ---
@@ -53,10 +53,10 @@
 
 ### 方式 A：使用 `dsh-assistant` CLI（推荐，无需预先手动克隆）
 
-1. **安装 DSH 基线版本**：
+1. 打开[最新助手稳定版的 release-manifest.json](https://github.com/junjiangao/dsh-ai-assistant/releases/latest/download/release-manifest.json)，核对 `version`，将下方 `<dshBaseline>` 换成同一份清单里的 `dshBaseline` 值。安装使用这个精确版本号，不使用助手的 tag 或浮动的 `dshChannel`（此 RC 对应 `next`）。
 
    ```sh
-   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
+   pnpm add -g "@deepseek-ai/dsh@<dshBaseline>"
    ```
 
 2. **安装 `dsh-assistant` CLI**（标准安装目录为 `~/.local/bin`，与二进制分发一致；可直接从 GitHub 编译安装，或在本地源码目录执行 `cargo install --root ~/.local --path . --locked`）：
@@ -70,28 +70,21 @@
 3. **执行安装**：
 
    ```sh
-   dsh-assistant install
+   dsh-assistant install --channel stable
    ```
 
    在空白数据根中，默认优先获取 GitHub 稳定版并核对 DSH 基线；未指定通道且获取失败时可以回退到 Git。用 `install --channel stable` 可要求仅使用稳定版。CLI 准备 `~/.dsh-assistant/repo` 后再执行安装脚本，初始化数据、安装 bundle、生成 preset 并注册用户单元。日常升级不要重新运行默认联网安装。
 
 ### 方式 B：不使用 Rust CLI，直接运行 `deploy/install.sh`
 
-1. **安装 DSH 基线版本**：
+克隆或切换到要安装的助手源码目录。先核对 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs) 中的 `BASELINE_VERSION`；以下命令只适用于基线为 `0.3.0-rc.1` 的 checkout。
 
-   ```sh
-   pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4
-   ```
+```sh
+pnpm add -g @deepseek-ai/dsh@0.3.0-rc.1
+./deploy/install.sh --local
+```
 
-2. **克隆仓库并安装**：
-
-   ```sh
-   git clone --depth 1 https://github.com/junjiangao/dsh-ai-assistant.git
-   cd dsh-ai-assistant
-   ./deploy/install.sh
-   ```
-
-   > 若希望直接基于当前克隆目录安装而不维护 `~/.dsh-assistant/repo` 缓存，可执行 `./deploy/install.sh --local`。
+`--local` 使用该 checkout，不切换到另一个分支。已安装 Rust CLI 时也可用 `dsh-assistant install --local`。
 
 ### 常用安装选项速查
 
@@ -269,6 +262,25 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
 
 ---
 
+## 跨基座迁移
+
+**先选助手版本，再核对 DSH。** 稳定包看该 Release 的 `release-manifest.json → dshBaseline`，Git 版本看目标提交的 `deploy/gen-preset.mjs → BASELINE_VERSION`。例如助手 `v2026.12.07.1` 仍用 DSH `0.2.3-alpha.4`，不能按本份源码先换到 `0.3.0-rc.1`。从该稳定包首次迁移，先按上面的步骤更新 CLI。
+
+- **同基座**：跳过全局 DSH 包操作。各 IM 通道可按原流程确认升级；只有配置了共享入口且全部启用的账号就绪，才走在线交接。
+- **跨基座**：在服务所在机器用 CLI 预检目标，再安排维护升级。停服后由原包管理器更新唯一一套全局 DSH。回滚只恢复助手文件、Profile 和服务单元，不降级 DSH、不回退会话。若旧助手不兼容，按提示恢复对应的全局 DSH，再执行 `dsh-assistant upgrade --recover`。
+
+### 从 DSH 0.2.3-alpha.4 迁至 0.3.0-rc.1
+
+默认组合未启用实验性 SSH 插件。若自行添加过插件或补丁，升级前检查以下三项：
+
+1. **执行主机**：按[上游改名清单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/exec-host-rename/guide.zh.md)更新 `environment` 系列包、行 ID 和工具接口。旧的下载设置移入 [`bootstrap`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/exec-host-ssh-bootstrap-settings/guide.zh.md)；未指定 `node` 时插件改为[准备托管 Node](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/exec-host-ssh-node-runtime/guide.zh.md)。**升级和降级后都要重新选择并核对远程主机与目录，再执行任务。** 两版读取不同的[主机选择字段](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/persistence-changes/2026-12-07-workspace-root-change-host.zh.md)，旧选择可能被当作本机。
+2. **自定义 Agent**：从 `agent-loop` 行删除 [`config.agents`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/declarative-agent-config/guide.zh.md)，即使是空数组也不能保留。自定义子代理提供方按[新注册契约](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/subagent-continuable-provider/guide.zh.md)迁移；助手内置的角色配置无需删除。
+3. **仅试用过 0.3.0-alpha.1 的撤回插件时**：移除[已退役的 rewind 组件](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.3.0-alpha.1/client-ui-rewind-removed/guide.zh.md)。RC 能读已有 `origin: rewind` 的子会话，降回 0.2.3-alpha.4 [无法读取这些记录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/persistence-changes/2026-12-03-session-origin-rewind.zh.md)。
+
+安装器在装配 Profile 前、升级器在停服和改动全局 DSH 前，会检查 `$DSH_HOME/profiles/assistant/package.json` 的 bundle 列表、同目录的 `cordis.patch.yml` 和 `$DSH_HOME/cordis.patch.yml`。若列表包含已退役的 bundle，或按行 ID 叠加后仍直接引用旧执行环境插件、撤回插件或声明 `agent-loop.config.agents`，流程会中止，不自动改写配置。显式 `disabled: true` 的行跳过此项检查。检查不执行 `!!js`，不解析第三方插件源码、会话记录或额外的 `--patch` 文件。仅凭 `--dry-run --check-target` 通过，不能断定自定义插件已经兼容。
+
+---
+
 ## 6. 常见问题与排错
 
 - **Telegram 升级反复提示找不到 pnpm 并回滚**：先别在聊天中重复确认。在运行助手的 Linux 用户终端执行：
@@ -279,7 +291,7 @@ Telegram 更新先写入有界接收队列，再推进接收游标。相册按�
   ```
   一旦当前通道包含修复，先在这个终端执行一次 `dsh-assistant upgrade --maintenance --sync`，让运行中的旧版运维桥和服务单元一起更新。随后在 Telegram 发送 `/upgrade check`，通过后再确认升级。`stable` 取已发布的 GitHub Release，不会因修复合入 `main` 就自动获得；`dev` 跟随 `main`。自管 checkout 应先更新代码，再用 `dsh-assistant --repo <checkout> upgrade --maintenance`。若使用自定义数据根，为命令加上 `--home <数据根>`；若有版本锁定，先核对目标版本，不必反复重试。
 - **升级提示已锁定版本**：先用 `dsh-assistant channel status` 确认当前实例；如果不需要保留版本锁，运行 `dsh-assistant unpin`，再用原通道预检。旧版遗留的锁无法与手动锁区分，升级不会替你清掉。自定义实例请给两条命令加上相同的 `--home <数据根>`。
-- **DSH 版本不匹配**：`deploy/install.sh` 会校验 `dsh --version` 是否与 `deploy/gen-preset.mjs` 中的基线版本一致。执行 `pnpm add -g @deepseek-ai/dsh@0.2.3-alpha.4` 后重新运行安装即可。
+- **DSH 版本不匹配**：首次安装先核对 `command -v dsh` 和 `dsh --version`，按目标 Release 的 `dshBaseline` 或源码的 `BASELINE_VERSION` 选版本。已有实例按[跨基座迁移](#跨基座迁移)处理，不要用重新安装代替升级。
 - **无 `systemd --user` 会话**：安装时添加 `--no-systemd`。前台运行或自行托管时，将 `DSH_HOME` 指向安装数据根，并通过启动环境提供实例的 `env` 配置，再运行 `dsh --profile assistant`。升级时的 `--no-systemd` 表示完全不读也不碰 systemd（隔离演练/容器里 `systemctl` 往往连得到宿主机），此时"实例还在跑"由数据根里的 `run/host.pid` 兜底拒绝写入。
 - **登出终端后服务停止**：确认已执行 `loginctl enable-linger "$USER"`。
 - **维护升级中途退出**：先执行 `dsh-assistant upgrade --recover`，不要删除 `run/upgrade-transaction` 或手工覆盖助手目录。若提示旧助手的 DSH 基座不兼容，先用原包管理器恢复提示的 DSH 版本，再继续恢复。
@@ -305,11 +317,11 @@ dsh plugin --profile assistant add "file:$PWD/packages/assistant-tasks"
 
 安装器递归检查本地 `file:` / `link:` 依赖，循环、包名冲突或源清单缺失会在 Profile 包管理操作前失败。`--link` 按依赖顺序显式连接全部本地包；生产安装仍用快照。升级新鲜度检查从每个父包的实际解析作用域查找子包，能检测多层漏装与陈旧副本。Profile 排序器去除完整组合已提供的重复能力层并保留用户额外 bundle。
 
-旧实例按 ID 覆盖的配置不需改写；安装预检会拒绝用户补丁再次 `insert` 保留 ID，需将该段改为普通 ID 覆盖。Profile 内角色设置、入口偏好与实例业务台账保持原路径。升级 checkpoint 与离线回滚仍由 Rust CLI 负责，本次没有扩大业务台账的回滚范围。
+本项目保留的插件行可沿用旧实例的 ID 覆盖；上游改名或移除的行见[跨基座迁移](#跨基座迁移)。安装预检会拒绝用户补丁再次 `insert` 保留 ID，需将该段改为普通 ID 覆盖。Profile 内角色设置、入口偏好与实例业务台账保持原路径。升级 checkpoint 与离线回滚仍由 Rust CLI 负责，本次没有扩大业务台账的回滚范围。
 
 ## 通道热启停与配置重载
 
-DSH `0.2.3-alpha.4` 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中启停 `channel-telegram` 或 `channel-wecom` 行，以及重载通道配置；企微插件行包含全部启用实例，每个实例按自己的适配器 ID 独立排空。只改配置文件而宿主未执行 HMR reconcile 时不会自动生效；无 HMR 的启动方式需要重启服务。验收应检查运行期插件行和 `/status` 生命周期状态、轮询/连接释放及重装后的收发，不能只看 `dsh plugin add` 返回成功。
+DSH 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中启停 `channel-telegram` 或 `channel-wecom` 行，以及重载通道配置；企微插件行包含全部启用实例，每个实例按自己的适配器 ID 独立排空。只改配置文件而宿主未执行 HMR reconcile 时不会自动生效；无 HMR 的启动方式需要重启服务。验收应检查运行期插件行和 `/status` 生命周期状态、轮询/连接释放及重装后的收发，不能只看 `dsh plugin add` 返回成功。
 
 停用先拒绝新输入并暂停轮询/回调消费，然后等待已受理消息与终稿。核心 row 可配置等待时间，默认如下（实例 Profile 补丁中的 `config` 是整段覆盖，需保留原有其他核心配置）：
 

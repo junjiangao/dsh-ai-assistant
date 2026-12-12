@@ -84,6 +84,42 @@ test('旧实例配置覆盖保持原文，重复插入保留行会在迁移前�
  assert.throws(()=>checkProfileRows(dir),/重复插入保留行 channel-core/u);
 });
 
+test('RC 预检按 Profile 与实例覆盖顺序检查实际声明，不执行表达式或改写', t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-rc-profile-'));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const profile = join(home, 'profiles/assistant');
+  mkdirSync(profile, {recursive:true});
+  const patch = join(profile, 'cordis.patch.yml'), overlay = join(home, 'cordis.patch.yml');
+  const check = () => checkProfileRows(profile, home);
+  const retired = "- id: agent-loop\n  config: {agents: []}\n";
+  writeFileSync(patch, retired);
+  assert.throws(check, /agent-loop\.config\.agents.*跨基座迁移/u);
+  assert.equal(readFileSync(patch, 'utf8'), retired);
+  writeFileSync(overlay, "- id: agent-loop\n  config: { maxParallelToolCalls: 2 }\n");
+  check();
+  writeFileSync(overlay, "- id: environment-ssh-config\n  config: {}\n");
+  writeFileSync(patch, "- id: channel-core\n  config: { agents: {} }\n- id: environment\n  name: custom-plugin\n  config: !!js ctx.custom\n");
+  assert.throws(check, /environment-ssh-config/u);
+  writeFileSync(overlay, "- insert:\n    - group: true\n      config:\n        - id: custom-host\n          name: '@deepseek-ai/dsh-environment-ssh'\n");
+  assert.throws(check, /dsh-environment-ssh/u);
+  writeFileSync(overlay, "- insert:\n    - group: true\n      disabled: true\n      config:\n        - name: '@deepseek-ai/dsh-environment-ssh'\n- id: exec-host-ssh-config\n  config: {}\n");
+  check();
+});
+
+test('RC 预检只阻断已选中的旧 bundle，不因普通依赖或已迁移名称误报', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-rc-bundles-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const write = name => writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    dsh:{profile:{bundles:[name]}}, dependencies:{'@deepseek-ai/dsh-environment':'0.2.3-alpha.4'}
+  }));
+  for (const name of ['@deepseek-ai/dsh-client-ui-environment', '@deepseek-ai/dsh-client-ui-rewind']) {
+    write(name);
+    assert.throws(() => checkProfileRows(dir), /dsh\.profile\.bundles/u);
+  }
+  write('@deepseek-ai/dsh-client-ui-exec-host');
+  checkProfileRows(dir);
+});
+
 test('工作区锁文件覆盖拆包后的每个内部依赖声明',()=>{
  const lock=yaml.load(readFileSync(join(repo,'pnpm-lock.yaml'),'utf8'));
  for(const row of localPackageClosure(join(repo,'packages/assistant-bundle')).packages) {

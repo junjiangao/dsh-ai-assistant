@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { normalizeQuestions } from '../src/questions.js';
 import { inboundEvent, startCore } from './support/core.js';
 import { eventually, settle } from './support/wait.js';
 
@@ -27,8 +28,66 @@ function requestFor(sessionId, { questions, callId = 'call-1', signal, timed = t
 }
 
 const simpleQuestions = [{ id: 'q1', question: '要发布吗？', options: [{ label: '发布' }, { label: '取消' }] }];
+const approval = {
+  id: 'cua-app-access', question: '允许使用这个应用吗？', detail: '读取和控制示例应用。',
+  options: ['Allow for this session', 'Deny', 'Always allow', 'Always deny'].map(label => ({ label })),
+  intent: {
+    kind: 'approval', approve: 'Allow for this session', reject: 'Deny',
+    remember: { approve: 'Always allow', reject: 'Always deny' }
+  }
+};
 
 describe('提问应答', () => {
+  it('保留 DSH 的成对记忆选项和旧版 always，不替宿主增加选项', () => {
+    const { remember, ...intent } = approval.intent;
+    const legacy = { ...approval, options: approval.options.slice(0, 3), intent: { ...intent, always: remember.approve } };
+    const once = { ...approval, options: approval.options.slice(0, 2), intent };
+    assert.deepEqual(normalizeQuestions([approval, legacy, once]), [approval, legacy, once]);
+  });
+
+  it('审批式提问只接受明确选择，原样回传持久拒绝标签', async (t) => {
+    const core = await startCore();
+    t.after(() => core.fake.dispose());
+    const sessionId = await bindSession(core);
+    const pending = core.fake.dispatchWaterfall('user-questions/request', requestFor(sessionId, { questions: [approval], timed: false }));
+    await eventually(() => core.adapter.outbox.some(entry => entry.buttons?.length));
+    const message = core.adapter.outbox.find(entry => entry.buttons?.length);
+    assert.deepEqual(message.buttons.flat().map(button => button.label), approval.options.map(option => option.label));
+    assert.doesNotMatch(message.text, /回复文字也可以/u);
+    assert.match(message.text, /Always allow.*Always deny.*记住/u);
+    const input = await core.host.ingest(inboundEvent({ text: '这个权限会保留多久？' }));
+    assert.equal(input.detail, 'needs-buttons');
+    const data = message.buttons[3][0].data;
+    await core.host.ingest(inboundEvent({ kind: 'callback', text: '', callback: { id: 'remember-deny', data } }));
+    assert.deepEqual(await pending, { answers: [{ id: approval.id, selected: ['Always deny'] }] });
+  });
+
+  it('/skip 对审批式提问仅拒绝当次，不记住决定', async (t) => {
+    const core = await startCore();
+    t.after(() => core.fake.dispose());
+    const sessionId = await bindSession(core);
+    const pending = core.fake.dispatchWaterfall('user-questions/request', requestFor(sessionId, { questions: [approval], timed: false }));
+    await eventually(() => core.adapter.outbox.some(entry => entry.buttons?.length));
+    await core.host.ingest(inboundEvent({ text: '/skip' }));
+    assert.deepEqual(await pending, { answers: [{ id: approval.id, selected: ['Deny'] }] });
+  });
+
+  it('阻塞审批过期后不再把下一条指令当作补答', async (t) => {
+    const core = await startCore();
+    t.after(() => core.fake.dispose());
+    const sessionId = await bindSession(core);
+    const controller = new AbortController();
+    const pending = core.fake.dispatchWaterfall('user-questions/request', requestFor(sessionId, {
+      questions: [approval], timed: false, signal: controller.signal
+    }));
+    await eventually(() => core.adapter.outbox.some(entry => entry.buttons?.length));
+    controller.abort();
+    await assert.rejects(pending, { code: 'ASK_TIMED_OUT' });
+    await core.host.ingest(inboundEvent({ rawId: 'after-approval', text: '总结一下当前进度' }));
+    assert.equal(core.fake.prompts.at(-1).requestId, 'telegram:after-approval');
+    assert.equal(core.fake.questionAnswers.length, 0);
+  });
+
   it('只认领本通道会话的提问，其余交还下一个应答方', async () => {
     const core = await startCore();
     // 再注册一个更靠后的应答方：没有认领时应当轮到它
