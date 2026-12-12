@@ -1,3 +1,4 @@
+import { readTurn, visibleSteps } from '@junjiangao/assistant-runtime/turn';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -85,10 +86,10 @@ export async function startRoleTaskSession({ agents, parent, task, cwd, prompt, 
   const result = (async () => {
     try {
       await child.whenIdle();
-      const events = /** @type {Array<{type:string,data:any}>} */ (child.session.snapshotEvents());
-      const stopReason = events.findLast((event) => event.type === 'turn/end')?.data.reason.kind ?? 'error';
-      const output = events.findLast((event) => event.type === 'assistant/message' &&
-        event.data.message.content.some((/** @type {{type:string}} */ block) => block.type === 'text'))?.data.message.content;
+      const {events,complete}=await readTurn(child.session);
+      const stopReason = complete ? events.findLast(event => event.type === 'turn/end')?.data.reason.kind ?? 'error' : 'interrupted';
+      const {steps}=visibleSteps(events);
+      const output = [{type:'text',text:[...steps.values()].at(-1) ?? ''}];
       return { stopReason, output };
     } finally {
       await dispose();

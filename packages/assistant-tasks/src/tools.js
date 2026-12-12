@@ -21,6 +21,9 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
       parameters: { type: 'object', additionalProperties: false, required: ['role', 'prompt'],
         properties: {
           role: { type: 'string' }, prompt: { type: 'string', description: '可独立执行的任务目标' },
+          artifact: { type:'object', additionalProperties:false, required:['kind'],
+            description:'仅当任务明确要求验收产物时指定。file 只检查角色工作区下相对路径的可读性。',
+            properties:{kind:{type:'string',enum:['text','file']},path:{type:'string'}} },
           constraints: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '工作范围、输入或交付约束' },
           acceptance: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '逐项可核对的验收要求' },
           dependsOn: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '本会话前置任务 ID，全部完成后开始' }
@@ -28,7 +31,7 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
       output: { schema: { type: 'object', additionalProperties: false, required: ['task'],
         properties: { task: { type: 'string' } } },
         render: (/** @type {unknown} */ _args, /** @type {{task:string}} */ result) => [{ type: 'text', text: '已接受后台任务 ' + result.task }] },
-      execute(/** @type {{role:string,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[]}} */ args, /** @type {any} */ exec) {
+      execute(/** @type {{role:string,prompt:string,artifact?:import('./outcomes.js').Artifact,constraints?:string[],acceptance?:string[],dependsOn?:string[]}} */ args, /** @type {any} */ exec) {
         const origin = taskOrigin(exec.agent?.id);
         const role = agentRouting.roles.get(args.role);
         if (origin === undefined || typeof exec.callId !== 'string' || !exec.callId ||
@@ -39,7 +42,7 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
         const constraints = taskList(args.constraints, '约束', textItem);
         const acceptance = taskList(args.acceptance, '验收项', textItem);
         const dependsOn = taskList(args.dependsOn, '前置任务', (id) => /^[a-f0-9]{12}$/u.test(id));
-        return { task: tasks.enqueue({ constraints, acceptance, dependsOn, parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
+        return { task: tasks.enqueue({ constraints, acceptance, artifact:args.artifact, dependsOn, parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
           prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
       }
     });
@@ -51,10 +54,10 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
       output: {
         schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
           results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
-            properties: { id: { type: 'string' }, state: { type: 'string' }, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
+            properties: { id: { type: 'string' }, state: { type: 'string' }, evidence:{type:'string'}, stopReason:{type:'string'}, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
         } },
-        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
-          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.delivery].filter(Boolean).join(' · ') +
+        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,evidence?:string,stopReason?:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
+          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.stopReason, item.evidence, item.delivery].filter(Boolean).join(' · ') +
             (item.result === undefined ? '' : '\n' + item.result) }))
       },
       execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
@@ -71,6 +74,8 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
               routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
           const result = task.result;
           return { id, role: task.role.id, state: task.state,
+            ...(task.artifact ? {evidence:task.evidence ?? 'review'} : {}),
+            ...(task.stopReason && task.stopReason !== 'completed' ? {stopReason:task.stopReason} : {}),
             ...(task.role.cwd === undefined ? {} : { cwd: task.role.cwd }),
             ...(task.delivery === undefined ? {} : { delivery: task.delivery }),
             ...(result === undefined ? {} : {

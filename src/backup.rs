@@ -127,6 +127,9 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         "--hard-dereference",
         "--anchored",
         "--exclude=./run",
+        // Trust anchors, pairing state and revocations belong to this instance.
+        "--exclude=./devices",
+        "--exclude=./channels/device-inbox",
         "--exclude=./backups",
         "--exclude=./dsh-releases",
         // 助手版本与代码缓存由升级事务维护，不属于业务数据归档。

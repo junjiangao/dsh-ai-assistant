@@ -117,7 +117,7 @@ describe('一次性回合', () => {
 });
 
 describe('foldLastTurn', () => {
-  it('只取最后一轮，多步之间空行分隔', () => {
+  it('只取最后一轮，排除工具旁白', () => {
     const session = {
       snapshotEvents: () => [
         { type: 'turn/start', data: { turn: 0 } },
@@ -129,10 +129,37 @@ describe('foldLastTurn', () => {
         { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
       ]
     };
-    assert.deepEqual(foldLastTurn(session), { text: 'A\n\nB', reason: { kind: 'completed' } });
+    assert.deepEqual(foldLastTurn(session.snapshotEvents()), { text: 'B', reason: { kind: 'completed' } });
   });
 
   it('没有 turn/start 时返回空文本', () => {
-    assert.deepEqual(foldLastTurn({ snapshotEvents: () => [] }), { text: '' });
+    assert.deepEqual(foldLastTurn([]), { text: '' });
   });
+});
+
+it('--once 在子任务唤醒后只读取最后一个父回合，正文和取消原因一致', async () => {
+  const reads=[];
+  const {outcome,stdout,stderr}=await runScripted({
+    finish(host,id) {
+      const session=host.sessions.get(id);
+      session.snapshotEvents=assert.fail;
+      session.readEvents=async(from,to)=>{
+        reads.push([from,to]);
+        return session.events.slice(from,to);
+      };
+      const event=(type,turn,rest={})=>host.append(id,{type,data:{turn,...rest}});
+      event('turn/start',0);
+      event('assistant/message',0,{step:0,message:{content:[{type:'text',text:'前一轮'}]}});
+      event('turn/end',0,{reason:{kind:'completed'}});
+      event('turn/start',1);
+      event('assistant/message',1,{step:0,message:{content:[{type:'text',text:'进度'},{type:'tool-call'}]}});
+      event('assistant/message',1,{step:1,message:{content:[{type:'reasoning',text:'思考'},{type:'text',text:'半稿'}]}});
+      event('turn/end',1,{reason:{kind:'aborted',reason:{kind:'user'}}});
+      host.append(id,{type:'session/title',data:{title:'不属于回合'}});
+    }
+  });
+  assert.deepEqual(reads,[[3,7]]);
+  assert.equal(stdout.trim(),'半稿');
+  assert.match(stderr,/已取消/u);
+  assert.equal(outcome.exitCode,1);
 });

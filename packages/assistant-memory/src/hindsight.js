@@ -1,3 +1,4 @@
+import { memoryAudience } from './audience.js';
 import { createHash } from 'node:crypto';
 
 /** @param {string} text */
@@ -116,10 +117,14 @@ export function installHindsight(ctx, bindings, config) {
       const roles = ctx.get('assistantRoles');
       if (!roles && (metadata.role || metadata.memoryScope || metadata.task || metadata.schedules.length ||
         metadata.routes.some(r => r.key.split(':').length === 6))) return result;
-      const bank = bankFor(config.namespace, session, metadata, roles?.resolveSessionScope(session.id)?.memoryScope);
+      const scope = roles?.resolveSessionScope(session.id)?.memoryScope;
+      const audience = memoryAudience(metadata, scope);
+      // 没有物理路由的共享调度会话不能退回按本地 cwd 选择的个人 bank。
+      if (audience.shared && !metadata.routes.length) return result;
+      const bank = bankFor(config.namespace, session, metadata, scope);
       const state = { bank, text: '' };
       active.set(session, state);
-      if (config.autoRecall) {
+      if (config.autoRecall && !audience.shared) {
         const query = clipped(direct.at(-1).content.filter((/** @type {any} */ b) => b.type === 'text' && typeof b.text === 'string')
           .map((/** @type {any} */ b) => b.text).join('\n').trim(), 1600);
         if (query) state.text = facts(await client.recall(bank, query, signal));

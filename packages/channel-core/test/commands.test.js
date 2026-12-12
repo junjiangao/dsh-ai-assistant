@@ -773,3 +773,18 @@ describe('会话与入口配置命令', () => {
     });
   });
 });
+
+it('/usage 优先采用宿主的 tokenUsage 投影，不全量扫描也不虚构调用次数', async () => {
+  await withCore(async core => {
+    const id = await bindAndFinish(core);
+    const agent = core.fake.agents.get(id);
+    agent.session.snapshotEvents = assert.fail;
+    agent.ctx = {get: key => key === 'sessionProjections' ? {getProjections(session) {
+      assert.equal(session, agent.session);
+      return {values:{tokenUsage:{uncachedInputTokens:31,outputTokens:5,cacheReadTokens:8,cacheWriteTokens:1}}};
+    }} : undefined};
+    await core.host.ingest(inboundEvent({text:'/usage'}));
+    assert.match(core.adapter.lastText(),/合计：45 tokens（宿主投影）/u);
+    assert.doesNotMatch(core.adapter.lastText(),/次模型调用/u);
+  });
+});

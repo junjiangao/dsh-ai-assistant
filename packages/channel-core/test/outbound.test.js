@@ -800,3 +800,54 @@ it('原生预览异步失败时不把已经识别为工具步骤的旁白降级�
   assert.deepEqual(h.adapter.outbox.map(row => row.text), ['公开结论']);
   await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
 });
+
+it('RC 原生终态与有界读取：半稿标明取消、阻断或达上限，不带工具旁白和思考', async () => {
+  for (const [kind, label] of [['aborted','已取消'], ['blocked','已阻断'], ['max-tokens','输出上限']]) {
+    const h = await harness();
+    let reads = 0;
+    const session = {
+      id:'session-1',seq:50000,snapshotEvents:assert.fail,
+      async readEvents(from,to) {
+        assert.equal(to,50000);
+        assert.ok(from >= to-128);
+        reads++;
+        return [
+          {type:'turn/start',data:{turn:3}},
+          {type:'assistant/message',data:{turn:3,step:0,message:{content:[{type:'text',text:'工具旁白'},{type:'tool-call'}]}}},
+          {type:'assistant/message',data:{turn:3,step:1,message:{content:[{type:'reasoning',text:'思考'},{type:'text',text:'半稿'}]}}}
+        ];
+      }
+    };
+    await h.outbound.onSessionEvent(session,{type:'turn/start',data:{turn:3}});
+    await h.outbound.onSessionEvent(session,{type:'turn/end',data:{turn:3,reason:{kind}}});
+    assert.equal(reads,1);
+    assert.match(h.adapter.lastText(),/半稿/u);
+    assert.ok(h.adapter.lastText().includes(label));
+    assert.doesNotMatch(h.adapter.lastText(),/工具旁白|思考/u);
+  }
+});
+
+it('实时长回合按起止序号分批读取，不受恢复扫描上限或后续回合影响',async()=>{
+  const h=await harness();
+  const first=50000;
+  const rows=[
+    {type:'turn/start',data:{turn:7}},
+    ...Array.from({length:1024},(_,step)=>({type:'step/start',data:{turn:7,step}})),
+    {type:'assistant/message',data:{turn:7,step:1023,message:{content:[{type:'text',text:'本轮结论'}]}}},
+    {type:'turn/end',data:{turn:7,reason:{kind:'completed'}}}
+  ].map((event,i)=>({...event,seq:first+i}));
+  let cursor=first;
+  const session={
+    id:'session-1',seq:first+rows.length+3000,snapshotEvents:assert.fail,
+    async readEvents(from,to) {
+      assert.equal(from,cursor);
+      assert.ok(to>from && to<=from+128 && to<=first+rows.length);
+      cursor=to;
+      return rows.slice(from-first,to-first);
+    }
+  };
+  await h.outbound.onSessionEvent(session,rows[0]);
+  await h.outbound.onSessionEvent(session,rows.at(-1));
+  assert.equal(cursor,first+rows.length);
+  assert.equal(h.adapter.lastText(),'本轮结论');
+});

@@ -1,6 +1,7 @@
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { memoryAudience } from './audience.js';
 import { hindsightConfig, installHindsight } from './hindsight.js';
 import { resolveMemoryConfig } from './config.js';
 import { MEMORY_ORDER, MEMORY_SECTION, renderMemorySection } from './prompt.js';
@@ -39,23 +40,23 @@ export function apply(ctx, rawConfig = {}) {
   const hindsight = hindsightConfig();
   const store = new MemoryStore(config);
   const bindings = createSessionMetadataIndex(config.dshHome);
+  /** @param {string} sessionId @param {boolean} [preview] */
+  function audience(sessionId, preview = false) {
+    const roles = ctx.get?.('assistantRoles');
+    const metadata = bindings.lookup(sessionId);
+    if (!roles && (metadata.memoryScope || metadata.role || metadata.task ||
+        metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
+        metadata.routes.some(({ key }) => key.split(':').length === 6))) {
+      throw new Error('此会话已关联角色或任务，角色作用域服务不可用');
+    }
+    return memoryAudience(metadata, roles?.resolveSessionScope(sessionId, { preview })?.memoryScope);
+  }
   /** @param {string | undefined} sessionId */
   function storeFor(sessionId) {
-    let scope;
-    if (sessionId !== undefined) {
-      const roles = ctx.get?.('assistantRoles');
-      if (roles) scope = roles.resolveSessionScope(sessionId)?.memoryScope;
-      else {
-        const metadata = bindings.lookup(sessionId);
-        if (metadata.memoryScope || metadata.role || metadata.task || metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
-            metadata.routes.some(({key}) => key.split(':').length === 6)) {
-          throw new Error('此会话已关联角色或任务，角色作用域服务不可用');
-        }
-      }
-    }
+    const { scope, label } = sessionId ? audience(sessionId) : { scope: undefined, label: '个人库' };
     if (typeof scope !== 'string') return store;
     const directory = createHash('sha256').update(scope).digest('hex');
-    return new MemoryStore({ ...config, dir: join(config.dir, 'agents', directory) });
+    return new MemoryStore({ ...config, dir: join(config.dir, 'agents', directory), label });
   }
   const logger = {
     info: (/** @type {string} */ message) => ctx.logger.info('[assistant-memory] ' + message)
@@ -63,6 +64,13 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('assistantMemory', {
     version: VERSION,
+    /** @param {string} id */
+    scopeLabel(id) {
+      const { label, shared } = audience(id, true);
+      const remote = !hindsight ? 'Hindsight 未开启' : shared || !hindsight.autoRecall
+        ? 'Hindsight 仅显式调用' : 'Hindsight 已启用自动召回';
+      return '本地 Markdown · ' + label + '；' + remote;
+    },
     hindsight: { enabled: !!hindsight, autoRecall: hindsight?.autoRecall ?? false },
     dir: store.dir,
     limitBytes: store.limitBytes,

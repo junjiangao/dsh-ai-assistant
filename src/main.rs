@@ -145,6 +145,11 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             let install_uses_existing_source = ["--local", "--offline", "--link"]
                 .iter()
                 .any(|flag| has_flag(rest, flag));
+            let strict_install = command == "install" && !is_dry_or_help
+                && upgrade_transaction::device_required(&home)?;
+            if strict_install && !install_uses_existing_source && home.join("profiles/assistant").exists() {
+                return Err("实例要求设备配对；更新请使用 dsh-assistant upgrade --maintenance --sync".into());
+            }
             // 事务提交后 repo 是活动版本指针，不能由 install 原地重新同步或替换。
             // 在 Rust 端挡住稳版下载/替换；直接调用部署脚本也有相同的 Git 同步守卫。
             if command == "install"
@@ -188,6 +193,12 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                     None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
                 }
             };
+            if strict_install {
+                upgrade_transaction::check_device_gate(&root)?;
+                if has_flag(rest, "--offline") && !has_flag(rest, "--local") && !has_flag(rest, "--link") {
+                    upgrade_transaction::check_device_gate(&home.join("repo"))?;
+                }
+            }
             let mut child = Command::new("bash");
             child.arg(root.join(script)).args(rest);
             if skip_repo_sync {
@@ -389,7 +400,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             let probe = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
             upgrade_target::UpgradePlan {
                 target: &target, probe: &probe, active: active_assistant.as_deref(), mode,
-            }.report()?;
+            }.report(&home)?;
             return Ok(0);
         }
 
@@ -407,7 +418,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                     if current != pin || expected["target"]["kind"] == "local" {
                         return Err("分离模式只允许同 DSH pin 的受管候选，未停服".into());
                     }
-                    relay = Some(upgrade_online::inspect().map_err(|(_, message)| message)?);
+                    relay = Some(upgrade_online::inspect(&home).map_err(|(_, message)| message)?);
                 }
                 if current != expected["currentDsh"] {
                     return Err("当前服务的 DSH 版本已变化，未应用升级；请重新预检并确认".into());

@@ -31,7 +31,8 @@ http.request=(options, cb)=>{
       appendFileSync(file('events'),op+' '+gen+'\n');
       if(op==='fence' && existsSync(file('old-worker-restarted')))writeFileSync(file('service'),'444');
     }
-    const value={version:1,gatewayPid:9999,channels,generation:pid?gen:null,workerPid:pid,
+    const value={version:1,gatewayPid:9999,channels,
+      ...(existsSync(file('strict-owner'))?{deviceRequired:true}:{}),generation:pid?gen:null,workerPid:pid,
       workerReady:!!pid && !(pid===222 && existsSync(file('candidate-not-ready'))),
       workerActive:!!pid&&!fence && !existsSync(file('standby')) && !(pid===222&&existsSync(file('recovering-ledger'))),workerDrained:!!fence,fenceId:fence,fenced:!!fence,inFlight:0,quarantined:0};
     const res=Readable.from([JSON.stringify({ok,value})]);

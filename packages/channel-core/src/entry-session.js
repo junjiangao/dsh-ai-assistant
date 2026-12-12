@@ -19,6 +19,7 @@ export function entrySessionRequest(topic, role, workspaceDir) {
  * @param {string} requestedCwd */
 export function entrySessionBinding(event, created, requestedCwd) {
   return { sessionId: created.sessionId, userId: event.userId, cwd: created.cwd ?? requestedCwd,
+    ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
     ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
     ...(event.topic?.name === undefined ? {} : { topic: event.topic.name }) };
 }

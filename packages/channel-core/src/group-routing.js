@@ -90,7 +90,7 @@ export function createGroupClaims({ policies, dir, warn }) {
 /** @param {import('./protocol.js').InboundEvent} event @param {GroupPolicy[]} policies @param {(policy:GroupPolicy,id:string)=>string} pick @param {boolean} readable @param {boolean} control */
 function decide(event, policies, pick, readable, control) {
   if (event.chatType !== 'group' || event.channel === 'telegram') return undefined;
-  const policy = policies.find((row) => row.chatId === event.chatId);
+  const policy = policies.find((row) => row.chatId === (event.policyChatId ?? event.chatId));
   if (policy === undefined) return undefined;
   const member = policy.members.find(({ channel, account }) => channel === event.channel && account === event.account);
   if (member === undefined) return { accepted: false, selected: [], reason: 'not-a-member' };

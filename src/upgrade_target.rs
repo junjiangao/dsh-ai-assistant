@@ -86,14 +86,14 @@ pub(crate) struct UpgradePlan<'a> {
 }
 
 impl UpgradePlan<'_> {
-    pub fn report(&self) -> Result<(), String> {
+    pub fn report(&self, home: &Path) -> Result<(), String> {
         let refusal = match self.mode {
             Mode::Maintenance => None,
             Mode::ChannelOnline if self.target.identity["kind"] == "local" =>
                 Some(("unmanaged_checkout", "通道在线升级要求受管安装，请执行本地维护".to_owned())),
             Mode::ChannelOnline if self.probe.current != self.target.pin =>
                 Some(("dsh_pin_mismatch", "通道在线升级要求 DSH pin 已匹配，请执行本地维护".to_owned())),
-            Mode::ChannelOnline => crate::upgrade_online::inspect().err(),
+            Mode::ChannelOnline => crate::upgrade_online::inspect(home).err(),
         };
         let plan = json!({
             "schema":1, "target":self.target.identity, "dshPin":self.target.pin,

@@ -1,4 +1,6 @@
-import { isTemporaryRequestId } from './temporary-permission.js';
+import { readTurn } from '@junjiangao/assistant-runtime/turn';
+import { stageDevicePrompt } from './device-gate.js';
+import { isTemporaryRequestId, TEMP_RETIRED } from './permission-input.js';
 import { deliveryCode } from './stores.js';
 import { roleWorkspaceDir } from './entry-session.js';
 import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
@@ -39,7 +41,7 @@ export const BUILTIN_COMMANDS = Object.freeze([
   { name: 'queue', input: '<消息>', description: '将本条消息排队提交' },
   { name: 'steer', input: '<消息>', description: '将本条消息插入当前回合' },
   { name: 'plan', input: '[off|消息]', description: '切换 Harness 计划模式' },
-  { name: 'permission', input: '[预设 | temp 预设 任务]', description: '查询或切换会话权限；temp 只用于当前私聊的一轮' },
+  { name: 'permission', input: '[预设]', description: '查询或切换当前会话权限：read-only、workspace-write、fullaccess' },
   { name: 'preset', input: '[预设 id]', description: '查看或切换预设（仅会话首轮前）' },
   { name: 'compact', description: '压缩当前会话历史' },
   { name: 'goal', input: '[目标|clear|edit 目标|pause|resume]', description: '查看、创建或管理 Harness 目标' },
@@ -99,6 +101,7 @@ export function parseCommand(text, additional = () => false) {
  * @param {(sessionId:string,routeKey:string,actor?:string)=>Promise<number>} [deps.retryDelivery]
  * @param {() => {provider:string,model:string}[]} [deps.fallbackProviders]
  * @param {(id:string,primary:{provider:string,model:string})=>import('./session-controls.js').Selection|undefined} [deps.observedFallback]
+ * @param {ReturnType<import('./session-permission.js').createSessionPermission>} [deps.changePermission]
  * @param {ReturnType<import('./session-controls.js').createSessionControls>} deps.sessionControls
  * @param {ReturnType<import('./entry-settings.js').createEntrySettings>} deps.entrySettings
  * @param {(route:import('./entry-settings.js').EntryRoute)=>import('./entry-settings.js').EntryView} deps.entryPolicy
@@ -114,7 +117,7 @@ export function parseCommand(text, additional = () => false) {
  * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?:{buttons?:import('./protocol.js').Button[][],owner?:string}) => Promise<{ messageId?: string }>} deps.sendDirect
  * @param {{ effective: () => import('./notify.js').EffectiveNotify, setHere: (route: import('./notify.js').NotifyRoute) => Promise<import('./notify.js').EffectiveNotify>, off: () => Promise<import('./notify.js').EffectiveNotify>, reset: () => Promise<import('./notify.js').EffectiveNotify> }} deps.notify 默认通知路由设置
  */
-export function createCommands({ extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, modelController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
+export function createCommands({ changePermission, extensions, isAuthorized, logger, audit, state, workspaceDir, sessionController, modelController, agentPresets, agentRouting, createRoleSession, attachWorkspace, roleSessionMatches, retryDelivery, fallbackProviders, observedFallback, sessionControls, entrySettings, entryPolicy, canManageEntry, canManageNotify, canManageOwner, clock, ackChoice, commandsService, questions, approvals, report, sendDirect, notify }) {
   const controls = createImControls({ sessionControls, entrySettings, entryPolicy, canManageEntry,
     state, sessionController, modelController, workspaceDir, createRoleSession, roleSessionMatches });
   const now = () => clock?.now() ?? Date.now();
@@ -306,19 +309,16 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
           await reply('用法：/' + event.command.name + ' <消息>，也可以附上媒体。');
           return { handled: true };
         case 'permission': {
-          const id = context.stores.routes.get(context.routeKey)?.sessionId;
-          const preset = event.command.args;
-          if (id === undefined || preset === '') {
+          if (/^temp(?:\s|$)/iu.test(event.command.args)) {
+            await reply(TEMP_RETIRED);
+            return { handled: true };
+          }
+          if (!event.command.args) {
             await reply(await runAgentCommand(event, context, 'permission'));
+          } else if (!canManageEntry(event) || !changePermission) {
+            await reply('请在 Harness 控制台选择该权限预设。');
           } else {
-            const { agent } = await sessionController.resolveAgent(id);
-            if (!agent || !canManageEntry(event) || !sessionControls.permissionAllowed(preset, agent)) {
-              await reply('请在 Harness 控制台选择该权限预设。');
-            } else if (await controls.busy(context, id)) {
-              await reply('请在当前会话空闲后再更改权限。');
-            } else {
-              await reply(await runAgentCommand(event, context, 'permission'));
-            }
+            await reply(await changePermission(event, context));
           }
           return { handled: true };
         }
@@ -409,6 +409,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
       await context.stores.routes.bind(context.routeKey, {
         sessionId: created.sessionId,
         userId: event.userId,
+        ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
         ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
         ...((created.cwd ?? cwd) === undefined ? {} : { cwd: created.cwd ?? cwd }),
         ...(topicName === undefined ? {} : { topic: topicName })
@@ -482,6 +483,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     const chatType = typeof event.chatType === 'string' ? event.chatType : undefined;
     const cwd = binding?.cwd ?? workspaceDir;
     const preset = binding && await sessionControls.preset(binding.sessionId, binding.agentPreset);
+    const memory = binding && sessionControls.memoryLabel(binding.sessionId);
     return [
       '当前聊天：',
       `- 通道：${context.route.channel}/${context.route.account}`,
@@ -490,6 +492,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
       `- 用户：${event.userId}`,
       ...(full ? [`- 目录：${cwd}`] : []),
       `- 会话：${binding?.sessionId ?? '尚未建立'}${preset === undefined ? '' : `（预设 ${preset}）`}`,
+      ...(memory ? ['- 记忆：' + memory] : []),
       ...(['chat', 'minimal'].includes(preset ?? '') ? ['- 此预设可能跳过 SOUL/SYSTEM、角色人格和自动记忆。'] : [])
     ].join('\n');
   }
@@ -580,6 +583,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
       sessionId: target.sessionId,
       ...(preset === undefined ? {} : { agentPreset: preset }),
       userId: event.userId,
+      ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(topicName === undefined ? {} : { topic: topicName })
     });
@@ -731,23 +735,28 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     const resolved = await sessionController.resolveAgent(binding.sessionId).catch((/** @type {unknown} */ error) => ({ agent: undefined, error }));
     const agent = resolved.agent;
     if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
-    const events = agent.session?.snapshotEvents?.() ?? [];
-    const turn = scope === 'turn' ? events.findLast((/** @type {any} */ event) => event.type === 'turn/end')?.data?.turn : undefined;
-    if (scope === 'turn' && turn === undefined) return '当前会话没有已完成回合。';
-    const usage = sessionUsage(agent, turn);
+    const session = agent.session;
+    const byTurn = scope === 'turn';
+    const projection = byTurn ? undefined : nativeUsage(agent);
+    const {events,complete} = byTurn ? await readTurn(session) : { events:[], complete:true };
+    const turn = byTurn ? events.findLast(event => event.type === 'turn/end')?.data?.turn : undefined;
+    if (!complete || (!byTurn && !projection && session?.seq > 1024)) return '用量未知：缺少完整的用量投影或回合记录。';
+    if (byTurn && turn === undefined) return '当前会话没有已完成回合。';
+    const usage = projection ?? sessionUsage(byTurn ? events :
+      await session?.readEvents?.(0,session.seq) ?? session?.snapshotEvents?.() ?? [], turn);
     const current = agent.model?.current?.();
     const lines = [turn === undefined ? '当前会话用量（' + binding.sessionId + '）' : '回合 ' + turn + ' 用量'];
     lines.push('- 模型：' + (current === undefined
       ? '未选择（沿用部署默认）'
       : current.provider + '/' + current.model + (current.reasoningEffort === undefined ? '' : '（effort ' + current.reasoningEffort + '）')));
-    lines.push('- 回合：' + String(usage.turns) + '；步骤：' + String(usage.steps));
+    if (usage.turns !== undefined && usage.steps !== undefined) lines.push('- 回合：' + String(usage.turns) + '；步骤：' + String(usage.steps));
     if (usage.calls === 0) {
       lines.push('- token：这个会话还没有模型调用的用量记录。');
       return lines.join('\n');
     }
     lines.push('- 输入：' + formatCount(usage.input) + ' tokens（缓存读取 ' + formatCount(usage.cacheRead) + '、缓存写入 ' + formatCount(usage.cacheWrite) + '）');
     lines.push('- 输出：' + formatCount(usage.output) + ' tokens' + (usage.reasoning > 0 ? '（含推理 ' + formatCount(usage.reasoning) + '）' : ''));
-    lines.push('- 合计：' + formatCount(usage.input + usage.output + usage.cacheRead + usage.cacheWrite) + ' tokens，共 ' + String(usage.calls) + ' 次模型调用');
+    lines.push('- 合计：' + formatCount(usage.input + usage.output + usage.cacheRead + usage.cacheWrite) + ' tokens' + (usage.calls === undefined ? '（宿主投影）' : '，共 ' + String(usage.calls) + ' 次模型调用'));
     return lines.join('\n');
   }
 
@@ -769,7 +778,7 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     const agent = resolved.agent;
     if (agent === undefined) return '原会话已不可用；发 /new 开个新会话。';
     const entry = lastUserEntry(agent);
-    if (isTemporaryRequestId(entry?.source?.rpcId)) return '上一条是临时权限任务，请用 /permission temp 重新提交。';
+    if (isTemporaryRequestId(entry?.source?.rpcId)) return TEMP_RETIRED;
     const last = entry?.content;
     if (last === undefined) return '这个会话里还没有可以重放的消息。';
     const oldRequest = 'retry:' + event.channel + ':' + event.rawId;
@@ -779,12 +788,14 @@ export function createCommands({ extensions, isAuthorized, logger, audit, state,
     }
     state.markInFlight(context.routeKey, binding.sessionId);
     try {
+      const requestId = 'retry:' + JSON.stringify([event.channel, event.account, event.rawId]);
+      stageDevicePrompt(event, binding.sessionId, requestId);
       await sessionController.prompt({
         sessionId: binding.sessionId,
         content: last,
         // requestId 必须由**触发这次 /retry 的入站事件**派生，而不是时间戳：
         // 崩溃恢复/平台重投同一个事件时，DSH 按 requestId 幂等，不会把同一轮再跑一遍。
-        requestId: 'retry:' + JSON.stringify([event.channel, event.account, event.rawId]),
+        requestId,
         mode: 'queue'
       }, new AbortController().signal);
     } catch (error) {
@@ -974,13 +985,22 @@ function messageOf(error) {
 }
 
 /**
- * 从持久会话事件里汇总用量。
- * @param {{ session?: any }} agent
- * @returns {{ turns: number, steps: number, calls: number, input: number, output: number, cacheRead: number, cacheWrite: number, reasoning: number }}
+ * @param {any} agent
  */
-export function sessionUsage(agent, /** @type {number|undefined} */ turn = undefined) {
-  const session = agent?.session;
-  const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : [];
+function nativeUsage(agent) {
+  try {
+    const values = agent.ctx?.get?.('sessionProjections')?.getProjections(agent.session,['tokenUsage','sessionStats'])?.values;
+    const usage = values?.tokenUsage;
+    if (!usage) return undefined;
+    return { input:usage.uncachedInputTokens, output:usage.outputTokens, cacheRead:usage.cacheReadTokens,
+      cacheWrite:usage.cacheWriteTokens, reasoning:0, calls:undefined,
+      turns:values.sessionStats?.turns, steps:values.sessionStats?.steps };
+  } catch { return undefined; } // Older profiles may not provide this projection.
+}
+
+/** Fallback for a single bounded turn and legacy profiles.
+ * @param {readonly any[]} events @param {number} [turn] */
+export function sessionUsage(events, turn) {
   const turns = new Set();
   let steps = 0;
   let calls = 0;
@@ -989,6 +1009,8 @@ export function sessionUsage(agent, /** @type {number|undefined} */ turn = undef
   let cacheRead = 0;
   let cacheWrite = 0;
   let reasoning = 0;
+  const samples = new Map();
+  let attempt = 0;
   for (const event of events) {
     if (turn !== undefined && event.data?.turn !== turn) continue;
     if (event?.type === 'turn/start') {
@@ -999,9 +1021,14 @@ export function sessionUsage(agent, /** @type {number|undefined} */ turn = undef
       steps += 1;
       continue;
     }
-    if (event?.type !== 'assistant/message') continue;
-    const usage = event.data?.usage;
-    if (usage === undefined || usage === null) continue;
+    if (event.type === 'llm/retry-started') { attempt++; continue; }
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue;
+    const usage = event.data?.usage ?? event.data?.stream?.findLast?.((/** @type {any} */ r) =>
+      r.type === 'chunk' && r.chunk?.type === 'usage')?.chunk?.usage;
+    if (usage && Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens))
+      samples.set(JSON.stringify([event.data.turn,event.data.step,attempt]),usage);
+  }
+  for (const usage of samples.values()) {
     calls += 1;
     input += countOf(usage.inputTokens);
     output += countOf(usage.outputTokens);

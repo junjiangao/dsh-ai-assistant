@@ -26,6 +26,7 @@
     "./role-types": "./src/role-types.js",
     "./session-model": "./src/session-model.js",
     "./session-metadata": "./src/session-metadata.js",
+    "./turn": "./src/turn.js",
     "./schedule-source": "./src/schedule-source.js",
     "./channel-lifecycle": "./src/channel-lifecycle.js",
     "./operation-scope": "./src/operation-scope.js"

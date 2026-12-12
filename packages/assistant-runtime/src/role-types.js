@@ -1,5 +1,5 @@
 /** @typedef {{id:string,name?:string,description?:string,persona?:string,preset?:string,presetLocked?:boolean,cwd?:string,model?:{provider:string,model:string,reasoningEffort?:string}}} AssistantRole */
-/** @typedef {{channel:string,account:string,chatId:string,userId:string,threadId?:string,isForum?:boolean,topic?:{role?:string}}} RoleRouteEvent */
+/** @typedef {{channel:string,account:string,chatId:string,userId:string,policyChatId?:string,threadId?:string,isForum?:boolean,topic?:{role?:string}}} RoleRouteEvent */
 /** @typedef {{channel:string,account:string,chatId?:string,threadId?:string,roleId:string,mode:'fixed'|'default'}} RoleBinding */
 /** @typedef {{enabled:boolean,roles:Map<string,AssistantRole>,fixed:(event:RoleRouteEvent)=>boolean,current:(event:RoleRouteEvent,stores:any)=>{key:string,role:AssistantRole,binding?:RoleBinding,invalid?:boolean},select:(event:RoleRouteEvent,id:string)=>Promise<boolean>,reset:(event:RoleRouteEvent)=>Promise<boolean>}} AssistantRoleRouting */
 /** @typedef {{roleId:string,title:string,cwd:string,persona?:string,preset?:string,pending:boolean}} RoleSessionSnapshot */

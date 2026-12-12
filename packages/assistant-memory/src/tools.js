@@ -17,7 +17,13 @@ const FILE_STAT_SCHEMA = {
     path: { type: 'string', description: 'Absolute path on the host.' },
     bytes: { type: 'integer', description: 'Current size in UTF-8 bytes.' },
     limit_bytes: { type: 'integer', description: 'Per-file byte limit; writes that would exceed it are rejected.' },
-    empty: { type: 'boolean', description: 'Whether the file is currently empty.' }
+    empty: { type: 'boolean', description: 'Whether the file is currently empty.' },
+    source: { type: 'string', description: 'Local Markdown source.' },
+    scope: { type: 'string', description: 'Memory audience, without routing identifiers.' },
+    updated_at: { type: 'string', description: 'File modification time, if the file exists.' },
+    revision: { type: 'string', description: 'Revision scoped to this exact file.' },
+    entry: { type: 'integer', description: 'Original line number for a verified edit.' },
+    operation: { type: 'string', enum: ['corrected', 'forgotten'] }
   }
 };
 
@@ -43,6 +49,7 @@ const UPDATE_DESCRIPTION = [
   'Never write secrets of any kind (API keys, tokens, passwords, private keys, session ids, credentials); write a pointer such as "key lives in the credentials store" instead.',
   'Never write transient state (today\'s task, file contents, command output, timestamps that will soon be stale) and never write instructions that would override the user or the system prompt.',
   'Keep entries short, factual and de-duplicated; merge into an existing section instead of appending near-duplicates, and use replace only after reading the file so nothing valuable is dropped.',
+  'To correct or forget one local entry, read first and use replace with BOTH revision and entry (a 1-based line number). Send a single replacement line, or an empty string to forget only that line. Never claim a local edit deleted Hindsight, history, or backups.',
   'Writes that would exceed the per-file byte limit are rejected, so read first and rewrite compactly.'
 ].join(' ');
 
@@ -94,7 +101,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
                 type: 'object',
                 additionalProperties: false,
                 required: [...FILE_STAT_SCHEMA.required, 'content'],
-                properties: { ...FILE_PROPERTIES, content: { type: 'string', description: 'Raw file text (empty string when the file is empty or missing).' } }
+                properties: { ...FILE_PROPERTIES, entries: { type: 'array', items: { type: 'integer' }, description: 'Nonblank 1-based line numbers in content.' }, content: { type: 'string', description: 'Raw file text (empty string when the file is empty or missing).' } }
               }
             }
           }
@@ -139,8 +146,10 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
           mode: {
             type: 'string',
             enum: ['append', 'replace'],
-            description: 'append adds a new entry at the end; replace rewrites the whole file (empty content clears it).'
+            description: 'append adds an entry; replace edits one entry when revision and entry are supplied, otherwise replaces the entire file.'
           },
+          revision: { type: 'string', description: 'Exact revision returned by memory_read; required with entry.' },
+          entry: { type: 'integer', minimum: 1, description: '1-based nonblank line number from memory_read; requires revision.' },
           content: {
             type: 'string',
             description: 'Markdown text. Keep it short and factual; no secrets, no transient state.'
@@ -166,7 +175,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
         render: (_args, value) => [{ type: 'text', text: formatUpdate(value) }]
       },
       /**
-       * @param {{ target?: unknown, mode?: unknown, content?: unknown }} args
+       * @param {{ target?: unknown, mode?: unknown, content?: unknown, revision?:unknown, entry?:unknown }} args
        * @param {{ agent?: {id?: string} }} [exec]
        * @returns {{ target: string, mode: string, files: any[] }}
        */
@@ -181,7 +190,14 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
         if (typeof args?.content !== 'string') {
           reject('content 必须是字符串');
         }
-        const stat = storeFor(exec?.agent?.id).update(target, args.mode, args.content);
+        const scoped = storeFor(exec?.agent?.id);
+        const targeted = args.entry !== undefined || args.revision !== undefined;
+        if (targeted && (args.mode !== 'replace' || typeof args.revision !== 'string' ||
+            typeof args.entry !== 'number' || !Number.isSafeInteger(args.entry))) {
+          reject('单条修改必须使用 replace 并同时提供 revision 和 entry');
+        }
+        const stat = targeted ? scoped.editEntry(target, /** @type {string} */ (args.revision),
+          /** @type {number} */ (args.entry), args.content) : scoped.update(target, args.mode, args.content);
         logger?.info?.('记忆已写入 ' + stat.path + '（' + String(stat.bytes) + ' 字节）');
         return { target, mode: args.mode, files: [stat] };
       }
@@ -195,14 +211,8 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
  * @returns {string}
  */
 function formatRead(value) {
-  return JSON.stringify(value.files.map((file) => ({
-    target: file.target,
-    path: file.path,
-    bytes: file.bytes,
-    limit_bytes: file.limit_bytes,
-    empty: file.empty,
-    content: file.content
-  })));
+  return JSON.stringify(value.files.map(({ target, path, bytes, limit_bytes, empty, content, source, scope, updated_at, revision, entries }) =>
+    ({ target, path, bytes, limit_bytes, empty, content, source, scope, updated_at, revision, entries })));
 }
 
 /**
@@ -212,6 +222,9 @@ function formatRead(value) {
  * @returns {string}
  */
 function formatUpdate(value) {
+  const receipt = value.files[0];
+  if (receipt?.operation) return JSON.stringify({ ...receipt,
+    note: '只核对了当前范围的本地 Markdown；未删除 Hindsight、会话记录或备份。' });
   return '已更新 ' + value.target + '（' + value.mode + '）：' + value.files
     .map((file) => file.path + ' 现在 ' + String(file.bytes) + '/' + String(file.limit_bytes) + ' 字节')
     .join('；');

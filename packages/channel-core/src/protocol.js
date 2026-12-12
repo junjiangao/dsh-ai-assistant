@@ -25,6 +25,7 @@
  * 归一化入站事件。`rawId` 是该平台事件流里的唯一标识（Telegram 用 `update_id`），
  * 收据去重与 `requestId` 幂等都靠它。
  * @typedef {object} InboundEvent
+ * @property {string} [policyChatId] 只由核心在设备验证后填写，匹配部署中的物理入口策略，不用于投递
  * @property {string} channel 适配器 id，例如 `telegram`
  * @property {string} account 平台账号标识（每个适配器 ID 绑定一个账号；多账号使用不同 ID，单账号默认 `default`）
  * @property {string} rawId 平台事件唯一标识
@@ -75,6 +76,9 @@
 
 /**
  * @typedef {object} ChannelAdapter
+ * @property {readonly string[]} [deviceChats] 设备准入时部署指定的聊天白名单
+ * @property {readonly string[]} [deviceGroups] 设备准入时部署指定的群聊白名单
+ * @property {string} [connectionId] 由服务端配置确定的租户/应用或机器人标识，不能来自消息，设备模式必需
  * @property {string} id
  * @property {string} [account] 默认 default；host 只接受该账号的事件
  * @property {readonly string[]} [owners] 仅核心 owners 缺少该通道键时采纳
@@ -113,6 +117,7 @@
 /**
  * core 交给适配器的宿主面。
  * @typedef {object} ChannelHost
+ * @property {boolean} [deviceRequired] true 时不得缓存、下载或处理原始平台消息
  * @property {()=>import('@junjiangao/assistant-runtime/channel-lifecycle').ChannelSnapshot} lifecycle
  * @property {<T>(action:()=>T|Promise<T>)=>Promise<T>} withLease
  * @property {()=>Promise<void>} unregister 停收并停止适配器；幂等且不会注销同 ID 的后继注册

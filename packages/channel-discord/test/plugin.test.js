@@ -66,6 +66,20 @@ test('组件回执单独可见，只有授权用户可把原按钮送给 core；
   } finally {await adapter.stop();}
 });
 
+test('设备专用模式不把原生私聊交给助手',async()=>{
+  const sent=[],events=[];let emit;
+  const adapter=createDiscordAdapter(config,()=>['201'],{
+    gateway:async(signal,fn)=>{emit=fn;fn('READY',{});await new Promise(r=>signal.addEventListener('abort',r,{once:true}));},
+    rest:async(...data)=>{sent.push(data);return {id:'791'};}
+  });
+  const host={deviceRequired:true,withLease:fn=>fn(),ingest:async e=>{events.push(e);return {status:'accepted'};},reportError:assert.fail,reportPoll(){},reportHealth(){}};
+  await adapter.start(host);
+  try {
+    emit('MESSAGE_CREATE',{id:'501',channel_id:'203',type:0,author:{id:'201'},content:'你好'});
+    await settle();assert.deepEqual(events,[]);assert.deepEqual(sent,[]);
+  } finally {await adapter.stop();}
+});
+
 test('不开通、不在 daemon 中时不启动；429 和未确认送达分开处理',async()=>{
   const ctx={get:s=>{if(s==='assistantStartup')return {mode:'doctor'};throw Error('unexpected service');}};
   mount(ctx,env);mount({get:()=>undefined},{});

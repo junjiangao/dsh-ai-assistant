@@ -1,9 +1,9 @@
+import { devicePolicyChat, isDeviceInput } from './device-gate.js';
 import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
 import { createHash } from 'node:crypto';
 import { assertInboundEvent } from './protocol.js';
 import { routeKey, truncate } from './util.js';
 import { canonicalWorkspacePath } from './workspace.js';
-import { parseTemporaryPermission, temporaryRequestId, TEMP_PERMISSION_USAGE } from './temporary-permission.js';
 
 /**
  * 入站管线（设计文档 §7.2）。
@@ -17,7 +17,6 @@ import { parseTemporaryPermission, temporaryRequestId, TEMP_PERMISSION_USAGE } f
  * @param {(sessionId:string,fallback?:string)=>Promise<string|undefined>} [deps.sessionPreset]
  * @param {(sessionId:string)=>boolean} [deps.sessionAllowed]
  * @param {(event:import('./protocol.js').InboundEvent)=>boolean} [deps.isAuthorized]
- * @param {ReturnType<import('./temporary-permission.js').mountTemporaryPermissions>} [deps.temporaryPermissions]
  * @param {ReturnType<import('./extensions.js').createChannelExtensions>['transformInbound']} [deps.transformInbound]
  * @param {import('./config.js').CoreConfig} deps.config
  * @param {{ open:(event:import('./protocol.js').InboundEvent,queued:boolean,display?:import('./entry-settings.js').EntryView)=>import('./protocol.js').NativeReply|undefined|Promise<import('./protocol.js').NativeReply|undefined>,
@@ -49,7 +48,7 @@ import { parseTemporaryPermission, temporaryRequestId, TEMP_PERMISSION_USAGE } f
  * @param {{ handleEvent: (event: any, route: any) => Promise<{handled:boolean,detail?:string}> }} [deps.approvals]
  * @returns {{ ingest: (event: Partial<import('./protocol.js').InboundEvent>, options?: { prepareAttachments?: (event: any) => Promise<void> }) => Promise<import('./protocol.js').IngestResult> }}
  */
-export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, temporaryPermissions, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, sessionPreset, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
+export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, transformInbound, nativeReplies, claimGroup, admitPlatform, platformCommand, rememberInput, entryPolicy, hasActiveTurn, holdsSession, clock, logger, audit, state, heartbeat, storeFor, sessionController, sessionPreset, agentRouting, createRoleSession, roleSessionMatches, notice, questionScopes, questions, commands, approvals, typing, reactions }) {
   /** 已经因为 typing 失败记过 warn 的路由（同一路由只记一次，最多 200 条）。 @type {Set<string>} */
   const typingWarned = new Set();
 
@@ -85,7 +84,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
   async function settle(event, status, extra = {}, digest = contentDigest(event)) {
     const stores = storeFor(event.channel);
     await stores.receipts.add(receiptKey(event), digest);
-    const advanced = await stores.cursor.advance(event.nextCursor);
+    const advanced = isDeviceInput(event) ? {advanced:false} : await stores.cursor.advance(event.nextCursor);
     audit.record('inbound', {
       channel: event.channel,
       account: event.account,
@@ -108,6 +107,8 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
    */
   async function ingest(raw, { prepareAttachments } = {}) {
     const event = assertInboundEvent(raw);
+    const policyChatId = devicePolicyChat(event);
+    if (policyChatId) event.policyChatId = policyChatId;
     // 摘要必须在任何改写之前固定：/queue /steer 会去掉命令前缀、transformInbound 会补转写，
     // 同一内容的平台重投回来时是原始文本，用改写后的值比对只会得到假漂移。
     const digest = contentDigest(event);
@@ -128,7 +129,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
       if (previous !== undefined && previous !== digest) {
         logger.warn(`channel-core: 重复事件 ${key} 的内容与首次落盘不一致（首次 ${previous}，本次 ${digest}），保留首次记录`);
       }
-      await stores.cursor.advance(event.nextCursor);
+      if (!isDeviceInput(event)) await stores.cursor.advance(event.nextCursor);
       logger.debug(`channel-core: 重复事件 ${key}，已忽略`);
       return { status: 'duplicate' };
     }
@@ -157,35 +158,17 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
     const route = { channel: event.channel, account: event.account, chatId: event.chatId, ...(event.threadId === undefined ? {} : { threadId: event.threadId }) };
 
     const platformText = await platformCommand?.(event);
+    if (isAuthorized && !isAuthorized(event)) return await settleEvent('denied');
     if (platformText !== undefined) {
       await notice?.(route, platformText);
       return await settleEvent('command', { detail: 'platform-command' });
-    }
-
-    // 临时权限与任务同一条消息。走正常入站/投递，但不改变常规 /permission。
-    const temporary = event.callback === undefined ? parseTemporaryPermission(command) : undefined;
-    const temporaryBinding = temporary ? stores.routes.get(rk) : undefined;
-    const temporaryAllowed = () => !selected?.invalid && temporaryBinding !== undefined &&
-      temporaryBinding.userId === event.userId && event.chatType === 'private' &&
-      sessionAllowed(temporaryBinding.sessionId) && stores.routes.get(rk)?.sessionId === temporaryBinding.sessionId &&
-      stores.routes.get(rk)?.userId === event.userId && (agentRouting?.current(event,stores)?.key ?? routeKey(event)) === rk &&
-      (isAuthorized?.(event) ?? owners.includes(event.userId));
-    if (temporary) {
-      const issue = !temporary.text ? TEMP_PERMISSION_USAGE
-        : !temporaryAllowed() ? '临时权限仅限本人当前有会话的私聊，请先在原私聊建立会话。'
-        : !temporaryPermissions?.available(temporary.preset) ? '该临时预设未在当前助手启用。' : undefined;
-      if (issue) {
-        await notice?.(route, issue);
-        return await settleEvent('command', { detail: 'permission-temp-unavailable' });
-      }
-      event.text = temporary.text;
     }
 
     // 3. 命令拦截：不进模型上下文。
     const promptMode = /** @type {'queue'|'steer'|undefined} */ (
       command && (command.name === 'queue' || command.name === 'steer') &&
       (command.args !== '' || event.attachments?.length) ? command.name : undefined);
-    if (command !== undefined && promptMode === undefined && temporary === undefined) {
+    if (command !== undefined && promptMode === undefined) {
       if (selected?.invalid && !['agent', 'help', 'display', 'input', 'whoami', 'status'].includes(command.name)) {
         return await rejectRole(event, route, '角色绑定引用了不存在的角色。', digest);
       }
@@ -223,15 +206,14 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
     }
 
     // 4. 待答提问：该聊天有未答问题时，文字/按钮就是答案。
-    const pending = temporary ? {handled:false,detail:undefined} : await questions.tryAnswer(event, { route, routeKey: rk, stores, extraRouteKeys: questionScopes?.(event) });
+    const pending = await questions.tryAnswer(event, { route, routeKey: rk, stores, extraRouteKeys: questionScopes?.(event) });
     if (pending.handled) return await settleEvent(pending.detail === 'question-owner-mismatch' ? 'denied' : 'answered', { detail: pending.detail });
     if (event.callback !== undefined) return await settleEvent('accepted', { detail: 'callback-unhandled' });
     if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。', digest);
 
-    const normalRequestId = `${event.channel}:${event.rawId}`;
-    const requestId = temporary ? temporaryRequestId(normalRequestId) : normalRequestId;
+    const requestId = `${event.channel}:${event.rawId}`;
     const display = entryPolicy?.(route);
-    const requestedMode = temporary ? 'queue' : promptMode ?? display?.policy.input ?? 'queue';
+    const requestedMode = promptMode ?? display?.policy.input ?? 'queue';
     const steeringActive = requestedMode === 'steer' && (hasActiveTurn?.(rk) ?? false);
     const hasInput = event.text.trim() !== '' || (event.attachments?.length ?? 0) > 0;
     // 命令/按钮/提问都已经拦截完，这条确实要提交给模型：在开建会话、下附件、排队之前
@@ -265,7 +247,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
       if (sessionId !== undefined && selected?.role !== undefined && roleCwd !== undefined && roleSessionMatches !== undefined) {
         try {
           if (!(await roleSessionMatches(sessionId, selected.role))) {
-            if (temporary) return await rejectRole(event, route, '当前会话的角色已变化，临时任务未提交。', digest);
             if (state.inFlight.has(rk)) return await rejectRole(event, route, '旧会话仍在运行，请在回合结束后重发。', digest);
             sessionId = undefined;
             for (const prior of stores.routes.knownSessions(rk)) {
@@ -298,7 +279,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
         return !stores.approvals.openForSession(current.sessionId).length && !stores.ledger.openFor(rk).some((entry) =>
           entry.sessionId === current.sessionId && entry.segments !== undefined);
       };
-      if (!temporary && binding && binding.sessionId === sessionId && canRotate(binding)) {
+      if (binding && binding.sessionId === sessionId && canRotate(binding)) {
         // 群聊由另一位白名单成员触发时，不改变既有历史的归属；已撤销的 owner 则不继承。
         const owner = binding.userId !== undefined && (!isAuthorized || isAuthorized({ ...event, userId: binding.userId }))
           ? binding.userId : event.userId;
@@ -321,10 +302,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
           // 其他私聊话题可能在异步建会话期间迁走了旧会话；这里不向被迁走的会话提交。
           return { status: 'failed', error: new Error('IM 路由已变更，等待消息重投') };
         }
-      }
-      if (temporary && (!temporaryAllowed() || sessionId !== temporaryBinding?.sessionId)) {
-        await notice?.(route, '当前会话已变化，临时任务未提交。请在当前会话重新发送。');
-        return await settleEvent('command', { detail: 'permission-temp-session-changed' });
       }
       if (sessionId === undefined) {
         const created = await createSession(event.topic, selected?.role);
@@ -360,11 +337,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
         });
       }
 
-      if (temporary && !temporaryPermissions?.stage(requestId, {preset: temporary.preset, sessionId, valid:temporaryAllowed})) {
-        await notice?.(route, '临时权限已失效，任务未提交。请重新发送。');
-        return await settleEvent('command', { detail: 'permission-temp-expired' });
-      }
-
       // 必须在 submit **之前**置位：turn/start 可能在 prompt() 返回前就同步发出，
       // 先置位才能把这一轮判定为"用户回合"（编辑同一条消息）而不是"无人值守"（另发一条）。
       let inserting = steeringActive && (hasActiveTurn?.(rk) ?? false);
@@ -392,7 +364,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
         } catch (error) {
           failure = error;
           const code = codeOf(error);
-          if (code === 'session/not-found' && !repaired && !temporary) {
+          if (code === 'session/not-found' && !repaired) {
             repaired = true;
             const created = await createSession(event.topic, selected?.role);
             if ('error' in created) {
@@ -418,10 +390,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
         heartbeat.update({ inFlight: state.inFlightCount });
         state.recordError(failure);
         audit.record('inbound-failed', { channel: event.channel, rawId: event.rawId, sessionId, code: codeOf(failure), error: messageOf(failure) });
-        if (temporary && codeOf(failure) === 'session/not-found') {
-          await notice?.(route, '当前会话已失效，临时任务未提交。请先建立会话。');
-          return await settleEvent('command', { detail: 'permission-temp-session-changed' });
-        }
         if (codeOf(failure) === 'role/workspace') return await rejectRole(event, route, messageOf(failure), digest);
         if (isPermanent(failure)) {
           // 永久性拒绝（内容不合法等）：吞掉并推进，否则会无限重投。
@@ -446,7 +414,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, te
       return result;
     } finally {
       if (!submitted) {
-        if (temporary) temporaryPermissions?.clear(requestId);
         // 没提交成功（建会话失败、角色不可用、空内容、prompt 被拒…）就把 👀 自己撤掉：
         // 这条消息不会再走回合，没人会替它清。
         if (trackedReactionSession !== undefined) reactions?.take(trackedReactionSession, requestId);

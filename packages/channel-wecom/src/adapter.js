@@ -216,6 +216,7 @@ export function createWecomAdapter({
   async function deliverEvent(event, recordBootId) {
     if (host === undefined) return 'failed';
     const current = host;
+    if (current.deviceRequired === true) return 'denied';
     // 显式短号回复优先还原成按钮点击：审批只能通过 callback 结算。
     // 但**只认本进程代次**的记录：重启前入队的"迟到回复"绝不能命中当前待办表。
     const sameGeneration = typeof recordBootId === 'string' && recordBootId === bootId;
@@ -283,6 +284,8 @@ export function createWecomAdapter({
     if (!ready) {
       throw new Error('channel-wecom: 通道尚未完成启动恢复（epoch/收件箱未就绪），拒绝接收回调');
     }
+    // 平台回调只证明账号；严格模式只做传输确认，不归一化、不落盘正文。
+    if (host?.deviceRequired === true) return { ok: true, skipped: true };
     pruneExpired();
     const event = normalize(raw);
     if (event?.unsupported === true) {
@@ -469,7 +472,7 @@ export function createWecomAdapter({
     }
     void probe().then((result) => registered.reportHealth({ ok: result.ok, ...(result.detail === undefined ? {} : { detail: result.detail }) }));
     consumerLoop = runConsumer();
-    if (typeof transport.pull === 'function') pullLoop = runPullLoop(transport.pull);
+    if (registered.deviceRequired !== true && typeof transport.pull === 'function') pullLoop = runPullLoop(transport.pull);
     pruneTimer = setInterval(() => {
       const removed = pruneExpired();
       if (removed > 0) logger?.info?.('channel-wecom: 清理了 ' + String(removed) + ' 条过期的请求短号');

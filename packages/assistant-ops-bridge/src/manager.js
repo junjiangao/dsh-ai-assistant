@@ -316,7 +316,7 @@ export function createUpgradeManager(options) {
       `--setenv=DSH_HOME=${dshHome}`,
       // 独立单元由 user manager 启动，不继承助手单元的环境。只带工具链/实例路径；
       // 不复制整个环境（聊天 token、模型 key 等不属于升级器）。
-      ...['PATH', 'PNPM_HOME', 'DSH_BIN', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ASSISTANT_CONFIG_DIR', 'DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET']
+      ...['PATH', 'PNPM_HOME', 'DSH_BIN', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ASSISTANT_CONFIG_DIR', 'DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET', 'DSH_IM_DEVICE_MODE']
         .filter((key) => env[key])
         .map((key) => `--setenv=${key}=${env[key]}`),
       `--property=StandardOutput=append:${logPath}`,
@@ -638,6 +638,7 @@ export function createUpgradeManager(options) {
 const refusalMessages = new Map([
   ['unmanaged_checkout', '非受管安装，请在本机维护'],
   ['dsh_pin_mismatch', 'DSH 基线不匹配，请在本机维护'],
+  ['gateway_device_required', '共享入口未启用设备配对，请在本机检查独立入口版本和配置'],
   ['gateway_unavailable', '无法核实共享入口，请检查网关状态'],
   ['worker_inactive', '业务进程尚未激活，请检查 worker 状态'],
   ['accounts_not_ready', '存在未就绪的消息通道或账号，请检查入口状态'],

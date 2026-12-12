@@ -152,6 +152,9 @@ function mountInstance(ctx, config, streaming, msgFormat) {
   let initialization=Promise.resolve();
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
   const adapter = { ...transportAdapter,
+    ...(config.mode === 'bot' && config.bot.id ? {connectionId:'wecom-bot:'+config.bot.id} :
+      config.mode === 'wecom' && config.corpId && config.agentId !== undefined
+        ? {connectionId:'wecom:'+config.corpId+':'+config.agentId} : {}),
     pause:()=>{closing=true;transportAdapter.pause();return server?.stop();},
     stop:async()=>{closing=true;transportAdapter.pause();await initialization.catch(()=>{});await server?.stop();await transportAdapter.stop();},
     owners:config.allowedUsers, entryDefaults: () => {

@@ -68,6 +68,7 @@ export function createDiscordAdapter(config,getOwners,io={}) {
   function dispatch(host,name,msg){
     if(name==='READY'){verified=true;return;}
     if(name==='HEARTBEAT_ACK'){host.reportPoll(Date.now());return;}
+    if(host.deviceRequired===true)return; // Discord 事件只证明账号，不证明设备。
     const button=name==='INTERACTION_CREATE';
     if(name!=='MESSAGE_CREATE'&&!button)return;
     if(button&&(msg?.type!==3||msg.application_id!==applicationId||msg.data?.component_type!==2||
@@ -111,7 +112,7 @@ export function createDiscordAdapter(config,getOwners,io={}) {
     await rest('PATCH','/webhooks/'+applicationId+'/'+encodeURIComponent(interaction)+'/messages/@original',{content:text,allowed_mentions:safeMentions},false);
   }
   return {
-    id:'discord',account:applicationId,owners,
+    id:'discord',account:applicationId,connectionId:'discord:'+applicationId,deviceGroups:[...channels].map(id=>'guild-'+id),owners,
     capabilities:{edit:true,buttons:true,typing:true,streaming:false},
     entryDefaults:()=>({streaming:false,selected:{reply:'final',progress:'off'},source:{reply:'部署',progress:'部署'}}),
     showProgress:()=>false,

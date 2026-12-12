@@ -1,3 +1,5 @@
+import { checkArtifact, taskOutcome, validateArtifact } from './outcomes.js';
+import { visibleText } from '@junjiangao/assistant-runtime/turn';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -8,7 +10,7 @@ import { truncate } from '@junjiangao/assistant-runtime/util';
 
 /** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'}} Task */
+/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,stopReason?:string,artifact?:import('./outcomes.js').Artifact,evidence?:import('./outcomes.js').Evidence,receiptId?:string,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'|'partial'|'rejected'}} Task */
 /** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>,diagnostic?:string}} TaskOutcome */
 /** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>,reply?:(text:string)=>void}} TaskActivation */
 /** @typedef {{controller:AbortController, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
@@ -27,7 +29,7 @@ function pendingWebResult(task) {
   return task.delivery === 'pending' && TERMINAL.has(task.state) && resultDelivery(task) === 'readback';
 }
 
-/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string}>,prepareWorkspace?:(role:Task['role'])=>string,attachWorkspace?:(childId:string,role:Task['role'],cwd:string)=>Promise<void>,logger:{warn:(text:string)=>void}}} deps */
+/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string,receiptId?:string,delivery?:'sent'|'unknown'|'partial'|'rejected'}>,prepareWorkspace?:(role:Task['role'])=>string,attachWorkspace?:(childId:string,role:Task['role'],cwd:string)=>Promise<void>,logger:{warn:(text:string)=>void}}} deps */
 export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger, prepareWorkspace, attachWorkspace }) {
   const path = join(dir, 'tasks.json');
   /** @type {Task[]} */
@@ -69,8 +71,9 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     try {
       if (!(await isReachable(task)) || closed || !authorized(task)) return;
       set(task.id, { delivery: 'sending' });
-      const outcome = await send(task, '任务 ' + task.id + ' · ' + task.state + '\n' + (task.result ?? ''));
-      set(task.id, { delivery: outcome.messageId ? 'sent' : 'unknown' });
+      const view = taskOutcome(task);
+      const outcome = await send(task, '任务 ' + task.id + ' · ' + view.execution + ' · 产物' + view.artifact + '\n' + (task.result ?? ''));
+      set(task.id, { delivery: outcome.delivery ?? (outcome.messageId ? 'sent' : 'unknown'), receiptId:outcome.receiptId });
     } catch {
       logger.warn('任务 ' + task.id + ' 的投递状态待核对');
       if (get(task.id)?.delivery === 'sending') {
@@ -106,6 +109,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     /** @type {TaskState} */
     let state = 'failed';
     let result = '任务启动失败';
+    let nativeReason, evidence;
     try {
       const resolved = await ctx.get('sessionController').resolveAgent(task.parentId);
       signal.throwIfAborted();
@@ -116,6 +120,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       const prompt = [
         role.description === undefined ? undefined : '角色职责：' + role.description,
         '任务：' + task.prompt,
+        task.artifact?.kind === 'file' ? '交付文件（相对工作区）：'+task.artifact.path : task.artifact ? '交付正文：请直接给出最终结果。' : undefined,
         task.constraints?.length ? '约束\n- ' + task.constraints.join('\n- ') : undefined,
         task.acceptance?.length ? '验收项\n- ' + task.acceptance.join('\n- ') : undefined,
         prerequisites?.length ? '前置任务交付\n' + prerequisites.join('\n\n') : undefined
@@ -131,6 +136,12 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       const scoped = policy.isolated || (role.cwd !== undefined && agents?.create !== undefined &&
         (typeof parentCwd !== 'string' || canonicalWorkspacePath(parentCwd) !== role.cwd));
       if (!scoped && !subagents?.startActivation) throw new Error('DSH 委派服务不可用');
+      // Resolving a cold parent can outlive the original pairing. Recheck at
+      // the actual activation boundary, not only when the queue was scanned.
+      if (!authorized(task)) {
+        result = '任务入口授权已撤销，未启动委派。';
+        return;
+      }
       /** @type {TaskActivation} */
       const activation = scoped
         ? await startRoleTaskSession({ agents, parent: resolved.agent, task, cwd, prompt, signal, policy, maxDepth })
@@ -148,6 +159,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       const outcomePromise = activation.result;
       // DSH 同时提供 result 和 dispose，落盘异常时也必须结算这两条路径。
       outcomePromise.catch(() => {});
+      if (!signal.aborted && !authorized(task)) abortRun(run,'cancelled');
       if (signal.aborted) await disposeActivation(run);
       else {
         set(task.id, { state: 'running' });
@@ -157,9 +169,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       }
       result = '任务执行失败';
       const outcome = await outcomePromise;
-      result = truncate((outcome.output ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('\n'), 12000);
-      if (!result) result = typeof outcome.diagnostic === 'string' ? outcome.diagnostic.slice(0, 1000) : String(outcome.stopReason);
-      state = outcome.stopReason === 'completed' ? 'completed' : 'failed';
+      nativeReason = outcome.stopReason;
+      const text = visibleText(outcome.output ?? []);
+      result = truncate(text,12000);
+      if (!result) result = typeof outcome.diagnostic === 'string' ? outcome.diagnostic.slice(0, 1000) : '没有可回读的终稿。';
+      state = nativeReason === 'completed' ? 'completed' : nativeReason === 'aborted' ? 'cancelled' :
+        nativeReason === 'interrupted' ? 'unknown' : 'failed';
+      if (state === 'completed' && !signal.aborted) evidence = checkArtifact(task,text);
     } catch (error) {
       const code = /** @type {any} */ (error)?.code;
       if (typeof code === 'string' && /^[A-Z_0-9/-]{1,80}$/iu.test(code)) result += '（' + code + '）';
@@ -183,7 +199,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
         state = 'unknown';
         result = 'DSH 未确认任务已停止，请核对原会话和工作区。';
       }
-      try { set(task.id, { state, result, delivery: resultDelivery(task) }); }
+      try { set(task.id, { state, result, stopReason:nativeReason, evidence, delivery: resultDelivery(task) }); }
       finally { active.delete(task.id); }
     }
   }
@@ -195,7 +211,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (task.delivery === 'pending' && !deliveries.has(task.id)) deliveries.set(task.id, publish(task));
       if (task.state !== 'queued' || active.size >= 3) continue;
       const dependencies = task.dependsOn?.map(get) ?? [];
-      if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && prior.state !== 'completed'))) {
+      if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && (prior.state !== 'completed' || prior.artifact && prior.evidence !== 'readable')))) {
         set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: resultDelivery(task) });
         continue;
       }
@@ -223,6 +239,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (closed) throw new Error('任务调度正在关闭');
       const previous = tasks.find((task) => task.requestId === input.requestId);
       if (previous) return previous.id;
+      if (input.artifact !== undefined) validateArtifact(input.artifact);
       if (tasks.filter((task) => !TERMINAL.has(task.state)).length >= 50) throw new Error('任务队列已满');
       for (const id of input.dependsOn ?? []) {
         const prior = get(id);
@@ -255,6 +272,16 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     list(route, owner) {
       return tasks.filter((task) => task.owner === owner && task.route.channel === route.channel &&
         task.route.account === route.account && task.route.chatId === route.chatId && task.route.threadId === route.threadId);
+    },
+    /** @param {Task} task */
+    async retryDelivery(task) {
+      const current = get(task.id);
+      if (closed || upgradeFenced || !current?.receiptId || !authorized(current) || deliveries.has(task.id) ||
+          (current.delivery !== 'partial' && current.delivery !== 'rejected')) return false;
+      const attempt = publish(current);
+      deliveries.set(task.id, attempt);
+      await attempt;
+      return get(task.id)?.delivery === 'sent';
     },
     /** @param {Task} task */
     async cancel(task) {
