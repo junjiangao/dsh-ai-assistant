@@ -1,3 +1,4 @@
+import { readTurn, visibleSteps, stopNotice } from '@junjiangao/assistant-runtime/turn';
 import { ASSISTANT_WORKSPACE_TITLE, createSessionInWorkspace } from '@junjiangao/assistant-runtime/workspace';
 import { systemClock } from './clock.js';
 
@@ -35,15 +36,23 @@ export async function runOnce({ ctx, task, timeoutMs, workspaceDir, stdout, stde
   const sessionId = /** @type {string} */ (bound.created.sessionId);
   stderr.write(`dsh: 一次性回合（session ${sessionId}）\n`);
 
-  /** @type {{ reason?: any }} */
-  const terminal = {};
+  /** @type {{ turn?:number, fromSeq?:number, toSeqExclusive?:number, reason?:any }} */
+  let active = {};
   /** @type {() => void} */
   let stopListener = () => {};
   const turnEnded = new Promise((resolve) => {
     stopListener = ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
       if (session?.id !== sessionId) return;
-      if (event.type !== 'turn/end') return;
-      terminal.reason = event.data?.reason;
+      // Child settlement can wake the parent before waitForTreeWork returns.
+      // Output and terminal reason must belong to the same final parent turn.
+      if (event.type === 'turn/start') {
+        active = {turn:event.data?.turn,fromSeq:event.seq};
+        return;
+      }
+      if (event.type !== 'turn/end' || (active.turn !== undefined && active.turn !== event.data?.turn)) return;
+      active.turn = event.data?.turn;
+      active.toSeqExclusive = event.seq === undefined ? undefined : event.seq + 1;
+      active.reason = event.data?.reason;
       resolve(undefined);
     }, { global: true });
   });
@@ -87,21 +96,24 @@ export async function runOnce({ ctx, task, timeoutMs, workspaceDir, stdout, stde
 
     const sessionsService = ctx.get('sessions');
     const session = sessionsService?.get(sessionId) ?? agent?.session;
-    const folded = session === undefined ? { text: '' } : foldLastTurn(session);
+    const terminal = {...active};
+    const {events,complete}=await readTurn(session,terminal.turn,terminal);
+    const folded=foldLastTurn(events);
     // 一次性进程说走就走：不 flush 的话这一轮的事件不会落进 JSONL（会话也就查不到）。
     if (sessionsService !== undefined && session !== undefined) {
       await sessionsService.flush?.(session).catch?.(() => undefined);
     }
+    if (!complete) stderr.write('dsh: 回合记录不完整，请核对原会话。\n');
     const text = folded.text.trim();
     if (text !== '') stdout.write(`${text}\n`);
     const reason = terminal.reason ?? folded.reason;
     if (reason?.kind === 'error') {
       stderr.write(`dsh: ${reason.error?.code ?? 'ERROR'}: ${reason.error?.message ?? '回合失败'}\n`);
-    } else if (reason?.kind === 'interrupted') {
-      stderr.write('dsh: 回合被中断\n');
+    } else if (stopNotice(reason?.kind)) {
+      stderr.write('dsh: ' + stopNotice(reason?.kind) + '\n');
     }
     return {
-      exitCode: reason?.kind === 'completed' ? 0 : 1,
+      exitCode: complete && reason?.kind === 'completed' ? 0 : 1,
       text,
       sessionId,
       ...(reason === undefined ? {} : { reason })
@@ -114,34 +126,13 @@ export async function runOnce({ ctx, task, timeoutMs, workspaceDir, stdout, stde
 
 /**
  * 取最后一轮的助手正文（多步之间用空行分隔），以及该轮的结束原因。
- * @param {{ snapshotEvents: (from?: number, to?: number) => any[] }} session
+ * @param {readonly any[]} events
  * @returns {{ text: string, reason?: any }}
  */
-export function foldLastTurn(session) {
-  const events = session.snapshotEvents();
-  let startIndex = -1;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    if (events[index]?.type === 'turn/start') {
-      startIndex = index;
-      break;
-    }
-  }
-  if (startIndex < 0) return { text: '' };
-  /** @type {Map<number, string>} */
-  const steps = new Map();
-  /** @type {any} */
-  let reason;
-  for (const event of events.slice(startIndex)) {
-    if (event.type === 'turn/end') reason = event.data?.reason;
-    if (event.type !== 'assistant/message') continue;
-    const step = typeof event.data?.step === 'number' ? event.data.step : 0;
-    const text = (event.data.message?.content ?? [])
-      .filter((/** @type {{ type: string }} */ block) => block.type === 'text')
-      .map((/** @type {{ text?: string }} */ block) => block.text ?? '')
-      .join('');
-    if (text.trim() === '') continue;
-    steps.set(step, steps.has(step) ? `${steps.get(step)}\n\n${text}` : text);
-  }
-  const text = [...steps.entries()].sort(([left], [right]) => left - right).map(([, value]) => value).join('\n\n');
-  return { text, ...(reason === undefined ? {} : { reason }) };
+export function foldLastTurn(events) {
+  const start=events.findLastIndex(event=>event.type==='turn/start');
+  if (start < 0) return {text:''};
+  const {steps}=visibleSteps(events.slice(start), events[start].data?.turn);
+  const reason=events.slice(start).findLast(event=>event.type==='turn/end')?.data?.reason;
+  return {text:[...steps.values()].join('\n\n'), ...(reason ? {reason} : {})};
 }

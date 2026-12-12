@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { apply as compose } from '../../channel-core/test/support/composed.js';
+import { inboundEvent } from '../../channel-core/test/support/core.js';
+import { createFakeAdapter, createFakeDsh } from '../../channel-core/test/support/fake-dsh.js';
+import { apply as memory } from '../src/index.js';
+
+test('默认群、话题和未分类入口与私人 Markdown 隔离，轮换只延续本入口', async t => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  const sections = new Map(), tools = new Map();
+  fake.ctx.tools = { register(tool) { tools.set(tool.name, tool); return () => {}; } };
+  fake.ctx.systemPrompt = { section(row) { sections.set(row.name, row); return () => {}; } };
+  compose(fake.ctx, { home: fake.home, owners: { telegram: ['7'] } });
+  memory(fake.ctx, { home: fake.home });
+  const adapter = createFakeAdapter();
+  const host = fake.ctx.get('channelCore').registerAdapter(adapter.adapter);
+  await adapter.adapter.start(host);
+  const send = (text, event) => host.ingest(inboundEvent({ text, ...event }));
+  const dm = { chatId: '7', chatType: 'private' };
+  const group = { chatId: '-100', chatType: 'supergroup', threadId: '5', isForum: true };
+  await send('/new', dm);
+  const update = (id, content) => tools.get('memory_update').execute(
+    { mode: 'append', target: 'user', content }, { agent: { id } });
+  const read = id => tools.get('memory_read').execute({ target: 'user' }, { agent: { id } }).files[0].content;
+  const prompt = id => sections.get('assistant:memory').text({ session: { id } });
+  update('session-1', '私人偏好');
+  assert.match(prompt('session-1'), /私人偏好/u);
+  await send('/new', group);
+  await send('/whoami', group);
+  assert.match(adapter.lastText(), /仅当前入口.*Hindsight 未开启/u);
+  assert.equal(read('session-2'), '');
+  assert.doesNotMatch(prompt('session-2'), /私人偏好/u);
+  update('session-2', '五号话题');
+  await send('/new', group);
+  assert.match(prompt('session-3'), /五号话题/u);
+  await send('/new', { ...group, threadId: '6' });
+  await send('/new', { chatId: 'other' });
+  for (const id of ['session-4', 'session-5']) assert.equal(read(id), '');
+  assert.equal(readFileSync(join(fake.home, 'memory', 'USER.md'), 'utf8'), '私人偏好\n');
+});

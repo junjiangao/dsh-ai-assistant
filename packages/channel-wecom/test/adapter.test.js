@@ -10,7 +10,7 @@ import { createSimulatedTransport } from '../src/transport.js';
 import { createFakeHost, sleep } from './support/fake-host.js';
 
 /**
- * @param {{ entries?: any[], pollIntervalMs?: number, failIngest?: number, requestTtlMs?: number, inboxDir?: string, simDir?: string, clock?: { now: () => number } }} [options]
+ * @param {{ entries?: any[], pollIntervalMs?: number, failIngest?: number, requestTtlMs?: number, inboxDir?: string, simDir?: string, deviceRequired?: boolean, clock?: { now: () => number } }} [options]
  */
 async function harness({
   entries = [],
@@ -19,6 +19,7 @@ async function harness({
   requestTtlMs = 600000,
   inboxDir,
   simDir,
+  deviceRequired = false,
   clock: injectedClock
 } = {}) {
   let now = 1000;
@@ -41,7 +42,7 @@ async function harness({
     normalize: (/** @type {any} */ json) => normalizeBridgeMessage(json, { channel: 'wecom', account: 'default' }),
     logger: { info: () => {}, warn: () => {}, error: () => {} }
   });
-  const host = createFakeHost({ failIngest });
+  const host = { ...createFakeHost({ failIngest }), deviceRequired };
   await adapter.start(host);
   return { sim, inbox, transport, adapter, host, clock, advance };
 }
@@ -59,6 +60,15 @@ function appendInbox(dir, entry) {
 const APPROVAL_BUTTONS = [[{ label: '批准一次', data: 'ap:nonce-1:y' }], [{ label: '拒绝', data: 'ap:nonce-1:n' }]];
 
 describe('企业微信适配器（收件箱与短号交互）', () => {
+  it('设备专用模式只确认原生回调，不把正文或附件写入收件箱', async () => {
+    const h = await harness({ deviceRequired: true });
+    try {
+      const receipt = await h.adapter.accept({ id: 'w-strict', userId: 'zhangsan', text: '你好', attachments: [{ kind: 'document', name: 'notes.txt' }] });
+      assert.deepEqual(receipt, {ok:true, skipped:true});
+      assert.equal(h.inbox.pendingCount, 0);
+      assert.deepEqual(h.host.ingested, []);
+    } finally { await h.adapter.stop(); }
+  });
   it('声明不能编辑消息、不用键盘：core 因此只发终稿', async () => {
     const h = await harness();
     try {

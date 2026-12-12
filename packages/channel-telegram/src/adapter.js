@@ -318,9 +318,12 @@ export function createTelegramAdapter({
    */
   async function start(registered) {
     polling = new AbortController();
-    loop = runLoop(registered, polling.signal);
+    // 只有伴随客户端的设备证明可进入业务；Bot API 更新没有设备身份。
+    loop = registered.deviceRequired === true ? Promise.resolve() : runLoop(registered, polling.signal);
     // 启动时做一次探活：心跳里的 lastGetMeOk 不该等到第一次出站才有值。
-    void probe().then((result) => registered.reportHealth({ ok: result.ok, ...(result.detail === undefined ? {} : { detail: result.detail }) }));
+    void probe().then((result) => registered.reportHealth({ ok: result.ok,
+      ...(registered.deviceRequired === true ? { state: 'device-only' } : {}),
+      ...(result.detail === undefined ? {} : { detail: result.detail }) }));
     await Promise.resolve();
   }
 

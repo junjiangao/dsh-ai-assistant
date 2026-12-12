@@ -1,7 +1,9 @@
+import { readTurn, visibleSteps, stopNotice } from '@junjiangao/assistant-runtime/turn';
 import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
 import { sendDocuments } from './attachment-delivery.js';
 import { authorizedAdapter } from './authorized-adapter.js';
 import { parseRouteKey } from './util.js';
+import { deliverTask } from './task-delivery.js';
 import { deliverSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
@@ -541,8 +543,8 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   /**
    * @param {import('./protocol.js').ChatRef & { channel: string, account?:string }} chat
    * @param {string} text
-   * @param {{ buttons?: import('./protocol.js').Button[][], throws?: boolean, owner?:string }} [options]
-   * @returns {Promise<{ messageId?: string }>}
+   * @param {{ buttons?: import('./protocol.js').Button[][], throws?: boolean, owner?:string, task?:import('./task-delivery.js').TaskReference }} [options]
+   * @returns {Promise<Partial<import('./task-delivery.js').TaskReceipt>>}
    */
   async function sendDirect(chat, text, options = {}) {
     const current = adapterFor(chat.channel);
@@ -558,6 +560,13 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     }
     const chunks = splitForDelivery(text, config);
     const chatKey = chatKeyOf(chat);
+    if (options.task) {
+      const stores = storeFor?.(chat.channel);
+      if (!stores || !owner || (authorize && !authorize(route,owner))) throw new Error('任务投递入口不可用');
+      return await deliverTask({reference:options.task, routeKey:routeKey(route), text,
+        chunks:chunks.map((chunk,index) => chunkText(index,chunks.length,chunk)),
+        ledger:stores.ledger, adapter, chat, pacer, key:chatKey});
+    }
     try {
       /** @type {{ messageId?: string }} */
       let last = {};
@@ -851,7 +860,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
   }
 
   /**
-   * @param {{ id: string, snapshotEvents?: (from?: number, to?: number) => any[], seq?: number }} session
+   * @param {{ id:string, readEvents?:(from?:number,to?:number)=>Promise<readonly any[]>, snapshotEvents?:(from?:number,to?:number)=>readonly any[], seq?:number }} session
    * @param {{ type: string, data?: any, seq?: number }} event
    * @returns {Promise<void>}
    */
@@ -897,6 +906,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       const kind = turnKind(sessionId, resolved.routeKey);
       const started = beginTurn(resolved, sessionId, turn, kind);
       started?.tools.clear();
+      if (started && Number.isSafeInteger(event.seq)) started.fromSeq = event.seq;
       state.setTurn(resolved.routeKey, turn);
       heartbeat.update({ inFlight: state.inFlightCount });
       return;
@@ -1004,8 +1014,12 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       stopTyping(current);
       current.tools.clear();
       const reason = event.data?.reason ?? { kind: 'completed' };
-      const summary = finalTextOf(session, turn, current, reason);
-      const usage = usageFooter(session, turn, current.presentation?.policy.usage ?? 'off');
+      const {events,complete} = await readTurn(session,turn,{
+        fromSeq:current.fromSeq, toSeqExclusive:event.seq === undefined ? undefined : event.seq+1
+      });
+      const summary = finalTextOf(events, turn, current, reason) +
+        (complete ? '' : '\n\n⚠️ 本轮记录过长或不可用，完整结果请回原会话核对。');
+      const usage = usageFooter(complete ? events : [], turn, current.presentation?.policy.usage ?? 'off');
       const finalText = [summary, usage].filter(Boolean).join('\n\n');
       const chunks = await adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
         ?? splitForDelivery(finalText, config);
@@ -1196,6 +1210,11 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       if (retry && candidate.routeKey !== retry.routeKey) continue;
       for (const entry of candidate.stores.ledger.all()) {
         if (entry.routeKey !== candidate.routeKey) continue;
+        // The task ledger owns retries; a process restart must never publish on its behalf.
+        if (entry.kind === 'task') {
+          if (!retry && entry.state === 'open') await candidate.stores.ledger.abandon(entry.id,'task-unknown');
+          continue;
+        }
         // An interrupted document operation never repeats itself or the already delivered body.
         if (!retry && candidate.route.channel !== 'telegram' && !entry.tombstone &&
             (entry.state === 'open' || (entry.state === 'aborted' && entry.abandonReason === 'attachment-incomplete')) &&
@@ -1403,6 +1422,7 @@ async function draftRecord(delivery, patch) {
  * @property {Promise<{ id: string }>} ledgerReady
  * @property {import('./stores.js').ChannelStores} stores
  * @property {number} turn
+ * @property {number} [fromSeq] 本回合开始事件的序号；恢复时可能不可用
  * @property {import('./reactions.js').ReactionHandle[]} reactions 认领到的回执表情句柄（同一回合多条输入各一枚；终稿/异常/撤销时全部 clear）
  * @property {number} currentStep 本回合最近一个 `start` 帧的步号；`chunk` 帧不带 step 时归位到它
  * @property {'user'|'unattended'} kind
@@ -1465,10 +1485,10 @@ function progressLine(delivery) {
   return '⏳ 正在执行 ' + names.slice(0, 3).join('、') + (names.length > 3 ? ' 等…' : '…');
 }
 
-/** @param {any} session @param {number} turn @param {import('./entry-settings.js').EntryPolicy['usage']} level */
-function usageFooter(session, turn, level) {
+/** @param {any[]} events @param {number} turn @param {import('./entry-settings.js').EntryPolicy['usage']} level */
+function usageFooter(events, turn, level) {
   if (level === 'off') return '';
-  const usage = sessionUsage({ session }, turn);
+  const usage = sessionUsage(events, turn);
   if (!usage.calls) return '';
   const total = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
   return level === 'compact' ? '本轮用量 · ' + total + ' tokens' :
@@ -1478,33 +1498,14 @@ function usageFooter(session, turn, level) {
 
 /**
  * 从**持久日志**取终稿：比流式草稿可靠（流可能丢帧、可能重试）。
- * @param {{ snapshotEvents?: (from?: number, to?: number) => any[] }} session
+ * @param {readonly any[]} events
  * @param {number} turn
  * @param {Delivery} delivery
  * @param {{ kind: string, error?: { code?: string, message?: string } }} reason
  * @returns {string}
  */
-export function finalTextOf(session, turn, delivery, reason) {
-  /** @type {Map<number, string>} */
-  const steps = new Map();
-  let lastCommittedStep = -1;
-  if (typeof session.snapshotEvents === 'function') {
-    for (const event of session.snapshotEvents()) {
-      if (event.type !== 'assistant/message') continue;
-      if (event.data?.turn !== turn) continue;
-      const step = typeof event.data.step === 'number' ? event.data.step : 0;
-      lastCommittedStep = Math.max(lastCommittedStep, step);
-      const blocks = event.data.message?.content ?? [];
-      // 工具步骤的公开旁白是进度，不是回答；即使仅最后回答或回合中止也不把它兜底成终稿。
-      if (blocks.some((/** @type {any} */ block) => block?.type === 'tool-call')) continue;
-      const text = blocks
-        .filter((/** @type {{type: string}} */ block) => block.type === 'text')
-        .map((/** @type {{text?: string}} */ block) => block.text ?? '')
-        .join('');
-      if (text.trim() === '') continue;
-      steps.set(step, steps.get(step) === undefined ? text : `${steps.get(step)}\n\n${text}`);
-    }
-  }
+export function finalTextOf(events, turn, delivery, reason) {
+  const {steps,lastCommittedStep} = visibleSteps(events, turn);
   // 后续步骤有时在提交 assistant/message 前被中断。只从尚未提交的步骤补回可见文本，
   // 不用整条草稿兜底，以免把已提交的工具步骤旁白或被重试取代的残句重新放回终稿。
   for (const [step, partial] of delivery.steps) {
@@ -1516,8 +1517,8 @@ export function finalTextOf(session, turn, delivery, reason) {
     const code = reason.error?.code ?? 'ERROR';
     const message = reason.error?.message ?? '回合失败';
     text = `${text === '' ? '' : `${text}\n\n`}⚠️ 回合失败：${code} ${message}`.trim();
-  } else if (reason.kind === 'interrupted') {
-    text = `${text === '' ? '' : `${text}\n\n`}⚠️ 本回合被中断`.trim();
+  } else if (stopNotice(reason.kind)) {
+    text = [text,'⚠️ ' + stopNotice(reason.kind)].filter(Boolean).join('\n\n');
   }
   if (text.trim() === '') text = `（回合结束，无输出；reason=${reason.kind}）`;
   return text;

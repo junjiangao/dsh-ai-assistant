@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 /** @typedef {import('./protocol.js').ChannelAdapter} Adapter */
 /** @typedef {import('./protocol.js').ChannelHost} Host */
 /** @typedef {(request:Record<string,any>)=>Promise<any>} Rpc */
-/** @typedef {{id:string,account:string,owners?:string[],methods:string[],capabilities?:Adapter['capabilities'],entryDefaults?:import('./entry-settings.js').EntryDefaults,showProgress?:boolean}} Description */
+/** @typedef {{id:string,account:string,connectionId?:string,deviceChats?:string[],deviceGroups?:string[],owners?:string[],methods:string[],capabilities?:Adapter['capabilities'],entryDefaults?:import('./entry-settings.js').EntryDefaults,showProgress?:boolean}} Description */
 
 /** The transport owner explicitly mounts the real plugins. An incorrectly configured worker
  * must never start a second poller, HTTP listener or websocket as a fallback.
@@ -35,7 +35,7 @@ function proxyAdapter(spec,call) {
   if (!spec || !spec.id || !spec.account || !Array.isArray(spec.methods) ||
       !['send','edit','probe'].every(method=>spec.methods.includes(method))) throw Error('网关适配器契约不完整');
   /** @type {Record<string,any>} */
-  const adapter = {id:spec.id,account:spec.account,owners:spec.owners,capabilities:spec.capabilities,
+  const adapter = {id:spec.id,account:spec.account,connectionId:spec.connectionId,deviceChats:spec.deviceChats,deviceGroups:spec.deviceGroups,owners:spec.owners,capabilities:spec.capabilities,
     start:async()=>{},stop:async()=>{}};
   if(spec.entryDefaults) adapter.entryDefaults=()=>spec.entryDefaults;
   if(typeof spec.showProgress==='boolean')adapter.showProgress=()=>spec.showProgress;
@@ -64,9 +64,9 @@ function proxyAdapter(spec,call) {
 
 /** Only instantiated in the active daemon. The detached candidate never creates a core,
  * asks for the adapter inventory or acquires a dispatch generation.
- * @param {{rpc:Rpc,generation:string,registerAdapter:(adapter:Adapter,defer?:(activate:()=>void)=>void)=>Host,isReady?:(id:string)=>boolean,
+ * @param {{rpc:Rpc,generation:string,deviceRequired?:boolean,registerAdapter:(adapter:Adapter,defer?:(activate:()=>void)=>void)=>Host,isReady?:(id:string)=>boolean,
  * isIdle?:()=>boolean,onFence?:(fenced:boolean)=>void,onBlocked?:(error:unknown)=>void,report:(error:unknown)=>void,readyTimeoutMs?:number,drainTimeoutMs?:number,idleMs?:number}} options */
-export function createGatewayWorker({rpc,generation,registerAdapter,isReady=()=>true,isIdle=()=>false,onFence=()=>{},report,onBlocked=report,readyTimeoutMs=15000,drainTimeoutMs=15000,idleMs=125}) {
+export function createGatewayWorker({rpc,generation,deviceRequired=false,registerAdapter,isReady=()=>true,isIdle=()=>false,onFence=()=>{},report,onBlocked=report,readyTimeoutMs=15000,drainTimeoutMs=15000,idleMs=125}) {
   /** @type {Map<string,{host:Host,spec:Description}>} */
   const channels=new Map();
   let state='idle',closing=false,claimed=false;
@@ -157,13 +157,14 @@ export function createGatewayWorker({rpc,generation,registerAdapter,isReady=()=>
           if(!['ECONNREFUSED','ENOENT'].includes(/** @type {any} */(error).code))throw error;
         }
         if(catalog && catalog.version!==1)throw Error('IM 网关协议版本不兼容');
+        if(catalog && (catalog.deviceRequired===true)!==deviceRequired)throw Error('独立入口与工作进程设备模式不一致，请在本机停稳后一起升级。');
         const expected=catalog?.channels;
         if(Array.isArray(expected) && expected.length && Array.isArray(inventory) && inventory.length===expected.length &&
           expected.every(entry=>inventory.some(item=>item.id===entry.id && item.account===entry.account)))break;
         if(Date.now()>=deadline)throw Error('等待完整网关入口清单超时，请本地检查服务');
         await delay(idleMs,undefined,{signal:idle.signal}).catch(()=>{});
       }
-      await request('claim',{pid:process.pid});claimed=true;
+      await request('claim',{pid:process.pid,...(deviceRequired?{deviceRequired:true}:{})});claimed=true;
       const topology=await request('status');
       fenced=topology?.fenced===true;onFence(fenced);
       if(!Array.isArray(inventory)||!inventory.length)throw Error('入口没有可注册的通道');

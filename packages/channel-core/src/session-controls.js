@@ -22,6 +22,11 @@ export function createSessionControls(ctx) {
       };
     },
     ...createSessionModel(ctx),
+    /** @param {string} id @returns {string | undefined} */
+    memoryLabel(id) {
+      try { return ctx.get('assistantMemory')?.scopeLabel?.(id); }
+      catch { return '无法确认记忆范围'; }
+    },
     /** 读取宿主已提交的选择，不为查询恢复 Agent。页头仅代表初始值。
      * @param {string} id @param {string} [fallback] @returns {Promise<string | undefined>} */
     async preset(id, fallback) {
@@ -53,17 +58,6 @@ export function createSessionControls(ctx) {
     async running(id) {
       const listing = await ctx.get('sessionController').list?.({}, AbortSignal.timeout(8000));
       return listing?.items?.some((/** @type {any} */ item) => item.sessionId === id && item.running === true) ?? false;
-    },
-    /** @param {string} name @param {any} agent */
-    permissionAllowed(name, agent) {
-      // IM 仅接受常用沙箱预设，并沿用部署可见的原始策略。
-      const policy = ctx.get('permissionPresets');
-      if (!policy?.names?.includes(name)) return false;
-      const preset = policy.resolve(name);
-      const current = policy.current(agent.session);
-      if (name === 'workspace-write' && current !== 'workspace-write') return false;
-      return preset !== undefined && ((name === 'read-only' && preset.sandbox === 'read-only' && preset.approval === 'ask') ||
-        (name === 'workspace-write' && preset.sandbox === 'workspace-write' && preset.approval === 'ask'));
     }
   };
 }

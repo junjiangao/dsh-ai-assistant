@@ -59,8 +59,12 @@ export function apply(ctx, rawConfig = {}) {
     }
   });
 
+  const botId = config.transport === 'http' ? /^(\d+):/u.exec(config.token)?.[1] : undefined;
   /** @type {import('@junjiangao/channel-core').ChannelAdapter} */
   const adapter = { ...transportAdapter,
+    ...(config.allowedChats.length ? {deviceChats:config.allowedChats}:{}),
+    ...(config.groupTrigger==='off' ? {deviceGroups:[]}:{}),
+    ...(botId ? {connectionId:'telegram:'+botId} : {}),
     owners:(process.env.TELEGRAM_OWNER_ID ?? '').split(',').map(value=>value.trim()).filter(Boolean),
     entryDefaults: () => {
     const current = replies.read();

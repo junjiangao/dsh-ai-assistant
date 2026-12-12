@@ -22,6 +22,23 @@ export function checkSocketPath(path) {
   return path;
 }
 
+/** Keep the platform rejection code separate from the gateway error code.
+ * Never serialize an adapter's whole error (it may carry request metadata).
+ * @param {any} error */
+export function gatewayFailure(error) {
+  return {ok:false,error:error?.message || '入口请求失败',published:error?.published,code:error?.code,
+    telegramCode:Number.isInteger(error?.telegramCode) ? error.telegramCode : undefined,
+    retryAfterMs:Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs : undefined};
+}
+
+/** @param {any} reply */
+export function gatewayValue(reply) {
+  if (!reply.ok) throw Object.assign(Error(reply.error || '入口调用失败'),{
+    published:reply.published,code:reply.code,telegramCode:reply.telegramCode,retryAfterMs:reply.retryAfterMs
+  });
+  return reply.value;
+}
+
 /** @param {string} path */
 export function createGatewayClient(path) {
   checkSocketPath(path);
@@ -30,9 +47,7 @@ export function createGatewayClient(path) {
     return new Promise((resolve, reject) => {
       const req = request({socketPath:path,method:'POST',path:'/rpc',agent:false}, async res => {
         try {
-          const reply=await read(res);
-          if (!reply.ok) throw Object.assign(Error(reply.error || '入口调用失败'), {published:reply.published,code:reply.code,retryAfterMs:reply.retryAfterMs});
-          resolve(reply.value);
+          resolve(gatewayValue(await read(res)));
         } catch (error) { reject(error); }
       });
       req.on('error', error => reject(Object.assign(error,{published:'unknown'})));
@@ -67,8 +82,7 @@ export async function listenGateway(path,handle) {
       const value=await handle(await read(req));
       res.end(JSON.stringify({ok:true,value:value??null}));
     } catch(failure) {
-      const error=/** @type {any} */(failure);
-      res.end(JSON.stringify({ok:false,error:error.message || '入口请求失败',published:error.published,code:error.code,retryAfterMs:Number.isFinite(error.retryAfterMs)?error.retryAfterMs:undefined}));
+      res.end(JSON.stringify(gatewayFailure(failure)));
     }
   });
   await new Promise((resolve,reject)=>{

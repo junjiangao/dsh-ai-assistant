@@ -34,7 +34,7 @@ export function matchRoleBinding(event, bindings) {
     if (row.channel !== event.channel || row.account !== event.account) continue;
     if (row.chatId === undefined) { instance = row; continue; }
     const thread = event.threadId ?? (event.isForum === true ? '1' : undefined);
-    if (row.chatId === event.chatId && row.threadId === thread) return row;
+    if (row.chatId === (event.policyChatId ?? event.chatId) && row.threadId === thread) return row;
   }
   return instance;
 }

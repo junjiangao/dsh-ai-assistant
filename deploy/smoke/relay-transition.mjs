@@ -36,7 +36,8 @@ function routes(state) {
   const keys = rows.map(x => JSON.stringify([x.id,x.account])).sort();
   return new Set(keys).size === keys.length ? keys : undefined;
 }
-const attached = s => s.workerReady === true && typeof s.generation === 'string' && !!s.generation && Number.isSafeInteger(s.workerPid) && s.workerPid > 0 && Number.isSafeInteger(s.gatewayPid) && s.gatewayPid > 0 && s.gatewayPid !== s.workerPid;
+const acceptsDevice = s => !plan.deviceRequired || s.deviceRequired === true;
+const attached = s => acceptsDevice(s) && s.workerReady === true && typeof s.generation === 'string' && !!s.generation && Number.isSafeInteger(s.workerPid) && s.workerPid > 0 && Number.isSafeInteger(s.gatewayPid) && s.gatewayPid > 0 && s.gatewayPid !== s.workerPid;
 const matches = s => JSON.stringify(routes(s)) === JSON.stringify(plan.routes) && attached(s)
   && (!Number(servicePid) || s.workerPid === Number(servicePid));
 const status = () => rpc({ op:'status' });
@@ -53,11 +54,15 @@ try {
   let s = await status();
   if (step === 'snapshot') {
     const readyRoutes = routes(s);
-    const refusal = !attached(s) || s.workerActive !== true ? 'worker_inactive'
+    const refusal = !acceptsDevice(s) ? 'gateway_device_required'
+      : !attached(s) || s.workerActive !== true ? 'worker_inactive'
       : !readyRoutes ? 'accounts_not_ready'
       : s.fenced !== false || s.quarantined !== 0 ? 'handover_pending' : null;
     console.log(JSON.stringify(refusal ? { refusal }
-      : { socket, generation:s.generation, routes:readyRoutes, fenceId:randomUUID() }));
+      : { socket, deviceRequired:s.deviceRequired===true, generation:s.generation, routes:readyRoutes, fenceId:randomUUID() }));
+  } else if (step === 'check-device') {
+    // Recovery may run in a new process, against an independently installed gateway.
+    if (s.deviceRequired !== true) throw Error('独立入口不支持设备配对，已保留恢复点');
   } else if (step === 'drain') {
     if (!matches(s) || s.generation !== generation || s.workerActive !== true || s.fenced !== false || s.quarantined !== 0)
       throw Error('在用 worker/入口已变化，未停服');

@@ -1,3 +1,6 @@
+import { requireDevice } from './device-mode.js';
+import { createDeviceGate, stageDevicePrompt } from './device-gate.js';
+import { startDeviceIpc } from './device-ipc.js';
 import { createGatewayWorker, gatewayWorkerConfig } from './gateway-worker.js';
 export { skipDirectTransport } from './gateway-worker.js';
 import { storeAttachment } from './attachment-store.js';
@@ -27,7 +30,9 @@ import { createQuestions } from './questions.js';
 import { ChatPacer, RateLimitedError } from './rate-limit.js';
 import { RuntimeState } from './runtime.js';
 import { createSessionControls } from './session-controls.js';
-import { mountTemporaryPermissions } from './temporary-permission.js';
+import { createSessionPermission } from './session-permission.js';
+import { isDeviceRoute, verifiedDeviceFor } from './device-gate.js';
+import { mountPermissionInputGuard } from './permission-input.js';
 import { ChannelStores } from './stores.js';
 import { parseRouteKey, routeKey as routeKeyOf, systemClock } from './util.js';
 import { canonicalWorkspacePath, ensureWorkspace, createSessionInWorkspace, attachSessionWorkspace } from './workspace.js';
@@ -87,7 +92,7 @@ export function apply(ctx, rawConfig = {}) { return mount(ctx,rawConfig); }
 
 /** Same plugin entry with injectable local RPC I/O (as with the platform adapters).
  * @param {any} ctx @param {Record<string, unknown>} [rawConfig]
- * @param {{connect?:(socket:string)=>import('./gateway-worker.js').Rpc}} [io] */
+ * @param {{connect?:(socket:string)=>import('./gateway-worker.js').Rpc,startDeviceIpc?:typeof startDeviceIpc}} [io] */
 export function mount(ctx, rawConfig = {}, io={}) {
   // 兜底：patch 层已按启动参数关掉这些行；即便有人手工改了 patch，也不在 --once/--doctor 里起通道。
   const startup = /** @type {any} */ (ctx.get('assistantStartup'));
@@ -97,6 +102,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
   /** @type {ReturnType<typeof createGatewayWorker>|undefined} */
   let gatewayWorker;
   const baseConfig = resolveCoreConfig(rawConfig);
+  const deviceRequired = requireDevice(baseConfig.dshHome,rawConfig.deviceMode);
   const ownerPolicy = createOwnerPolicy(baseConfig.owners);
   const config = Object.freeze({...baseConfig,owners:ownerPolicy.owners});
   const groupPolicies = configuredGroupRouting(rawConfig.groupRouting);
@@ -180,6 +186,34 @@ export function mount(ctx, rawConfig = {}, io={}) {
     })();
   }
   let stopping = false;
+  /** @param {string} id */
+  function registeredDeviceAdapter(id) {
+    const current = registrations.get(id);
+    return current?.active && !current.closing ? current.adapter : undefined;
+  }
+  const deviceGate = deviceRequired ? createDeviceGate(ctx,{
+    home:config.dshHome,
+    adapterFor:registeredDeviceAdapter,
+    maxChars:config.maxPromptChars,
+    parse:text=>commands.parse(text),
+    authorized:ownerPolicy.authorized,
+    available:(admitted=false)=>{
+      const phase = gatewayWorker?.status().state;
+      return !stopping && (!workerConfig || phase==='active' || (admitted && phase==='fenced'));
+    },
+    dispatch:async event=>{
+      const registration = registrations.get(event.channel);
+      if (!registration?.active || registration.closing) return {status:'denied'};
+      return await registration.lifecycle.run(async()=>{
+        await ctx.get('loader')?.await?.();
+        return await serializeEntry(event,async()=>{
+          registration.lifecycle.assertValid();
+          if (!isAuthorized(event)) return {status:'denied'};
+          return await inbound.ingest(event);
+        });
+      });
+    }
+  }) : undefined;
   /** @type {Set<{listener:(id:string)=>void|Promise<unknown>}>} */
   const adapterReadyListeners = new Set();
   /** @type {Map<string,{label:string,read:()=>string|Promise<string>}>} */
@@ -195,6 +229,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
 
   const extensions = createChannelExtensions({reservedCommands:BUILTIN_COMMANDS.map(item=>item.name),now:()=>clock.now(),changed:refreshCommandMenus});
   function refreshCommandMenus() {
+    if (deviceRequired) return;
     for (const [id, owned] of registrations) {
       if (!owned.active || !owned.adapter.setCommandMenu) continue;
       owned.menu = owned.menu.catch(()=>undefined).then(async () => {
@@ -204,9 +239,9 @@ export function mount(ctx, rawConfig = {}, io={}) {
     }
   }
   /** @param {InboundEvent} event */
-  function isAuthorized(event) { return operationIsActive() && adapterFor(event.channel) !== undefined && ownerPolicy.authorized(event,event.userId); }
+  function isAuthorized(event) { return operationIsActive() && adapterFor(event.channel) !== undefined && ownerPolicy.authorized(event,event.userId) && (!deviceGate || deviceGate.authorized(event)); }
   /** @param {import('./entry-settings.js').EntryRoute} route @param {string} [owner] */
-  function authorizeOutbound(route,owner) { return adapterFor(route.channel) !== undefined && ownerPolicy.authorized(route,owner); }
+  function authorizeOutbound(route,owner) { return adapterFor(route.channel) !== undefined && ownerPolicy.authorized(route,owner) && (!deviceGate || !!deviceGate.recipient(route,owner)); }
 
 
   /**
@@ -299,9 +334,9 @@ export function mount(ctx, rawConfig = {}, io={}) {
   const roleWorkspaces=serviceFacade(()=>roleService()?.workspaces,defaultWorkspaces);
   const entrySettings = createEntrySettings(join(config.channelsDir, 'entry-settings.json'), logger.warn);
   const sessionControls = createSessionControls(ctx);
-  const temporaryPermissions = mountTemporaryPermissions(ctx, {
-    presets: rawConfig.temporaryPermissionPresets ?? [], now: clock.now, warn: logger.warn
-  });
+  if (rawConfig.temporaryPermissionPresets !== undefined) logger.warn('temporaryPermissionPresets 已停用，旧配置已忽略。');
+  const permissionInput = mountPermissionInputGuard(ctx, config.channelsDir, id =>
+    deviceRequired && isDeviceRoute(resolveOrigin(id)?.route));
   /** @param {import('./entry-settings.js').EntryRoute} route */
   function entryPolicy(route) {
     const adapter = adapterFor(route.channel);
@@ -315,12 +350,13 @@ export function mount(ctx, rawConfig = {}, io={}) {
   const resolveInteractionRoute = (sessionId) => {
     if(!sessionAllowed(sessionId))return undefined;
     const special=extensions.interactionRoute(sessionId);
-    if(special)return {...special,routeKey:special.scope,stores:storeFor(special.route.channel)};
+    if(special)return {...special,routeKey:special.scope,stores:storeFor(special.route.channel),
+      denied:special.denied || (deviceRequired && !authorizeOutbound(special.route,special.owner))};
     if(extensions.suppressSession(sessionId))return undefined;
     const origin=resolveOrigin(sessionId);
     if(!origin)return undefined;
     const owner=origin.entry.userId;
-    return {...origin,owner,denied:owner!==undefined && !ownerPolicy.authorized(origin.route,owner)};
+    return {...origin,owner,denied:deviceRequired ? !authorizeOutbound(origin.route,owner) : owner!==undefined && !ownerPolicy.authorized(origin.route,owner)};
   };
   const questions = createQuestions({
     sessionAllowed,config,
@@ -372,15 +408,26 @@ export function mount(ctx, rawConfig = {}, io={}) {
   }
 
   /** @param {InboundEvent} event */
+  const policyKey = event => routeKeyOf({...event,chatId:event.policyChatId ?? event.chatId});
+  /** @param {InboundEvent} event */
   const canManageNotify = (event) => config.owners[event.channel]?.length === 1 ||
-    administrators.has(JSON.stringify([routeKeyOf(event), event.userId]));
+    administrators.has(JSON.stringify([policyKey(event), event.userId]));
   /** @param {InboundEvent} event */
   const canManageOwner = (event) => (config.owners[event.channel] ?? []).includes(event.userId) && (
     (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
     canManageNotify(event)
   );
 
+  const changePermission = createSessionPermission(ctx, {
+    enabled: rawConfig.allowSessionFullAccess === true, verifiedDeviceFor, isAuthorized, canManageOwner,
+    markDeviceSession: permissionInput.markDeviceSession,
+    agentRouting, roleSessionMatches, sessionAllowed, sessionControls, now: clock.now,
+    inFlight: key => state.inFlight.has(key),
+    shared: (id, key) => !!extensions.interactionRoute(id) ||
+      allRoutes().some(item => item.routeKey !== key && item.entry.sessionId === id)
+  });
   const commands = createCommands({
+    changePermission,
     extensions,isAuthorized,
     logger,
     audit,
@@ -403,7 +450,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
     entryPolicy,
     /** @param {InboundEvent} event */
     canManageEntry: (event) => (event.chatType !== 'group' && event.chatType !== 'supergroup') ||
-      config.owners[event.channel]?.length === 1 || administrators.has(JSON.stringify([routeKeyOf(event), event.userId])),
+      config.owners[event.channel]?.length === 1 || administrators.has(JSON.stringify([policyKey(event), event.userId])),
     canManageNotify,
     canManageOwner,
     clock,
@@ -415,7 +462,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
     notify
   });
   const inbound = createInbound({
-    sessionAllowed,config, isAuthorized, temporaryPermissions, transformInbound:extensions.transformInbound,
+    sessionAllowed,config, isAuthorized, transformInbound:deviceRequired ? undefined : extensions.transformInbound,
     nativeReplies: {
       open: async (event, queued, options) => {
         const adapter = adapterFor(event.channel);
@@ -431,7 +478,10 @@ export function mount(ctx, rawConfig = {}, io={}) {
       track: outbound.trackReply,
       take: outbound.takeReply
     },
-    rememberInput: outbound.rememberInput,
+    rememberInput: (sessionId,requestId,event)=>{
+      if (deviceGate) stageDevicePrompt(event,sessionId,requestId);
+      outbound.rememberInput(sessionId,requestId,event);
+    },
     admitPlatform: async (event) => await adapterFor(event.channel)?.admit?.(event, entryPolicy(event)) ?? true,
     platformCommand: async (event) => await adapterFor(event.channel)?.command?.(event),
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
@@ -487,10 +537,10 @@ export function mount(ctx, rawConfig = {}, io={}) {
   }
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
     const notice = event?.type === 'turn/end' && event.data?.reason?.kind === 'blocked' && session
-      ? temporaryPermissions.takeBlock(session,event.data.turn) : undefined;
+      ? permissionInput.takeBlock(session,event.data.turn) : undefined;
     // The native Session still records "blocked"; only the owner-facing
-    // result explains why the transient request was refused.
-    const delivery = notice ? {...event,data:{...event.data,reason:{kind:'error',error:{code:'TEMP_PERMISSION',message:notice}}}} : event;
+    // result explains why the input was refused.
+    const delivery = notice ? {...event,data:{...event.data,reason:{kind:'error',error:{code:'IM_PERMISSION',message:notice}}}} : event;
     dispatchSession(session?.id,()=>outbound.onSessionEvent(session,delivery));
   }, {global:true});
   ctx.on('agent/assistant-stream',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id ?? payload?.agent?.session?.id,()=>outbound.onAssistantStream(payload)),{global:true});
@@ -551,20 +601,23 @@ export function mount(ctx, rawConfig = {}, io={}) {
     registrations.set(adapter.id,owned);
     // 同一进程内注销后重新注册（HMR / 重装）：解掉上一次停服留下的关闭标记，回执表情恢复受理。
     reactionHandles.reopenChannel(adapter.id);
+    const target = deviceGate?.escrow(adapter) ?? adapter;
     const sending=new Set(['send','edit','typing','preview','sendDocument','sendAlbum','ackCallback','react']);
     const bound=new Proxy(/** @type {ChannelAdapter} */({}),{get(_target,key){
-      const value=Reflect.get(adapter,key,adapter);
+      const value=Reflect.get(target,key,target);
       if(typeof value!=='function')return value;
-      return sending.has(String(key)) ? (/** @type {any[]} */...args)=>lifecycle.run(()=>Reflect.apply(value,adapter,args)) : value.bind(adapter);
+      return sending.has(String(key)) ? (/** @type {any[]} */...args)=>lifecycle.run(()=>Reflect.apply(value,target,args)) : value.bind(target);
     }});
     adapters.set(adapter.id,bound);
     const active=()=>registrations.get(adapter.id)===owned && owned.active;
     audit.record('adapter-registered',{channel:adapter.id,account,epoch:lifecycle.epoch});
     /** @type {import('./protocol.js').ChannelHost} */
     const host={
+      deviceRequired,
       lifecycle:()=>lifecycle.snapshot(),
       withLease:action=>lifecycle.run(action),
       ingest:async(event,options)=>{
+        if(deviceRequired)return {status:'denied',detail:'device-required'};
         if(event.channel!==adapter.id || event.account!==account)return {status:'denied',detail:'adapter-identity-mismatch'};
         // 停服已开始：新入站一律不受理（不建会话、不排队、也不再贴新的 👀）。
         if(owned.closing)return {status:'failed',detail:'adapter-closing'};
@@ -581,7 +634,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
       reportPoll:ts=>{if(active()){state.recordPoll(ts);heartbeat.update({lastPoll:ts});}},
       reportError:error=>{if(active()){state.recordError(error);heartbeat.update({lastError:state.lastError});audit.record('adapter-error',{channel:adapter.id,error:String(error)});}},
       reportHealth:detail=>{if(active()){heartbeat.report(adapter.id,detail);if(typeof detail?.ok==='boolean'){state.lastGetMeOk=detail.ok;heartbeat.update({lastGetMeOk:detail.ok});}}},
-      saveAttachment:async input=>{if(!active())throw new Error('通道已注销');assertOperationActive();return await saveAttachment(adapter.id,input);},
+      saveAttachment:async input=>{if(deviceRequired)throw Error('设备模式禁止平台附件');if(!active())throw new Error('通道已注销');assertOperationActive();return await saveAttachment(adapter.id,input);},
       inboxDir:join(config.workspaceDir,'inbox'),stats:()=>({inFlight:state.inFlightCount,queueDepth:pacer.totalDepth}),
       log:{info:message=>logger.info('['+adapter.id+'] '+message),warn:message=>logger.warn('['+adapter.id+'] '+message)},
       async updateOwners(owners){if(!active())throw new Error('通道已注销');assertOperationActive();policy.update(owners);audit.record('adapter-owners-updated',{channel:adapter.id,account,count:owners.length});await outbound.revokeUnauthorized();},
@@ -678,6 +731,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
       版本: `channel-core ${VERSION} / DSH_HOME=${config.dshHome}`,
       进程: `pid ${process.pid}，已运行 ${Math.round((clock.now() - heartbeatSnapshot.startedAt) / 1000)}s`,
       通道: channels,
+      ...(deviceRequired ? {配对设备接口:deviceEndpoint} : {}),
       ...(gatewayWorker ? {独立入口工作进程: gatewayWorker.status().state} : {}),
       代理: proxy === undefined || proxy === '' ? '未设置（Telegram 需要出网代理）' : `${maskProxyUrl(proxy)}${process.env.NODE_USE_ENV_PROXY === '1' ? '' : '（NODE_USE_ENV_PROXY 未开）'}`,
       本会话: currentSession ?? '—',
@@ -706,7 +760,16 @@ export function mount(ctx, rawConfig = {}, io={}) {
 
   // 心跳与看门狗的启动顺序见下面 disposer 之后（先看门狗、后心跳）。
 
+  let deviceEndpoint = deviceRequired ? 'starting' : 'disabled';
+  const stopDeviceIpc = deviceGate && (io.startDeviceIpc ?? startDeviceIpc)({home:config.dshHome,logger,...deviceGate.api});
+  void stopDeviceIpc?.ready.then(()=>{deviceEndpoint='listening';},()=>{
+    deviceEndpoint='unavailable';
+    logger.error('设备接口启动失败；平台消息业务保持关闭。请通过本机 CLI 或管理控制台检查。');
+  });
   ctx.provide('channelCore', {
+    deviceRequired,
+    ...deviceGate?.api,
+    deviceEndpointStatus:()=>deviceEndpoint,
     version: VERSION,
     gatewayWorkerStatus:()=>gatewayWorker?.status(),
     config,
@@ -721,8 +784,9 @@ export function mount(ctx, rawConfig = {}, io={}) {
     },
     legacyConfig:Object.freeze({...rawConfig}),
     sendMessage:outbound.sendDirect,
-    isOwnerAuthorized:(/** @type {{channel:string,account:string}} */ route,/** @type {string} */ owner)=>ownerPolicy.authorized(route,owner),
-    isRouteReachable:async(/** @type {{channel:string}} */ route)=>(await adapterFor(route.channel)?.probe())?.ok === true,
+    isOwnerAuthorized:(/** @type {{channel:string,account:string}} */ route,/** @type {string} */ owner)=>deviceGate ? !!deviceGate.recipient(route,owner) : ownerPolicy.authorized(route,owner),
+    isRouteReachable:async(/** @type {{channel:string}} */ route)=>
+      (!deviceGate || !!deviceGate.recipient(route)) && (await adapterFor(route.channel)?.probe())?.ok === true,
     registerSessionPolicy:extensions.registerSessionPolicy,
     /** 已授权命令内复用普通入口建会话规则，不把业务能力放回核心。 @param {InboundEvent} event */
     async ensureMessageSession(event) {
@@ -816,6 +880,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
   // 锁的释放由该 effect 的 finally 负责，这里只管"已初始化资源怎么收"。
   teardownResources = async () => {
     stopping = true;
+    await stopDeviceIpc?.();
     let workerError;
     try { await gatewayWorker?.stop(); } catch(error) { workerError=error; }
     await Promise.allSettled([...registrations.values()].map(owned=>stopChannel(owned)));
@@ -837,7 +902,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
       return [...keys].map(parseRouteKey).filter(validEntryRoute).filter((route) => adapters.has(route.channel));
     },
     bindings: (route) => entryBindings(route).map(({ routeKey, entry }) => ({
-      key: routeKey, sessionId: entry.sessionId, userId: entry.userId
+      key: routeKey, sessionId: entry.sessionId, userId: entry.userId, memoryLabel: sessionControls.memoryLabel(entry.sessionId)
     })),
     attach: (route, action) => serializeEntry(route, async () => {
       if (attachingSessions.has(action.sessionId)) return '目标会话正在接入，请重试。';
@@ -872,6 +937,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
           return '入口或目标会话已变更。';
         }
         await storage.routes.bind(routeKey, { sessionId: action.sessionId, cwd: entry.cwd, userId: entry.userId,
+          ...(entry.chatType === undefined ? {} : { chatType: entry.chatType }),
           ...(entry.topic === undefined ? {} : { topic: entry.topic }) });
         audit.record('entry-session-attached', { channel: route.channel, routeKey, sessionId: action.sessionId });
         return undefined;
@@ -957,7 +1023,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
       void supervisor.dispose().catch(error=>logger.warn('消息工作进程未能确认排空：'+String(error)))
         .finally(()=>ctx.get('appExit')?.(1));
     };
-    gatewayWorker=createGatewayWorker({generation,rpc:async request=>(await client)(request),
+    gatewayWorker=createGatewayWorker({generation,deviceRequired,rpc:async request=>(await client)(request),
       registerAdapter,drainTimeoutMs:config.adapterDrainTimeoutMs,isReady:id=>registrations.get(id)?.ready===true,
       onFence:fenced=>ctx.get('assistantTasks')?.setUpgradeFenced?.(fenced),
       isIdle:()=>{
@@ -967,7 +1033,10 @@ export function mount(ctx, rawConfig = {}, io={}) {
           [...registrations.values()].every(({adapter,lifecycle})=>!lifecycle.snapshot().leases && !outbound.hasPendingChannel(adapter.id));
       },
       onBlocked:retire,report:error=>logger.error('独立 IM 入口：'+String(error))});
-    void gatewayWorker.start().catch(retire);
+    const worker=gatewayWorker;
+    // A worker must not claim the only business ingress before its private listener is ready.
+    const started=stopDeviceIpc ? stopDeviceIpc.ready.then(()=>stopping ? undefined : worker.start()) : worker.start();
+    void started.catch(retire);
   }
 }
 

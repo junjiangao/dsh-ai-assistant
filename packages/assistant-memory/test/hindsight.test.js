@@ -108,8 +108,8 @@ test('IM uses a separate bank per bound conversation even without role routing; 
   const remote = await service(t), home = mkdtempSync(join(tmpdir(), 'dsh-hindsight-im-'));
   const dir = join(home, 'channels', 'telegram'); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'routes.json'), JSON.stringify({ version: 1, routes: {
-    'telegram:bot-a:chat-one:': { sessionId: 'new', userId: 'owner' },
-    'telegram:bot-a:chat-two:': { sessionId: 'other', userId: 'owner' }
+    'telegram:bot-a:chat-one:': { sessionId: 'new', userId: 'owner', chatType: 'private' },
+    'telegram:bot-a:chat-two:': { sessionId: 'other', userId: 'owner', chatType: 'private' }
   }, history: { 'telegram:bot-a:chat-one:': ['old'] } }));
   const host = boot(home);
   for (const id of ['old', 'new', 'other', 'web']) await host.step(agent(id), [message('hi')]);
@@ -147,4 +147,20 @@ test('only explicit tools run by default; failures fall back without publishing 
     await assert.rejects(auto.tool('hindsight_recall').execute({ query: 'x' }, { agent: a }), /作用域/);
   }
   assert.equal(remote.calls.length, count);
+});
+
+test('群聊和未分类入口不自动发往 Hindsight，显式查询只读各自的入口 bank', async t => {
+  const remote = await service(t), home = mkdtempSync(join(tmpdir(), 'dsh-hindsight-group-'));
+  const dir = join(home, 'channels', 'wecom'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'routes.json'), JSON.stringify({ version: 1, routes: {
+    'wecom:bot:one:': { sessionId: 'group', userId: 'owner', chatType: 'group' },
+    'wecom:bot:two:': { sessionId: 'legacy', userId: 'owner' }
+  } }));
+  const host = boot(home);
+  const group = agent('group'), legacy = agent('legacy');
+  for (const a of [group, legacy]) await host.step(a, [message('留在群聊')]);
+  assert.equal(remote.calls.length, 0);
+  for (const a of [group, legacy]) await host.tool('hindsight_recall').execute({ query: '方案' }, { agent: a });
+  assert.equal(remote.calls.length, 2);
+  assert.notEqual(remote.calls[0].bank, remote.calls[1].bank);
 });

@@ -123,3 +123,28 @@ describe('assistant-memory 插件', () => {
     assert.equal(host.tools.length, 0);
   });
 });
+
+it('单条纠正和忘记带来源、范围和版本核对，不误报远端删除', () => {
+  const { host } = start();
+  const read = host.tool('memory_read');
+  const write = host.tool('memory_update');
+  const request = { target: 'memory', mode: 'replace' };
+  write.execute({ ...request, content: '第一条\n\n第二条\n第三条' });
+  const before = read.execute({ target: 'memory' }).files[0];
+  assert.equal(before.source, 'Markdown/MEMORY.md');
+  assert.equal(before.scope, '个人库');
+  assert.ok(Number.isFinite(Date.parse(before.updated_at)));
+  assert.deepEqual(before.entries, [1, 3, 4]);
+  assert.throws(() => write.execute({ ...request, entry: 3, content: '' }), /revision/u);
+  assert.throws(() => write.execute({ ...request, revision: before.revision, entry: 2, content: '' }), /条目不存在/u);
+  const corrected = write.execute({ ...request, revision: before.revision, entry: 3, content: '新第二条' });
+  assert.equal(corrected.files[0].operation, 'corrected');
+  assert.match(host.sectionText(MEMORY_SECTION), /第一条\n\n新第二条\n第三条/u);
+  assert.throws(() => write.execute({ ...request, entry: 3, revision: before.revision, content: '' }), /版本或范围已变化/u);
+  const forgotten = write.execute({ ...request, entry: 3, revision: corrected.files[0].revision, content: '' });
+  assert.equal(forgotten.files[0].operation, 'forgotten');
+  const response = write.output.render({}, forgotten)[0].text;
+  assert.match(response, /未删除 Hindsight/u);
+  assert.doesNotMatch(response, /第二条/u);
+  assert.equal(read.execute({ target: 'memory' }).files[0].content, '第一条\n\n第三条\n');
+});

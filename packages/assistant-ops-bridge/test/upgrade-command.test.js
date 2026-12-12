@@ -424,6 +424,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
           childEnv[value.slice(0, eq)] = value.slice(eq + 1);
         }
         assert.equal(childEnv.TEST_PRIVATE_SETTING, undefined);
+        assert.equal(childEnv.DSH_IM_DEVICE_MODE, 'strict');
         const [exe, ...argv] = args.slice(args.indexOf('--') + 1);
         const worker = spawnSync(exe, argv, { env: childEnv, encoding: 'utf8' });
         workerOutput = worker.stdout;
@@ -432,7 +433,7 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
       return { code: 0 };
     });
     const core = await startCore({
-      config: { upgrade: { runner, clock: { now: () => now }, env: { PATH: servicePath, PNPM_HOME: toolsDir, TEST_PRIVATE_SETTING: 'not-for-worker' } } }
+      config: { upgrade: { runner, clock: { now: () => now }, env: { PATH: servicePath, PNPM_HOME: toolsDir, DSH_IM_DEVICE_MODE: 'strict', TEST_PRIVATE_SETTING: 'not-for-worker' } } }
     });
     try {
       await core.host.ingest(inboundEvent({ rawId: 'confirm-1', text: '/upgrade' }));

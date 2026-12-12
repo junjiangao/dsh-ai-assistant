@@ -1,3 +1,4 @@
+import { taskOutcome } from './outcomes.js';
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { join } from 'node:path';
 import { createTasks } from './tasks.js';
@@ -36,7 +37,7 @@ export function apply(ctx) {
   const authorized=task=>agentRouting.enabled && (task.route.channel==='web' ? task.owner==='web-owner' && Boolean(roleWorkspaces.get(task.parentId)) : core()?.isOwnerAuthorized(task.route,task.owner)===true);
   const tasks=createTasks({dir:config.channelsDir,timeoutMs:()=>roles.settings.read().taskTimeoutMs,ctx,logger,authorized,
     isReachable:async task=>task.route.channel!=='web' && await core()?.isRouteReachable(task.route)===true,
-    send:(task,text)=>{const channel=core();if(!channel)throw new Error('消息核心不可用');return channel.sendMessage(task.route,text,{throws:true,owner:task.owner});},
+    send:(task,text)=>{const channel=core();if(!channel)throw new Error('消息核心不可用');return channel.sendMessage(task.route,text,{throws:true,owner:task.owner,task:{childId:task.childId,receiptId:task.receiptId}});},
     prepareWorkspace:role=>roleWorkspaces.prepare(role,join(runtime.dshHome,'workspace')),
     attachWorkspace:(id,role,cwd)=>roleWorkspaces.record(id,role,cwd)});
   // No periodic task starts before a split worker has claimed and checked its fence.
@@ -226,7 +227,8 @@ export function apply(ctx) {
     }
   },{global:true});
   const service={...tasks,upgradeIdle:()=>tasks.upgradeIdle() && pending.size===0,forSession:scheduleRoutes.forSession,roleOfSession:(/** @type {string} */ id)=>tasks.findChild(id)?.role,
-    recentRuns:()=>tasks.recent().map(({id,role,route,state,delivery,dependsOn})=>({id,role:role.id,cwd:role.cwd,route:routeKeyOf(route),state,delivery,dependsOn})),
+    recentRuns:()=>tasks.recent().map(task=>({id:task.id,role:task.role.id,cwd:task.role.cwd,route:routeKeyOf(task.route),
+      state:task.state,delivery:task.delivery,dependsOn:task.dependsOn,stopReason:task.stopReason,outcome:taskOutcome(task)})),
     schedules:scheduleRoutes};
   ctx.provide('assistantTasks',service);
   /** @param {unknown} id */
@@ -246,7 +248,7 @@ export function apply(ctx) {
       try {const page=await schedule.list({});return String(page?.total ?? (page?.items ?? page ?? []).length);}
       catch {return '读取失败';}
     }}),'assistant-tasks: schedule status');
-    child.effect(()=>channel.registerCommand({name:'task',input:'start | list | status | reply | cancel',description:'管理后台任务',handler:createTaskCommand({tasks,roles,core:channel,reviewCount:scheduleRoutes.reviewCount})}),'assistant-tasks: command');
+    child.effect(()=>channel.registerCommand({name:'task',input:'start | list | status | retry | reply | cancel',description:'管理后台任务',handler:createTaskCommand({tasks,roles,core:channel,reviewCount:scheduleRoutes.reviewCount})}),'assistant-tasks: command');
     child.effect(()=>channel.registerOutboundRouteResolver({id:'assistant-tasks.schedule-routes',order:0,resolve:(/** @type {any} */ context)=>{
       if(context.source!=='schedule')return {status:'not-applicable'};
       const row=scheduleRoutes.deliveryOf(context.sessionId,context.scheduleIds);

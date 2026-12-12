@@ -8,8 +8,8 @@ import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/sessio
  */
 export function createRoleScopeResolver({dshHome,enabled,role,snapshot,task,schedule}) {
   const index=createSessionMetadataIndex(dshHome);
-  /** @param {string} sessionId */
-  return function resolveSessionScope(sessionId) {
+  /** @param {string} sessionId @param {{preview?:boolean}} [options] */
+  return function resolveSessionScope(sessionId, options = {}) {
     const metadata=index.lookup(sessionId);
     const saved=snapshot(sessionId) ?? metadata.role;
     const child=task(sessionId) ?? metadata.task;
@@ -47,7 +47,7 @@ export function createRoleScopeResolver({dshHome,enabled,role,snapshot,task,sche
     if(metadata.memoryScope && calculated && metadata.memoryScope!==calculated)throw new Error('会话作用域快照与当前绑定不一致');
     const memoryScope=metadata.memoryScope ?? calculated;
     if(memoryScope===undefined)return undefined;
-    if(!metadata.memoryScope) {
+    if(!metadata.memoryScope && !options.preview) {
       const file=join(dshHome,'channels','session-scopes.json');
       const previous=index.read(file) ?? {version:1,scopes:{}};
       writeJsonAtomicSync(file,{version:1,scopes:{...previous.scopes,[sessionId]:memoryScope}});

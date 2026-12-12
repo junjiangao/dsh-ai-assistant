@@ -178,7 +178,7 @@ export class ChannelStores {
       },
       /**
        * @param {string} key
-       * @param {{ sessionId: string, agentPreset?: string, userId?: string, cwd?: string, topic?: string }} binding
+       * @param {{ sessionId: string, agentPreset?: string, userId?: string, cwd?: string, topic?: string, chatType?: string }} binding
        * @param {(previous: RouteEntry | undefined) => boolean} [ifCurrent] 在落盘前同步复核换绑条件
        * @returns {Promise<RouteEntry | undefined>}
        */
@@ -189,6 +189,7 @@ export class ChannelStores {
           if (ifCurrent && !ifCurrent(previous)) return undefined;
           const entry = {
             sessionId: binding.sessionId,
+            ...(binding.chatType === undefined ? {} : { chatType: binding.chatType }),
             ...(binding.agentPreset === undefined ? {} : { agentPreset: binding.agentPreset }),
             ...(binding.userId === undefined ? {} : { userId: binding.userId }),
             ...(binding.cwd === undefined ? {} : { cwd: binding.cwd }),
@@ -244,7 +245,7 @@ export class ChannelStores {
     return {
       /**
        * 登记一次投递（回合开始时调用）。
-       * @param {{ routeKey: string, sessionId: string, turn: number | null, kind: 'user'|'unattended' }} input
+       * @param {{ routeKey: string, sessionId: string, turn: number | null, kind: 'user'|'unattended'|'task' }} input
        * @returns {Promise<LedgerEntry>}
        */
       async open(input) {
@@ -383,7 +384,7 @@ export class ChannelStores {
       /** @param {string} routeKey @returns {LedgerEntry[]} */
       openFor(routeKey) {
         const data = /** @type {{entries: LedgerEntry[]}} */ (/** @type {any} */ (self.#ledgerStore.data));
-        return data.entries.filter((entry) => entry.routeKey === routeKey && entry.state === 'open');
+        return data.entries.filter((entry) => entry.routeKey === routeKey && entry.kind !== 'task' && entry.state === 'open');
       },
       /** @returns {LedgerEntry[]} */
       all() {
@@ -503,6 +504,7 @@ function trimClosedHistory(data, limit, latest) {
  * @typedef {object} RouteEntry
  * @property {string} sessionId
  * @property {string} [agentPreset]
+ * @property {string} [chatType] 仅明确 private 的入口允许使用个人库
  * @property {string} [cwd] 话题绑定的工作目录（/new 沿用）
  * @property {string} [topic] 话题展示名（/whoami 与日志用）
  * @property {string} [userId] 绑定时记下平台用户 id，用于"推给 owner"（身份 diff、告警）
@@ -520,7 +522,7 @@ function trimClosedHistory(data, limit, latest) {
  * @property {string} routeKey
  * @property {string} sessionId
  * @property {number | null} turn
- * @property {'user'|'unattended'} kind
+ * @property {'user'|'unattended'|'task'} kind
  * @property {'open'|'final'|'aborted'} state
  * @property {string | null} messageId 首条消息（流式编辑的那条）
  * @property {string[]} [messageIds] 终稿分条时的全部消息 id

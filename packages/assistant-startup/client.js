@@ -475,8 +475,9 @@ window.__ModuleLoader__.load({
             h('dl', { className: 'assistant-channel-details' },
               h('dt', null, '发起入口'), h('dd', null, task.route),
               h('dt', null, '工作区'), h('dd', null, task.cwd ?? '沿用父会话目录'),
-              h('dt', null, '执行'), h('dd', null, taskStates[task.state] ?? task.state),
-              h('dt', null, '投递'), h('dd', null, taskDelivery[task.delivery] ?? '待执行结果'),
+              h('dt', null, '执行'), h('dd', null, task.outcome?.execution ?? taskStates[task.state] ?? task.state),
+              h('dt', null, '产物'), h('dd', null, task.outcome?.artifact ?? '待核对'),
+              h('dt', null, '投递'), h('dd', null, task.outcome?.delivery ?? taskDelivery[task.delivery] ?? '待执行结果'),
               task.dependsOn?.length ? h('dt', null, '前置任务') : null,
               task.dependsOn?.length ? h('dd', null, task.dependsOn.join('、')) : null))))
           : h('p', { className: 'assistant-policy-note' }, '暂无后台任务。'))
@@ -484,7 +485,7 @@ window.__ModuleLoader__.load({
     }
 
     const taskStates = { queued: '排队', starting: '启动中', running: '执行中', cancelling: '取消中',
-      completed: '已完成', failed: '失败', cancelled: '已取消', 'timed-out': '超时', unknown: '待核对' };
+      completed: '正常结束', failed: '失败', cancelled: '已取消', 'timed-out': '超时', unknown: '待核对' };
     const taskDelivery = { readback: '原会话可回读', pending: '待投递', sending: '投递中', sent: '已投递', unknown: '待核对' };
 
     // 通道卡片只在真的配置了对应变量时出现：404 表示后端根本没有注册这个接口
@@ -839,6 +840,7 @@ window.__ModuleLoader__.load({
                   onChange: (event) => setBindingKey(event.target.value) },
                 ...current.bindings.map((item) => h('option', { key: item.key, value: item.key },
                   [item.userId, item.sessionId].filter(Boolean).join(' / '))))),
+                binding.memoryLabel ? h('p', { className: 'assistant-policy-note assistant-field-wide' }, '当前记忆范围 · ' + binding.memoryLabel) : null,
                 field('目标会话 ID', h('input', { value: sessionId, disabled: saving,
                   onChange: (event) => setSessionId(event.target.value) })),
                 h('p', { className: 'assistant-policy-note' }, '接入同一工作区内尚未绑定的空闲根会话。'),

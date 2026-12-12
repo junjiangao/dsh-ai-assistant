@@ -110,13 +110,13 @@ test('主会话按 ID 汇总完成和失败结果，其他会话及子任务无�
     });
     assert.deepEqual(settled.map(({ delivery, ...row }) => row), [
       { id: task, role: 'research', cwd: join(fake.home, 'workspace', 'research'), state: 'completed', result: '已核验资料' },
-      { id: second, role: 'ops', cwd: join(fake.home, 'workspace', 'ops'), state: 'failed', result: '服务暂不可用' }
+      { id: second, role: 'ops', cwd: join(fake.home, 'workspace', 'ops'), state: 'failed', stopReason: 'error', result: '服务暂不可用' }
     ]);
     assert.ok(settled.every(({ delivery }) => ['pending', 'sending', 'sent'].includes(delivery)));
     assert.equal(core.memoryScope(child.id), JSON.stringify(['task', task]));
     await eventually(() => adapter.outbox.filter(({ text }) => text.startsWith('任务 ')).length === 2, { timeoutMs: 4000 });
     await host.ingest(inboundEvent({ command: { name: 'task', args: `status ${task}` } }));
-    assert.match(adapter.lastText(), /completed · 已投递/u);
+    assert.match(adapter.lastText(), /正常结束 · 产物未要求 · 已投递/u);
     await host.ingest(inboundEvent({ userId: '8' }));
     const other = fake.agents.get(fake.prompts.at(-1).sessionId);
     assert.notEqual(other.id, parent.id);
@@ -302,4 +302,90 @@ test('独立 IM 任务按宿主目录与深度启动，同目录和跨目录均�
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].maxDepth, 2);
   assert.equal(children[2].events[0].data.mode, 'read-only');
+});
+
+for (const published of ['no','unknown']) {
+  test('任务分段投递第 2 段 '+published+'：仅明确未达支持原入口续发，不重跑任务', async t => {
+    const fake=createFakeDsh();
+    t.after(()=>fake.dispose());
+    const adapter=createFakeAdapter();
+    const definitions=new Map();
+    let runs=0;
+    fake.ctx.provide('tools',{register(tool){definitions.set(tool.name,tool);return ()=>definitions.delete(tool.name);}});
+    fake.ctx.provide('subagents',{async startActivation(){
+      runs++;
+      return {result:Promise.resolve({stopReason:'completed',output:[{type:'text',text:'完成'.repeat(270)}]}),async dispose(){}};
+    }});
+    const send=adapter.adapter.send;
+    const attempted=[];
+    adapter.adapter.send=async(chat,text,options)=>{
+      if (text.includes('完成')) {
+        attempted.push(text);
+        if(attempted.length===2)throw Object.assign(Error('仅本地模拟回执'),{published});
+      }
+      return send(chat,text,options);
+    };
+    mkdirSync(join(fake.home,'workspace','research'),{recursive:true});
+    apply(fake.ctx,{home:fake.home,owners:{telegram:['7']},agents:{research:{cwd:'research'}},maxMessageChars:216,rate:{burst:50}});
+    const core=fake.ctx.get('channelCore'), tasks=fake.ctx.get('assistantTasks');
+    const host=core.registerAdapter(adapter.adapter);
+    await adapter.adapter.start(host);
+    await host.ingest(inboundEvent());
+    const agent=fake.agents.get(fake.prompts.at(-1).sessionId);
+    const {task}=definitions.get('assistant_delegate').execute({role:'research',prompt:'撰写总结',artifact:{kind:'text'}},{agent,callId:'report'});
+    const expected=published==='no'?'partial':'unknown';
+    await eventually(()=>tasks.get(task)?.delivery===expected,{timeoutMs:4500});
+    const row=tasks.recentRuns().find(row=>row.id===task);
+    assert.equal(row.state,'completed');
+    assert.deepEqual(row.outcome,{execution:'正常结束',artifact:'可读',delivery:published==='no'?'部分送达':'回执未知，勿重发'});
+    assert.equal(attempted.length,2);
+    const readLedger=()=>fake.readJson(join(fake.home,'channels','telegram','ledger.json')).entries.find(e=>e.id===tasks.get(task).receiptId);
+    assert.equal(readLedger().segments[0].status,'sent');
+    assert.equal(readLedger().segments[1].status,published==='no'?'pending':'unknown');
+    assert.equal(tasks.get(task).segments,undefined);
+    await host.ingest(inboundEvent({text:'/task list'}));
+    assert.ok(adapter.lastText().includes(row.outcome.delivery));
+    await host.ingest(inboundEvent({text:'/task retry '+task}));
+    assert.equal(attempted.length,published==='no'?4:2);
+    if (published==='no') {
+      assert.equal(attempted[2],attempted[1]);
+      assert.equal(tasks.get(task).delivery,'sent');
+      assert.equal(readLedger().state,'final');
+    }
+    assert.equal(runs,1);
+  });
+}
+
+test('显式产物验证仅核对可读性，工具旁白、缺失文件不能冒充验收', async t => {
+  const { checkArtifact,validateArtifact,taskOutcome }=await import('../src/outcomes.js');
+  const { visibleText }=await import('@junjiangao/assistant-runtime/turn');
+  const cwd=mkdtempSync(join(tmpdir(),'assistant-task-artifact-'));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const task={...input,state:'completed',role:{id:'test',cwd},artifact:{kind:'text'}};
+  const text=visibleText([{type:'text',text:'下一步生成文件'},{type:'tool-call'}]);
+  assert.equal(checkArtifact(task,text),'review');
+  assert.equal(taskOutcome(task).artifact,'待核对');
+  assert.throws(()=>validateArtifact({kind:'file',path:'../external'}),/相对/u);
+  task.artifact={kind:'file',path:'result.md'};
+  assert.equal(checkArtifact(task,'已完成'),'unavailable');
+  writeFileSync(join(cwd,'result.md'),'check');
+  assert.equal(checkArtifact(task,''),'readable');
+});
+
+test('父会话恢复期间撤权：不再启动排队任务，也不发出结果', async t => {
+  const dir=mkdtempSync(join(tmpdir(),'assistant-task-revoke-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  let allowed=true, starts=0, sent=0;
+  const tasks=createTasks({dir,timeoutMs:0,authorized:()=>allowed,isReachable:async()=>true,
+    send:async()=>{ sent++; return {}; },logger:{warn:assert.fail},ctx:{get:name=>name==='sessionController'?
+      {async resolveAgent(id){allowed=false;return {agent:{id}};}}:
+      {async startActivation(){starts++;throw Error('unexpected activation');}}
+    }});
+  try {
+    const id=tasks.enqueue(input);
+    await eventually(()=>tasks.get(id)?.state==='failed',{timeoutMs:3000});
+    assert.equal(starts,0);
+    assert.equal(sent,0);
+    assert.match(tasks.get(id).result,/授权已撤销/u);
+  } finally {await tasks.stop();}
 });

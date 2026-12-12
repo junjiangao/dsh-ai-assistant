@@ -116,6 +116,16 @@ function fakeHost() {
 const sleep = async (ms) => await new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('适配器', () => {
+  it('设备专用模式不从 Bot API 拉取或缓存普通更新', async () => {
+    const transport = stubTransport({ updates: [{ update_id: 20, message: { from: { id: 1000 }, chat: { id: 42 }, text: '你好' } }] });
+    const host = { ...fakeHost(), deviceRequired: true };
+    const adapter = createTelegramAdapter({ transport, normalize: normalizeUpdate });
+    await adapter.start(host);
+    try {
+      assert.equal(transport.calls.some(row => row.method === 'getUpdates'), false);
+      assert.deepEqual(host.ingested, []);
+    } finally { await adapter.stop(); }
+  });
   it('把 update 归一化后交给 ingest，并上报轮询时间', async () => {
     const transport = stubTransport({ updates: [{ update_id: 0, message: { from: { id: 1000 }, chat: { id: 42 }, text: '你好' } }] });
     const host = fakeHost();

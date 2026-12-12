@@ -1,3 +1,5 @@
+import { createDeviceDelivery } from './device-gate.js';
+import { requireDevice } from './device-mode.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -20,13 +22,15 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
   const lock=new PidLock({path:join(dir,'owner.pid')});
   lock.acquire();
   try {
+    const deviceRequired=requireDevice(home);
     const queue=openGatewayQueue(join(dir,'journal.json'));
     const policy=createOwnerPolicy(owners);
     /** @type {Map<string,{adapter:any,host:any,account:string,ready:boolean}>} */ const adapters=new Map();
     /** @type {Map<string,{channel:string,reply:any}>} */ const native=new Map();
     /** @type {Set<()=>unknown>} */ const disposers=new Set();
+    const deviceDelivery = deviceRequired ? createDeviceDelivery({home,adapterFor:id=>adapters.get(id)?.adapter,authorized:policy.authorized}) : undefined;
     let closing=false,ready=false,active=false,drained=false,outbound=0;
-    const status=()=>({version:1,generation:queue.state.owner?.generation??null,workerPid:queue.state.owner?.pid??null,
+    const status=()=>({version:1,deviceRequired,generation:queue.state.owner?.generation??null,workerPid:queue.state.owner?.pid??null,
       workerReady:ready && !!queue.state.owner && isAlive(queue.state.owner.pid),workerActive:active && !queue.state.fence && !!queue.state.owner && isAlive(queue.state.owner.pid),workerDrained:drained,fenced:!!queue.state.fence,fenceId:queue.state.fence?.id??null,
       channels:expected.map(({id,account})=>({id,account,configured:true,ready:adapters.get(id)?.ready===true})),
       inFlight:outbound+queue.state.rows.filter(r=>r.phase==='sent').length,
@@ -40,10 +44,11 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
       const slot={adapter,account,ready:false,host:/** @type {any} */(null)};
       const key=JSON.stringify([id,account]),inboxDir=join(home,'workspace','inbox');
       /** @type {import('./protocol.js').ChannelHost} */
-      const host={inboxDir,
+      const host={inboxDir,deviceRequired,
         withLease:async action=>{if(closing)throw Error('入口正在停止');return await action();},
         lifecycle:()=>({id,epoch:1,phase:closing?'stopping':'active',leases:0}),
         async ingest(event){
+          if(deviceRequired)return {status:'denied',detail:'device-required'};
           if(closing)return {status:'failed'};
           if(event.channel!==id||event.account!==account||!event.rawId||!policy.authorized(event,event.userId))return {status:'denied'};
           return await queue.ingest(event);
@@ -60,21 +65,24 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
           // an unrelated getMe/credentials probe alone doesn't prove live ownership.
           if(detail.ok===false || detail.ok===true && detail.state)slot.ready=detail.ok===true;
         },
-        saveAttachment:async input=>storeAttachment(inboxDir,Date.now(),input),
+        saveAttachment:async input=>{
+          if(deviceRequired)throw refused('不能接收平台附件');
+          return storeAttachment(inboxDir,Date.now(),input);
+        },
         stats:()=>({inFlight:status().inFlight,queueDepth:status().pending}),log:logger,
         updateOwners:async list=>entry.update(list),
         unregister:async()=>{if(adapters.get(id)!==slot)return;adapters.delete(id);entry.dispose();await adapter.stop();}
       };
       slot.host=host;adapters.set(id,slot);return host;
     }
-    const core={config:{owners:policy.owners},registerAdapter};
+    const core={deviceRequired,config:{owners:policy.owners},registerAdapter};
     const ctx={logger,get:(/** @type {string} */ name)=>name==='channelCore'?core:name==='channelGatewayOwner'?true:undefined,
       effect:(/** @type {()=>()=>unknown} */ start)=>{disposers.add(start());}};
     /** @param {any} req */
     async function rpc(req) {
       const {op,generation}=req;
       if(op==='status')return status();
-      if(op==='list')return Array.from(adapters,([id,{account,adapter}])=>({id,account,owners:policy.owners[id],
+      if(op==='list')return Array.from(adapters,([id,{account,adapter}])=>({id,account,connectionId:adapter.connectionId,deviceChats:adapter.deviceChats,deviceGroups:adapter.deviceGroups,owners:policy.owners[id],
         capabilities:adapter.capabilities??{},methods:methods.filter(fn=>typeof adapter[fn]==='function'),
         entryDefaults:adapter.entryDefaults?.(),showProgress:adapter.showProgress?.()}));
       if(op==='disarm'){
@@ -86,6 +94,7 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
         queue.fence(null);ready=false;active=false;drained=false;return status();
       }
       if(op==='claim'){
+        if(deviceRequired && req.deviceRequired!==true)throw refused('工作进程不支持设备准入');
         if(outbound>0 && queue.state.owner?.generation!==generation)throw refused('原代次的出站尚未结束');
         if(queue.claim(generation,req.pid)){
           ready=false;active=false;drained=false;
@@ -123,6 +132,7 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
       if(op==='settle'){queue.settle(req.id,req.status,req.retry===true);return;}
       if(op!=='call')throw refused('未知的入口操作');
       const {channel,method,args=[]}=req;
+      if(deviceRequired && method!=='probe')throw refused('设备模式禁止平台业务调用');
       const slot=adapters.get(channel);
       if(!slot || !Array.isArray(args))throw refused('消息实例或参数无效');
       if(fence && (fence.lease!==holder.lease || fence.sealed) && method!=='probe' && method!=='splitFinal')throw refused('新代次尚未激活','GATEWAY_FENCED');
@@ -160,6 +170,7 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
       const slot=adapters.get(route.channel);
       if(!slot?.ready || slot.account!==route.account || !route.chatId || !policy.owners[route.channel]?.length)
         throw refused('升级结果的原消息实例不可用');
+      if(deviceDelivery)return deviceDelivery.deposit(route,text);
       return await slot.adapter.send({chatId:route.chatId,...(route.threadId?{threadId:route.threadId}:{})},text,{proactive:true});
     }
     return {ctx,rpc,sendDirect,readyChannels:()=>status().channels.filter(row=>row.ready).map(row=>row.id),async close(){

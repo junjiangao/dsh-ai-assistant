@@ -62,6 +62,9 @@ fn backup_round_trip_and_no_overwrite() {
         ("im-gateway/deploy/im-gateway.mjs", "gateway code"),
         // install.sh 同步下来的代码缓存：可从远端重新拉取，不该进备份。
         ("repo/deploy/install.sh", "cached-checkout"),
+        ("devices/hardware-issuer.pem", "local issuer"),
+        ("devices/pairing.json", "local approval"),
+        ("channels/device-inbox/held.json", "local result"),
         ("run/heartbeat.json", "{}"),
     ] {
         fixture.file(&format!("assistant data/{path}"), content);
@@ -111,6 +114,8 @@ fn backup_round_trip_and_no_overwrite() {
         "data/assistant-releases",
         "data/im-gateway",
         "data/repo",
+        "data/devices",
+        "data/channels/device-inbox",
         "data/profiles/assistant/node_modules",
         "data/sessions/workspace/session/session.lock",
     ] {
@@ -1329,6 +1334,50 @@ exit 1
     assert_eq!(git_stdout(&active, &["rev-parse", "HEAD"]), before);
     assert_eq!(fs::read_to_string(active.join("identity")).unwrap(), "A\n");
     assert!(!active.join(".git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn strict_device_marker_prevents_legacy_upgrade_install_and_restore() {
+    let f = app_commit_fixture("device-guard", r#"touch "$ASSISTANT_HOME/unexpected""#);
+    f.file("deploy/install.sh", r#"touch "$ASSISTANT_HOME/unexpected""#);
+    f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
+    assert_success(f.cli().args(["backup","-o","snapshot.tar.gz"]).output().unwrap());
+    for args in [
+        &["upgrade", "--maintenance", "--no-systemd"][..],
+        &["install", "--local", "--no-systemd"],
+        &["restore", "--input", "snapshot.tar.gz", "--home", "restored", "--no-systemd"],
+    ] {
+        let out = f.cli().env_remove("DSH_IM_DEVICE_MODE").args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("设备配对"));
+    }
+    assert_eq!(read_upgrade_result(&f)["status"], "failed");
+    assert!(!f.0.join("assistant data/unexpected").exists());
+    assert!(!f.0.join("restored").exists());
+    assert!(f.0.join("assistant data/channels/device-required.json").exists());
+    f.file("packages/channel-core/src/device-mode.js", "export const DEVICE_GATE_VERSION = 1;\n");
+    assert_success(f.cli().args(["install","--local","--no-systemd"]).output().unwrap());
+    assert!(f.0.join("assistant data/unexpected").exists());
+
+    // An older backup can contain a registry. Never import it, including to
+    // a brand-new home. Keep the strict flag so the latter must re-pair.
+    f.file("data/channels/device-required.json", r#"{"version":1}"#);
+    f.file("data/devices/pairing.json", "previously approved");
+    f.file("data/devices/instance-id", "previous identity");
+    f.file("data/channels/device-inbox/held.json", "previous result");
+    f.file("restored/devices/pairing.json", "revoked");
+    assert_success(Command::new("tar").current_dir(&f.0)
+        .args(["-czf","old.tar.gz","data"]).output().unwrap());
+    for name in ["restored","fresh"] {
+        assert_success(f.cli().args(["restore","--input","old.tar.gz","--home",name,"--no-systemd"])
+            .output().unwrap());
+        let target = f.0.join(name);
+        assert!(target.join("channels/device-required.json").exists());
+        assert!(!target.join("devices/instance-id").exists());
+        assert!(!target.join("channels/device-inbox/held.json").exists());
+    }
+    assert_eq!(fs::read_to_string(f.0.join("restored/devices/pairing.json")).unwrap(), "revoked");
+    assert!(!f.0.join("fresh/devices").exists());
 }
 
 #[test]
@@ -2817,6 +2866,14 @@ exit 17
             assert_eq!(read_upgrade_result(&fixture)["status"], "failed");
             assert!(journal.is_dir());
             assert_eq!(fs::read_to_string(fixture.0.join("dsh-version")).unwrap(), "0.2.3-alpha.5");
+            // Strict mode was adopted while the old transaction was pending.
+            fixture.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
+            let incompatible = run(&["upgrade", "--recover"]).output().unwrap();
+            assert!(!incompatible.status.success());
+            assert!(String::from_utf8_lossy(&incompatible.stderr).contains("设备配对"));
+            assert!(journal.is_dir());
+            fixture.file("assistant data/repo/packages/channel-core/src/device-mode.js",
+                "export const DEVICE_GATE_VERSION = 1;\n");
             // Only an operator can put the compatible global DSH back.
             fixture.file("dsh-version", "0.2.3-alpha.4");
             assert_success(run(&["upgrade", "--recover"]).output().unwrap());
@@ -2934,6 +2991,12 @@ fn channel_online_upgrade_keeps_ingress_and_requires_all_accounts() {
     for scenario in ["commit", "rollback", "recover", "recover-active", "old-restarted"] {
         let f=Fixture::new(&format!("relay-{}-{scenario}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let repo=f.0.join("source"); let home=f.0.join("assistant data"); let cache=home.join("repo");
+        let capability = "export const DEVICE_GATE_VERSION = 1;\n";
+        if scenario == "rollback" {
+            f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
+            f.file("source/packages/channel-core/src/device-mode.js", capability);
+            f.file("strict-owner", "active");
+        }
         f.file("source/deploy/install.sh", "");f.file("source/deploy/bin/doctor.sh", "");
         f.file("source/deploy/gen-preset.mjs","const BASELINE_VERSION = '1.0.0';\n");
         f.file("source/deploy/plugin-catalog.json",r#"{"slots":[{"name":"@junjiangao/channel-core"}]}"#);
@@ -3025,6 +3088,21 @@ esac
         assert!(!apply(&p).status.success());
         assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
         fs::remove_file(f.0.join("missing")).unwrap();
+        if scenario == "commit" {
+            f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
+            rejected("gateway_device_required");
+            let legacy = apply(&p);
+            assert!(!legacy.status.success());
+            assert!(String::from_utf8_lossy(&legacy.stderr).contains("共享入口未启用设备配对"));
+            assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
+            f.file("strict-owner", "active");
+            let old = apply(&p);
+            assert!(!old.status.success());
+            assert!(String::from_utf8_lossy(&old.stderr).contains("设备配对"));
+            assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
+            f.file("source/packages/channel-core/src/device-mode.js", capability);
+            f.file("assistant data/repo/packages/channel-core/src/device-mode.js", capability);
+        }
         // Reject an incompatible older release before any fence/stop.
         let pkg="source/packages/channel-core/package.json";let worker_pkg=fs::read_to_string(f.0.join(pkg)).unwrap();
         f.file(pkg,r#"{"name":"@junjiangao/channel-core","exports":{".":"./entry.js"}}"#);
