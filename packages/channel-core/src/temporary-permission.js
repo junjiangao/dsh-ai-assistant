@@ -4,6 +4,7 @@ const PREFIX = ':assistant-im-permission:v1:';
 const MODES = ['read-only', 'workspace-write'];
 const TTL = 5 * 60_000;
 const UNAVAILABLE = '临时权限已失效，任务未按其他权限执行。请从原私聊重新发送 /permission temp。';
+const LOCAL_ONLY = '消息通道临时权限仅用于本机；请在本机会话中重新发起任务。';
 export const TEMP_PERMISSION_USAGE = '用法：/permission temp <read-only|workspace-write> <任务>。只用于当前私聊的一轮，不更改会话默认值。';
 
 /** @param {{name:string,args:string}|undefined} command */
@@ -101,6 +102,10 @@ export function mountTemporaryPermissions(ctx, { presets, now, warn }) {
     return resolved?.sandbox === preset && resolved?.approval === 'ask';
   }
 
+  // DSH RC represents the local target as undefined; a selected host has an id.
+  /** @param {object} session */
+  const remoteSelected = session => ctx.get('workingDirectory')?.host?.(session) !== undefined;
+
   // DSH starts each step with the actual messages it claimed, including
   // restored or steered messages. None of those may piggyback on this grant.
   ctx.on('agent/pre-step', (/** @type {any} */ { agent, turn, messages },
@@ -116,6 +121,7 @@ export function mountTemporaryPermissions(ctx, { presets, now, warn }) {
           !usable() || !previous.valid()) {
         return reject(session, turn, '临时权限回合已结束，未混入其他消息。请单独重发任务。');
       }
+      if (remoteSelected(session)) return reject(session, turn, LOCAL_ONLY);
       return scope.run(previous, next);
     }
     const requestId = tagged[0].source.rpcId;
@@ -124,6 +130,7 @@ export function mountTemporaryPermissions(ctx, { presets, now, warn }) {
     if (previous?.turn === turn || messages.length !== 1 || tagged[0].source.principal != null ||
         !grant || grant.sessionId !== session.id ||
         grant.expires <= now() || !grant.valid() || !available(grant.preset)) return reject(session, turn, UNAVAILABLE);
+    if (remoteSelected(session)) return reject(session, turn, LOCAL_ONLY);
     let root;
     try { root = policy.resolve({session}).workspaceRoot; }
     catch { return reject(session, turn, UNAVAILABLE); }
@@ -137,6 +144,11 @@ export function mountTemporaryPermissions(ctx, { presets, now, warn }) {
     const grant = session && (exec.toolStep || scope.getStore()?.session === session) ? active.get(session) : undefined;
     if (!grant) return next();
     if (!usable() || !grant.valid()) throw new Error(UNAVAILABLE);
+    // RC binds non-local calls before dispatch. Explicit host tools (including
+    // change-host) select targets themselves, so they do not carry exec.host.
+    if (exec.host !== undefined || exec.definition?.host === 'explicit' || remoteSelected(session)) {
+      throw new Error(LOCAL_ONLY);
+    }
     const shell = exec.name === 'bash' || exec.name === 'pwsh';
     if (exec.name.startsWith('terminal_') || (shell && (exec.definition?.parameters?.sandbox_permissions === undefined ||
         exec.arguments?.run_in_background === true))) {

@@ -128,6 +128,31 @@ test('temporary workspace mode grants only the root; explicit native approval mo
   await assert.rejects(tools(fake,agent,async()=>sandbox.resolve({session})),/临时权限已失效/u);
 });
 
+test('a temporary turn stays local under the DSH execution-host contract', async t => {
+  const { fake, sandbox, send } = await start(t);
+  const { sessionId } = await send('普通问题');
+  const agent = fake.agents.get(sessionId);
+  const host = { id: 'example-host', cwd: '/workspace' };
+  let selected;
+  fake.ctx.provide('workingDirectory', { host: () => selected });
+
+  selected = host;
+  await send('/permission temp workspace-write 保存笔记', { rawId: 'remote-selected' });
+  let request = fake.prompts.at(-1);
+  assert.deepEqual(await preStep(fake, agent, 2, [msg(request.requestId)]), { kind: 'reject' });
+  assert.equal(await tools(fake, agent, async () => '普通权限仍生效', { host }), '普通权限仍生效');
+
+  selected = undefined;
+  await send('/permission temp read-only 检查本地笔记', { rawId: 'local-selected' });
+  request = fake.prompts.at(-1);
+  await preStep(fake, agent, 3, [msg(request.requestId)]);
+  assert.equal((await tools(fake, agent, async () => sandbox.resolve({ session: agent.session }))).mode, 'read-only');
+  const tool = t.mock.fn(async () => '不应运行');
+  await assert.rejects(tools(fake, agent, tool, { host }), /仅用于本机/u);
+  await assert.rejects(tools(fake, agent, tool, { definition: { host: 'explicit' } }), /仅用于本机/u);
+  assert.equal(tool.mock.callCount(), 0);
+});
+
 test('restored temporary input reports the blocked result, and /retry keeps ordinary semantics without replaying a temporary task', async t => {
   const {fake,send,adapter}=await start(t);
   const {sessionId}=await send('普通问题');
