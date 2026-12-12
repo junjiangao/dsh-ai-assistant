@@ -5,19 +5,22 @@ import { cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpa
 import { tmpdir } from 'node:os';
 import { join,resolve } from 'node:path';
 import { test } from 'node:test';
+import { readBaseline } from '../../../deploy/upgrade-lib.mjs';
 
 test('真实 Harness HMR 热启停 TG/企微并保持 Web 与 watchdog', {timeout:60000}, t=>{
  const install=process.env.DSH_INSTALL_ROOT;
+ const repo=resolve(import.meta.dirname,'../../..');
+ const baseline=readBaseline(join(repo,'deploy/gen-preset.mjs'));
  // DSH_HOST_HMR_REQUIRED=1：把"没装树就跳过"变成硬失败。CI/验收机上必须能真的跑这一项，
  // 否则"通过"只是因为跳过了它（静默 skip 会让 HMR 回归失去守护）。
  const required=process.env.DSH_HOST_HMR_REQUIRED==='1';
  const installed=install!==undefined && install!=='' && existsSync(join(install,'node_modules/@deepseek-ai/dsh/package.json'));
  if(!installed){
-   if(required)assert.fail('DSH_HOST_HMR_REQUIRED=1 但 DSH_INSTALL_ROOT 没有指向完整的 0.2.3-alpha.4 安装树');
-   t.skip('设置 DSH_INSTALL_ROOT 指向 0.2.3-alpha.4 安装树以运行宿主 HMR 验收');return;
+   if(required)assert.fail(`DSH_HOST_HMR_REQUIRED=1 但 DSH_INSTALL_ROOT 没有指向完整的 ${baseline} 安装树`);
+   t.skip(`设置 DSH_INSTALL_ROOT 指向 ${baseline} 安装树以运行宿主 HMR 验收`);return;
  }
  const hostVersion=JSON.parse(readFileSync(join(install,'node_modules/@deepseek-ai/dsh/package.json'),'utf8')).version;
- assert.equal(hostVersion,'0.2.3-alpha.4',required?'宿主版本必须匹配项目基线（DSH_HOST_HMR_REQUIRED=1）':'宿主版本必须匹配项目基线');
+ assert.equal(hostVersion,baseline,required?'宿主版本必须匹配项目基线（DSH_HOST_HMR_REQUIRED=1）':'宿主版本必须匹配项目基线');
  // 结构不匹配同样不能静默通过。注意 @deepseek-ai/dsh/profile-boot 是 dsh 包的 **exports 子路径**，
  // 不是 node_modules 下的独立目录：真实分发树里按目录找会直接误判成结构不匹配。
  /** @param {string} name @param {string} subpath */
@@ -58,9 +61,9 @@ test('真实 Harness HMR 热启停 TG/企微并保持 Web 与 watchdog', {timeou
    if(!requireStructure(label, ok))return;
  }
  const root=mkdtempSync(join(tmpdir(),'dsh-host-hmr-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
- const repo=resolve(import.meta.dirname,'../../..'),profile=join(root,'home/profiles/assistant'),modules=join(profile,'node_modules');
+ const profile=join(root,'home/profiles/assistant'),modules=join(profile,'node_modules');
  mkdirSync(join(modules,'@junjiangao'),{recursive:true});mkdirSync(join(root,'node_modules'),{recursive:true});
- // 0.2.3-alpha.4 的全局安装树把宿主依赖放在 pnpm 虚拟 store 里（node_modules/@deepseek-ai 只有 dsh）：
+ // pnpm 全局安装树可能把宿主依赖放在虚拟 store 里（node_modules/@deepseek-ai 只有 dsh）：
  // 逐包软链出扁平的 @deepseek-ai 目录，两种布局（扁平 / pnpm store）都能跑。
  /** @param {string} target */
  function linkHostPackages(target) {

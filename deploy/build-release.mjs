@@ -91,6 +91,18 @@ export function readDshBaseline(root) {
 }
 
 /**
+ * 与上游 scripts/release/families.ts 的 DSH distTagForVersion 一致。
+ * 仅用于清单展示，安装始终锁定 dshBaseline，不解析浮动标签。
+ * @param {string} version
+ */
+export function dshDistTag(version) {
+  const prerelease = version.split('-')[1];
+  if (!prerelease) return 'latest';
+  const channel = prerelease.split('.')[0];
+  return channel === 'alpha' || channel === 'canary' ? channel : 'next';
+}
+
+/**
  * @param {string} root
  * @returns {string | null}
  */
@@ -180,7 +192,7 @@ export function buildRelease(options) {
     version,
     commit,
     dshBaseline,
-    dshChannel: 'alpha',
+    dshChannel: dshDistTag(dshBaseline),
     engines: {
       node: pkg.engines?.node ?? '^24.22.3 || >=26.13.1',
       npm: pkg.engines?.npm ?? '>=12',
