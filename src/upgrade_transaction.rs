@@ -24,24 +24,6 @@ extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
-// The persisted requirement is authoritative even when a recovery service
-// starts without the original environment. Do not parse or remove the marker.
-pub(crate) fn device_required(home: &Path) -> Result<bool, String> {
-    Ok(present(&home.join("channels/device-required.json"))?
-        || env::var("DSH_IM_DEVICE_MODE").as_deref() == Ok("strict"))
-}
-
-/// Static compatibility gate for trusted release/source checkouts, not a
-/// substitute for release verification. Never execute a candidate to probe it.
-pub(crate) fn check_device_gate(repo: &Path) -> Result<(), String> {
-    let supported = fs::read_to_string(repo.join("packages/channel-core/src/device-mode.js"))
-        .is_ok_and(|text| text.lines().any(|s| s.trim() == "export const DEVICE_GATE_VERSION = 1;"));
-    if !supported {
-        return Err("实例要求设备配对，目标助手不支持设备准入协议 v1；请使用兼容版本".into());
-    }
-    Ok(())
-}
-
 /// Holds the same per-instance lock across target resolution, activation and final status.
 pub struct UpgradeLock {
     home: PathBuf,
@@ -82,6 +64,12 @@ impl UpgradeLock {
         if !self.journal.exists() {
             return Ok(());
         }
+        // 本地事务仍可恢复。不能把未收尾的旧入口交接误报成已恢复。
+        if present(&self.journal.join("relay.json"))?
+            || read_journal_file(&self.journal, "request")?.is_some_and(|v| v["onlineRelay"].is_object())
+        {
+            return Err("发现未收尾的旧在线升级，已保留恢复点。请先用原版本完成恢复再切换到原生 IM".into());
+        }
         let record = read_journal(&self.journal)?;
         let saved_repo = record.as_ref().and_then(|value| value["repo"].as_str());
         let repo = saved_repo.map(Path::new).filter(|p| p.is_dir()).or(repo);
@@ -92,8 +80,7 @@ impl UpgradeLock {
         } else {
             recover_pending(repo.unwrap_or(&self.home), &self.home, &self.journal)
         };
-        // A surviving/restored adapter can notify the originating chat immediately
-        // and still consume the final outcome after the operator completes recovery.
+        // 恢复失败时保留原请求的日志关联，供本机诊断。
         if outcome.is_err() && automatic_recovery() && !matches!(
             record.as_ref().and_then(|r| r["phase"].as_str()), Some("committed" | "recovered")
         ) {
@@ -253,45 +240,39 @@ pub fn run(
     verified_release: Option<&channel::ReleaseBundle>,
     guard: Option<&UpgradeLock>,
     candidate: Option<&Candidate>,
-    relay: Option<&Value>,
 ) -> Result<u8, String> {
     let current_exe = env::current_exe().map_err(|error| error.to_string())?;
-    let mut legacy = Command::new("bash");
-    legacy
+    crate::require_native_checkout(repo)?;
+    let mut script = Command::new("bash");
+    script
         .arg(repo.join("deploy/upgrade.sh"))
         .args(args)
         .env("DSH_ASSISTANT_UPGRADE_PROBE", current_exe)
         .env_remove(TRANSACTION_ENV)
         .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
     if let Some(release) = verified_release {
-        legacy.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", &release.dsh_baseline);
+        script.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN", &release.dsh_baseline);
     }
     if args
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h")
     {
-        return exit_status(legacy.status(), "deploy/upgrade.sh");
+        return exit_status(script.status(), "deploy/upgrade.sh");
     }
     let (_, _, dsh_bin) = arguments(args)?;
     let guard = guard.ok_or("升级执行前缺少实例锁")?;
     let home = guard.home.clone();
     let journal = guard.journal.clone();
-    if device_required(&home)? {
-        if let Err(err) = check_device_gate(repo) {
-            write_upgrade_result(&home, "failed", "", "", &err)?;
-            return Err(err);
-        }
-    }
-    legacy.env_remove("DSH_ASSISTANT_UPGRADE_CANDIDATE")
+    script.env_remove("DSH_ASSISTANT_UPGRADE_CANDIDATE")
         .env_remove("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN");
     if let Some(bin) = dsh_bin.as_ref().filter(|bin| bin.is_absolute()) {
-        legacy.env("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN", bin);
+        script.env("DSH_ASSISTANT_UPGRADE_KNOWN_DSH_BIN", bin);
     }
     if let Some(candidate) = candidate {
         if repo != candidate.dir.join("repo") {
             return Err("受管升级的候选路径与已解析仓库不一致".into());
         }
-        legacy.env("DSH_ASSISTANT_UPGRADE_CANDIDATE", candidate.dir.join("repo"));
+        script.env("DSH_ASSISTANT_UPGRADE_CANDIDATE", candidate.dir.join("repo"));
     }
     if !fs::symlink_metadata(home.join(PROFILE)).is_ok_and(|meta| meta.is_dir()) {
         let err = format!("{} 的 assistant Profile 必须是实际目录", home.display());
@@ -319,14 +300,13 @@ pub fn run(
         "previousEffectiveAppCommit": effective_before_prepare,
         "previousEffectiveAssistant": effective_identity_before,
         "targetRelease": verified_release.map(release_journal_fields),
-        "onlineRelay": relay,
         "candidateRepo": candidate.map(|candidate| candidate.dir.join("repo")),
     });
     write_journal_file(&journal, "request", &request)?;
     sync_directory(journal.parent().ok_or("升级日志目录缺少父路径")?)?;
     let arm = if args.iter().any(|arg| arg == "--no-systemd") { Ok(()) } else { arm_recovery(&home) };
     let outcome = arm.and_then(|()| exit_status(
-        legacy.env(TRANSACTION_ENV, &journal).status(), "deploy/upgrade.sh",
+        script.env(TRANSACTION_ENV, &journal).status(), "deploy/upgrade.sh",
     ));
     // 提交标记、冷重建记录、checkpoint 记下的"上次已确立的生效 commit"都要在事务目录
     // 被清掉之前读出来：升级结果里必须能看出 "repo 同步到了哪个 commit" 与
@@ -363,7 +343,6 @@ pub fn run(
         // checkpoint 先将 stopping 写入日志，才会停止服务或切换 Profile。
         // 没有记录时只有准备阶段的临时文件；不能把找不到 pnpm 等失败报成已回滚。
         other if record.is_none() => {
-            settle_online(&journal, "cancel")?;
             let reason = match &other {
                 Ok(0) => "升级脚本未建立回滚点".to_owned(),
                 Ok(code) => format!("升级脚本退出码 {code}"),
@@ -650,7 +629,6 @@ fn recover_pending(repo: &Path, home: &Path, journal: &Path) -> Result<(), Strin
 fn finish_recovered(repo: &Path, home: &Path, journal: &Path) -> Result<(), String> {
     let request = read_journal_file(journal, "request")?;
     let record = read_journal(journal)?;
-    settle_online(journal, if record.is_some() { "resume" } else { "cancel" })?;
     let facts = UpgradeFacts {
         from_app_commit: request.as_ref().and_then(|value| journal_string(value, "fromAppCommit")).map(str::to_owned),
         to_app_commit: attempted_app_commit(repo, request.as_ref()),
@@ -699,7 +677,6 @@ fn finish_committed_with(
 ) -> Result<(), String> {
     let record = read_journal(journal)?.ok_or("缺少升级回滚点")?;
     let request = read_journal_file(journal, "request")?;
-    settle_online(journal, "resume")?;
     let release = requested_release(request.as_ref());
     let effective = if let Some(release) = release {
         journal_string(release, "commit")
@@ -830,46 +807,6 @@ pub fn start() -> Result<(), String> {
     authorized_start(&journal)
 }
 
-/// Unfencing is deliberately after durable commit/recovery. A lost response is
-/// retried using the same fence ID; never unfence another transaction.
-fn settle_online(journal: &Path, step: &str) -> Result<(), String> {
-    if let Some(mut relay) = read_journal_file(journal, "relay")? {
-        let home = journal.parent().and_then(Path::parent).ok_or("缺少实例数据根")?;
-        if device_required(home)? { relay["deviceRequired"] = json!(true); }
-        let wait = Duration::from_secs(relay["wait"].as_u64().ok_or("消息交接缺少等待时间")?);
-        let action = if present(&journal.join("operator-stop"))? { "disarm" } else { step };
-        let pid = if action == "resume" {
-            let record = read_journal(journal)?.ok_or("恢复消息入口时缺少已确认的服务记录")?;
-            let repo = Path::new(record["repo"].as_str().ok_or("无法确定已恢复的服务")?);
-            Some(service_pid(repo)?)
-        } else if action == "cancel" {
-            // No stopping record => this transaction never switched the repo.
-            // The original worker may nevertheless have restarted on its own.
-            // Accept its replacement only if the active source is still the old
-            // one and the gateway owner is the actual managed service MainPID.
-            let active = home.join("repo");
-            let request = read_journal_file(journal, "request")?.ok_or("缺少原升级请求")?;
-            let old_commit = request["fromAppCommit"].as_str();
-            let installed = request["previousEffectiveAssistant"].as_str();
-            let previous = if let Some(commit) = old_commit {
-                app_commit(&active).as_deref() == Some(commit)
-            } else {
-                installed.is_some() && previous_effective_identity(home).as_deref() == installed
-            };
-            let unchanged = !request["candidateRepo"].as_str().map(Path::new)
-                .is_some_and(|candidate| active.canonicalize().ok().as_deref() == Some(candidate));
-            if previous && unchanged { service_pid(&active).ok() } else { None }
-        } else { None };
-        crate::upgrade_online::transition(action, &relay, wait, pid)?;
-    }
-    Ok(())
-}
-
-fn service_pid(repo: &Path) -> Result<u32, String> {
-    helper_field(&unit_state(repo)?, "mainPid").and_then(|s| s.parse::<u32>().ok())
-        .filter(|pid| *pid > 0).ok_or("无法将网关 worker 绑定到用户单元的 MainPID".into())
-}
-
 pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     let [repo, home, unit, managed, running, wait] = args else {
         return Err("升级回滚点参数无效".into());
@@ -884,8 +821,6 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
     {
         return Err("升级回滚点与本次数据根不一致".into());
     }
-    // Marker could have been created while the candidate was being prepared.
-    if device_required(home)? { check_device_gate(Path::new(repo))?; }
     let managed = managed == "yes";
     let running = running == "yes";
     if running && !managed {
@@ -953,23 +888,6 @@ pub fn checkpoint(args: &[OsString]) -> Result<(), String> {
         }
         record["candidateRepo"] = json!(candidate);
         record["cacheExisted"] = json!(present(&home.join("repo"))?);
-    }
-    if let Some(mut relay) = request.as_ref().and_then(|req| req["onlineRelay"].as_object()).cloned() {
-        if !running || !managed || !record["candidateRepo"].is_string() {
-            return Err("分离模式缺少在用 worker 或受管候选，未停服".into());
-        }
-        if device_required(home)? {
-            if relay.get("deviceRequired") != Some(&Value::Bool(true)) {
-                return Err("预检后启用了设备配对，请重新核对共享入口，未停服".into());
-            }
-            // Online cutover also requires a rollback tree that can enforce it.
-            check_device_gate(&home.join("repo"))?;
-        }
-        let pid = service_pid(Path::new(repo))?;
-        relay.insert("wait".into(), json!(wait.as_secs()));
-        let relay = Value::Object(relay);
-        write_journal_file(&journal, "relay", &relay)?;
-        crate::upgrade_online::transition("drain", &relay, wait, Some(pid))?;
     }
     write_journal(&journal, &record)?;
     if running {
@@ -1049,11 +967,6 @@ pub fn commit(args: &[OsString]) -> Result<(), String> {
     }
     if let Some(version) = target_version {
         record["targetDshVersion"] = json!(version);
-    }
-    if let Some(relay) = read_journal_file(&journal, "relay")? {
-        let repo = Path::new(record["repo"].as_str().ok_or("缺少候选仓库")?);
-        let wait = Duration::from_secs(record["wait"].as_u64().ok_or("缺少交接等待时间")?);
-        crate::upgrade_online::transition("candidate", &relay, wait, Some(service_pid(repo)?))?;
     }
     record["phase"] = json!("committed");
     write_journal(&journal, &record)
@@ -1210,18 +1123,6 @@ fn is_cross_device(error: &io::Error) -> bool {
 fn rollback(repo: &Path, home: &Path, journal: &Path, summary: &str) -> Result<(), String> {
     let mut record = read_journal(journal)?.ok_or("缺少升级回滚点")?;
     let phase = record["phase"].as_str().ok_or("升级恢复日志缺少阶段")?;
-    if device_required(home)? {
-        // After activation the old tree is under previous-repo. Before that,
-        // or after restoring it, the old tree is the active pointer again.
-        let previous = journal.join("previous-repo");
-        let active = home.join("repo");
-        let old = if !record["candidateRepo"].is_string() { repo }
-            else if present(&previous)? { &previous } else { &active };
-        check_device_gate(old)?;
-        if let Some(relay) = read_journal_file(journal, "relay")? {
-            crate::upgrade_online::transition("check-device", &relay, Duration::ZERO, None)?;
-        }
-    }
     let managed = record["managed"]
         .as_bool()
         .ok_or("升级恢复日志缺少服务管理状态")?;

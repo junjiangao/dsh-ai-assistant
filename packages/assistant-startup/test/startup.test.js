@@ -122,3 +122,21 @@ describe('启动配置', () => {
     assert.throws(() => resolveStartupConfig({ onceTimeoutMs: 0 }), /onceTimeoutMs/u);
   });
 });
+
+it('工作区指令交给 DSH：不插入 AGENTS、不对占位符告警，身份 section 可注销', () => {
+  const home = makeHome(mkdtempSync(join(tmpdir(), 'identity-')));
+  writeFileSync(join(home, 'identity', 'SOUL.md'), '身份');
+  writeFileSync(join(home, 'AGENTS.md'), '{{project}}');
+  const identity = loadIdentity({ dshHome: home });
+  assert.deepEqual(identityProblems(identity), []);
+  assert.equal(identity.files.find(file => file.label === 'AGENTS').bytes, 11);
+  const active = new Set();
+  let cleanup;
+  registerIdentitySections({
+    get: () => ({ section({ name }) { active.add(name); return () => active.delete(name); } }),
+    effect: factory => { cleanup = factory(); }
+  }, identity);
+  assert.deepEqual([...active], [SOUL_SECTION]);
+  cleanup();
+  assert.equal(active.size, 0);
+});

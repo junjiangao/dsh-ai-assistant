@@ -1108,7 +1108,7 @@ function requireSourceManifest(name, source) {
  *
  * 只查"同名文件在不在"不够：pnpm 的 file: 快照会把包文件硬链接进 profile，
  * 于是"内容被改过但没重新 add"、"源包删了文件而快照还留着"、以及 **同级的本地 workspace 依赖**
- * （channel-core / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
+ * （assistant-native-im / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
  * 所以这里逐文件比内容哈希，并同时比对 bundle 声明为本地依赖的那些同级包。
  *
  * 结论分三类，供 upgrade.sh 决定能不能动 node_modules：

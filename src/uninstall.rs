@@ -65,7 +65,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     run_systemctl_best_effort(&["--user", "disable", UNIT]);
 
     let gateway = unit_dir.join(IM_GATEWAY);
-    // 先让业务进程有机会通过网关排空，再停止保留平台连接的单元。
+    // 卸载时一并清理同实例残留的旧入口。新安装不再提供此单元。
     // 只停止由当前数据根安装的入口，不碰手写或报告为其他实例的同名单元。
     let stop_gateway = home.canonicalize().ok().is_some_and(|root| {
         let escaped = root.to_string_lossy().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");

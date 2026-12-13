@@ -1,6 +1,6 @@
-import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { registerHistorySearch } from './history.js';
 import { memoryAudience } from './audience.js';
 import { hindsightConfig, installHindsight } from './hindsight.js';
 import { resolveMemoryConfig } from './config.js';
@@ -39,21 +39,13 @@ export function apply(ctx, rawConfig = {}) {
   const config = resolveMemoryConfig(rawConfig);
   const hindsight = hindsightConfig();
   const store = new MemoryStore(config);
-  const bindings = createSessionMetadataIndex(config.dshHome);
-  /** @param {string} sessionId @param {boolean} [preview] */
-  function audience(sessionId, preview = false) {
-    const roles = ctx.get?.('assistantRoles');
-    const metadata = bindings.lookup(sessionId);
-    if (!roles && (metadata.memoryScope || metadata.role || metadata.task ||
-        metadata.schedules.some(row => row.roleId && row.roleId !== 'default') ||
-        metadata.routes.some(({ key }) => key.split(':').length === 6))) {
-      throw new Error('此会话已关联角色或任务，角色作用域服务不可用');
-    }
-    return memoryAudience(metadata, roles?.resolveSessionScope(sessionId, { preview })?.memoryScope);
-  }
+  /** @param {string} sessionId */
+  const audience=sessionId=>memoryAudience(ctx,sessionId);
   /** @param {string | undefined} sessionId */
   function storeFor(sessionId) {
-    const { scope, label } = sessionId ? audience(sessionId) : { scope: undefined, label: '个人库' };
+    if(!sessionId)return store;
+    const { scope, label,unavailable } = audience(sessionId);
+    if(unavailable)throw new Error('无法确定当前 DSH 消息会话的记忆作用域');
     if (typeof scope !== 'string') return store;
     const directory = createHash('sha256').update(scope).digest('hex');
     return new MemoryStore({ ...config, dir: join(config.dir, 'agents', directory), label });
@@ -64,9 +56,10 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('assistantMemory', {
     version: VERSION,
+    historySearch: registerHistorySearch(ctx, id => !audience(id).shared),
     /** @param {string} id */
     scopeLabel(id) {
-      const { label, shared } = audience(id, true);
+      const { label, shared } = audience(id);
       const remote = !hindsight ? 'Hindsight 未开启' : shared || !hindsight.autoRecall
         ? 'Hindsight 仅显式调用' : 'Hindsight 已启用自动召回';
       return '本地 Markdown · ' + label + '；' + remote;
@@ -87,6 +80,7 @@ export function apply(ctx, rawConfig = {}) {
     // 记忆是人写的散文，任何花括号都应原样保留（与身份 section 同一条理由）。
     interpolate: false,
     text: (/** @type {{session?: {id?: string}}} */ context = {}) => {
+      if(context.session?.id && audience(context.session.id).unavailable)return '';
       const scoped = storeFor(context.session?.id);
       return renderMemorySection(TARGETS.map((target) => scoped.readForPrompt(target)));
     }
@@ -96,7 +90,7 @@ export function apply(ctx, rawConfig = {}) {
     ctx.effect(() => ctx.tools.register(tool), 'assistant-memory: ' + tool.name);
   }
 
-  if (hindsight) installHindsight(ctx, bindings, hindsight);
+  if (hindsight) installHindsight(ctx, hindsight);
 
   const status = store.status();
   logger.info('已就绪：' + status.files

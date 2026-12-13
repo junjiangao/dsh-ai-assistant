@@ -1,0 +1,23 @@
+{
+  "name": "@junjiangao/assistant-native-im",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "DSH IM 原生会话和终稿扩展，供官方与助手平台共同使用",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./transport": "./src/transport.js",
+    "./package.json": "./package.json",
+    "./provision": "./src/provision.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime",
+    "@deepseek-ai/cordis-plugin-im-core": "5.0.1",
+    "@deepseek-ai/schemastery": "3.20.0"
+  }
+}

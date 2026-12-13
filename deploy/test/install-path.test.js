@@ -32,6 +32,8 @@ function runInstallInSandbox(options) {
     mkdirSync(join(repo, 'deploy', 'bin'), { recursive: true });
     mkdirSync(join(repo, 'node_modules', 'js-yaml'), { recursive: true });
     mkdirSync(join(repo, 'packages', 'assistant-bundle'), { recursive: true });
+    mkdirSync(join(repo, 'packages/assistant-native-im/src'), {recursive:true});
+    writeFileSync(join(repo, 'packages/assistant-native-im/src/transport.js'), 'export {};');
     mkdirSync(fakeHome, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
@@ -237,6 +239,8 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
       const marker = join(root, 'reexec.log');
 
       mkdirSync(join(origin, 'deploy'), { recursive: true });
+      mkdirSync(join(origin, 'packages/assistant-native-im/src'), { recursive:true });
+      writeFileSync(join(origin, 'packages/assistant-native-im/src/transport.js'), 'export {};');
       mkdirSync(join(launcher, 'deploy'), { recursive: true });
       copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(launcher, 'deploy', 'install.sh'));
       chmodSync(join(launcher, 'deploy', 'install.sh'), 0o755);
@@ -254,7 +258,7 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
       execFileSync('git', ['init', '-b', 'main', origin], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-      execFileSync('git', ['-C', origin, 'add', 'deploy/install.sh'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'add', 'deploy/install.sh', 'packages/assistant-native-im/src/transport.js'], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'commit', '-m', 'init'], { stdio: 'ignore' });
 
       const out = execFileSync(

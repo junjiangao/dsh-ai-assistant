@@ -56,8 +56,10 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     if (snapshot?.pending !== true || !currentRegistry || attaching.has(sessionId)) return;
     attaching.add(sessionId);
     try {
-      await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
-      if (await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
+      const { workspace } = await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
+      // RC1 已按持久化页头过滤 sessionIds，宿主完成归组时只清除本地待挂标记。
+      if (workspace?.sessionIds?.includes(sessionId) ||
+          await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
         save(sessionId, { ...records[sessionId], pending: false });
       }
     } catch (error) {
@@ -71,23 +73,17 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     prepare,
     /** @param {string} sessionId */
     get(sessionId) { return Object.hasOwn(records, sessionId) ? records[sessionId] : undefined; },
-    /** 仅更新归档用的预设投影，保留创建时的人格与目录快照。
-     * @param {string} sessionId @param {string} preset */
-    updatePreset(sessionId, preset) {
-      const saved = records[sessionId];
-      if (saved && saved.preset !== preset) save(sessionId, { ...saved, preset });
-    },
     /**
      * 幂等登记会话所属角色与目录。
      *
      * `linked: true` 表示宿主已按 `workspaceId` 建会话并完成挂接（挂接失败时**不是** linked），
      * 此时不再重复调 `attachSessionWorkspace`。
      * @param {string} sessionId @param {AgentRole} role @param {string} cwd
-     * @param {{ linked?: boolean, preset?: string }} [options] `preset` 记会话实际使用的 agent preset
+     * @param {{ linked?: boolean, preset?: string, replace?: boolean }} [options] `preset` 记会话实际使用的 agent preset
      *   （归档迁移要继承它，不能回退到角色配置里的默认值）
      */
     async record(sessionId, role, cwd, options = {}) {
-      if (!Object.hasOwn(records, sessionId)) {
+      if (options.replace || !Object.hasOwn(records, sessionId)) {
         const preset = options.preset ?? role.preset;
         save(sessionId, { roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
           cwd, ...(role.persona === undefined ? {} : { persona: role.persona }),

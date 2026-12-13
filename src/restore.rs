@@ -95,11 +95,7 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         "请在项目 checkout 中运行，或用 --repo 指定项目路径（用于执行 deploy/install.sh）".to_owned()
     })?;
 
-    if crate::upgrade_transaction::device_required(&home)?
-        || entries.iter().any(|entry| Path::new(entry) == Path::new("data/channels/device-required.json"))
-    {
-        crate::upgrade_transaction::check_device_gate(&repo)?;
-    }
+    crate::require_native_checkout(&repo)?;
 
     let env_target = if include_env {
         let dir = config_dir()?;
@@ -140,8 +136,8 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         .arg(&archive)
         .args(["--strip-components=1", "-C"])
         .arg(&home)
-        // Never replace the current trust store or revive an archived grant.
-        .args(["--anchored", "--exclude=data/devices", "--exclude=data/channels/device-inbox"])
+        // 恢复 DSH 数据，不携带已退役的入口、配对记录或本地授权。
+        .args(["--anchored", "--exclude=data/devices", "--exclude=data/im-gateway", "--exclude=data/channels"])
         .arg("data")
         .status()
         .map_err(|error| format!("无法启动 tar：{error}"))?;

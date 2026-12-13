@@ -1,12 +1,12 @@
+import { readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
 import { join } from 'node:path';
-import { legacyPluginConfig } from '@junjiangao/assistant-runtime/legacy-config';
+import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { canonicalWorkspacePath,ensureWorkspace } from '@junjiangao/assistant-runtime/workspace';
 import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
-import { createAgentRouting,createRoleSession,describeRole } from './agent-routing.js';
+import { createRoleSession,describeRole } from './agent-routing.js';
 import { createAgentSettings } from './agent-settings.js';
 import { registerAgentSettings,createRoleSessionHandler } from './agent-settings-web.js';
 import { createRoleWorkspaces } from './workspace.js';
-import { createRoleScopeResolver } from './scope.js';
 
 export const name='assistant-roles';
 export const inject=['assistantRuntime','sessionController'];
@@ -14,16 +14,27 @@ export const inject=['assistantRuntime','sessionController'];
 /** @param {any} ctx @param {Record<string,any>} [rawConfig] */
 export function apply(ctx,rawConfig={}) {
   const runtime=ctx.get('assistantRuntime');
-  const legacy=ctx.get('channelCore')?.legacyConfig ?? legacyPluginConfig(ctx,'channel-core','@junjiangao/channel-core');
-  const config={...legacy,...rawConfig};
-  const dshHome=runtime.dshHome,dir=join(dshHome,'channels'),workspaceDir=join(dshHome,'workspace');
+  const config=rawConfig;
+  const dshHome=runtime.dshHome,dir=join(dshHome,'assistant'),workspaceDir=join(dshHome,'workspace');
   const profileDir=ctx.get('profileContext')?.dir ?? dir;
   const warn=(/** @type {string} */ text)=>ctx.logger.warn('[assistant-roles] '+text);
-  const settings=createAgentSettings({path:join(profileDir,'assistant-agent-settings.json'),rawAgents:config.agents,rawBindings:config.roleBindings,
+  const settings=createAgentSettings({path:join(profileDir,'assistant-agent-settings.json'),rawAgents:config.agents,
     taskTimeoutMs:validateTaskTimeout(config.taskTimeoutMs ?? 1800000),workspaceDir});
-  const owners=new Proxy(/** @type {Record<string,readonly string[]>} */({}),{get:(_target,key)=>ctx.get('channelCore')?.config.owners[key] ?? []});
-  const routing=createAgentRouting({policy:settings.routing,dir,workspaceDir,owners,logger:{warn}});
+  const routing={
+    get enabled(){return settings.routing().enabled;},
+    get roles(){return settings.routing().roles;}
+  };
   const workspaces=createRoleWorkspaces({dshHome,dir,workspaceDir,registry:()=>ctx.get('workspaceRegistry'),roles:()=>routing.roles,warn});
+
+  /** A role switch affects the entire DSH session. Never change a multi-chat
+   * dispatcher in response to one room. The native passthrough authorizes the command.
+   * @param {string} id */
+  function dispatcher(id) {
+    const im=ctx.get('im'),record=im?.sessions.get(id);
+    if(record?.owner!=='dispatcher' || record.bindings.length!==1)return;
+    const [binding]=record.bindings;
+    if(binding.home && im.sessions.forChat(binding.chat).some((/** @type {any} */ row)=>row.sessionId===id))return record;
+  }
 
   /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */
   async function createSession(request,role) {
@@ -34,24 +45,14 @@ export function apply(ctx,rawConfig={}) {
     await workspaces.record(created.sessionId,snapshot,cwd,{linked:created.linked===true,...(created.agentPreset===undefined ? {} : {preset:created.agentPreset})});
     return created;
   }
-  /** @param {string} id @param {string} cwd */
-  async function attachSession(id,cwd) {
-    const roleId=workspaces.get(id)?.roleId ?? 'default';
-    await workspaces.record(id,routing.roles.get(roleId) ?? {id:roleId},canonicalWorkspacePath(cwd));
-  }
-  /** @param {string} id @param {import('./agent-routing.js').AgentRole} role @param {string} [actualCwd] */
-  async function sessionMatches(id,role,actualCwd) {
-    const cwd=workspaces.prepare(role,workspaceDir),saved=workspaces.get(id);
-    if(saved)return saved.cwd===cwd && saved.roleId===role.id;
-    if(actualCwd===undefined)actualCwd=(await ctx.get('sessionController').list({},new AbortController().signal)).items?.find((/** @type {any} */ item)=>item.sessionId===id)?.cwd;
-    if(typeof actualCwd!=='string' || canonicalWorkspacePath(actualCwd)!==cwd)return false;
-    const {persona:_persona,...historical}=role;
-    await workspaces.record(id,historical,cwd);return true;
-  }
-  const scope=createRoleScopeResolver({dshHome,enabled:()=>routing.enabled,role:id=>routing.roles.get(id),snapshot:id=>workspaces.get(id),
-    task:id=>ctx.get('assistantTasks')?.findChild?.(id),
-    schedule:id=>ctx.get('assistantTasks')?.forSession?.(id)});
-  const service={routing,settings,workspaces,createSession,attachSession,sessionMatches,resolveSessionScope:scope,
+  const service={routing,settings,workspaces,createSession,
+    /** @param {string} id */
+    resolveSessionScope(id) {
+      const task=ctx.get('assistantTasks')?.findChild(id);
+      if(task)return {roleId:task.role.id,memoryScope:JSON.stringify(['task',task.id])};
+      const roleId=workspaces.get(id)?.roleId;
+      if(roleId)return {roleId,memoryScope:JSON.stringify(['role',roleId])};
+    },
     /** @param {string} roleId */
     async createSessionForRole(roleId) {
       const role=routing.roles.get(roleId);if(!role)throw new Error('角色不存在');
@@ -64,13 +65,13 @@ export function apply(ctx,rawConfig={}) {
   const persona=target=>target.effect(()=>target.get('systemPrompt').section({name:'assistant-role-persona',order:100,interpolate:false,
     text:(/** @type {any} */ context)=>{
       const id=context?.session?.id;if(typeof id!=='string')return '';
-      const role=workspaces.get(id) ?? ctx.get('assistantTasks')?.roleOfSession?.(id) ??
-        routing.roles.get((ctx.get('assistantTasks')?.forSession?.(id))?.roleId);
+      const role=workspaces.get(id) ?? ctx.get('assistantTasks')?.findChild(id)?.role ??
+        (dispatcher(id) ? routing.roles.get('default') : undefined);
       return role?.persona ? '## 当前角色人格\n\n'+role.persona : '';
     }}),'assistant-roles: persona');
   if(typeof ctx.inject==='function')ctx.inject(['systemPrompt'],persona);else if(ctx.get('systemPrompt'))persona(ctx);
 
-  registerAgentSettings(ctx,settings,()=>({capabilities:{tasks:Boolean(ctx.get('assistantTasks')),channels:Boolean(ctx.get('channelCore'))},workspaceStatus:workspaces.status(settings.read().workspaces),
+  registerAgentSettings(ctx,settings,()=>({capabilities:{tasks:Boolean(ctx.get('assistantTasks')),channels:Boolean(ctx.get('im'))},workspaceStatus:workspaces.status(settings.read().workspaces),
     taskRuns:ctx.get('assistantTasks')?.recentRuns?.() ?? []}));
   ctx.inject?.(['webServer'], (/** @type {any} */ child) => {
     child.effect(()=>child.webServer.register({kind:'exact',path:'/assistant-settings/agent/session',auth:'required',
@@ -80,24 +81,39 @@ export function apply(ctx,rawConfig={}) {
     const retry=setInterval(()=>{void workspaces.retry().catch(()=>warn('工作区补挂失败'));},15000).unref();
     ctx.effect(()=>()=>clearInterval(retry),'assistant-roles: workspace retry');
     void (async()=>{await ctx.get('loader')?.await?.();await ensureWorkspace({registry:ctx.get('workspaceRegistry'),workspaceDir});await workspaces.retry();})().catch(()=>warn('默认工作区登记失败'));
-    /** @param {any} child */
-    const commands=child=>child.effect(()=>{
-      const core=child.get('channelCore');
-      return core.registerCommand({name:'agent',input:'list | use <角色> | reset',description:'查看或切换对话角色',handler:async(/** @type {any} */ command)=>{
-        const event=command.event,args=command.command.args.trim();
-        const stores={routes:{get:(/** @type {string} */ key)=>core.messageBindingForKey(key)?.entry}};
-        const selected=routing.current(event,stores);
-        if(!routing.enabled && selected.binding===undefined)return '当前未配置多 Agent 模式。';
-        if(args==='' || args==='list') {
-          const status=selected.invalid ? '当前入口绑定的角色无效。' : selected.binding ? '入口绑定 · '+selected.binding.roleId+' · '+(selected.binding.mode==='fixed' ? '固定':'默认') : '';
-          return [status,...[...routing.roles.values()].map(role=>(role.id===selected.role.id ? '当前 · ':'')+describeRole(role))].filter(Boolean).join('\n');
+    // DSH commands owns parsing, admission, recording and the IM passthrough reply.
+    ctx.inject(['commands'], (/** @type {any} */ child)=>child.effect(()=>child.get('commands').register({
+      name:'agent', description:'列出角色，或切换当前会话的角色、人格与预设',
+      async handler(/** @type {any} */ {agent,rawInput}) {
+        const id=agent.id,home=dispatcher(id),current=workspaces.get(id);
+        if(!home && (!current || id.startsWith('im-') || ctx.get('im')?.sessions.of(id)))
+          return {kind:'error',text:'请在已绑定的独立 DSH 会话中切换角色。'};
+        const args=rawInput.trim();
+        if(!args || args==='list')return {kind:'success',text:[...routing.roles.values()]
+          .map(role=>(role.id===(current?.roleId ?? 'default') ? '当前 · ':'')+describeRole(role)).join('\n')};
+        const selected=args==='reset' ? 'default' : /^use\s+(\S+)$/u.exec(args)?.[1];
+        const role=selected && routing.roles.get(selected);
+        if(!role)return {kind:'error',text:'用法：/agent list、/agent use <角色> 或 /agent reset。'};
+        const {cwd,agentPreset}=await readSessionMetadata(ctx,id);
+        if(!cwd || (role.cwd && canonicalWorkspacePath(role.cwd)!==canonicalWorkspacePath(cwd)))
+          return {kind:'error',text:'不能修改已打开的工作区。请在 Web 新建角色会话，或用 /task start 指派任务。'};
+        const composition=home?.composition;
+        const preset=role.preset ?? composition?.agentPreset ?? agent.session.header.agentPreset;
+        const model=createSessionModel(ctx);
+        const selection=role.model ?? (args==='reset' && composition
+          ? {provider:composition.provider,model:composition.model} : undefined);
+        if(selection)await model.validate(selection);
+        if(preset && preset!==agentPreset) {
+          try {await ctx.get('agentPresets').select(agent,preset);}
+          catch(error) {
+            if(/** @type {any} */ (error)?.code!=='agent-preset/locked')throw error;
+            return {kind:'error',text:'DSH 已锁定当前会话的预设。请在 Web 新建角色会话，或用 /task start 指派任务。'};
+          }
         }
-        if(routing.fixed(event))return '当前入口固定到配置的角色。';
-        if(args==='reset')return await routing.reset(event) ? '已恢复入口默认角色。' : '当前入口未启用手动角色选择。';
-        const id=/^use\s+(\S+)$/u.exec(args)?.[1];
-        return id!==undefined && await routing.select(event,id) ? '已切换到角色 '+id : '用法：/agent list、/agent use <角色> 或 /agent reset。';
-      }});
-    },'assistant-roles: IM command');
-    if(typeof ctx.inject==='function')ctx.inject(['channelCore'],commands);else if(ctx.get('channelCore'))commands(ctx);
+        if(selection)await model.select(agent,selection);
+        await workspaces.record(id,role,cwd,{replace:true,linked:home!==undefined || current?.pending===false,preset});
+        return {kind:'success',text:'当前 DSH 会话角色：'+describeRole(role)};
+      }
+    }),'assistant-roles: DSH command'));
   }
 }

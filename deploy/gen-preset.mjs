@@ -471,7 +471,10 @@ function validateReferences(layers) {
   }
   const overrides = bundleRows.filter((row) => row?.insert === undefined && typeof row?.id === 'string' && !inserted.has(row.id));
 
-  const known = new Set();
+  // The IM dependency is installed in the Profile *after* preset generation.
+  // Its real version, IDs and names are verified by profile-preflight after install.
+  const catalog = JSON.parse(readFileSync(join(here,'plugin-catalog.json'),'utf8'));
+  const known = new Set(catalog.nativeIm.map((/** @type {any} */ row) => row.id));
   for (const file of layers) for (const row of readRows(file)) collectIds(row, known);
   const missingRows = overrides.filter((row) => !known.has(row.id) && !inserted.has(row.id)).map((row) => row.id);
 

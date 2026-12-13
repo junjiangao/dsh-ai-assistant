@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readBaseline } from './upgrade-lib.mjs';
 import { writeJsonAtomicSync } from '../packages/assistant-runtime/src/state-files.js';
+const IM='@deepseek-ai/dsh-im-bundle';
 const CORE='@junjiangao/assistant-core-bundle',FULL='@junjiangao/assistant-bundle';
-const included=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','assistant-ops-bridge','channel-core','channel-telegram','channel-wecom','channel-discord'];
+const included=['assistant-roles','assistant-memory','assistant-tasks','assistant-stt','channel-telegram','channel-wecom','channel-discord'];
 /** Keep one insertion layer, preserve unrelated bundles and the user's final row overrides. @param {any} manifest @param {{flavor:'core'|'full',repo:string,protocol:'file'|'link'}} options */
 export function normalizeProfileBundles(manifest,{flavor,repo,protocol}) {
   if(!manifest || typeof manifest!=='object' || Array.isArray(manifest))throw new Error('Profile 清单格式错误');
@@ -13,9 +15,11 @@ export function normalizeProfileBundles(manifest,{flavor,repo,protocol}) {
   if(!Array.isArray(previous) || previous.some(name=>typeof name!=='string'))throw new Error('Profile bundles 格式错误');
   const provided=new Set((flavor==='full' ? included:['assistant-roles','assistant-memory']).map(name=>'@junjiangao/'+name));
   const dependencies={...manifest.dependencies,[CORE]:protocol+':'+resolve(repo,'packages/assistant-core-bundle')};
+  // This optional official bundle is not part of the global DSH installation.
+  dependencies[IM]=readBaseline(resolve(repo,'deploy/gen-preset.mjs'));
   if(flavor==='core')delete dependencies[FULL];
   else dependencies[FULL]=protocol+':'+resolve(repo,'packages/assistant-bundle');
-  const base=['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app',CORE,...(flavor==='full' ? [FULL]:[])];
+  const base=['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app',IM,CORE,...(flavor==='full' ? [FULL]:[])];
   const extras=previous.filter(name=>!base.includes(name) && name!==FULL && !provided.has(name));
   return {...manifest,dependencies,dsh:{...manifest.dsh,profile:{...manifest.dsh?.profile,bundles:[...base,...new Set(extras)]}}};
 }

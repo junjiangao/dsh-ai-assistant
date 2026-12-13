@@ -1,9 +1,4 @@
-/**
- * Telegram Update → 归一化入站事件（设计文档 §7.2）。
- *
- * 这里只做"平台方言 → 统一契约"的翻译：不判断权限、不去重、不建会话。
- * 不认识的 update 类型返回 `{ unsupported: true }`，适配器据此只推进游标。
- */
+// Telegram Bot API → DSH IM；协议范围外的权限、命令、会话都由宿主处理。
 
 /**
  * General 话题在 Telegram 里可能没有 `message_thread_id`；项目约定把它归一为 `'1'`，
@@ -12,7 +7,7 @@
  * @returns {string | undefined}
  */
 export function threadIdOf(message) {
-  if (message?.is_topic_message === true) return String(message.message_thread_id ?? 1);
+  if (message?.is_topic_message === true || message?.chat?.is_forum) return String(message.message_thread_id ?? 1);
   if (message?.message_thread_id === undefined || message.message_thread_id === null) return undefined;
   return String(message.message_thread_id);
 }
@@ -43,7 +38,7 @@ export function threadForAction(threadId) {
 }
 
 /**
- * @typedef {{ kind: 'photo'|'document'|'voice'|'audio'|'video', name?: string, size?: number, fileId?: string }} NormalizedAttachment
+ * @typedef {{ kind: 'photo'|'document'|'voice'|'audio'|'video', name?: string, size?: number, fileId?: string, mime?:string }} NormalizedAttachment
  */
 
 /**
@@ -102,11 +97,11 @@ export function attachmentsOf(message) {
   const attachments = [];
   if (Array.isArray(message?.photo) && message.photo.length > 0) {
     const largest = message.photo[message.photo.length - 1];
-    attachments.push({ kind: 'photo', size: largest.file_size, fileId: largest.file_id });
+    attachments.push({ kind: 'photo', mime:'image/jpeg', size: largest.file_size, fileId: largest.file_id });
   }
   if (message?.document) {
     attachments.push({
-      kind: 'document',
+      kind: 'document', mime:message.document.mime_type,
       ...(message.document.file_name === undefined ? {} : { name: message.document.file_name }),
       size: message.document.file_size,
       fileId: message.document.file_id
@@ -116,7 +111,7 @@ export function attachmentsOf(message) {
     const media = message?.[kind];
     if (media === undefined || media === null) continue;
     attachments.push({
-      kind,
+      kind, mime:media.mime_type,
       ...(media.file_name === undefined ? {} : { name: media.file_name }),
       size: media.file_size,
       fileId: media.file_id
@@ -129,105 +124,50 @@ export function attachmentsOf(message) {
 }
 
 /**
- * 无法转成文本或附件的消息类型。
- *
- * 只用于诊断：没有它，这类消息在审计里只剩一条 `detail:"empty"`，
- * 事后既不知道用户发了什么，也分不清"平台推了服务消息"和"我们的归一化漏了一种类型"。
+ * DSH deduplicates and resolves quotes by bot + message ID. Telegram's
+ * message_id is local to a chat, so scope it in both directions; only the
+ * Bot API boundary consumes the raw number.
+ * @param {string|number} chat @param {string|number} id
  */
-const UNHANDLED_MEDIA_KEYS = /** @type {const} */ ([
-  'sticker', 'animation', 'video_note', 'location', 'venue', 'contact', 'poll', 'dice', 'paid_media'
-]);
+export function telegramMessageId(chat, id) { return chat + ':' + id; }
 
 /**
- * @param {any} message
- * @returns {string | undefined}
+ * @param {any} update @param {{id:string,username:string}} self
  */
-export function mediaKindOf(message) {
-  for (const key of UNHANDLED_MEDIA_KEYS) {
-    if (message?.[key] !== undefined && message[key] !== null) return key;
+export function normalizeUpdate(update, self) {
+  const message = update.message;
+  if (!message?.from?.id || message.from.is_bot || !message.chat?.id || !message.message_id) return;
+  const direct = message.chat.type === 'private';
+  const chatId = String(message.chat.id);
+  const id = telegramMessageId(chatId, message.message_id);
+  const thread = threadIdOf(message);
+  const body = String(message.text ?? message.caption ?? '');
+  const entities = message.entities ?? message.caption_entities ?? [];
+  const address = /^(\/[a-z][a-z0-9_]*)@([a-z0-9_]+)(?=\s|$)/iu.exec(body);
+  if (address && address[2].toLowerCase() !== self.username) return;
+  const mentionsSelf = direct || Boolean(address) || String(message.reply_to_message?.from?.id) === self.id ||
+    entities.some((/** @type {any} */ e) =>
+      (e.type === 'text_mention' && String(e.user?.id) === self.id) ||
+      (e.type === 'mention' && body.slice(e.offset + 1, e.offset + e.length).toLowerCase() === self.username));
+  let text = address ? address[1] + body.slice(address[0].length) : body;
+  if (mentionsSelf && self.username && text.toLowerCase().startsWith('@' + self.username + ' ')) {
+    text = text.slice(self.username.length + 1).trimStart();
   }
-  for (const key of /** @type {const} */ (['pinned_message', 'new_chat_members', 'left_chat_member', 'new_chat_title', 'forum_topic_created'])) {
-    if (message?.[key] !== undefined && message[key] !== null) return 'service';
-  }
-  return undefined;
-}
-
-/**
- * @param {any} update
- * @param {{ channel: string, account: string, receivedAt?: number }} context
- * @returns {import('@junjiangao/channel-core').InboundEvent | { unsupported: true, nextCursor: number }}
- */
-export function normalizeUpdate(update, { channel, account, receivedAt = Date.now() }) {
-  const updateId = Number(update?.update_id);
-  if (!Number.isSafeInteger(updateId) || updateId < 0) throw new TypeError(`Telegram update_id 不是非负整数：${JSON.stringify(update?.update_id)}`);
-  const nextCursor = updateId + 1;
-
-  const message = update?.message;
-  if (message !== undefined && message !== null) {
-    const text = typeof message.text === 'string' ? message.text : typeof message.caption === 'string' ? message.caption : '';
-    const chatType = typeof message.chat?.type === 'string' ? message.chat.type : undefined;
-    const attachments = attachmentsOf(message);
-    const mediaKind = text === '' && attachments.length === 0 ? mediaKindOf(message) : undefined;
-    const mentionIds = (message.entities ?? message.caption_entities ?? [])
-      .filter((/** @type {any} */ entity) => entity.type === 'text_mention' && entity.user?.id !== undefined)
-      .map((/** @type {any} */ entity) => String(entity.user.id));
-    const quote = quotedTextOf(message);
-    const forwardFrom = forwardFromOf(message);
-    /** @type {import('@junjiangao/channel-core').InboundEvent} */
-    const event = {
-      channel,
-      account,
-      rawId: String(updateId),
-      userId: String(message.from?.id ?? message.chat?.id ?? ''),
-      chatId: String(message.chat?.id ?? ''),
-      ...(threadIdOf(message) === undefined ? {} : { threadId: threadIdOf(message) }),
-      ...(chatType === undefined ? {} : { chatType }),
-      ...(message.chat?.is_forum === true ? { isForum: true } : {}),
-      kind: 'message',
-      telegram: { messageId: String(message.message_id),
-        ...((message.forum_topic_created?.name ?? message.forum_topic_edited?.name) ? { topicName: message.forum_topic_created?.name ?? message.forum_topic_edited?.name } : {}),
-        ...(message.media_group_id ? { mediaGroupId: String(message.media_group_id) } : {}),
-        replyToBot: message.reply_to_message?.from?.id === undefined ? undefined : String(message.reply_to_message.from.id),
-        senderBot: message.from?.is_bot === true,
-        mentions: (message.entities ?? message.caption_entities ?? []).filter((/** @type {any} */ entity) => entity.type === 'mention' || entity.type === 'bot_command')
-          .map((/** @type {any} */ entity) => text.slice(entity.offset, entity.offset + entity.length)).flatMap((/** @type {string} */ value) => value.match(/@[a-zA-Z0-9_]+/gu) ?? []).map((/** @type {string} */ value) => value.slice(1).toLowerCase()),
-        // text_mention 的 @用户名已被平台替换成纯文本，只剩 user id 能认出"点的是谁"。
-        ...(mentionIds.length === 0 ? {} : { mentionIds }),
-        ...(quote === undefined ? {} : { quote }),
-        ...(forwardFrom === undefined ? {} : { forwardFrom }) },
-      text,
-      ...((message.entities ?? message.caption_entities)?.some((/** @type {any} */ entity) =>
-        entity?.type === 'bot_command' && entity.offset === 0) ? { unrecognizedCommand: true } : {}),
-      ...(attachments.length === 0 ? {} : { attachments }),
-      ...(mediaKind === undefined ? {} : { mediaKind }),
-      nextCursor,
-      receivedAt
-    };
-    return event;
-  }
-
-  const callback = update?.callback_query;
-  if (callback !== undefined && callback !== null) {
-    const source = callback.message;
-    const chatType = typeof source?.chat?.type === 'string' ? source.chat.type : undefined;
-    /** @type {import('@junjiangao/channel-core').InboundEvent} */
-    const event = {
-      channel,
-      account,
-      rawId: String(updateId),
-      userId: String(callback.from?.id ?? ''),
-      chatId: String(source?.chat?.id ?? callback.from?.id ?? ''),
-      ...(threadIdOf(source) === undefined ? {} : { threadId: threadIdOf(source) }),
-      ...(chatType === undefined ? {} : { chatType }),
-      ...(source?.chat?.is_forum === true ? { isForum: true } : {}),
-      kind: 'callback',
-      text: '',
-      callback: { id: String(callback.id), data: typeof callback.data === 'string' ? callback.data : '' },
-      nextCursor,
-      receivedAt
-    };
-    return event;
-  }
-
-  return { unsupported: true, nextCursor };
+  const attachments = attachmentsOf(message).flatMap(file => file.fileId ? [{
+    id:file.fileId, name:file.name, mime:file.mime,
+    kind:file.kind === 'photo' ? 'img' : file.kind === 'document' ? 'file' : file.kind === 'voice' ? 'audio' : file.kind
+  }] : []);
+  if (!text.trim() && !attachments.length) return;
+  const forwarded = forwardFromOf(message);
+  const reply = message.reply_to_message;
+  const quote = quotedTextOf(message);
+  return {
+    id, eventId:id, chat:{ id:chatId, type:direct ? 'direct' : 'group', name:message.chat.title },
+    ...(thread ? {thread:{id:thread}} : {}),
+    sender:{id:String(message.from.id), name:displayNameOf(message.from)},
+    text:forwarded ? '转发自 ' + forwarded + '：\n' + text : text, mentionsSelf,
+    ...(reply?.message_id ? {quote:{id:telegramMessageId(chatId,reply.message_id), text:quote}} : {}),
+    ...(message.date ? {time:message.date * 1000} : {}),
+    referrer:{chat:chatId,message:id,thread}, attachments
+  };
 }

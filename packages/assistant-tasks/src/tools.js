@@ -1,6 +1,6 @@
 import { describeRole } from '@junjiangao/assistant-runtime/role-types';
-import { routeKey as routeKeyOf } from '@junjiangao/assistant-runtime/util';
-/** @param {any} ctx @param {{tasks:ReturnType<import('./tasks.js').createTasks>,roles:any,taskOrigin:(id:unknown)=>{sessionId:string,owner:string,route:import('./tasks.js').TaskRoute}|undefined}} options */
+import { belongsTo } from './tasks.js';
+/** @param {any} ctx @param {{tasks:ReturnType<import('./tasks.js').createTasks>,roles:any,taskOrigin:(id:unknown)=>import('./tasks.js').Origin|undefined}} options */
 export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
   const agentRouting=roles.routing,agentSettings=roles.settings;
   const tools=ctx.get('tools');
@@ -42,7 +42,7 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
         const constraints = taskList(args.constraints, '约束', textItem);
         const acceptance = taskList(args.acceptance, '验收项', textItem);
         const dependsOn = taskList(args.dependsOn, '前置任务', (id) => /^[a-f0-9]{12}$/u.test(id));
-        return { task: tasks.enqueue({ constraints, acceptance, artifact:args.artifact, dependsOn, parentId: origin.sessionId, owner: origin.owner, route: origin.route, role,
+        return { task: tasks.enqueue({ constraints, acceptance, artifact:args.artifact, dependsOn, parentId: origin.sessionId, home: origin.home, role,
           prompt: args.prompt.trim(), requestId: JSON.stringify(['tool', origin.sessionId, exec.callId]) }) };
       }
     });
@@ -54,10 +54,10 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
       output: {
         schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
           results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
-            properties: { id: { type: 'string' }, state: { type: 'string' }, evidence:{type:'string'}, stopReason:{type:'string'}, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
+            properties: { id: { type: 'string' }, state: { type: 'string' }, activeJobs: { type: 'integer' }, evidence:{type:'string'}, stopReason:{type:'string'}, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
         } },
-        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,evidence?:string,stopReason?:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
-          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.stopReason, item.evidence, item.delivery].filter(Boolean).join(' · ') +
+        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,activeJobs?:number,evidence?:string,stopReason?:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
+          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.activeJobs ? item.activeJobs + ' 个后台作业未结束' : undefined, item.stopReason, item.evidence, item.delivery].filter(Boolean).join(' · ') +
             (item.result === undefined ? '' : '\n' + item.result) }))
       },
       execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
@@ -70,10 +70,10 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
         const ids = [...new Set(args.tasks)];
         return { results: ids.map((id) => {
           const task = tasks.get(id);
-          if (task === undefined || task.parentId !== origin.sessionId || task.owner !== origin.owner ||
-              routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
-          const result = task.result;
+          if (task === undefined || !belongsTo(task,origin)) return { id, state: 'unavailable' };
+          const result = task.result, activeJobs = tasks.activeJobCount(task);
           return { id, role: task.role.id, state: task.state,
+            ...(activeJobs ? {activeJobs} : {}),
             ...(task.artifact ? {evidence:task.evidence ?? 'review'} : {}),
             ...(task.stopReason && task.stopReason !== 'completed' ? {stopReason:task.stopReason} : {}),
             ...(task.role.cwd === undefined ? {} : { cwd: task.role.cwd }),

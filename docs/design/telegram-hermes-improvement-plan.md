@@ -1,5 +1,7 @@
 # Telegram 对标 Hermes Agent 与完善方案
 
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](upstream-alignment.md)和[安装指南](../install.md)为准。
+
 ## 基线与结论
 
 本项目使用 `main@ac00c250cdcdf94f9b6dd4e88bb3c1402a7f4d76`。Hermes Agent 使用 `main@90f5ed2c426c6eb41f8975d243e4f697033ee760`。对照 Telegram 适配器、Hermes Gateway 的项目外能力以及 Telegram 官方接口。本文记录现状与待实施方案。
@@ -108,6 +110,6 @@
 
 ## 源码与协议索引
 
-- 本项目：[适配器](../../packages/channel-telegram/src/adapter.js)、[传输](../../packages/channel-telegram/src/transport.js)、[归一化](../../packages/channel-telegram/src/normalize.js)、[入站](../../packages/channel-core/src/inbound.js)、[出站](../../packages/channel-core/src/outbound.js)、[插件化计划](plugin-architecture-plan.md)。
+- 本项目：适配器、[传输](../../packages/channel-telegram/src/transport.js)、[归一化](../../packages/channel-telegram/src/normalize.js)、入站、出站、[插件化计划](plugin-architecture-plan.md)。
 - Hermes：[Telegram 适配器](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/plugins/platforms/telegram/adapter.py)、[私聊 Topic](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/gateway/run_topics.py)、[相册合并](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/plugins/platforms/telegram/telegram_media_group.py)、[Draft 与 typing 配额](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/plugins/platforms/telegram/telegram_draft_budget.py)、[更新收据](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/plugins/platforms/telegram/update_admission.py)、[投递账本](https://github.com/NousResearch/hermes-agent/blob/90f5ed2c426c6eb41f8975d243e4f697033ee760/gateway/delivery_ledger.py)。
 - 文档：[Hermes Telegram 使用说明](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/telegram)、[Telegram Bot API](https://core.telegram.org/bots/api)、[Telegram 草稿限流](https://core.telegram.org/api/bots/ai)。

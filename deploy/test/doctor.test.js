@@ -143,7 +143,7 @@ describe('doctor.sh：heartbeat.json 新鲜度与 systemd 单元 PATH 检查', (
     }
   });
 
-  it('允许按 DSH_WECOM_* 显式配置的非 loopback 企微回调端口，同时拦截未授权非 loopback 端口', () => {
+  it('原生通道和 Web 只应监听 loopback', () => {
     const box = fixture();
     try {
       const fakeSysBin = join(box.root, 'sys-bin');
@@ -162,25 +162,11 @@ describe('doctor.sh：heartbeat.json 新鲜度与 systemd 单元 PATH 检查', (
       );
       chmodSync(join(fakeSysBin, 'ss'), 0o755);
 
-      // 配置多实例企微应用回调监听 0.0.0.0:28790
-      writeFileSync(
-        join(box.config, 'env'),
-        [
-          'DEEPSEEK_API_KEY=test-key',
-          'DSH_WECOM_INSTANCES=bot,app',
-          'DSH_WECOM_BOT_MODE=bot',
-          'DSH_WECOM_APP_MODE=wecom',
-          'DSH_WECOM_APP_HOST=0.0.0.0',
-          'DSH_WECOM_APP_PORT=28790',
-          ''
-        ].join('\n')
-      );
-
       writeFileSync(
         ssOutFile,
         [
           `LISTEN 0 511 127.0.0.1:18080 0.0.0.0:* users:(("node",pid=${process.pid},fd=20))`,
-          `LISTEN 0 511 0.0.0.0:28790 0.0.0.0:* users:(("node",pid=${process.pid},fd=21))`,
+          `LISTEN 0 511 127.0.0.1:28790 0.0.0.0:* users:(("node",pid=${process.pid},fd=21))`,
           ''
         ].join('\n')
       );
@@ -188,14 +174,14 @@ describe('doctor.sh：heartbeat.json 新鲜度与 systemd 单元 PATH 检查', (
       const okOut = runDoctor(box, ['--home', box.home, '--dsh-bin', box.dsh], {
         PATH: pathWithSs
       });
-      assert.match(okOut, /✅ 监听：loopback \+ 已配置的企业微信回调/u);
+      assert.match(okOut, /✅ 监听：仅 loopback/u);
 
       // Web 控制台暴露到 0.0.0.0:18080 必须仍被拦截
       writeFileSync(
         ssOutFile,
         [
           `LISTEN 0 511 0.0.0.0:18080 0.0.0.0:* users:(("node",pid=${process.pid},fd=20))`,
-          `LISTEN 0 511 0.0.0.0:28790 0.0.0.0:* users:(("node",pid=${process.pid},fd=21))`,
+          `LISTEN 0 511 127.0.0.1:28790 0.0.0.0:* users:(("node",pid=${process.pid},fd=21))`,
           ''
         ].join('\n')
       );

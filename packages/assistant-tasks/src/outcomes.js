@@ -40,8 +40,8 @@ const delivery = {readback:'原会话可回读', pending:'待投递', sending:'�
   sent:'已投递', unknown:'回执未知，勿重发', partial:'部分送达', rejected:'明确未达'};
 
 /** Same read model for IM and Web. Never expose the task result or a file path in a list.
- * @param {Task} task */
-export function taskOutcome(task) {
+ * @param {Task} task @param {number} [activeJobs] */
+export function taskOutcome(task, activeJobs = 0) {
   let state = execution[task.state] ?? '待核对';
   if (task.state === 'failed' || task.state === 'unknown') {
     if (task.stopReason === 'blocked') state = '已阻断';
@@ -49,14 +49,14 @@ export function taskOutcome(task) {
     if (task.stopReason === 'max-tokens') state = '达到输出上限，内容可能不完整';
   }
   return {
-    execution:state,
+    execution:activeJobs ? state + '（' + activeJobs + ' 个后台作业未结束）' : state,
     artifact:task.artifact ? evidence[task.evidence ?? 'review'] : '未要求',
     delivery:task.delivery ? delivery[task.delivery] : '不适用'
   };
 }
 
-/** @param {Task} task */
-export function describeTask(task) {
-  const status = taskOutcome(task);
+/** @param {Task} task @param {number} [activeJobs] */
+export function describeTask(task, activeJobs) {
+  const status = taskOutcome(task, activeJobs);
   return [task.id, task.role.id, status.execution, '产物'+status.artifact, status.delivery].join(' · ');
 }

@@ -1,0 +1,75 @@
+# 在 DSH 中接入机器人
+
+安装 [`assistant` Profile](../install.md) 后，打开 DSH Web 的「机器人」。飞书 / Lark、QQ 使用 DSH 自带平台；Telegram Bot API、企业微信、Discord 需要 `full`。一个机器人只能由一个实例接收消息。
+
+## 先选谁可以使用
+
+DSH 的 `access.users` 限发送者，`access.chats` 限聊天。两项同时生效，**空数组表示这一项不限制**。ID 按平台原值写成字符串，不填昵称、用户名、`*` 或自拼的账号前缀。`writable` 决定会话能否向聊天发布，和工具能否写工作区无关。
+
+同一来源可以把多个聊天交给同一 dispatcher 会话。**不要用一份聊天列表隔离彼此不信任的人。** 个人助手推荐一个专用机器人，限定本人和一个私聊。不同客户、群组或信任范围用不同机器人；若还要隔离主机文件和凭据，需要分别部署。会话的沙箱、工具权限、提问和审批由 DSH 处理，在 Web 中查看，不通过聊天提升权限。
+
+- **扫码**：平台支持时，在 DSH 添加机器人时选仅允许扫码者，核对平台报告的账号、可写范围和调度设置。
+- **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
+
+## 在本机首次创建受限机器人
+
+先在 DSH 配好模型、预设和工作区。在一次计划内的服务启动前按以下三步操作。默认数据根为 `~/.dsh-assistant`。
+
+**1.** 创建 `$DSH_HOME/im-provision.json`（仅实例用户可读写）。以下示例限定 Telegram 的一个私聊，替换所有示例 ID、供应商、模型和已存在的绝对工作目录。保存的文件本身不含密钥。
+
+```json
+[
+  {
+    "platform": "telegram",
+    "appId": "123456789",
+    "label": "我的工作助理",
+    "secretEnv": "DSH_IM_SECRET_BOT",
+    "options": {},
+    "access": {
+      "users": ["987654321"],
+      "chats": ["987654321"],
+      "writable": true,
+      "dispatch": {
+        "agentPreset": "standard",
+        "provider": "<已配置的供应商 ID>",
+        "model": "<模型 ID>",
+        "cwd": "/home/example/project",
+        "output": "assistant-final",
+        "delivery": "followup",
+        "prompt": "请用最终正文回答发起聊天，宿主会回送终稿。不要使用 IM 发送工具重复发送正文。"
+      }
+    }
+  }
+]
+```
+
+**2.** 在 `~/.config/dsh-assistant/env`（`0600`）中临时添加 `DSH_IM_SECRET_BOT=<机器人密钥>`，不要把密钥放进 JSON、命令行或代码库。每个机器人用独立变量，名称需符合 `^DSH_IM_SECRET_[A-Z0-9_]+$`。在 systemd 的环境文件中，含双引号的 JSON 密钥可用外层单引号包住。
+
+**3.** 执行 `dsh-assistant service start`，若已在运行则在合适时机用 `restart`。检查「机器人」中的账号、访问范围和连接状态。核对成功后，**移除已创建的 JSON 条目和对应的临时密钥变量**。文件清空后将其移走，下次启动不再注入临时变量。之后 DSH 从自身凭据库读取。
+
+[初始化插件](../../packages/assistant-native-im/src/provision.js)只通过 `imConnector.create` 创建不存在的 `platform + appId`。每项都需显式提供两份列表和布尔值 `writable`。两份列表均为空时，DSH 不限制发送者或聊天。可在该项顶层设置 `"enabled": false`，先登记，核对后再启用。`label`、`options` 和 `dispatch` 可省略；无 `dispatch` 时不自动启动处理会话。重复启动不会用 JSON 覆盖已存在的机器人（包括已禁用的账号）；保留初始化文件和密钥可能在下次启动时重建已删除的机器人。创建完成不代表平台已连通。
+
+## 平台字段
+
+| `platform` | `appId` 和密钥变量的值 | `users` / `chats` |
+| --- | --- | --- |
+| `telegram` | Bot ID（数字部分）与完整 Bot API token。`options.markdown` 默认开启，`options.proxy` 可配置非敏感代理地址 | `from.id` / `chat.id`，群 ID 保留负号。论坛话题不是新的聊天 ID |
+| `discord` | Application ID 与原始 Bot token，不带 `Bot ` 前缀 | `author.id` / `channel_id`。子线程有自己的 channel ID |
+| `wecom` 智能机器人 | Bot ID 与 JSON 字符串 `{"botSecret":"…"}`。长连接模式，可在密钥 JSON 加 `botName` 识别群聊提及 | `from.userid` / `chatid`，私聊无 `chatid` 时用 `userid` |
+| `wecom` 自建应用 | `企业ID:应用编号` 与 JSON 字符串 `{"corpSecret":"…","token":"…","encodingAESKey":"…"}` | `FromUserName` / 私聊的 `FromUserName`。仅支持私聊 |
+| `lark`、`qq` | DSH 官方连接器的应用 ID 与密钥。飞书用 `options.platform: "feishu"`，国际版用 `"lark"` | 以官方适配器返回的发送者 ID 和聊天 ID 为准 |
+
+企业微信按应用 ID 区分模式。自建应用只监听 `127.0.0.1:8787/wecom/callback`；对外使用 HTTPS 反向代理。多个应用分别设置不同的 `options.port`，也可在密钥 JSON 中写 `port`（显式选项优先）。`options.path` 设置回调路径，`msgFormat` 默认为 `text`，`timeoutMs` 默认为 `20000`。代理如含凭据，只能放在企业微信的密钥 JSON 中。媒体引用仅在对应实例运行时有效。
+
+## 回复与会话
+
+- 原生 Web 配置默认 `output: "none"`，由模型调用 `im_reply`、`im_send` 或 `im_send_file` 发送；没有单独的终稿开关。若仅在 Web 看到答复，先核对调度、可写范围与实际发送工具调用。
+- 示例中的 `assistant-final` 是可选的[终稿输出器](../../packages/assistant-native-im/src/index.js)。只处理本轮实际认领、仍有可写绑定的原聊天。混合输入、已调用发送工具、单独的 Web 回合及无法确定来源的输出，不额外转发。部分送达或回执未知时先看原聊天，不自动重发。
+- `/help`、`/status`、`/stop`、`/new` 和 `/clear` 由 DSH 管理。`/compact`、`/agent`、`/task`、`/upgrade` 通过 DSH 命令机制处理，受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/im-session-commands/src/config.ts)和当前会话约束。RC 默认允许所有已准入发送者执行特权命令，务必在接入前限定范围。`/task` 需要启用任务能力；`/upgrade` 只返回[本机维护提示](../install.md#升级与恢复)，不操作服务。
+- 在 Web 中按 `/status` 返回的会话信息接续工作。查看同一个会话不等于把之后的 Web 消息发到聊天。角色不能改变已打开会话的工作目录。
+
+## 语音转写
+
+`full` 中的 `assistant_transcribe_voice({id: "#12.1"})` 按需读取 **当前回合已认领的 IM 语音附件**。用实际的附件标签，不传任意路径。保留原文件，不默认上传或自动转写。
+
+需另行装配 DSH 的 `@deepseek-ai/dsh-experimental-voice-input-bundle` 和可用的 `speechToText` 提供方。本地提供方优先；云端转写需在 DSH 中显式选定云提供方，并设置 `assistant-stt` 行的 `config.allowCloud: true`。标准 PCM16 单声道 16 kHz WAV 可直接使用；Ogg、AMR 等需在服务的 `PATH` 中提供 `ffmpeg`。不回退到自定义 HTTP 端点或任意命令。

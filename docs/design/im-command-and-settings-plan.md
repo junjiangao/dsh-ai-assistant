@@ -1,5 +1,7 @@
 # 消息通道命令与设置改造全案
 
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](upstream-alignment.md)和[安装指南](../install.md)为准。
+
 ## 交付目标
 
 一次交付 Telegram 和企微的完整命令与设置体验。用户能直接发送 `/think high` 调整当前会话的推理强度，使用 `/team_mode on` 启用 Harness 智能体团队协作，并按聊天或 Topic 控制工具步骤、进度和回复。命令、Web 和部署配置对同一字段采用同一套校验与生效规则。
@@ -187,7 +189,7 @@ Telegram 只把常用命令放在菜单前部，支持时提供有限的候选�
 
 ## 源码索引
 
-- 项目命令与入站：[commands.js](../../packages/channel-core/src/commands.js)、[inbound.js](../../packages/channel-core/src/inbound.js)、[outbound.js](../../packages/channel-core/src/outbound.js)、[protocol.js](../../packages/channel-core/src/protocol.js)。
+- 项目命令与入站：commands.js、inbound.js、outbound.js、protocol.js。
 - 项目角色与发布：[agent-routing.js](../../packages/assistant-roles/src/agent-routing.js)、[multi-role-routing.md](multi-role-routing.md)、[rust-operations-cli.md](rust-operations-cli.md)、[PR #6](https://github.com/junjiangao/dsh-ai-assistant/pull/6)。
 - 固定上游的模型与提交：[会话命令服务](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/api/session-controller/src/commands.ts)、[会话模型选择](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/core/agent/src/model-selection.ts)、[LLM 参数校验](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/llm/llm/src/index.ts)。
 - 固定上游的设置和权限：[通用设置](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/client/ui-settings-general/README.zh.md)、[工作步骤展示](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/client/ui-chat/src/client/conversation-nodes/README.zh.md)、[权限预设](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/interaction/permission-presets/src/index.ts)、[Team 状态](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/team/agent-team/src/index.ts)。

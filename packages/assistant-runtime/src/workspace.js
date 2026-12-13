@@ -78,7 +78,6 @@ export async function attachSessionWorkspace({ registry, sessionId, cwd, warn })
  * @returns {Promise<string | undefined>}
  */
 export async function workspaceIdFor({ registry, workspaceDir, title, warn }) {
-  if (registry?.list === undefined || registry?.create === undefined) return undefined;
   try {
     const result = await ensureWorkspace({ registry, workspaceDir, ...(title === undefined ? {} : { title }) });
     const id = result.workspace?.id;
@@ -114,8 +113,7 @@ export function attachFailedSessionId(error) {
  *    交给 `roleWorkspaces.retry()` 补挂；
  * 3. 没有注册表或登记失败 → 回退 `create({ cwd })`、`linked: false`。
  *
- * `workspaceId` 与 `cwd` 在 DSH 0.2.3-alpha.4 中互斥（与 alpha.3 相同），回退路径必须先把
- * `workspaceId` 去掉。
+ * `workspaceId` 与 `cwd` 互斥，回退路径必须先把 `workspaceId` 去掉。
  *
  * @param {object} options
  * @param {any} options.controller `ctx.sessionController`
@@ -149,7 +147,7 @@ export async function createSessionInWorkspace({ controller, registry, cwd, titl
  *
  * 为什么由中立运行时提供：新建会话的默认 cwd 是 `$DSH_HOME/workspace`，但宿主的
  * `workspaceRegistry` 不会因为"有会话用过这个目录"就自动建条目，Web 侧因此看不到
- * 这些会话属于哪个工作区。登记一次之后，`list()` 里的条目就是归组依据。
+ * 这些会话属于哪个工作区。优先由宿主解析规范路径并返回已有工作区。
  *
  * 三条边界：
  * - 只在服务存在时登记（无 Web 控制台的组合里 workspaceRegistry 可能整行没装）；
@@ -163,12 +161,19 @@ export async function createSessionInWorkspace({ controller, registry, cwd, titl
  * @returns {Promise<{ created: boolean, workspace?: any }>}
  */
 export async function ensureWorkspace({ registry, workspaceDir, title = ASSISTANT_WORKSPACE_TITLE }) {
-  if (registry?.list === undefined || registry?.create === undefined) return { created: false };
-  const wanted = canonicalWorkspacePath(workspaceDir);
-  const existing = registry
-    .list()
-    .find((/** @type {any} */ workspace) => typeof workspace?.path === 'string' && canonicalWorkspacePath(workspace.path) === wanted);
+  let existing;
+  if (typeof registry?.resolveByPath === 'function') {
+    existing = await registry.resolveByPath(workspaceDir);
+  } else if (typeof registry?.list === 'function') {
+    // 仅兼容未提供原生路径查询的旧注册表；当前宿主不逐项 realpath。
+    const wanted = canonicalWorkspacePath(workspaceDir);
+    existing = registry.list().find((/** @type {any} */ workspace) =>
+      typeof workspace?.path === 'string' && canonicalWorkspacePath(workspace.path) === wanted);
+  } else {
+    return { created: false };
+  }
   if (existing !== undefined) return { created: false, workspace: existing };
+  if (typeof registry.create !== 'function') return { created: false };
   const workspace = await registry.create(workspaceDir, title);
   return { created: true, workspace };
 }

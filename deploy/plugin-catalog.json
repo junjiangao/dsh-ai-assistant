@@ -1,11 +1,68 @@
 {
   "daemonDisabled": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')",
+  "nativeIm": [
+    {
+      "id": "im-http",
+      "name": "@deepseek-ai/cordis-plugin-http"
+    },
+    {
+      "id": "im-core",
+      "name": "@deepseek-ai/cordis-plugin-im-core"
+    },
+    {
+      "id": "im-markdown",
+      "name": "@deepseek-ai/cordis-plugin-im-markdown"
+    },
+    {
+      "id": "im",
+      "name": "@deepseek-ai/dsh-im"
+    },
+    {
+      "id": "im-session-commands",
+      "name": "@deepseek-ai/dsh-im-session-commands",
+      "config": {
+        "passthrough": [
+          "compact",
+          "agent",
+          "task",
+          "upgrade"
+        ]
+      }
+    },
+    {
+      "id": "im-connector",
+      "name": "@deepseek-ai/dsh-im-connector"
+    },
+    {
+      "id": "im-connector-ui",
+      "name": "@deepseek-ai/dsh-client-ui-im-connector",
+      "inject": [
+        "assistantNativeIm"
+      ]
+    },
+    {
+      "id": "im-connector-lark",
+      "name": "@deepseek-ai/dsh-im-connector-lark",
+      "inject": [
+        "assistantNativeIm"
+      ]
+    },
+    {
+      "id": "im-connector-qq",
+      "name": "@deepseek-ai/dsh-im-connector-qq",
+      "inject": [
+        "assistantNativeIm"
+      ]
+    }
+  ],
   "always": [
     "assistant-runtime",
     "assistant-startup",
     "assistant-model-fallback",
     "assistant-roles",
-    "assistant-memory"
+    "assistant-memory",
+    "assistant-native-im",
+    "assistant-im-provision"
   ],
   "slots": [
     {
@@ -13,29 +70,20 @@
       "name": "@junjiangao/assistant-runtime"
     },
     {
-      "id": "channel-telegram-doctor",
-      "name": "@junjiangao/channel-telegram/doctor",
-      "disabled": {
-        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
-      }
-    },
-    {
-      "id": "channel-wecom-doctor",
-      "name": "@junjiangao/channel-wecom/doctor",
-      "disabled": {
-        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
-      }
-    },
-    {
-      "id": "channel-discord-doctor",
-      "name": "@junjiangao/channel-discord/doctor",
-      "disabled": {
-        "__jsExpr": "!(process.argv.some((arg) => arg === '--doctor') || !process.argv.some((arg) => /^--(once|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') && process.env.DSH_ASSISTANT_MODE?.trim() === 'doctor')"
-      }
-    },
-    {
       "id": "assistant-startup",
       "name": "@junjiangao/assistant-startup"
+    },
+    {
+      "id": "assistant-native-im",
+      "name": "@junjiangao/assistant-native-im",
+      "inject": [
+        "assistantStartup",
+        "im",
+        "imConnector"
+      ],
+      "disabled": {
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      }
     },
     {
       "id": "assistant-model-fallback",
@@ -57,67 +105,69 @@
       }
     },
     {
-      "id": "channel-core",
-      "name": "@junjiangao/channel-core",
-      "inject": [
-        "assistantStartup"
-      ],
-      "disabled": {
-        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
-      },
-      "config": {
-        "owners": {
-          "telegram": {
-            "__jsExpr": "(process.env.TELEGRAM_OWNER_ID ?? '0').split(',').map((value) => value.trim()).filter((value) => value !== '')"
-          },
-          "wecom": {
-            "__jsExpr": "((process.env.DSH_WECOM_INSTANCES ?? '').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '')).split(',').map((value) => value.trim()).filter((value) => value !== '')"
-          }
-        }
-      }
-    },
-    {
       "id": "assistant-stt",
-      "name": "@junjiangao/assistant-stt"
-    },
-    {
-      "id": "assistant-ops-bridge",
-      "name": "@junjiangao/assistant-ops-bridge",
+      "name": "@junjiangao/assistant-stt",
+      "inject": [
+        "im",
+        "tools",
+        "assistantNativeIm"
+      ],
       "disabled": {
         "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
       }
     },
     {
       "id": "channel-telegram",
-      "name": "@junjiangao/channel-telegram",
+      "name": "@junjiangao/channel-telegram/native",
       "inject": [
-        "assistantStartup",
-        "channelCore"
+        "assistantNativeIm",
+        "imConnector"
       ],
       "disabled": {
-        "__jsExpr": "((function (token) { return token === '' || /^(placeholder|changeme|change-me|your[_-]?token|123456:[A-Za-z0-9_-]*)$/iu.test(token); })((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()) || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      },
+      "isolate": {
+        "http": "im"
       }
     },
     {
       "id": "channel-wecom",
-      "name": "@junjiangao/channel-wecom",
+      "name": "@junjiangao/channel-wecom/native",
       "inject": [
-        "assistantStartup",
-        "channelCore"
+        "assistantNativeIm",
+        "imConnector"
       ],
       "disabled": {
-        "__jsExpr": "((process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon'))"
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      },
+      "isolate": {
+        "http": "im"
       }
     },
     {
       "id": "channel-discord",
-      "name": "@junjiangao/channel-discord",
+      "name": "@junjiangao/channel-discord/native",
       "inject": [
-        "assistantStartup",
-        "channelCore"
+        "assistantNativeIm",
+        "imConnector"
       ],
       "disabled": {
-        "__jsExpr": "!process.env.DISCORD_BOT_TOKEN?.trim() || (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
+      },
+      "isolate": {
+        "http": "im"
+      }
+    },
+    {
+      "id": "assistant-im-provision",
+      "name": "@junjiangao/assistant-native-im/provision",
+      "inject": [
+        "assistantStartup",
+        "assistantNativeIm",
+        "imConnector"
+      ],
+      "disabled": {
+        "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
       }
     }
   ]

@@ -19,14 +19,23 @@ describe('运行时模式与加载前门控', () => {
     const schema = yaml.DEFAULT_SCHEMA.extend([new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: value => value })]);
     const rows = patches.flatMap(patch=>yaml.load(patch, { schema }).flatMap(row => row.insert ?? [row]));
     const disabled = Object.fromEntries(rows.filter(row => row.disabled !== undefined).map(row => [row.id, row.disabled]));
+    const { nativeIm } = JSON.parse(readFileSync(new URL('../../../deploy/plugin-catalog.json', import.meta.url), 'utf8'));
+    const daemonOnly = [
+      'web-startup', 'webserver', 'web-runtime', 'schedule',
+      ...nativeIm.map(row => row.id), 'assistant-native-im', 'assistant-im-provision',
+      'channel-telegram', 'channel-wecom', 'channel-discord',
+    ];
+    for (const id of ['channel-core', 'channel-telegram-doctor', 'channel-wecom-doctor']) {
+      assert.equal(rows.some(row => row.id === id), false, `${id} 不再装配`);
+    }
     for (const envMode of ['', 'daemon', 'once', 'doctor']) {
       for (const args of [[], ['--help'], ['-h'], ['--doctor'], ['--once=报时'], ['-o', '报时']]) {
-        const env = { DSH_ASSISTANT_MODE: envMode, TELEGRAM_BOT_TOKEN: '987654:real-token' };
+        const env = { DSH_ASSISTANT_MODE: envMode };
         const mode = parseArgs(args, env).mode;
-        for (const id of ['web-startup', 'webserver', 'web-runtime', 'schedule', 'channel-core', 'channel-telegram', 'channel-wecom', 'channel-telegram-doctor', 'channel-wecom-doctor']) {
+        for (const id of daemonOnly) {
           assert.ok(disabled[id], `${id} 缺少门控`);
           const value = new Function('process', `return ${disabled[id]}`)({ argv: ['node', 'dsh', ...args], env });
-          assert.equal(value, id.endsWith('-doctor') ? mode !== 'doctor' : mode !== 'daemon', `${id} ${envMode} ${args}`);
+          assert.equal(value, mode !== 'daemon', `${id} ${envMode} ${args}`);
         }
       }
     }

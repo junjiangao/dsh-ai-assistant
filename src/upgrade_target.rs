@@ -57,55 +57,39 @@ pub(crate) struct Probe {
     running: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Mode { Maintenance, ChannelOnline }
-
-impl Mode {
-    fn name(self) -> &'static str {
-        match self { Self::Maintenance => "maintenance", Self::ChannelOnline => "channel-online" }
-    }
-
-    pub fn verify(self, plan: &Value) -> Result<(), String> {
-        // 旧版 schema 1 没有决策字段。仍须在实际执行前重查版本、目标和共享入口。
-        if ["mode", "executable", "reason"].iter().all(|key| plan.get(*key).is_none()) {
-            return Ok(());
-        }
-        if plan["mode"] != self.name() || plan["executable"] != true || plan.get("reason") != Some(&Value::Null) {
-            return Err("预检未放行或升级模式已变化，请重新预检并确认".into());
-        }
-        Ok(())
-    }
+pub(crate) fn refuse_online() -> String {
+    let plan = json!({
+        "schema": 1, "mode": "channel-online", "executable": false,
+        "reason": "native_im_handover_unsupported",
+    });
+    println!("upgrade: target-plan {plan}");
+    "DSH 原生 IM 不支持在线热切换，未停服。请在本机执行 dsh-assistant upgrade --maintenance --sync（服务将短暂停止）".into()
 }
 
-/// 对外计划不包含 socket、账号、授权或可重放的交接状态。
+pub(crate) fn verify_maintenance(plan: &Value) -> Result<(), String> {
+    if plan["mode"] != "maintenance" || plan["executable"] != true
+        || plan.get("reason") != Some(&Value::Null)
+    {
+        return Err("预检未放行或升级模式已变化，请重新预检并确认".into());
+    }
+    Ok(())
+}
+
 pub(crate) struct UpgradePlan<'a> {
     pub target: &'a Target,
     pub probe: &'a Probe,
     pub active: Option<&'a str>,
-    pub mode: Mode,
 }
 
 impl UpgradePlan<'_> {
-    pub fn report(&self, home: &Path) -> Result<(), String> {
-        let refusal = match self.mode {
-            Mode::Maintenance => None,
-            Mode::ChannelOnline if self.target.identity["kind"] == "local" =>
-                Some(("unmanaged_checkout", "通道在线升级要求受管安装，请执行本地维护".to_owned())),
-            Mode::ChannelOnline if self.probe.current != self.target.pin =>
-                Some(("dsh_pin_mismatch", "通道在线升级要求 DSH pin 已匹配，请执行本地维护".to_owned())),
-            Mode::ChannelOnline => crate::upgrade_online::inspect(home).err(),
-        };
+    pub fn report(&self) {
         let plan = json!({
             "schema":1, "target":self.target.identity, "dshPin":self.target.pin,
             "currentDsh":self.probe.current, "activeAssistant":self.active,
-            "mode":self.mode.name(), "executable":refusal.is_none(),
-            "reason":refusal.as_ref().map(|(code,_)| code),
+            "mode":"maintenance", "executable":true, "reason":null,
             "source":self.probe.source, "unitRunning":self.probe.running,
         });
         println!("upgrade: target-plan {plan}");
-        if let Some((_, message)) = refusal { return Err(message); }
-        if self.mode == Mode::ChannelOnline { println!("upgrade: channel-online-ready 1"); }
-        Ok(())
     }
 }
 
@@ -114,28 +98,14 @@ pub(crate) fn inspect(
     repo: &Path, args: &[OsString], pin: &str, print_output: bool,
 ) -> Result<Probe, String> {
     let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let script = repo.join("deploy/upgrade.sh");
-    let probe = |embedded: bool| {
-        let mut cmd = Command::new("bash");
-        if embedded {
-            // v2026.12.07.1 的脚本不识别目标 pin；用新版 CLI 自带的预检逻辑，
-            // $0 指向原脚本以复用本机部署库。只读，不下载、执行候选或改写旧缓存。
-            cmd.args(["-c", include_str!("../deploy/upgrade.sh")]);
-        }
-        cmd.arg(&script).args(args)
-            .args(["--check-target-baseline", pin, "--report-probe-v1"])
-            .env("DSH_ASSISTANT_UPGRADE_PROBE", &current_exe)
-            .env_remove("DSH_ASSISTANT_UPGRADE_TRANSACTION")
-            .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN")
-            .output().map_err(|e| format!("无法执行部署脚本预检：{e}"))
-    };
-    let mut result = probe(false)?;
-    if result.status.code() == Some(2)
-        && ["--check-target-baseline", "--report-probe-v1"].iter()
-            .any(|flag| result.stderr.starts_with(format!("upgrade: 未知参数 {flag}\n").as_bytes()))
-    {
-        result = probe(true)?;
-    }
+    crate::require_native_checkout(repo)?;
+    let result = Command::new("bash")
+        .arg(repo.join("deploy/upgrade.sh")).args(args)
+        .args(["--check-target-baseline", pin, "--report-probe-v1"])
+        .env("DSH_ASSISTANT_UPGRADE_PROBE", &current_exe)
+        .env_remove("DSH_ASSISTANT_UPGRADE_TRANSACTION")
+        .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN")
+        .output().map_err(|e| format!("无法执行部署脚本预检：{e}"))?;
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     const PREFIX: &str = "upgrade: probe-v1\t";

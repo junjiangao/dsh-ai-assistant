@@ -5,7 +5,6 @@ import { join, resolve } from 'node:path';
  * @typedef {object} StartupConfig
  * @property {string} dshHome
  * @property {number} onceTimeoutMs
- * @property {number} probeTimeoutMs
  * @property {string} workspaceDir
  */
 
@@ -30,7 +29,6 @@ export function resolveStartupConfig(raw = {}, env = process.env, home = homedir
   return Object.freeze({
     dshHome,
     workspaceDir: join(dshHome, 'workspace'),
-    onceTimeoutMs: positive('onceTimeoutMs', 600000),
-    probeTimeoutMs: positive('probeTimeoutMs', 5000)
+    onceTimeoutMs: positive('onceTimeoutMs', 600000)
   });
 }

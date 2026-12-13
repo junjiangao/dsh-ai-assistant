@@ -1,5 +1,7 @@
 # 实现说明
 
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
+
 ## 1. 宿主兼容性
 
 接口基线是 DSH npm `0.3.0-rc.1`。生成器自动查找**与基线版本一致**的 `dsh-web-app`。显式传入 `--web-app` 时只提示版本差异。
@@ -7,7 +9,7 @@
 `0.2.3-alpha.4` 相对 `alpha.2` 的 preset 变化：`tool-fs` 去掉 `config.applyPatch`、`tool-office` 改名 `tool-document`。
 bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁引用的 row id 与插入包名是否仍存在。
 
-本次迁移以两个上游标签和插件调用点为依据，见 [DSH 接口契约 §24](dsh-api-contract.md) 与[跨基座迁移](../install.md#跨基座迁移)。未在 RC 上实装或联调真实消息通道、systemd 和 SSH；下文旧版本的实测记录仅用于说明历史行为。
+本次迁移以两个上游标签和插件调用点为依据，见 [DSH 接口契约 §24](dsh-api-contract.md) 与跨基座迁移。未在 RC 上实装或联调真实消息通道、systemd 和 SSH；下文旧版本的实测记录仅用于说明历史行为。
 
 ### 1.1 升级到 0.2.3-alpha.4 的影响面（2026-12-06）
 
@@ -38,7 +40,7 @@ bundle 不再自带"禁用表现层"名单，升级核对改为检查本补丁�
 - `host.unregister()` 提供幂等注销与同 ID 再注册原语；旧 host 不写游标或新状态。完整 drain、stop 超时、epoch/tombstone 和隔离态恢复仍留待 M4b，本次业务文件路径与 schema 不变。
 - 验证：类型检查、preset 快照检查及 248 项定向测试全部通过，无跳过。覆盖扩展、命令、入出站、调度、角色、工作区、提问审批、任务、升级命令、Telegram 适配器和企微插件。真实 DSH `0.2.3-alpha.4` 配本地回环 Telegram/企微协议及模型，验证动态命令、菜单更新、回调票据、转换，以及原有推理档位、团队、Topic 与企微流式输出；不代替真实平台网络与 systemd 验收。
 
-接口和使用示例见 [消息通道扩展契约](channel-extension-contract.md)。
+接口和使用示例见 消息通道扩展契约。
 
 ### 插件化重构 M2a
 

@@ -20,7 +20,7 @@ export function createGateway({token,applicationId,rest,socket=url=>new WebSocke
   let session='', resumeUrl='', lastIdentify=-Infinity;
   /** @type {number|null} */ let seq=null;
   const reset=()=>{session='';resumeUrl='';seq=null;};
-  /** @param {AbortSignal} signal @param {(type:string, data:any)=>void} dispatch @param {(ready:boolean,detail:string)=>void} report */
+  /** @param {AbortSignal} signal @param {(type:string, data:any)=>unknown} dispatch @param {(ready:boolean,detail:string)=>void} report */
   return async function run(signal,dispatch,report) {
     let failures=0;
     while(!signal.aborted) {
@@ -39,6 +39,9 @@ export function createGateway({token,applicationId,rest,socket=url=>new WebSocke
         }
         if(signal.aborted) break;
         const ws=socket(gatewayUrl(url));
+        // Heartbeats use the last received frame. Resume from the last one
+        // acknowledged by IM Host, not a message still awaiting durable intake.
+        let received=seq, intake=Promise.resolve(), failed=false;
         const close=await new Promise((/** @type {(code:number)=>void} */ resolve)=>{
           /** @type {NodeJS.Timeout|undefined} */ let heartbeat;
           let ack=true, ended=false, hello=false;
@@ -57,14 +60,14 @@ export function createGateway({token,applicationId,rest,socket=url=>new WebSocke
           ws.onmessage=e=>{
             try {
               const f=JSON.parse(String(e.data));
-              if (typeof f.s==='number') seq=f.s;
+              if (typeof f.s==='number') received=f.s;
               switch(f.op) {
               case 10: {
                 if(hello) return finish(4000); hello=true;
                 const ms=f.d?.heartbeat_interval;
                 if(!Number.isFinite(ms)||ms<=0) return finish(4000);
                 const beat=()=>{if(!ack)return finish(4000);ack=false;
-                  try {send(1,seq);} catch {return finish(4000);}
+                  try {send(1,received);} catch {return finish(4000);}
                   heartbeat=setTimeout(beat,ms);};
                 heartbeat=setTimeout(beat,Math.floor(random()*ms));
                 if(resume) send(6,{token,session_id:session,seq});
@@ -72,22 +75,27 @@ export function createGateway({token,applicationId,rest,socket=url=>new WebSocke
                 break;
               }
               case 11: ack=true;dispatch('HEARTBEAT_ACK',null);break;
-              case 1: send(1,seq); break;
+              case 1: send(1,received); break;
               case 7: finish(4000); break;
-              case 9: if(!f.d)reset();finish(4000); break;
+              case 9: if(!f.d){failed=true;reset();}finish(4000); break;
               case 0:
                 if(f.t==='READY') {
                   if(f.d?.user?.id!==applicationId) return finish(4004);
                   session=f.d.session_id;resumeUrl=f.d.resume_gateway_url;
                 }
                 if(f.t==='READY'||f.t==='RESUMED'){clearTimeout(handshake);failures=0;report(true,'Gateway 已就绪');}
-                dispatch(f.t,f.d);
+                intake=intake.then(async()=>{
+                  if(failed || signal.aborted)return;
+                  await dispatch(f.t,f.d);
+                  if(typeof f.s==='number')seq=f.s;
+                }).catch(()=>{failed=true;finish(4000);});
                 break;
               }
             } catch {finish(4000);}
           };
           if(signal.aborted)abort();
         });
+        await intake;
         if(signal.aborted)break;
         if(fatal.has(close)){report(false,'Gateway 停止：Discord 关闭码 '+close+'，检查机器人身份、Intents 与分片配置');return;}
         if([4003,4005,4007,4009].includes(close))reset();

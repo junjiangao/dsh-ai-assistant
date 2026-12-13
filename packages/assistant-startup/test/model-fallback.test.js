@@ -89,3 +89,20 @@ test('回退状态只记录对应会话和主模型的成功请求，主模型�
   await Array.fromAsync(middleware({ ...primary, sessionId: 'first' }, async function* () { yield completed; }));
   assert.equal(service.observed('first', primary), undefined);
 });
+
+test('备用链耗尽保留主模型错误和等待提示，DSH 同步骤重试不重复计费备用链', async () => {
+  const primaryError = failed('SERVER');
+  primaryError.reason.failure.providerRetryAfterMs = 500;
+  const scripts = { primary: [primaryError], secondary: [failed('TIMEOUT')] };
+  const { run, attempts } = fixture(scripts);
+  assert.deepEqual(await run(), [primaryError]);
+  assert.deepEqual(await run(), [primaryError]);
+  scripts.primary = [completed];
+  assert.deepEqual(await run(), [completed]);
+  assert.deepEqual(attempts, ['primary', 'secondary', 'primary', 'primary']);
+  // The next step on the same turn can use backups again.
+  scripts.primary = [primaryError];
+  scripts.secondary = [delta, completed];
+  assert.deepEqual(await run(), [delta, { type: 'finish', reason: { kind: 'stop' } }]);
+  assert.deepEqual(attempts.slice(-2), ['primary', 'secondary']);
+});

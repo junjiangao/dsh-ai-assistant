@@ -1,12 +1,12 @@
 # 由 deploy/plugin-bundles.mjs 根据唯一槽位目录生成；修改 deploy/plugin-catalog.json 后重新生成。
 # @junjiangao/assistant-bundle —— 个人 AI 助理的组合补丁
 #
-# 这一层在 dsh-base 与 dsh-web-app 之后应用（profile 的 bundles 顺序决定），做四件事：
+# 这一层在 dsh-base、dsh-web-app 与 dsh-im-bundle 之后应用（profile 的 bundles 顺序决定），做四件事：
 #   1. 保留 dsh-web-app 的 Web 控制台，但把监听钉在 127.0.0.1（默认端口 18080）且不自动开浏览器，
 #      远程访问走 SSH 端口转发；不再自己维护一份"禁用表现层"的 row 名单；
 #   2. 把身份装配交给我们自己的 assistant-startup（system-prompt 的 persona 置空）；
 #   3. 让 connection 在 --once / --doctor 这类没有 webStartup 的模式下仍然可用；
-#   4. 插入通道层（channel-core / channel-telegram）与启动器。
+#   4. 插入启动器、统一的原生 IM 扩展及可选的 Connector 平台。
 #
 # 依据：docs/design/v4-定稿与实施计划.md §4（bundle 与 profile）、§9.2（网络）。
 # 修改本文件后请跑 `node deploy/gen-preset.mjs --check`：它核对本补丁引用的每个 row id
@@ -26,7 +26,7 @@
     personaPrefix: ''
 
 # 权限继承 dsh-base：默认 workspace-write + ask。
-# 部署者可用 DSH_PERMISSION_MODE 显式选择；审批应答由 channel-core 与 Web 控制台分工，见下。
+# 权限预设、审批与提问全部交给 DSH；本层不覆盖其配置。
 #
 # ── 模型：本机配置，放在 profile 层（不入库）──────────────────────────────────
 #
@@ -129,29 +129,59 @@
 
 # ── 调度：--once / --doctor 下不挂 ─────────────────────────────────────────────
 #
-# 设计文档 §9.6：一次性模式不挂 Telegram、不挂 schedule、不取 pid 锁。
-# 网关之外唯一会自己「到点做事」的行就是 schedule，因此按模式门控。
+# 设计文档 §9.6：一次性模式不挂原生 IM、不挂 schedule、不取 pid 锁。
+# schedule 会自己「到点做事」，因此按模式门控。
 # 表达式与上面同样的限制：只读全局对象。
 - id: schedule
   inject: [assistantStartup]
   disabled: !!js "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
 
 
+# 同一原生 IM Host：仅常驻模式装配。
+- id: im-http
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-core
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-markdown
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-session-commands
+  config:
+    passthrough:
+      - compact
+      - agent
+      - task
+      - upgrade
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-connector
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-connector-ui
+  inject:
+    - assistantNativeIm
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-connector-lark
+  inject:
+    - assistantNativeIm
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+- id: im-connector-qq
+  inject:
+    - assistantNativeIm
+  disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
+
 # 可选槽位保持禁用；未安装包不会被导入。
 - insert:
     - id: assistant-runtime
       name: '@junjiangao/assistant-runtime'
-    - id: channel-telegram-doctor
-      name: '@junjiangao/channel-telegram/doctor'
-      disabled: true
-    - id: channel-wecom-doctor
-      name: '@junjiangao/channel-wecom/doctor'
-      disabled: true
-    - id: channel-discord-doctor
-      name: '@junjiangao/channel-discord/doctor'
-      disabled: true
     - id: assistant-startup
       name: '@junjiangao/assistant-startup'
+    - id: assistant-native-im
+      name: '@junjiangao/assistant-native-im'
+      inject:
+        - assistantStartup
+        - im
+        - imConnector
+      disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
     - id: assistant-model-fallback
       name: '@junjiangao/assistant-startup/model-fallback'
     - id: assistant-roles
@@ -161,36 +191,41 @@
     - id: assistant-tasks
       name: '@junjiangao/assistant-tasks'
       disabled: true
-    - id: channel-core
-      name: '@junjiangao/channel-core'
-      inject:
-        - assistantStartup
-      disabled: true
-      config:
-        owners:
-          telegram: !!js (process.env.TELEGRAM_OWNER_ID ?? '0').split(',').map((value) => value.trim()).filter((value) => value !== '')
-          wecom: !!js '((process.env.DSH_WECOM_INSTANCES ?? '''').trim() ? (process.env.DSH_WECOM_WECOM_ALLOWED_USERS ?? process.env.DSH_WECOM_ALLOWED_USERS ?? '''') : (process.env.DSH_WECOM_ALLOWED_USERS ?? '''')).split('','').map((value) => value.trim()).filter((value) => value !== '''')'
     - id: assistant-stt
       name: '@junjiangao/assistant-stt'
-      disabled: true
-    - id: assistant-ops-bridge
-      name: '@junjiangao/assistant-ops-bridge'
+      inject:
+        - im
+        - tools
+        - assistantNativeIm
       disabled: true
     - id: channel-telegram
-      name: '@junjiangao/channel-telegram'
+      name: '@junjiangao/channel-telegram/native'
       inject:
-        - assistantStartup
-        - channelCore
+        - assistantNativeIm
+        - imConnector
       disabled: true
+      isolate:
+        http: im
     - id: channel-wecom
-      name: '@junjiangao/channel-wecom'
+      name: '@junjiangao/channel-wecom/native'
       inject:
-        - assistantStartup
-        - channelCore
+        - assistantNativeIm
+        - imConnector
       disabled: true
+      isolate:
+        http: im
     - id: channel-discord
-      name: '@junjiangao/channel-discord'
+      name: '@junjiangao/channel-discord/native'
+      inject:
+        - assistantNativeIm
+        - imConnector
+      disabled: true
+      isolate:
+        http: im
+    - id: assistant-im-provision
+      name: '@junjiangao/assistant-native-im/provision'
       inject:
         - assistantStartup
-        - channelCore
-      disabled: true
+        - assistantNativeIm
+        - imConnector
+      disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')

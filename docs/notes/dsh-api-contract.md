@@ -1,5 +1,7 @@
 # DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.1）
 
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
+
 > 当前基线的源码差异见 §24。旧版行号及实测结果保留原版本标注，不代表已在 RC 上复测。
 > 正文源码行号采集自 `0.2.2-rc.1`；升到 `0.2.3-alpha.2` 时复核了 preset 新增行的插件包是否存在、两处构建的行清单是否一致（§11.1）；
 > 升到 `0.2.3-alpha.4` 时新增 §15（Web 表现层与启动审计），行号取自桌面随包构建（`app.asar.unpacked/dsh`），定位以符号名为准。
@@ -208,7 +210,7 @@ payload = `(session, event)`（`dsh-session/lib/index.js:1590-1602`）。本项�
 
 ### 12.4 本项目消息通道扩展
 
-M1b 已提供动态命令、受控回调票据、入站转换、三态出站解析、只读绑定查询以及适配器注销原语。具体签名、权限与 owners 优先级见 [消息通道扩展契约](channel-extension-contract.md)。它们属于本项目 `channelCore` 服务，不是 DSH 原生命令注册接口。
+M1b 已提供动态命令、受控回调票据、入站转换、三态出站解析、只读绑定查询以及适配器注销原语。具体签名、权限与 owners 优先级见 消息通道扩展契约。它们属于本项目 `channelCore` 服务，不是 DSH 原生命令注册接口。
 
 ## 13. 调度投递与会话目标
 
@@ -439,7 +441,7 @@ DSH_WECOM_WORK_ALLOWED_USERS=work-owner-id
 - `wecom`/`bridge` 模式各占一个监听端口，多实例要各自分配（例如 28790 / 28791）。
 
 还有一处不在插件里、但漏了就"静默失败"：**`channel-core` 的 `owners` 按适配器 id 索引**。
-M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allowedUsers`；有同名键时以核心配置为准，显式 `[]` 仍拒绝全部用户，两者不做并集。传输层白名单继续独立校验。配置示例见[安装指南](../install.md#42-企业微信多实例)。
+M1b 起，核心 `owners` 没有实例同名键时采纳适配器自报的 `allowedUsers`；有同名键时以核心配置为准，显式 `[]` 仍拒绝全部用户，两者不做并集。传输层白名单继续独立校验。配置示例见安装指南。
 
 ### 18.3b 智能机器人原生回复流
 
@@ -701,4 +703,4 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 - **Profile**：上游 `presets/standard.patch.yml` 内容不变，仍由生成器写入两个同源快照。[工作目录上下文](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/working-directory-context-plugin/guide.zh.md)已由 `dsh-base` 加载；[会话导入](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/deepseek-chat-import-bundle-retired/guide.zh.md)改由 `dsh-web-app` 挂载，勿再手工追加旧 bundle。原来未启用导入、需要保持关闭的实例可在补丁里覆盖 `- {id: deepseek-chat-import, disabled: true}`。
 - **通道**：审批选择见 §6，与 §14 的一次性工具审批分开。[投影发布](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/session-projection-publication/guide.zh.md)可合并一批事件的视图通知；终稿仍从 `session/event` 和 `agent/assistant-stream` 获取，不靠投影帧数结算。
 - **角色和委派**：[助手委派](../../packages/assistant-tasks/src/tasks.js)继续调用 `subagents.startActivation`，内置 [`spawn`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/subagent/subagent-spawn-in-process/src/index.ts) 已声明 `continuable = true`；独立工作区使用 `ctx.agents.create`。自定义本地子代理提供方用 `continuable: true` 取代 `prepareContinuable()`，一次性提供方仍实现 `start`；原先声明式创建 Agent 的插件改用 `ctx.agents.create` 和 `ctx.agents.resume`。
-- **可选执行主机**：工具改用 `host`、`exec.host` 和 `ctx.tools.setHosts`；[工作目录投影](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/session/working-directory/src/index.ts#L126-L151)保留本地 `cwd`，仅从 `workspace-root/change.data.host` 恢复远端选择。旧配置与会话处理见[跨基座迁移](../install.md#跨基座迁移)。
+- **可选执行主机**：工具改用 `host`、`exec.host` 和 `ctx.tools.setHosts`；[工作目录投影](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/session/working-directory/src/index.ts#L126-L151)保留本地 `cwd`，仅从 `workspace-root/change.data.host` 恢复远端选择。旧配置与会话处理见跨基座迁移。

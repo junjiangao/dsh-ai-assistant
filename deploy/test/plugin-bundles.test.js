@@ -67,21 +67,22 @@ test('基础组合只有中性依赖，所有可选槽位唯一插入，单包�
      if(patch.id && patch.id.startsWith('channel-'))assert.ok(ids.has(patch.id));
    }
  }
- assert.equal(inserts.get('channel-core'),'@junjiangao/assistant-core-bundle');
+ assert.equal(inserts.has('channel-core'),false);
+ assert.equal(inserts.get('assistant-native-im'),'@junjiangao/assistant-core-bundle');
  const legacy={dependencies:{'@junjiangao/assistant-bundle':'file:old'},dsh:{profile:{bundles:['@junjiangao/channel-telegram','@junjiangao/assistant-bundle','custom','custom']}}};
  const normalized=normalizeProfileBundles(legacy,{flavor:'full',protocol:'file',repo});
- assert.deepEqual(normalized.dsh.profile.bundles,['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@junjiangao/assistant-core-bundle','@junjiangao/assistant-bundle','custom']);
+ assert.deepEqual(normalized.dsh.profile.bundles,['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@deepseek-ai/dsh-im-bundle','@junjiangao/assistant-core-bundle','@junjiangao/assistant-bundle','custom']);
  assert.deepEqual(normalizeProfileBundles(normalized,{flavor:'full',protocol:'file',repo}),normalized);
  const minimal=normalizeProfileBundles(normalized,{flavor:'core',protocol:'file',repo});
  assert.equal(minimal.dependencies['@junjiangao/assistant-bundle'],undefined);
 });
 
-test('旧实例配置覆盖保持原文，重复插入保留行会在迁移前报错',t=>{
+test('拒绝旧路由与重复插入的原生行，不改写实例补丁',t=>{
  const dir=mkdtempSync(join(tmpdir(),'dsh-legacy-rows-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const file=join(dir,'cordis.patch.yml'),legacy="- id: channel-core\n  config: {owners: {telegram: ['7']}, agents: {ops: {persona: '先核对'}}}\n";
- writeFileSync(file,legacy);checkProfileRows(dir);assert.equal(readFileSync(file,'utf8'),legacy);
- writeFileSync(file,"- insert:\n    - id: channel-core\n      name: '@junjiangao/channel-core'\n");
- assert.throws(()=>checkProfileRows(dir),/重复插入保留行 channel-core/u);
+ writeFileSync(file,legacy);assert.throws(()=>checkProfileRows(dir),/旧版声明 channel-core/u);assert.equal(readFileSync(file,'utf8'),legacy);
+ writeFileSync(file,"- insert:\n    - id: im\n      name: '@deepseek-ai/dsh-im'\n");
+ assert.throws(()=>checkProfileRows(dir),/重复插入保留行 im/u);
 });
 
 test('RC 预检按 Profile 与实例覆盖顺序检查实际声明，不执行表达式或改写', t => {
@@ -98,7 +99,7 @@ test('RC 预检按 Profile 与实例覆盖顺序检查实际声明，不执行�
   writeFileSync(overlay, "- id: agent-loop\n  config: { maxParallelToolCalls: 2 }\n");
   check();
   writeFileSync(overlay, "- id: environment-ssh-config\n  config: {}\n");
-  writeFileSync(patch, "- id: channel-core\n  config: { agents: {} }\n- id: environment\n  name: custom-plugin\n  config: !!js ctx.custom\n");
+  writeFileSync(patch, "- id: assistant-runtime\n  config: { agents: {} }\n- id: environment\n  name: custom-plugin\n  config: !!js ctx.custom\n");
   assert.throws(check, /environment-ssh-config/u);
   writeFileSync(overlay, "- insert:\n    - group: true\n      config:\n        - id: custom-host\n          name: '@deepseek-ai/dsh-environment-ssh'\n");
   assert.throws(check, /dsh-environment-ssh/u);

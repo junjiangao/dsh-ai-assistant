@@ -18,15 +18,17 @@ function downloadUrl(value) {
   return undefined;
 }
 
-/** @param {any} item @returns {import('@junjiangao/channel-core').AttachmentRef | undefined} */
+/** @param {any} item @returns {import('./normalize.js').Resource | undefined} */
 export function botAttachment(item) {
-  const kind = item?.msgtype === 'image' ? 'photo' : item?.msgtype === 'file' ? 'document'
+  const kind = item?.msgtype === 'image' ? 'img' : item?.msgtype === 'file' ? 'file'
+    : item?.msgtype === 'voice' ? 'audio'
     : item?.msgtype === 'video' ? 'video' : undefined;
   if (kind === undefined) return undefined;
   const media = item[item.msgtype];
   if (downloadUrl(media?.url) === undefined || typeof media?.aeskey !== 'string' ||
       !/^[A-Za-z0-9+/]{43}=?$/u.test(media.aeskey)) return undefined;
-  return { kind, fileId: JSON.stringify([media.url, media.aeskey]) };
+  const name = typeof media.filename === 'string' ? media.filename : undefined;
+  return { kind, fileId: JSON.stringify([media.url, media.aeskey]), ...(name ? { name } : {}) };
 }
 
 /** @param {string} fileId @param {number} timeoutMs @param {typeof fetch} fetchImpl */
@@ -74,7 +76,7 @@ async function readBoundedFile(path) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size < 1 || stat.size > MAX_BYTES) {
-      // 本地前置校验：一个字节都没发出去，core 可以安全重发/降级。
+      // 本地前置校验：一个字节都没发出去。
       throw Object.assign(new Error('channel-wecom: 只能上传 1 字节至 50 MiB 的普通文件'), { published: /** @type {const} */ ('no') });
     }
     const bytes = Buffer.allocUnsafe(stat.size);
@@ -87,15 +89,15 @@ async function readBoundedFile(path) {
   } finally { await handle.close(); }
 }
 
-/** @param {string} path @param {(cmd:string, body:object)=>Promise<{body?:any}>} request @param {string} [sha256] */
-export async function uploadBotFile(path, request, sha256) {
+/** @param {string} path @param {(cmd:string, body:object)=>Promise<{body?:any}>} request @param {string} [sha256] @param {string} [name] */
+export async function uploadBotFile(path, request, sha256, name) {
   const bytes = await readBoundedFile(path);
   if (sha256 && createHash('sha256').update(bytes).digest('hex') !== sha256) {
     throw Object.assign(Error('channel-wecom: 附件内容已变更'), { published: 'no', code: 'WECOM_DOCUMENT_CHANGED' });
   }
   const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE);
   const init = await request('aibot_upload_media_init', {
-    type: 'file', filename: basename(path), total_size: bytes.length, total_chunks: totalChunks,
+    type: 'file', filename: basename(name || path), total_size: bytes.length, total_chunks: totalChunks,
     md5: createHash('md5').update(bytes).digest('hex')
   });
   const uploadId = init.body?.upload_id;

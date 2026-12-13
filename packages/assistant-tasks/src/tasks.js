@@ -4,33 +4,33 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
-import { roleTaskPolicy, startRoleTaskSession } from './role-task-session.js';
-import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
+import { notify,sameHome } from './origin.js';
 import { truncate } from '@junjiangao/assistant-runtime/util';
 
-/** @typedef {{channel:string,account:string,chatId:string,threadId?:string}} TaskRoute */
+/** @typedef {import('./origin.js').Home} Home */
+/** @typedef {{sessionId:string,home?:Home}} Origin */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,owner:string,route:TaskRoute,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,stopReason?:string,artifact?:import('./outcomes.js').Artifact,evidence?:import('./outcomes.js').Evidence,receiptId?:string,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'|'partial'|'rejected'}} Task */
-/** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>,diagnostic?:string}} TaskOutcome */
-/** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>,reply?:(text:string)=>void}} TaskActivation */
-/** @typedef {{controller:AbortController, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
+/** @typedef {{id:string,childId:string,parentId:string,home?:Home,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,stopReason?:string,artifact?:import('./outcomes.js').Artifact,evidence?:import('./outcomes.js').Evidence,attempt?:number,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'|'partial'|'rejected'}} Task */
+/** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>}} TaskOutcome */
+/** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>}} TaskActivation */
+/** @typedef {{controller:AbortController, published?:boolean, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed-out', 'unknown']);
 
 // A Web delegate is read back by its parent; there is no IM delivery to retry.
-/** @param {Task} task @returns {'readback'|'pending'} */
+/** @param {Task} task @returns {'readback'|'pending'|'unknown'} */
 function resultDelivery(task) {
-  return task.route?.channel === 'web' && task.owner === 'web-owner' && task.route.chatId === task.parentId
-    ? 'readback' : 'pending';
+  if (task.delivery==='unknown') return 'unknown';
+  return task.home ? 'pending' : 'readback';
 }
 
-/** @param {Task} task */
-function pendingWebResult(task) {
-  return task.delivery === 'pending' && TERMINAL.has(task.state) && resultDelivery(task) === 'readback';
+/** @param {Task} task @param {Origin} origin */
+export function belongsTo(task,origin) {
+  return task.parentId===origin.sessionId && sameHome(task.home,origin.home);
 }
 
-/** @param {{dir:string,timeoutMs:number | (()=>number),ctx:any,authorized:(task:Task)=>boolean,isReachable:(task:Task)=>Promise<boolean>,send:(task:Task,text:string)=>Promise<{messageId?:string,receiptId?:string,delivery?:'sent'|'unknown'|'partial'|'rejected'}>,prepareWorkspace?:(role:Task['role'])=>string,attachWorkspace?:(childId:string,role:Task['role'],cwd:string)=>Promise<void>,logger:{warn:(text:string)=>void}}} deps */
-export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send, logger, prepareWorkspace, attachWorkspace }) {
+/** @param {{dir:string,timeoutMs:()=>number,ctx:any,authorized:(task:Task)=>boolean,prepareWorkspace:(role:Task['role'],parentId:string)=>string,logger:{warn:(text:string)=>void}}} deps */
+export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWorkspace }) {
   const path = join(dir, 'tasks.json');
   /** @type {Task[]} */
   let tasks = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
@@ -39,7 +39,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   const active = new Map();
   /** @type {Map<string, Promise<void>>} */
   const deliveries = new Map();
-  let closed = false, upgradeFenced = false;
+  let closed = false;
 
   /** @param {Task[]} next */
   function save(next) {
@@ -55,9 +55,20 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   /** @param {unknown} childId */
   const findChild = (childId) => typeof childId === 'string' ? tasks.find((task) => task.childId === childId) : undefined;
 
-  if (tasks.some((task) => pendingWebResult(task) || task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
+  // DSH grants a spawned child its parent's native IM bindings. An attempted
+  // publication is not proof of delivery, but makes an automatic second send unsafe.
+  ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
+    if (type!=='tool/call' || !['im_reply','im_send','im_send_file'].includes(data.name)) return;
+    const task=findChild(session.id);
+    if (!task?.home) return;
+    const run=active.get(task.id);
+    if (!run || run.published) return;
+    run.published=true;
+    set(task.id,{delivery:'unknown'});
+  },{global:true});
+
+  if (tasks.some((task) => task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
     save(tasks.map((task) => {
-      if (pendingWebResult(task)) return { ...task, delivery: 'readback' };
       if (task.delivery === 'sending') return { ...task, delivery: 'unknown' };
       if (['starting', 'running', 'cancelling'].includes(task.state)) {
         return { ...task, state: 'unknown', result: '重启前执行结果未确认，请核对原会话和工作区。', delivery: resultDelivery(task) };
@@ -69,18 +80,35 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   /** @param {Task} task */
   async function publish(task) {
     try {
-      if (!(await isReachable(task)) || closed || !authorized(task)) return;
-      set(task.id, { delivery: 'sending' });
+      const home=task.home;
+      if (!home || closed || !authorized(task)) return;
+      const attempt=(task.attempt ?? 0)+1;
+      set(task.id, { delivery: 'sending',attempt });
       const view = taskOutcome(task);
-      const outcome = await send(task, '任务 ' + task.id + ' · ' + view.execution + ' · 产物' + view.artifact + '\n' + (task.result ?? ''));
-      set(task.id, { delivery: outcome.delivery ?? (outcome.messageId ? 'sent' : 'unknown'), receiptId:outcome.receiptId });
+      const text='任务 ' + task.id + ' · ' + view.execution + ' · 产物' + view.artifact + '\n' + (task.result ?? '');
+      const status=await notify(ctx,home,text,'assistant:task:'+task.childId+':'+attempt);
+      set(task.id, {delivery:status==='confirmed' ? 'sent' : status==='partial' ? 'partial'
+        : status==='failed' ? 'rejected' : 'unknown'});
     } catch {
       logger.warn('任务 ' + task.id + ' 的投递状态待核对');
       if (get(task.id)?.delivery === 'sending') {
         try { set(task.id, { delivery: 'unknown' }); }
         catch { logger.warn('任务 ' + task.id + ' 的投递状态未能写入台账'); }
       }
-    } finally { deliveries.delete(task.id); }
+    }
+  }
+
+  /** @param {Task} task */
+  function deliver(task) {
+    const attempt=publish(task).finally(()=>deliveries.delete(task.id));
+    deliveries.set(task.id,attempt);
+    return attempt;
+  }
+
+  /** @param {Task} task */
+  async function parentOf(task) {
+    return task.home ? ctx.get('im').sessions.agent(task.parentId)
+      : (await ctx.get('sessionController').resolveAgent(task.parentId))?.agent;
   }
 
   /** @param {TaskRun} run */
@@ -99,7 +127,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
   /** @param {Task} task @param {TaskRun} run */
   async function execute(task, run) {
     const signal = run.controller.signal;
-    const limit = typeof timeoutMs === 'number' ? timeoutMs : timeoutMs();
+    const limit = timeoutMs();
     const deadline = limit === 0 ? undefined : setTimeout(() => {
       if (signal.aborted) return;
       try { set(task.id, { state: 'cancelling' }); }
@@ -111,47 +139,33 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     let result = '任务启动失败';
     let nativeReason, evidence;
     try {
-      const resolved = await ctx.get('sessionController').resolveAgent(task.parentId);
+      const parent = await parentOf(task);
       signal.throwIfAborted();
-      if (!resolved?.agent) throw new Error('父会话不可用');
+      if (!parent) throw new Error('父会话不可用');
       const role = task.role;
       const subagents = ctx.get('subagents');
       const prerequisites = task.dependsOn?.map((id) => id + '\n' + truncate(get(id)?.result ?? '', 3000));
       const prompt = [
         role.description === undefined ? undefined : '角色职责：' + role.description,
+        task.home ? '请只返回任务终稿，由任务台账通知原聊天，不要另用 im_reply、im_send 或 im_send_file 发布。' : undefined,
         '任务：' + task.prompt,
         task.artifact?.kind === 'file' ? '交付文件（相对工作区）：'+task.artifact.path : task.artifact ? '交付正文：请直接给出最终结果。' : undefined,
         task.constraints?.length ? '约束\n- ' + task.constraints.join('\n- ') : undefined,
         task.acceptance?.length ? '验收项\n- ' + task.acceptance.join('\n- ') : undefined,
         prerequisites?.length ? '前置任务交付\n' + prerequisites.join('\n\n') : undefined
       ].filter(Boolean).join('\n\n');
-      const agents = ctx.get('agents');
-      const parentCwd = resolved.agent.session?.header?.cwd;
-      const policy = roleTaskPolicy(resolved.agent, task.route.channel !== 'web');
-      const cwd = role.cwd ?? parentCwd;
-      if (policy.isolated && (!agents?.create || !cwd)) {
-        throw Object.assign(new Error('无法建立独立任务会话'), { code: 'TASK_SCOPE_UNAVAILABLE' });
-      }
-      const maxDepth = subagents?.resolveMaxDepth?.();
-      const scoped = policy.isolated || (role.cwd !== undefined && agents?.create !== undefined &&
-        (typeof parentCwd !== 'string' || canonicalWorkspacePath(parentCwd) !== role.cwd));
-      if (!scoped && !subagents?.startActivation) throw new Error('DSH 委派服务不可用');
-      // Resolving a cold parent can outlive the original pairing. Recheck at
-      // the actual activation boundary, not only when the queue was scanned.
+      const maxDepth = subagents.resolveMaxDepth();
+      // The DSH record may have been reset while a cold session resumed.
       if (!authorized(task)) {
         result = '任务入口授权已撤销，未启动委派。';
         return;
       }
       /** @type {TaskActivation} */
-      const activation = scoped
-        ? await startRoleTaskSession({ agents, parent: resolved.agent, task, cwd, prompt, signal, policy, maxDepth })
-        : await subagents.startActivation({
-          provider: 'spawn', childId: task.childId, parent: resolved.agent,
+      const activation = await subagents.startActivation({
+          provider: 'spawn', childId: task.childId, parent,
           prompt: [{ type: 'text', text: prompt }],
           label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
-          signal, ...(maxDepth === undefined ? {} : { maxDepth }),
-          // 存量任务可能没有目录快照，保持 DSH 的父目录继承行为。
-          ...(role.cwd === undefined ? {} : { cwd: role.cwd }),
+          signal, maxDepth, cwd:role.cwd,
           ...(role.preset === undefined ? {} : { agentPreset: role.preset }),
           ...(role.model === undefined ? {} : { agentOptions: role.model })
         });
@@ -161,18 +175,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       outcomePromise.catch(() => {});
       if (!signal.aborted && !authorized(task)) abortRun(run,'cancelled');
       if (signal.aborted) await disposeActivation(run);
-      else {
-        set(task.id, { state: 'running' });
-        if (role.cwd !== undefined) {
-          await attachWorkspace?.(task.childId, role, role.cwd).catch(() => logger.warn('任务 ' + task.id + ' 的会话工作区未能保存'));
-        }
-      }
+      else set(task.id, { state: 'running' });
       result = '任务执行失败';
       const outcome = await outcomePromise;
       nativeReason = outcome.stopReason;
       const text = visibleText(outcome.output ?? []);
       result = truncate(text,12000);
-      if (!result) result = typeof outcome.diagnostic === 'string' ? outcome.diagnostic.slice(0, 1000) : '没有可回读的终稿。';
+      if (!result) result = '没有可回读的终稿。';
       state = nativeReason === 'completed' ? 'completed' : nativeReason === 'aborted' ? 'cancelled' :
         nativeReason === 'interrupted' ? 'unknown' : 'failed';
       if (state === 'completed' && !signal.aborted) evidence = checkArtifact(task,text);
@@ -199,88 +208,86 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
         state = 'unknown';
         result = 'DSH 未确认任务已停止，请核对原会话和工作区。';
       }
-      try { set(task.id, { state, result, stopReason:nativeReason, evidence, delivery: resultDelivery(task) }); }
+      try { set(task.id, { state, result, stopReason:nativeReason, evidence, delivery: run.published ? 'unknown' : resultDelivery(task) }); }
       finally { active.delete(task.id); }
     }
   }
 
   function tick() {
-    if (closed || upgradeFenced) return;
+    if (closed) return;
     for (const task of tasks) {
-      if (!authorized(task)) continue;
-      if (task.delivery === 'pending' && !deliveries.has(task.id)) deliveries.set(task.id, publish(task));
+      if ((task.delivery!=='pending' && task.state!=='queued') || !authorized(task)) continue;
+      if (task.delivery === 'pending' && !deliveries.has(task.id)) void deliver(task);
       if (task.state !== 'queued' || active.size >= 3) continue;
       const dependencies = task.dependsOn?.map(get) ?? [];
       if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && (prior.state !== 'completed' || prior.artifact && prior.evidence !== 'readable')))) {
         set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: resultDelivery(task) });
+        wake();
         continue;
       }
       if (dependencies.some((prior) => prior?.state !== 'completed')) continue;
       const running = tasks.filter((other) => active.has(other.id));
-      // 未指定目录时 DSH 继承父会话实际目录，无法提前判定与另一任务是否重叠。
-      if (running.filter((other) => other.owner === task.owner && other.route.channel === task.route.channel).length >= 2 ||
-        running.some((other) => task.role.cwd === undefined || other.role.cwd === undefined || other.role.cwd === task.role.cwd)) continue;
+      if (running.filter((other) => other.parentId === task.parentId).length >= 2 ||
+        running.some((other) => other.role.cwd === task.role.cwd)) continue;
       set(task.id, { state: 'starting' });
       /** @type {TaskRun} */
       const run = { controller: new AbortController() };
       active.set(task.id, run);
-      run.done = execute(task, run).catch(() => logger.warn('任务 ' + task.id + ' 的执行结算未能写入台账'));
+      run.done = execute(task, run).finally(wake).catch(() => logger.warn('任务 ' + task.id + ' 的执行结算未能写入台账'));
     }
   }
 
-  const timer = setInterval(() => {
-    try { tick(); } catch { logger.warn('任务调度写入失败'); }
-  }, 1000);
-  timer.unref();
+  // Only business dependencies are queued here. DSH itself runs every child.
+  function wake() {
+    queueMicrotask(()=>{try {tick();} catch {logger.warn('任务状态写入失败');}});
+  }
 
   return {
     /** @param {Omit<Task, 'id'|'childId'|'state'>} input */
     enqueue(input) {
       if (closed) throw new Error('任务调度正在关闭');
-      const previous = tasks.find((task) => task.requestId === input.requestId);
+      const previous = tasks.find((task) => task.requestId === input.requestId &&
+        belongsTo(task,{sessionId:input.parentId,home:input.home}));
       if (previous) return previous.id;
       if (input.artifact !== undefined) validateArtifact(input.artifact);
       if (tasks.filter((task) => !TERMINAL.has(task.state)).length >= 50) throw new Error('任务队列已满');
       for (const id of input.dependsOn ?? []) {
         const prior = get(id);
-        if (prior === undefined || prior.parentId !== input.parentId || prior.owner !== input.owner ||
-            prior.route.channel !== input.route.channel || prior.route.account !== input.route.account ||
-            prior.route.chatId !== input.route.chatId || prior.route.threadId !== input.route.threadId) {
+        if (prior === undefined || !belongsTo(prior,{sessionId:input.parentId,home:input.home})) {
           throw new Error('前置任务必须属于同一发起会话和入口');
         }
       }
-      const cwd = prepareWorkspace?.(input.role);
-      const role = cwd === undefined ? input.role : { ...input.role, cwd };
+      const role = { ...input.role, cwd:prepareWorkspace(input.role,input.parentId) };
       const childId = randomUUID();
       const id = childId.replaceAll('-', '').slice(0, 12);
       save([...tasks, { ...input, role, id, childId, state: 'queued' }]);
+      wake();
       return id;
     },
-    // A fence pauses new starts/retries; queued work stays in the existing persistent ledger.
-    /** @param {boolean} value */
-    setUpgradeFenced(value){upgradeFenced=value;},
-    upgradeIdle:()=>!active.size && !deliveries.size,
+    wake,
     get,
     findChild,
     recent: () => tasks.slice(-20).reverse(),
-    /** @param {string} childId */
-    runningChild(childId) {
-      const task = findChild(childId);
-      return task !== undefined && active.has(task.id) ? task : undefined;
+    /**
+     * 子会话的原生 Job 归 DSH 管理。这里只投影运行数，不消费输出、转交
+     * 命令行或再次 jobs.start（后者会额外唤醒父会话）。
+     * @param {Task} task
+     */
+    activeJobCount(task) {
+      if (!active.has(task.id) || !authorized(task)) return 0;
+      const jobs = ctx.get('jobs')?.list?.(task.childId) ?? [];
+      return jobs.filter((/** @type {{owner?:string,status:string}} */ job) =>
+        job.owner === task.childId && (job.status === 'running' || job.status === 'stopping')).length;
     },
-    /** @param {TaskRoute} route @param {string} owner */
-    list(route, owner) {
-      return tasks.filter((task) => task.owner === owner && task.route.channel === route.channel &&
-        task.route.account === route.account && task.route.chatId === route.chatId && task.route.threadId === route.threadId);
+    /** @param {Origin} origin */
+    list(origin) {
+      return tasks.filter(task=>belongsTo(task,origin));
     },
     /** @param {Task} task */
     async retryDelivery(task) {
       const current = get(task.id);
-      if (closed || upgradeFenced || !current?.receiptId || !authorized(current) || deliveries.has(task.id) ||
-          (current.delivery !== 'partial' && current.delivery !== 'rejected')) return false;
-      const attempt = publish(current);
-      deliveries.set(task.id, attempt);
-      await attempt;
+      if (closed || current?.delivery!=='rejected' || !authorized(current) || deliveries.has(task.id)) return false;
+      await deliver(current);
       return get(task.id)?.delivery === 'sent';
     },
     /** @param {Task} task */
@@ -289,7 +296,8 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
       if (current === undefined || TERMINAL.has(current.state)) return false;
       if (current.state === 'queued') {
         set(task.id, { state: 'cancelled', result: '排队任务已取消。',
-          ...(resultDelivery(current) === 'readback' ? { delivery: 'readback' } : {}) });
+          delivery: resultDelivery(current) });
+        wake();
         return true;
       }
       const run = active.get(task.id);
@@ -304,16 +312,14 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     async reply(task, text) {
       const run = active.get(task.id);
       if (run === undefined || get(task.id)?.state !== 'running') throw new Error('该任务当前不接收补充消息');
-      if (run.activation?.reply !== undefined) return run.activation.reply(text);
-      const parent = await ctx.get('sessionController').resolveAgent(task.parentId);
+      const parent = await parentOf(task);
       const signal = run.controller.signal;
       if (signal.aborted || get(task.id)?.state !== 'running') throw new Error('该任务当前不接收补充消息');
-      if (parent?.agent === undefined) throw new Error('父会话不可用');
-      return await ctx.get('subagents').sendMessage(parent.agent, task.childId, [{ type: 'text', text }], { signal });
+      if (!parent || !authorized(task)) throw new Error('父会话不可用');
+      return await ctx.get('subagents').sendMessage(parent, task.childId, [{ type: 'text', text }], { signal });
     },
     async stop() {
       closed = true;
-      clearInterval(timer);
       const runs = [...active.values()];
       for (const run of runs) abortRun(run, 'shutdown');
       await Promise.allSettled(runs.map((run) => run.done));

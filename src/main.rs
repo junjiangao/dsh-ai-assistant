@@ -8,7 +8,6 @@ mod uninstall;
 mod upgrade;
 mod upgrade_transaction;
 mod upgrade_target;
-mod upgrade_online;
 mod web;
 
 use std::env;
@@ -145,11 +144,6 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             let install_uses_existing_source = ["--local", "--offline", "--link"]
                 .iter()
                 .any(|flag| has_flag(rest, flag));
-            let strict_install = command == "install" && !is_dry_or_help
-                && upgrade_transaction::device_required(&home)?;
-            if strict_install && !install_uses_existing_source && home.join("profiles/assistant").exists() {
-                return Err("实例要求设备配对；更新请使用 dsh-assistant upgrade --maintenance --sync".into());
-            }
             // 事务提交后 repo 是活动版本指针，不能由 install 原地重新同步或替换。
             // 在 Rust 端挡住稳版下载/替换；直接调用部署脚本也有相同的 Git 同步守卫。
             if command == "install"
@@ -193,12 +187,7 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                     None => return Err("请在项目 checkout 中运行，或用 --repo 指定项目路径".into()),
                 }
             };
-            if strict_install {
-                upgrade_transaction::check_device_gate(&root)?;
-                if has_flag(rest, "--offline") && !has_flag(rest, "--local") && !has_flag(rest, "--link") {
-                    upgrade_transaction::check_device_gate(&home.join("repo"))?;
-                }
-            }
+            require_native_checkout(&root)?;
             let mut child = Command::new("bash");
             child.arg(root.join(script)).args(rest);
             if skip_repo_sync {
@@ -241,20 +230,15 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
 fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8, String> {
     let (sync, repo_url, repo_ref, to_version, explicit_channel, expected, mut forwarded) =
         parse_upgrade_sync_args(raw_args)?;
-    let online = has_flag(&forwarded, "--channel-online");
-    forwarded.retain(|arg| arg != "--channel-online");
-    let mode = if online { upgrade_target::Mode::ChannelOnline } else { upgrade_target::Mode::Maintenance };
-    if let Some(plan) = &expected { mode.verify(plan)?; }
+    // 原生 IM 进程持有平台连接，重启不是无损交接。先拒绝，再谈下载、加锁或停服。
+    if has_flag(&forwarded, "--channel-online")
+        || expected.as_ref().is_some_and(|plan| plan["mode"] == "channel-online")
+    {
+        return Err(upgrade_target::refuse_online());
+    }
+    if let Some(plan) = &expected { upgrade_target::verify_maintenance(plan)?; }
     let home = home_dir(&forwarded)?;
     let dry_run = has_flag(&forwarded, "--dry-run");
-    if online && !(dry_run && has_flag(raw_args, "--check-target")
-        || expected.is_some() && has_flag(&forwarded, "--no-upgrade-dsh"))
-    {
-        return Err("分离通道升级只接受只读检查或相同 DSH 基线的已确认计划".into());
-    }
-    if online && has_flag(&forwarded, "--no-systemd") {
-        return Err("分离通道升级需要受管 worker 单元".into());
-    }
     if has_flag(raw_args, "--check-target") && !dry_run {
         return Err("--check-target 只能配合 --dry-run 使用".into());
     }
@@ -273,14 +257,14 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         println!("用法：dsh-assistant upgrade [参数]
   --dry-run --check-target  只读检查目标版本和 DSH 基线
-  --maintenance --sync      在维护窗口同步并升级
+  --maintenance --sync      本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
   --channel stable|dev      选择本次更新通道
   --repo-url <url>          指定同步仓库
   --ref <ref>               指定 Git 引用（配合 --sync）
   --to <tag>                受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
   --recover                 恢复未完成的升级事务");
         let Some(root) = repo_root(explicit_repo, &home)? else { return Ok(0); };
-        return upgrade_transaction::run(&root, &forwarded, None, None, None, None, None);
+        return upgrade_transaction::run(&root, &forwarded, None, None, None, None);
     }
 
     if is_recover {
@@ -343,7 +327,6 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .unwrap_or(state.channel.as_str());
     let mut synced_release: Option<channel::ReleaseBundle> = None;
     let mut candidate = None;
-    let mut relay = None;
 
     let root = if sync || to_version.is_some() {
         let effective_url = repo_url
@@ -399,8 +382,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             println!("upgrade: 目标助手    {}", target.display());
             let probe = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
             upgrade_target::UpgradePlan {
-                target: &target, probe: &probe, active: active_assistant.as_deref(), mode,
-            }.report(&home)?;
+                target: &target, probe: &probe, active: active_assistant.as_deref(),
+            }.report();
             return Ok(0);
         }
 
@@ -414,19 +397,12 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 let mut probe_args = forwarded.clone();
                 probe_args.push("--dry-run".into());
                 let current = upgrade_target::inspect(root, &probe_args, pin, false)?.current;
-                if online {
-                    if current != pin || expected["target"]["kind"] == "local" {
-                        return Err("分离模式只允许同 DSH pin 的受管候选，未停服".into());
-                    }
-                    relay = Some(upgrade_online::inspect(&home).map_err(|(_, message)| message)?);
-                }
                 if current != expected["currentDsh"] {
                     return Err("当前服务的 DSH 版本已变化，未应用升级；请重新预检并确认".into());
                 }
                 forwarded.extend(["--expected-current-dsh".into(), current.into()]);
             }
             if let Some(root) = local_checkout()? {
-                if online { return Err("分离模式需要已安装的候选缓存，不升级本地开发仓库".into()); }
                 if is_git_dirty(root) {
                     return Err(format!(
                         "本地开发仓库 {} 存在未提交改动，拒绝 --sync 覆盖（请先提交/清理，或去掉 --sync）",
@@ -444,7 +420,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             }
             candidate = guard.as_ref().map(|guard| guard.stage()).transpose()?;
             let sync_home = candidate.as_ref().map_or(home.as_path(), |candidate| candidate.root());
-            let staged = if use_stable_release {
+            if use_stable_release {
                 sync_release_with_dsh_gate(
                     sync_home, &effective_url, to_version.as_deref(), dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
@@ -457,9 +433,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                     sync_home, &effective_url, &effective_ref, dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
                 )
-            }?;
-            if online { upgrade_online::smoke(&staged)?; }
-            Ok(staged)
+            }
         })();
         match sync_result {
             Ok(root) => root,
@@ -499,7 +473,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
     upgrade_transaction::run(
         &root, &forwarded, from_app_commit.as_deref(),
-        synced_release.as_ref(), guard.as_ref(), candidate.as_ref(), relay.as_ref(),
+        synced_release.as_ref(), guard.as_ref(), candidate.as_ref(),
     )
 }
 
@@ -757,6 +731,16 @@ fn is_git_dirty(dir: &Path) -> bool {
 /// 默认的安装来源：dsh-assistant 的 GitHub 仓库与分支。
 pub(crate) const DEFAULT_REPO_URL: &str = "https://github.com/junjiangao/dsh-ai-assistant.git";
 pub(crate) const DEFAULT_REPO_REF: &str = "main";
+
+// Release 或源码引用可能仍指向自建消息栈。不可执行其脚本复活旧入口。
+pub(crate) fn require_native_checkout(dir: &Path) -> Result<(), String> {
+    if dir.join("packages/channel-core/package.json").is_file()
+        || dir.join("deploy/im-gateway.mjs").is_file()
+    {
+        return Err("目标仍使用旧消息栈，请选择包含 DSH 原生 IM 的助手版本".into());
+    }
+    Ok(())
+}
 
 pub(crate) fn is_checkout(dir: &Path) -> bool {
     dir.join("deploy/install.sh").is_file()

@@ -51,6 +51,17 @@ describe('assistant-startup 插件', () => {
     assert.deepEqual(host.exits, [], 'daemon 模式不应请求退出');
   });
 
+  it('DSH /upgrade 只解释需要本机维护，不发起任务', async () => {
+    const commands = new Map();
+    const { host } = start([], { services: {
+      commands: { register: (command) => commands.set(command.name, command) }
+    } });
+    const result = await commands.get('upgrade').handler({ rawInput: ' check' });
+    assert.equal(result.kind, 'error');
+    assert.match(result.text, /未执行升级.*dsh-assistant upgrade --maintenance --sync/u);
+    assert.deepEqual(host.prompts, []);
+  });
+
   it('--help 打印用法并退出 0，不提供服务', async () => {
     const { host, stdout } = start(['--help']);
     assert.deepEqual(host.exits, [0]);

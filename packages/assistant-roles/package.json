@@ -11,7 +11,6 @@
     "./routing": "./src/agent-routing.js",
     "./settings": "./src/agent-settings.js",
     "./settings-web": "./src/agent-settings-web.js",
-    "./bindings": "./src/role-bindings.js",
     "./workspace": "./src/workspace.js"
   },
   "files": [
