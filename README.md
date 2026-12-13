@@ -6,6 +6,8 @@
 
 Discord 机器人可选接入：[私聊、频道及线程的配置说明](docs/notes/discord-channel.md)。
 
+下一阶段的产品目标、上游能力对照和验证计划见[远程工作助理架构收敛评估](docs/design/upstream-alignment.md)。该文档描述候选方案，未改变当前安装默认值。
+
 ## 核心能力
 
 | 能力 | 说明 |

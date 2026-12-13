@@ -2,6 +2,10 @@
 
 此清单记录尚未完成的能力验证与候选工作。实现限制及权威未验证项见 [`docs/notes/implementation-notes.md`](../notes/implementation-notes.md)。变更验证遵循 [`AGENTS.md`](../../AGENTS.md) 约定：按影响范围执行最小必要定向验证，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围内运行。
 
+## 待验证的下一阶段方向
+
+[远程工作助理架构收敛评估](upstream-alignment.md)覆盖全部业务包和部署运维。优先明确远程工作场景，再用独立 Profile 验证 DSH 原生 IM。下列既有实施记录供对照，模块去留另行决策。
+
 ## 当前主线（已批准实施）
 
 ### 插件化架构演进（M1a–M4b 全部完成）
