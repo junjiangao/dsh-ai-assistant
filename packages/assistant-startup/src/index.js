@@ -4,6 +4,7 @@ import { runDoctor } from './doctor.js';
 import { identityProblems, loadIdentity, registerIdentitySections } from './identity.js';
 import { runOnce } from './once.js';
 import { registerFallbackSettings } from './fallback-settings.js';
+import { registerUpgradeCommand } from './upgrade.js';
 
 /** 稳定插件名。 */
 export const name = 'assistant-startup';
@@ -117,18 +118,7 @@ export function apply(ctx, rawConfig = {}) {
     return;
   }
 
-  // 命令只提供维护指引，绝不把会话中的升级命令作为普通任务交给模型。
-  ctx.inject(['commands'], (/** @type {any} */ scope) => {
-    scope.commands.register({
-      definitionId: '@junjiangao/assistant-startup/upgrade',
-      name: 'upgrade',
-      description: '查看本机维护升级方式',
-      handler: async () => ({
-        kind: 'error',
-        text: 'DSH 原生 IM 不支持在线热切换，未执行升级。请在本机执行 dsh-assistant upgrade --maintenance --sync，期间服务会短暂停止。'
-      })
-    });
-  });
+  registerUpgradeCommand(ctx, config.dshHome);
   registerFallbackSettings(ctx);
   ctx.logger.info(`assistant-startup: daemon 模式（DSH_HOME=${config.dshHome}）`);
 }

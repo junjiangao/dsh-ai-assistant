@@ -22,7 +22,7 @@ export function configuredRoles(raw, workspaceDir) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('agents 包含无效角色');
     }
-    const { name, description, persona, preset, cwd, model } = value;
+    const { name, description, persona, preset, presetLocked, cwd, model } = value;
     if (!optionalLabel(name, 60) || !optionalLabel(description, 240)) {
       throw new Error('角色 ' + id + ' 的显示名或职责无效');
     }
@@ -30,6 +30,7 @@ export function configuredRoles(raw, workspaceDir) {
       throw new Error('角色 ' + id + ' 的人格无效，最多 12000 字符');
     }
     if ((preset !== undefined && (typeof preset !== 'string' || !preset.trim())) ||
+      (presetLocked !== undefined && (typeof presetLocked !== 'boolean' || (presetLocked && !preset))) ||
       (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim() || /[\x00\r\n]/u.test(cwd))) ||
       (model !== undefined && (!model || typeof model.provider !== 'string' || !model.provider ||
         typeof model.model !== 'string' || !model.model ||
@@ -45,6 +46,7 @@ export function configuredRoles(raw, workspaceDir) {
       ...(description === undefined ? {} : { description: description.trim() }),
       ...(persona?.trim() ? { persona: persona.trim() } : {}),
       ...(preset === undefined ? {} : { preset: preset.trim() }),
+      ...(presetLocked === true ? { presetLocked } : {}),
       ...(directory === undefined ? {} : { cwd: directory }),
       ...(model === undefined ? {} : { model: {
         provider: model.provider, model: model.model,
@@ -70,6 +72,9 @@ export function configuredRoles(raw, workspaceDir) {
  */
 export async function createRoleSession(ctx, request, role, options = {}) {
   const controller = ctx.get('sessionController');
+  if (role?.presetLocked && request.agentPreset !== undefined && request.agentPreset !== role.preset) {
+    throw Object.assign(new Error('角色 ' + role.id + ' 已固定预设 ' + role.preset + '，不能使用 ' + request.agentPreset), { code: 'role/preset' });
+  }
   const selection = role?.model;
   const model = createSessionModel(ctx);
   if (selection !== undefined) await model.validate(selection);

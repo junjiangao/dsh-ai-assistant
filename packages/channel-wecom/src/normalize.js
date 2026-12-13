@@ -1,5 +1,5 @@
 /** @typedef {{fileId:string, kind:'img'|'audio'|'video'|'file', name?:string}} Resource */
-/** @typedef {{id:string, chat:{id:string,type:'direct'|'group'}, sender:{id:string}, text:string, time:number, mentionsSelf?:boolean, attachments?:Resource[]}} WecomMessage */
+/** @typedef {{id:string, chat:{id:string,type:'direct'|'group'}, sender:{id:string}, text:string, time:number, mentionsSelf?:boolean, referrer?:{transcribedAudio?:number[], groupRouting?:{messageId?:string,mentions:string[]}}, attachments?:Resource[]}} WecomMessage */
 
 /**
  * Convert authenticated application callbacks to Satori fields. Transcripts
@@ -24,6 +24,7 @@ export function normalizeWecomMessage(fields) {
   return {
     id, sender: { id: from }, chat: { id: from, type: 'direct' },
     text: type === 'text' ? fields.Content ?? '' : type === 'voice' ? fields.Recognition?.trim() ?? '' : '',
+    ...(type === 'voice' && fields.Recognition?.trim() ? {referrer:{transcribedAudio:[1]}} : {}),
     time: Number(fields.CreateTime) * 1000 || Date.now(),
     ...(attachments.length ? { attachments } : {})
   };

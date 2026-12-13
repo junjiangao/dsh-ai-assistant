@@ -1,3 +1,4 @@
+import { createBridgeTransport, normalizeBridge } from './bridge.js';
 import { randomUUID } from 'node:crypto';
 import { createWecomBotTransport } from './bot-transport.js';
 import { resolveWecomConfig } from './config.js';
@@ -10,13 +11,17 @@ import { createWecomTransport } from './transport.js';
  * One Satori adapter per native Connector identity. DSH owns admission,
  * conversations, durable intake and outbound retry policy.
  * @param {{appId:string,secret:string,options?:Parameters<typeof resolveWecomConfig>[2],
+ *   previews?:ReturnType<typeof import('./preview.js').createPreviews>,
  *   emit:(message:any)=>Promise<unknown>,status:(state:'online'|'offline')=>void}} params
  * @param {{serverFactory?:typeof import('node:http').createServer,WebSocketImpl?:typeof WebSocket,fetchImpl?:typeof fetch}} [io]
  */
-export function buildWecom({ appId, secret, options, emit, status }, { serverFactory, WebSocketImpl, fetchImpl } = {}) {
+export function buildWecom({ appId, secret, options, emit, status, previews }, { serverFactory, WebSocketImpl, fetchImpl } = {}) {
   const config = resolveWecomConfig(appId, secret, options);
   const bot = config.mode === 'bot' ? createWecomBotTransport({ config, WebSocketImpl, fetchImpl }) : undefined;
-  const transport = bot ?? createWecomTransport({ config, fetchImpl });
+  const transport = bot ?? (config.bridge ? createBridgeTransport(config.bridge, config.timeoutMs, fetchImpl)
+    : createWecomTransport({ config, fetchImpl }));
+
+  const remove = bot && previews?.connect(appId, bot, config);
 
   // Bot media includes a signed URL + decryption key. Only opaque handles
   // reach the DSH message, never those credentials or a request URL.
@@ -37,7 +42,7 @@ export function buildWecom({ appId, secret, options, emit, status }, { serverFac
   const callback = bot ? undefined : createInboundServer({
     config, serverFactory,
     async accept(fields) {
-      const event = normalizeWecomMessage(fields);
+      const event = config.bridge ? normalizeBridge(fields) : normalizeWecomMessage(fields);
       if (event) await post(event);
     }
   });
@@ -51,6 +56,7 @@ export function buildWecom({ appId, secret, options, emit, status }, { serverFac
       }
     },
     async stop() {
+      remove?.();
       transport.stop();
       resources.clear();
       await callback?.stop();
@@ -66,7 +72,7 @@ export function buildWecom({ appId, secret, options, emit, status }, { serverFac
       } catch { throw new Error('企业微信附件读取失败'); }
     },
     /**
-     * @param {{chat:{id:string,type:string},thread?:unknown}} target
+     * @param {{chat:{id:string,type:string},thread?:unknown,referrer?:{wecomEdit?:string}}} target
      * @param {{text?:string,file?:{path:string,name?:string,kind:string},quote?:unknown,signal?:AbortSignal}} payload
      */
     async send(target, { text = '', file, signal }) {
@@ -78,27 +84,53 @@ export function buildWecom({ appId, secret, options, emit, status }, { serverFac
         || (!bot && (chatId.includes('|') || chatId === '@all'))) {
         throw Object.assign(new Error('企业微信不支持此目标'), { published: 'no' });
       }
-      /** @type {{id:string}[]} */
+      const token = target.referrer?.wecomEdit;
+      const edit = token && bot && previews?.consume(token, bot, chatId);
+      if (token && (!edit || file || !text)) {
+        throw Object.assign(new Error('企微预览引用已失效'), {published:'no'});
+      }
+      // rc.1 retains part.referrer ?? target.referrer ?? quoted.referrer.
+      // A passive edit is a one-shot capability, not a future reply address.
+      const safe = token ? {referrer:{}} : {};
+      /** @type {{id:string,referrer?:object}[]} */
       const parts = [];
+      let acceptedWithoutId = false;
+      /** ACK-only responses may advance to the next chunk, but cannot
+       * confirm delivery or make any chunk replayable. @param {string|undefined} id */
+      function record(id) {
+        if (id) parts.push({id,...safe});
+        else acceptedWithoutId = true;
+      }
       try {
         for (const chunk of splitTextByBytes(text, config.maxTextBytes)) {
           signal?.throwIfAborted();
-          const result = await transport.sendMessage({ chatId, group, text: chunk });
-          parts.push({ id: result.message_id });
+          // Only the native final sender can close a live preview. Never
+          // retry an uncertain final ACK through another publication route.
+          const passive = edit && !parts.length && !acceptedWithoutId ? await edit.finish(chunk) : undefined;
+          if (!passive) signal?.throwIfAborted();
+          const result = passive ?? await transport.sendMessage({ chatId, group, text: chunk });
+          record(result.message_id);
         }
         if (file) {
           signal?.throwIfAborted();
           const result = await transport.sendDocument({ chatId, group, path: file.path, name: file.name });
-          parts.push({ id: result.message_id });
+          record(result.message_id);
         }
-        return parts;
       } catch (error) {
         const failure = /** @type {any} */ (error);
+        const refused = !parts.length && !acceptedWithoutId && failure?.published === 'no';
+        if (edit && refused && Number.isFinite(failure.retryAfterMs)) {
+          edit.restoreOnRateLimit();
+        }
         throw Object.assign(new Error('企业微信消息发送失败'), {
-          published: !parts.length && failure?.published === 'no' ? 'no' : 'unknown',
-          retryAfterMs: failure?.retryAfterMs, parts
+          published: refused ? 'no' : 'unknown',
+          retryAfterMs: refused ? failure?.retryAfterMs : undefined, parts
         });
       }
+      if (acceptedWithoutId) throw Object.assign(new Error('企业微信已受理，未返回消息编号，送达待核对'), {
+        published:'unknown',parts
+      });
+      return parts;
     }
   };
 }

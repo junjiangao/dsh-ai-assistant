@@ -73,7 +73,7 @@ dsh-assistant web
 
 ## 升级与恢复
 
-DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 聊天中的 `/upgrade` 不执行升级。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
+DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check` 检查同基座维护计划、`/upgrade run <确认码>` 显式确认、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
 
 受管安装在 checkout 外执行：
 
@@ -86,7 +86,7 @@ dsh-assistant upgrade --maintenance --sync
 
 自管源码先切到目标提交，再执行 `dsh-assistant --repo <checkout> upgrade --maintenance`。`--to <tag>` 只选本次受管升级目标；仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
 
-- 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`。不会在聊天中主动汇报本机操作。本地因版本锁跳过可能只打印原因，检查结果时间，不要误读上次记录。
+- 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态；直接在本机发起的操作不会主动发到聊天。本地因版本锁跳过可能只打印原因，检查结果时间，不要误读上次记录。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 查询并恢复未完成的维护事务。参见[运维 CLI](design/rust-operations-cli.md)。
 - CLI 升级与服务升级分开。用同版本源码重新编译 CLI 或在已确认目标发行版时使用 `dsh-assistant self-update --from-release`。
 

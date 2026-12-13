@@ -5,7 +5,7 @@ import { apply } from '../src/index.js';
 
 function host() {
   const handlers = new Map(), bots = [], sessions = new Map(), sources = new Map(), triggers = new Map();
-  const sent = [], warnings = [], attached = [];
+  const sent = [], warnings = [], attached = [], services = {};
   let renderer, output, currentTrigger, canNotify;
   const ctx = {
     imConnector:{list:() => bots},
@@ -17,6 +17,7 @@ function host() {
       async send(chat, text, options) { sent.push({chat,text,options}); return {status:ctx.status}; }
     },
     get(key) {
+      if (services[key]) return services[key];
       if (key === 'workspaceRegistry') return {
         resolveByPath:cwd => ({attachSession:id => attached.push([cwd,id])})
       };
@@ -26,6 +27,7 @@ function host() {
     effect:fn => fn(),
     provide(name, value) {
       assert.equal(name, 'assistantNativeIm');
+      services[name] = value;
       output = value.output;
       currentTrigger = value.currentTrigger;
       canNotify = value.canNotify;
@@ -42,10 +44,11 @@ function host() {
       output:policy, bindings:[{chat,writable:true,home:true}]
     };
     sessions.set(record.sessionId, record);
-    const trigger = {key:bot + '|message', chat:{key:chat,bot,source,ref:{id:'home'}}, sender:{id:'user'}, thread:{id:'topic'}};
+    const trigger = {key:bot + '|message', via:'platform', chat:{key:chat,bot,source,ref:{id:'home'}}, sender:{id:'user',self:false}, thread:{id:'topic'}};
     triggers.set(record.sessionId, trigger);
     const agent = {session:{id:record.sessionId}};
     return {
+      record,trigger,
       link:() => handlers.get('agent/created')({agent}),
       begin(turn = 0) {
         const event = (type, data = {}) => handlers.get('session/event')(agent.session,{type,data:{turn,...data}});
@@ -54,9 +57,10 @@ function host() {
         return {
           claim(kind = 'im', key = trigger.key) {
             const digest = createHash('sha256').update(record.sessionId + '|' + key).digest('hex');
-            handlers.get('agent/inbox/claimed')({agent,turn,message:{source:{kind},id:'im-' + digest.slice(0,32)}});
+            handlers.get('agent/inbox/claimed')({agent,turn,message:{source:{kind,form:'relay'},id:'im-' + digest.slice(0,32)}});
           },
           event,
+          preview:() => output.update({turn},'segment'),
           async end(text = '结论', reason = 'completed') {
             event('assistant/message',{message:{content:[{type:'reasoning',text:'分析'},{type:'text',text}]}});
             event('turn/end',{reason:{kind:reason}});
@@ -67,14 +71,14 @@ function host() {
       }
     };
   }
-  return {ctx, currentTrigger, canNotify, handlers, connect, sent, warnings, attached, renderer, output, sources};
+  return {ctx, services, currentTrigger, canNotify, handlers, connect, sent, warnings, attached, renderer, output, sources};
 }
 
 test('Web 新建机器人保留 DSH 默认工具与命令，同一插件关联多个调度会话的工作区', async () => {
   const h = host();
   assert.equal(h.output, 'assistant-final');
   assert.equal(h.renderer.id, h.output);
-  assert.equal(h.handlers.has('im/message'), false);
+  assert.equal(h.handlers.has('im/message'), true);
   const a = h.connect('a','none'), b = h.connect('b');
   await a.link();
   await b.link();
@@ -94,7 +98,9 @@ test('仅向各自原会话发送可见终稿，一次原生 operationId，未�
   await second.replay();
   assert.deepEqual(h.sent, ['a','b'].map((id,index) => ({
     chat:'bot:' + id + '|home', text:index ? '结果二' : '结果一',
-    options:{session:'s-' + id, operationId:'assistant-final:s-' + id + ':0', quote:'bot:' + id + '|message', thread:'topic'}
+    options:{session:'s-' + id, operationId:'assistant-final:' + createHash('sha256')
+      .update(JSON.stringify(['s-' + id,0,'bot:' + id + '|message'])).digest('hex') + ':0',
+      quote:'bot:' + id + '|message', thread:'topic'}
   })));
   assert.equal(h.warnings.length, 1);
   assert.equal(h.warnings[0].at(-1), 'uncertain');
@@ -114,7 +120,8 @@ test('Web、调度、混合输入、过期 trigger 和已用原生发布工具�
   for (const name of ['im_reply','im_send','im_send_file']) {
     const run = bot.begin(index++);
     run.claim();
-    run.event('tool/call',{name});
+    run.event('tool/call',{name,callId:name});
+    run.event('tool/result',{message:{source:{callId:name},content:[{type:'text',text:'{"status":"confirmed"}'}]}});
     await run.end();
   }
   const run = bot.begin(index);
@@ -142,4 +149,102 @@ test('默认工具模式也能读取已认领的当前消息，回合结束即�
   assert.equal(h.currentTrigger('s-a'), undefined);
   await web.end();
   assert.deepEqual(h.sent, []);
+});
+
+test('分区会话原地投递，严格复核用户与话题；预览不绕过认领、终稿回执和撤销', async () => {
+  for (const [platform,service] of [['telegram','assistantTelegram'],['wecom','assistantWecom'],['discord','assistantDiscord']]) {
+    const h = host();
+    const bot = h.connect(platform);
+    const {record,trigger} = bot;
+    const name = platform + ':app';
+    h.ctx.imConnector.list()[0].satoriId = name;
+    const source = h.sources.get(trigger.chat.source);
+    source.bot = trigger.chat.bot = name;
+    record.owner = 'assistant-native-im';
+    record.key = 'assistant-native-im:key';
+    record.meta = {source:trigger.chat.source,bot:name,senderId:trigger.sender.id,chatId:trigger.chat.ref.id,
+      roleId:'ops',name:'运维',persona:'先核实'};
+    record.bindings[0].thread = trigger.thread.id;
+    record.bindings[0].home = false;
+    const calls = [];
+    h.services.assistantRoles = {workspaces:{record:(...args)=>calls.push(args)}};
+    await bot.link();
+    assert.equal(calls[0][1].id,'ops');
+    assert.equal(calls[0][1].persona,'先核实');
+    assert.equal(h.canNotify(record.sessionId,trigger),true);
+    assert.equal(h.canNotify(record.sessionId,{...trigger,sender:{id:'another'}}),false);
+    assert.equal(h.canNotify(record.sessionId,{...trigger,thread:undefined}),false);
+    const referrer = {edit:'preview'};
+    h.services[service] = {
+      preview({activity,change,canPublish}) { assert.equal(canPublish(),true);calls.push([change,activity.turn]); },
+      finish(message,turn,id) {calls.push(['finish',turn,id]);return referrer;},
+      cancel(message,turn,id) {calls.push(['cancel',turn,id]);}
+    };
+    h.services.assistantNativeIm.effectiveDisplay = () => ({anchor:'off'});
+    const run = bot.begin();
+    run.preview();
+    assert.equal(calls.length,1);
+    run.claim();
+    run.preview();
+    await run.end();
+    assert.deepEqual(calls.slice(1),[['segment',0],['finish',0,record.sessionId]]);
+    assert.deepEqual(h.sent[0].options.referrer,referrer);
+    assert.equal(h.sent[0].options.quote,undefined);
+    assert.equal(h.sent[0].options.thread,'topic');
+    const noLongerAdmitted = bot.begin(1);
+    noLongerAdmitted.claim();
+    source.users = ['another'];
+    noLongerAdmitted.preview();
+    await noLongerAdmitted.end();
+    assert.equal(h.sent.length,1);
+    assert.deepEqual(calls.at(-1),['cancel',1,record.sessionId]);
+  }
+});
+
+test('超出展示缓存预算的已提交长终稿保留完整文字，不回退成早期步骤',async()=>{
+  const h=host(),run=h.connect('long').begin();
+  run.claim();
+  run.event('assistant/message',{step:0,message:{content:[{type:'text',text:'前序说明'}]}});
+  const text='完整答复'.repeat(10000)+'尾部';
+  await run.end(text);
+  assert.equal(h.sent.length,1);
+  assert.equal(h.sent[0].text,text);
+});
+
+test('工具只确认未发送才回传终稿；未知或部分送达只提醒，不补发原文', async () => {
+  for (const [status,name] of [['failed','im_reply'],['failed','im_send_file'],['partial','im_reply'],
+    ['uncertain','im_send'],[undefined,'im_reply']]) {
+    const h=host(),run=h.connect('a').begin();
+    run.claim();
+    run.event('tool/call',{name,callId:'native-call'});
+    if(status) run.event('tool/result',{message:{source:{callId:'native-call'},
+      content:[{type:'text',text:JSON.stringify({status})}]}});
+    await run.end('公开终稿');
+    assert.equal(h.sent.length,1);
+    if (status==='failed') assert.match(h.sent[0].text,/公开终稿/u);
+    else {
+      assert.doesNotMatch(h.sent[0].text,/公开终稿/u);
+      assert.match(h.sent[0].text,/未自动补发/u);
+    }
+    if (name==='im_send_file') assert.match(h.sent[0].text,/未发出附件/u);
+    await run.replay();
+    assert.equal(h.sent.length,1);
+  }
+});
+
+test('只有原生认领回合的 DSH 交付物声明才随原入口终稿发布',async()=>{
+  for (const kind of ['im','user']) {
+    const h=host(),run=h.connect('a').begin();
+    const bytes=Buffer.from('ready');
+    h.services.workspaceFiles={
+      async scopeOf(sessionId){return {sessionId,workspaceRoot:'/work/a'};},
+      async stat(_scope,absolutePath){return {absolutePath,version:'v1',bytes:bytes.length};},
+      async readBytes(_scope,absolutePath){return {absolutePath,version:'v1',bytes:bytes.length,offset:0,data:bytes,eof:true};}
+    };
+    run.claim(kind);
+    run.event('deliverables/presented',{callId:'present-1',files:[{path:'/work/a/notes.md'}]});
+    await run.end('这里是结果');
+    assert.equal(h.sent.length,kind==='im' ? 2 : 0);
+    if (kind==='im') assert.equal(h.sent[1].text.children[0].attrs.name,'notes.md');
+  }
 });

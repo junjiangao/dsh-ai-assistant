@@ -31,6 +31,18 @@ export function apply(ctx) {
       outcome:taskOutcome(task,tasks.activeJobCount(task))}))
   });
 
+  // Host recovery and enabled connectors are independent. A persisted queued
+  // task or an unsent notification must not wait for the next unrelated user task.
+  ctx.inject(['assistantNativeIm','imConnector'],(/** @type {any} */ child)=>{
+    child.effect(()=>{
+      const stop=child.get('imConnector').observe(tasks.wake);
+      tasks.wake();
+      return stop;
+    },'assistant-tasks: resume available connectors');
+    child.on('im/session/created',tasks.wake,{global:true});
+  });
+  ctx.effect(()=>roles.settings.onRolesChanged(tasks.wake),'assistant-tasks: resume available roles');
+
   // im-session-commands retains exclusive command admission, replay and reply.
   // Propagate just its actual waterfall input to commands.execute; there is
   // deliberately no lookup by "most recent sender" when the command ran in Web.
@@ -41,7 +53,7 @@ export function apply(ctx) {
   });
   /** @param {unknown} id @param {any} message @returns {import('./tasks.js').Origin|undefined} */
   function origin(id,message) {
-    if(typeof id!=='string' || tasks.findChild(id))return;
+    if(typeof id!=='string' || tasks.findChild(id) || schedules.hasSession(id))return;
     if(message) {
       const home=captureHome(ctx,id,message);
       if(home && allowed(ctx,home))return {sessionId:id,home};
@@ -49,7 +61,8 @@ export function apply(ctx) {
     }
     if(!id.startsWith('im-') && !ctx.get('im')?.sessions.of(id) && roles.workspaces.get(id))return {sessionId:id};
   }
-  const command=createTaskCommand({tasks,roles,originFor:({agent})=>origin(agent.id,commandInput.getStore())});
+  const command=createTaskCommand({tasks,roles,reviewCount:schedules.reviewCount,
+    originFor:({agent})=>origin(agent.id,commandInput.getStore())});
   ctx.inject(['commands'],(/** @type {any} */ child)=>child.effect(()=>child.get('commands').register({
     name:'task',description:'委派角色任务、查看状态、补充说明或取消任务',
     handler:async(/** @type {any} */ invocation)=>({kind:'success',text:await command(invocation)})

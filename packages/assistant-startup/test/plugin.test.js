@@ -51,7 +51,7 @@ describe('assistant-startup 插件', () => {
     assert.deepEqual(host.exits, [], 'daemon 模式不应请求退出');
   });
 
-  it('DSH /upgrade 只解释需要本机维护，不发起任务', async () => {
+  it('无已授权原聊天的 DSH /upgrade 只解释本机维护，不发起任务', async () => {
     const commands = new Map();
     const { host } = start([], { services: {
       commands: { register: (command) => commands.set(command.name, command) }

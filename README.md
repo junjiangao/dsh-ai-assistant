@@ -7,9 +7,9 @@
 | 安装组合 | daemon 可用能力 |
 | --- | --- |
 | `core` | DSH Web 和原生 IM（飞书 / Lark、QQ），角色、身份、记忆、模型回退 |
-| `full`（默认） | 以上功能，加 Telegram Bot API、企业微信、Discord、后台委派与按需语音转写 |
+| `full`（默认） | 以上功能，加 Telegram Bot API、企业微信、Discord、后台委派与可配置的语音转写 |
 
-**无需接入机器人就能使用 Web。** 接入时先限定聊天和发送者。一个机器人来源下的多个聊天可能共享同一调度会话；需要隔离上下文时使用不同的机器人。权限与审批在 DSH 中管理，助手不再提供设备配对或聊天提权。
+**无需接入机器人就能使用 Web。** 接入时先限定聊天和发送者。不同机器人、聊天、话题和发送者进入各自的 DSH 托管会话；角色和工作区也是会话范围的一部分。权限与审批在 DSH 中管理，助手不再提供设备配对或聊天提权。
 
 ## 从当前源码开始
 
@@ -36,10 +36,10 @@ Web 默认监听 `127.0.0.1:18080`，登录链接含凭据。先在 DSH 配好�
 - 发送普通消息开始工作。`/status` 查看会话，`/help` 查看宿主命令。要让机器人回复，需启用调度、选择可用模型并允许向聊天写入。
 - `/agent list` 查看角色，`/agent use <角色>` 在同一工作区内切换。不同工作区可从 Web 新建角色会话，或启用委派后通过 `/task start <角色> <说明>` 交办。
 - `/task list`、`/task status <编号>` 查看任务。执行完成、产物验收和消息送达是不同状态。`/task retry <编号>` 仅在明确未送达时补发，不重新执行。
-- 持久偏好使用本地 Markdown 记忆；[Hindsight](docs/notes/hindsight-memory.md) 是可选项。语音保留原附件，按需调用 [DSH 转写](docs/notes/native-im.md#语音转写)。
-- `dsh-assistant health` 查看服务，`dsh-assistant logs -f` 跟踪日志。升级使用[本机维护流程](docs/install.md#升级与恢复)，会暂停服务；聊天中的 `/upgrade` 仅说明原因，不会触发停机或热切换。
+- 持久偏好使用本地 Markdown 记忆；[Hindsight](docs/notes/hindsight-memory.md) 是可选项。语音保留原附件，可启用 [DSH 入站转写](docs/notes/native-im.md#语音转写)。
+- `dsh-assistant health` 查看服务，`dsh-assistant logs -f` 跟踪日志。升级使用[本机维护流程](docs/install.md#升级与恢复)，会暂停服务；聊天中的 `/upgrade` 支持已授权管理员预检和显式确认同基座维护，可能短暂断线，不执行无损热切换。
 
-[安装、备份与恢复](docs/install.md) · [架构与职责](docs/design/upstream-alignment.md) · [扩展平台](docs/notes/channel-extension-contract.md) · [开发约定](AGENTS.md) · [待办](docs/design/backlog.md)
+[安装、备份与恢复](docs/install.md) · [原生架构](docs/design/native-im-architecture.md) · [重构验收](docs/design/native-im-parity.md) · [扩展平台](docs/notes/channel-extension-contract.md) · [开发约定](AGENTS.md) · [待办](docs/design/backlog.md)
 
 ## 许可证
 

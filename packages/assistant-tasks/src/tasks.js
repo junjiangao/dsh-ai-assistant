@@ -4,13 +4,14 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
-import { notify,sameHome } from './origin.js';
+import { currentDestination,notify,sameEntrance,sameHome } from './origin.js';
 import { truncate } from '@junjiangao/assistant-runtime/util';
 
 /** @typedef {import('./origin.js').Home} Home */
 /** @typedef {{sessionId:string,home?:Home}} Origin */
 /** @typedef {'queued'|'starting'|'running'|'cancelling'|'completed'|'failed'|'cancelled'|'timed-out'|'unknown'} TaskState */
-/** @typedef {{id:string,childId:string,parentId:string,home?:Home,role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,stopReason?:string,artifact?:import('./outcomes.js').Artifact,evidence?:import('./outcomes.js').Evidence,attempt?:number,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'|'partial'|'rejected'}} Task */
+/** @typedef {{text:string,attempt:number,status:'pending'|'sending'|'sent'|'unknown'|'partial'|'rejected'}} TaskPart */
+/** @typedef {{id:string,childId:string,parentId:string,home?:Home,parts?:TaskPart[],role:import('@junjiangao/assistant-runtime/role-types').AssistantRole,prompt:string,constraints?:string[],acceptance?:string[],dependsOn?:string[],requestId:string,state:TaskState,result?:string,stopReason?:string,artifact?:import('./outcomes.js').Artifact,evidence?:import('./outcomes.js').Evidence,attempt?:number,delivery?:'pending'|'sending'|'sent'|'unknown'|'readback'|'partial'|'rejected'}} Task */
 /** @typedef {{stopReason:string,output?:Array<{type:string,text?:string}>}} TaskOutcome */
 /** @typedef {{result:Promise<TaskOutcome>, dispose:()=>Promise<void>}} TaskActivation */
 /** @typedef {{controller:AbortController, published?:boolean, activation?:TaskActivation, disposal?:Promise<void>, done?:Promise<void>}} TaskRun */
@@ -22,6 +23,35 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed-out', 'unkn
 function resultDelivery(task) {
   if (task.delivery==='unknown') return 'unknown';
   return task.home ? 'pending' : 'readback';
+}
+
+/** Split the terminal text before sending so verified parts have independent native receipt IDs.
+ * For Chinese and emoji use UTF-8 bytes; prefer a preceding paragraph/newline.
+ * @param {string} text @param {number} budget @returns {TaskPart[]}
+ */
+export function splitResult(text,budget=1500) {
+  if (!text) return [];
+  /** @type {string[]} */ const parts=[];
+  let begin=0,end=0,bytes=0,bookmark=0;
+  for(const ch of text) {
+    const width=Buffer.byteLength(ch);
+    if(bytes+width>budget && end>begin) {
+      const cut=bookmark>begin && end-bookmark<=(end-begin)/2 ? bookmark : end;
+      parts.push(text.slice(begin,cut));
+      begin=cut;bytes=Buffer.byteLength(text.slice(begin,end));bookmark=0;
+    }
+    if (ch==='\n') bookmark=end+1;
+    end+=ch.length;bytes+=width;
+  }
+  if(end>begin)parts.push(text.slice(begin,end));
+  return parts.map(text=>({text,attempt:0,status:'pending'}));
+}
+
+/** @param {Task} task */
+export function canRetryDelivery(task) {
+  if (task.parts===undefined) return task.delivery==='rejected';
+  return ['rejected','partial'].includes(task.delivery??'') &&
+    task.parts.some(p=>p.status==='rejected') && task.parts.every(p=>!['unknown','partial','sending'].includes(p.status));
 }
 
 /** @param {Task} task @param {Origin} origin */
@@ -67,9 +97,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
     set(task.id,{delivery:'unknown'});
   },{global:true});
 
-  if (tasks.some((task) => task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
+  /** @param {Task} task */
+  const pendingWeb = task=>!task.home && task.delivery==='pending' && TERMINAL.has(task.state);
+  if (tasks.some((task) => pendingWeb(task) || task.delivery === 'sending' || ['starting', 'running', 'cancelling'].includes(task.state))) {
     save(tasks.map((task) => {
-      if (task.delivery === 'sending') return { ...task, delivery: 'unknown' };
+      if (pendingWeb(task)) return {...task,delivery:'readback'};
+      if (task.delivery === 'sending') return { ...task, delivery:'unknown', parts:task.parts?.map(p=>
+        p.status==='sending' ? {...p,status:'unknown'} : p) };
       if (['starting', 'running', 'cancelling'].includes(task.state)) {
         return { ...task, state: 'unknown', result: '重启前执行结果未确认，请核对原会话和工作区。', delivery: resultDelivery(task) };
       }
@@ -81,14 +115,29 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
   async function publish(task) {
     try {
       const home=task.home;
-      if (!home || closed || !authorized(task)) return;
-      const attempt=(task.attempt ?? 0)+1;
-      set(task.id, { delivery: 'sending',attempt });
-      const view = taskOutcome(task);
+      if (!home || closed || !mayNotify(task)) return;
+      const view=taskOutcome(task);
       const text='任务 ' + task.id + ' · ' + view.execution + ' · 产物' + view.artifact + '\n' + (task.result ?? '');
-      const status=await notify(ctx,home,text,'assistant:task:'+task.childId+':'+attempt);
-      set(task.id, {delivery:status==='confirmed' ? 'sent' : status==='partial' ? 'partial'
-        : status==='failed' ? 'rejected' : 'unknown'});
+      const parts=task.parts?.map(row=>({...row})) ?? splitResult(text);
+      const storeParts=(/** @type {Task['delivery']} */ delivery)=>set(task.id,{delivery,parts:parts.map(row=>({...row}))});
+      for(const [i,part] of parts.entries()) {
+        if(part.status==='sent')continue;
+        if(!mayNotify(task) || closed)return;
+        if(part.status==='unknown' || part.status==='partial' || part.status==='sending')return;
+        part.status='sending';part.attempt++;
+        storeParts('sending');
+        const status=await notify(ctx,home,part.text,'assistant:task:'+task.childId+':'+i+':'+part.attempt);
+        part.status=status==='confirmed' ? 'sent' : status==='partial' ? 'partial'
+          : status==='failed' ? 'rejected' : 'unknown';
+        const hasSent=parts.some(p=>p.status==='sent');
+        if(part.status!=='sent') {
+          storeParts(part.status==='partial' || hasSent ? 'partial' : part.status);
+          return;
+        }
+        // A stop between parts is not an ambiguous in-flight send. On the
+        // next connector wake, only never-attempted parts may continue.
+        storeParts(i===parts.length-1 ? 'sent' : 'pending');
+      }
     } catch {
       logger.warn('任务 ' + task.id + ' 的投递状态待核对');
       if (get(task.id)?.delivery === 'sending') {
@@ -148,6 +197,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
       const prompt = [
         role.description === undefined ? undefined : '角色职责：' + role.description,
         task.home ? '请只返回任务终稿，由任务台账通知原聊天，不要另用 im_reply、im_send 或 im_send_file 发布。' : undefined,
+        '遇到需要用户决定或权限不足的事项，请在终稿说明待确认项，交给原会话处理。',
         '任务：' + task.prompt,
         task.artifact?.kind === 'file' ? '交付文件（相对工作区）：'+task.artifact.path : task.artifact ? '交付正文：请直接给出最终结果。' : undefined,
         task.constraints?.length ? '约束\n- ' + task.constraints.join('\n- ') : undefined,
@@ -175,7 +225,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
       outcomePromise.catch(() => {});
       if (!signal.aborted && !authorized(task)) abortRun(run,'cancelled');
       if (signal.aborted) await disposeActivation(run);
-      else set(task.id, { state: 'running' });
+      else {
+        set(task.id, { state: 'running' });
+        // DSH owns the child and its working-directory selection. Restore
+        // only the local role snapshot and the Web workspace association.
+        try {await ctx.get('assistantRoles')?.workspaces?.record?.(task.childId,role,role.cwd);}
+        catch {logger.warn('后台任务 ' + task.id + ' 工作区未登记，请核对原会话。');}
+      }
       result = '任务执行失败';
       const outcome = await outcomePromise;
       nativeReason = outcome.stopReason;
@@ -216,9 +272,8 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
   function tick() {
     if (closed) return;
     for (const task of tasks) {
-      if ((task.delivery!=='pending' && task.state!=='queued') || !authorized(task)) continue;
-      if (task.delivery === 'pending' && !deliveries.has(task.id)) void deliver(task);
-      if (task.state !== 'queued' || active.size >= 3) continue;
+      if (task.delivery==='pending' && mayNotify(task) && !deliveries.has(task.id)) void deliver(task);
+      if (task.state!=='queued' || active.size>=3 || !authorized(task)) continue;
       const dependencies = task.dependsOn?.map(get) ?? [];
       if (dependencies.some((prior) => prior === undefined || (TERMINAL.has(prior.state) && (prior.state !== 'completed' || prior.artifact && prior.evidence !== 'readable')))) {
         set(task.id, { state: 'failed', result: '前置任务未成功完成，本任务未执行。', delivery: resultDelivery(task) });
@@ -238,6 +293,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
   }
 
   // Only business dependencies are queued here. DSH itself runs every child.
+  /** @param {Task} task */
+  function mayNotify(task) {
+    return !!task.home && ctx.get('assistantRoles')?.routing?.enabled!==false &&
+      currentDestination(ctx,task.home)!==undefined &&
+      ctx.get('assistantNativeIm')?.connectorReady?.(task.home.trigger)!==false;
+  }
+
   function wake() {
     queueMicrotask(()=>{try {tick();} catch {logger.warn('任务状态写入失败');}});
   }
@@ -265,6 +327,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
       return id;
     },
     wake,
+    canRetryDelivery,
     get,
     findChild,
     recent: () => tasks.slice(-20).reverse(),
@@ -281,12 +344,12 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
     },
     /** @param {Origin} origin */
     list(origin) {
-      return tasks.filter(task=>belongsTo(task,origin));
+      return tasks.filter(task=>belongsTo(task,origin) || TERMINAL.has(task.state) && sameEntrance(task.home,origin.home));
     },
     /** @param {Task} task */
     async retryDelivery(task) {
       const current = get(task.id);
-      if (closed || current?.delivery!=='rejected' || !authorized(current) || deliveries.has(task.id)) return false;
+      if (closed || current===undefined || !canRetryDelivery(current) || !mayNotify(current) || deliveries.has(task.id)) return false;
       await deliver(current);
       return get(task.id)?.delivery === 'sent';
     },

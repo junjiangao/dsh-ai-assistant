@@ -115,7 +115,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
       },
       /**
        * @param {{ target?: unknown }} args
-       * @param {{ agent?: {id?: string} }} [exec]
+       * @param {{ agent?: {id?: string, session?: {id?: string}} }} [exec]
        * @returns {{ files: any[] }}
        */
       execute(args, exec) {
@@ -126,7 +126,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
           : requested === 'memory' || requested === 'user'
             ? [requested]
             : reject('target 必须是 memory、user 或 all，收到 ' + JSON.stringify(requested));
-        const scoped = storeFor(exec?.agent?.id);
+        const scoped = storeFor(exec?.agent?.session?.id ?? exec?.agent?.id);
         return { files: targets.map((each) => scoped.readForTool(each)) };
       }
     },
@@ -176,7 +176,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
       },
       /**
        * @param {{ target?: unknown, mode?: unknown, content?: unknown, revision?:unknown, entry?:unknown }} args
-       * @param {{ agent?: {id?: string} }} [exec]
+       * @param {{ agent?: {id?: string, session?: {id?: string}} }} [exec]
        * @returns {{ target: string, mode: string, files: any[] }}
        */
       execute(args, exec) {
@@ -190,7 +190,7 @@ export function createMemoryTools({ store, storeFor = () => store, logger }) {
         if (typeof args?.content !== 'string') {
           reject('content 必须是字符串');
         }
-        const scoped = storeFor(exec?.agent?.id);
+        const scoped = storeFor(exec?.agent?.session?.id ?? exec?.agent?.id);
         const targeted = args.entry !== undefined || args.revision !== undefined;
         if (targeted && (args.mode !== 'replace' || typeof args.revision !== 'string' ||
             typeof args.entry !== 'number' || !Number.isSafeInteger(args.entry))) {

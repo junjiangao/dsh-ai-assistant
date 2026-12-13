@@ -47,3 +47,12 @@ test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑�
   assert.deepEqual(selected,['ops']);
   assert.equal(creates.length,1);
 });
+
+test('角色固定预设必须存在，Web 创建会话不得指定其他预设',async()=>{
+  const {configuredRoles,createRoleSession} = await import('../src/agent-routing.js');
+  assert.throws(()=>configuredRoles({ops:{presetLocked:true}}),/预设/u);
+  assert.throws(()=>configuredRoles({ops:{preset:'standard',presetLocked:'yes'}}),/预设/u);
+  const role = configuredRoles({ops:{preset:'standard',presetLocked:true}}).get('ops');
+  const ctx = {get:()=>({create:()=>assert.fail('不应创建不匹配的会话')})};
+  await assert.rejects(createRoleSession(ctx,{agentPreset:'other'},role),{code:'role/preset'});
+});

@@ -14,7 +14,10 @@ const dump=value=>yaml.dump(value,{schema:EXPRESSION_SCHEMA,lineWidth:-1,noRefs:
 export function generatePluginBundles({check=false}={}) {
   const catalog=JSON.parse(readFileSync(join(root,'deploy/plugin-catalog.json'),'utf8'));
   const always=new Set(catalog.always);
-  const slots=catalog.slots.map((/** @type {any} */ row)=>({...row,...(always.has(row.id) ? {}:{disabled:true})}));
+  const commands=catalog.nativeIm.find((/** @type {any} */ row)=>row.id==='im-session-commands').config.passthrough;
+  const slots=catalog.slots.map((/** @type {any} */ row)=>({...row,
+    ...(row.id==='channel-telegram' ? {config:{...row.config,passthrough:commands.filter((/** @type {string} */ command)=>!command.startsWith('assistant-'))}} : {}),
+    ...(always.has(row.id) ? {}:{disabled:true})}));
   const prefix=readFileSync(join(root,'deploy/templates/core-overrides.patch.yml.tmpl'),'utf8').replaceAll('"@@DAEMON_DISABLED@@"',JSON.stringify(catalog.daemonDisabled));
   const notice='# 由 deploy/plugin-bundles.mjs 根据唯一槽位目录生成；修改 deploy/plugin-catalog.json 后重新生成。\n';
   // The host/connector rows already exist in the pinned official layer.

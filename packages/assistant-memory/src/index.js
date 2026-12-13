@@ -56,11 +56,11 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('assistantMemory', {
     version: VERSION,
-    historySearch: registerHistorySearch(ctx, id => !audience(id).shared),
+    historySearch: registerHistorySearch(ctx, audience),
     /** @param {string} id */
     scopeLabel(id) {
-      const { label, shared } = audience(id);
-      const remote = !hindsight ? 'Hindsight 未开启' : shared || !hindsight.autoRecall
+      const { label, shared, unavailable } = memoryAudience(ctx,id,{preview:true});
+      const remote = !hindsight ? 'Hindsight 未开启' : unavailable ? 'Hindsight 不可用' : shared || !hindsight.autoRecall
         ? 'Hindsight 仅显式调用' : 'Hindsight 已启用自动召回';
       return '本地 Markdown · ' + label + '；' + remote;
     },

@@ -1,3 +1,4 @@
+import { attachIm } from './support/im.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { apply } from '../src/index.js';
@@ -75,4 +76,50 @@ test('混合内容只从可见正文截取；不回传索引摘要或仅命中�
   assert.deepEqual((await tool.execute({ query: '上次讨论' }, exec)).matches, [
     { seq: 2, role: 'user', snippet: '上次讨论' }
   ]);
+});
+
+test('原生私聊仅返回同一会话已认领的入站原文，不从 Web、其他角色、旧代或群聊兜底',async t=>{
+  const {host,calls,exec,messages,observe,tool}=start();
+  t.after(()=>host.disposeAll());
+  const {bind,routes,history,delivered,inboxId}=attachIm(host);
+  const {session}=exec.agent;
+  const {relay,message}=bind(session.id);
+  const previous={...message,seq:7,key:'prior',text:'上次讨论：选用 Ninja'};
+  const old={...message,seq:6,key:'old',text:'上次讨论：旧代内容'};
+  const other={...message,seq:5,key:'other',text:'上次讨论：其他话题',thread:{id:'t2'}};
+  history.push(old,previous,other);
+  delivered.set(previous.key,session.id);
+  delivered.set(old.key,'im-retired');
+  delivered.set(other.key,'im-other');
+  const inbound=row=>({type:'user/message',data:{...relay,id:inboxId(session.id,row.key)}});
+  messages[0]=inbound(previous);
+  messages[1]=inbound(old);
+  messages[2]=inbound(other);
+  const enter=current=>{
+    observe(session,{type:'turn/start'});
+    observe(session,{type:'user/message',data:current});
+  };
+  enter(relay);
+  const search=()=>tool.execute({query:'上次讨论'},exec);
+  const expected=[{seq:2,role:'user',snippet:previous.text}];
+  assert.deepEqual((await search()).matches,expected);
+  assert.deepEqual(calls[0].filters[1].values,['user/message']);
+  assert.deepEqual((await tool.execute({query:'消息头'},exec)).matches,[]);
+  messages[1]={type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'上次讨论：Web'}]}};
+  assert.deepEqual((await search()).matches,expected);
+  delivered.clear();
+  assert.deepEqual((await search()).matches,[]);
+  const pending=search();
+  routes.delete(session.id);
+  await assert.rejects(pending,/范围已改变/u);
+  enter(bind(session.id,{type:'group'}).relay);
+  await assert.rejects(search(),/私有会话/u);
+  enter(bind(session.id).relay);
+  observe(session,{type:'user/message',data:{source:{kind:'schedule'}}});
+  await assert.rejects(search(),/私有会话/u);
+  enter(inbound(old).data);
+  await assert.rejects(search(),/私有会话/u);
+  enter(relay);
+  observe(session,{type:'turn/end'});
+  await assert.rejects(search(),/私有会话/u);
 });

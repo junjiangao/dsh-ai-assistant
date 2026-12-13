@@ -33,7 +33,12 @@ test('core/full 只挂一个固定版本的原生 IM 层；全功能通道共用
     assert.equal(slots.some(row => row.id === id), false);
   }
   assert.equal(core.find(row => row.id === 'im').config, undefined);
-  assert.deepEqual(core.find(row => row.id === 'im-session-commands').config.passthrough, ['compact','agent','task','upgrade']);
+  const passthrough = core.find(row => row.id === 'im-session-commands').config.passthrough;
+  for (const name of ['compact','agent','task','upgrade','sessions','resume','think','notify','topic','answer','skip','delivery']) {
+    assert.ok(passthrough.includes(name), name + ' not wired through native IM commands');
+  }
+  assert.deepEqual(slots.find(row => row.id === 'channel-telegram').config.passthrough,
+    passthrough.filter(command => !command.startsWith('assistant-')));
   assert.equal(slots.some(row => ['channel-core','assistant-ops-bridge'].includes(row.id)), false);
   for (const platform of ['telegram', 'discord', 'wecom']) {
     const id = 'channel-' + platform;

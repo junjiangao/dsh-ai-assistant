@@ -57,7 +57,7 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.deepEqual(first.roles, [{ id: 'default' }, existing]);
   const put=value=>request(handler,value);
   const putRoles = (roles) => put({ section: 'roles', revision: first.roleRevision, roles });
-  const newRole = { id: 'ops', preset: 'standard', model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
+  const newRole = { id: 'ops', preset: 'standard', presetLocked: true, model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
   assert.equal((await putRoles([newRole, newRole])).status, 400);
   assert.equal((await putRoles([{ id: 'ops', presetLocked: true }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, preset: 'missing' }])).status, 400);
@@ -76,6 +76,7 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), existing);
   assert.deepEqual(settings.read().roles.find(({ id }) => id === newRole.id)?.model, newRole.model);
   assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.preset, 'standard');
+  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.presetLocked, true);
 });
 
 /** 只实现 registerAgentSettings 用到的面的假 Cordis 上下文：服务属性取当前注册表，注入按当下可用性结算。 */
@@ -149,4 +150,32 @@ test('模型目录服务缺位时角色设置接口降级：GET 给 null，PUT �
   const response=await request(handler,{section:'roles',revision:before.roleRevision,
     roles:[{id:'default',model:{provider:'provider',model:'model'}}]});
   assert.equal(response.status,503);
+});
+
+test('Web 入口绑定：按原生平台和 App ID 保存，拒绝过期、重复和无效角色，恢复 Profile',async t => {
+  const dir = mkdtempSync(join(tmpdir(),'assistant-role-bindings-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const instance = {channel:'wecom',account:'corp:app',roleId:'ops',mode:'default'};
+  const topic = {channel:'telegram',account:'a',chatId:'-1001',threadId:'1',roleId:'ops',mode:'fixed'};
+  const options = {path:join(dir,'settings.json'),rawAgents:{ops:{}},rawBindings:[instance],
+    taskTimeoutMs:1800000,workspaceDir:dir};
+  const settings = createAgentSettings(options);
+  const handler = createAgentSettingsHandler({webServer:{protocol:'http:'},settings,
+    agentPresets:()=>({list:()=>[]}),modelController:()=>({catalog:()=>({groups:[]})}),logger:{warn(){}}});
+  const initial = (await request(handler)).body;
+  const save = (bindings,revision = initial.bindingRevision) => request(handler,{section:'bindings',revision,bindings});
+  assert.deepEqual(initial.bindings,[instance]);
+  assert.equal((await save([instance,instance])).status,400);
+  assert.equal((await save([{...topic,chatId:undefined}])).status,400);
+  assert.equal((await save([{...topic,roleId:'missing'}])).status,400);
+  const saved = await save([instance,topic]);
+  assert.equal(saved.status,200);
+  assert.equal(saved.body.bindingOverrides,true);
+  assert.deepEqual(createAgentSettings(options).routing().bindings,[instance,topic]);
+  assert.equal((await save([])).status,409);
+  assert.equal((await request(handler,{section:'roles',revision:initial.roleRevision,roles:[{id:'default'}]})).status,400);
+  const restored = await save(null,saved.body.bindingRevision);
+  assert.equal(restored.status,200);
+  assert.equal(restored.body.bindingOverrides,false);
+  assert.deepEqual(restored.body.bindings,[instance]);
 });

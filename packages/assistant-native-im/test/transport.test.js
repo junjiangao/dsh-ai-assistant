@@ -4,12 +4,12 @@ import {Context,Satori,PartialSendError,h} from '@deepseek-ai/cordis-plugin-im-c
 import {registerNativePlatform,z} from '../src/transport.js';
 
 /** @param {any} [send] */
-async function fixture(send = async () => ({id:'receipt-a'})) {
+async function fixture(send = async () => ({id:'receipt-a'}), buttons = false) {
   const ctx=new Context();
   await ctx.plugin(Satori);
   let connector, transport;
   registerNativePlatform({effect:fn=>fn(),imConnector:{registerPlatform(value){connector=value;return ()=>{};}}},{
-    platform:'sample',options:z.object({}),build(config){
+    platform:'sample',buttons,options:z.object({}),build(config){
       transport=config;
       return {async start(){},async stop(){},send,readResource:async id=>id==='voice/1' ? {body:new Uint8Array([3]),mime:'audio/wav'} : undefined};
     }
@@ -78,4 +78,53 @@ test('native IM command parser receives a leading text node, not a paragraph; qu
     assert.equal(seen[0].quote.content.children[0].attrs.content,'旧消息');
     assert.equal(seen[1].content.children[0].type,'audio');
   } finally {await bot.dispose();}
+});
+
+
+test('opt-in Satori action round-trips as a native button, never as a text command',async()=>{
+  const sent=[];
+  const {ctx,bot,transport}=await fixture(async (_,payload)=>{sent.push(payload);return {id:'question-7'};},true);
+  try {
+    const chat={id:'chat1',type:'direct'};
+    await bot.send({chat}, h('message',h('p','选择一项'),h('button-group',
+      h('button',{type:'action',id:'opaque1',data:'option-2'},'选择二'),
+      h('button',{type:'action',id:'opaque2'},'跳过'))));
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].text,'选择一项');
+    assert.deepEqual(sent[0].buttons,[{id:'opaque1',label:'选择二',data:'option-2'},{id:'opaque2',label:'跳过'}]);
+    const seen=[];
+    ctx.on('interaction/button',session=>{seen.push(session);});
+    await transport.emit({eventId:'callback:7',button:{id:'opaque1',data:'option-2',chat,user:{id:'42'},
+      message:{id:'question-7',chat},time:Date.now(),referrer:{thread:'9'}}});
+    assert.equal(seen.length,1);
+    assert.equal(seen[0].message,undefined);
+    assert.equal(seen[0].button.bot,bot);
+    assert.equal(seen[0].button.id,'opaque1');
+    assert.equal(seen[0].button.message.id,'question-7');
+    assert.equal(seen[0].button.user.id,'42');
+    assert.equal(seen[0].button.referrer.thread,'9');
+  } finally {await bot.dispose();}
+});
+
+test('stopping one custom Connector drains its accepted work and fences new transport calls', async () => {
+  const started=Promise.withResolvers(), finish=Promise.withResolvers();
+  const {bot,transport}=await fixture(async () => {
+    started.resolve(); await finish.promise; return {id:'last-accepted'};
+  });
+  const target={chat:{id:'a',type:'direct'}};
+  const running=bot.send(target,'wait for receipt');
+  try {
+    await started.promise;
+    let stopped=false;
+    const stop=bot.stop().then(()=>{stopped=true;});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(stopped,false);
+    await assert.rejects(transport.emit({id:'next',chat:target.chat,sender:{id:'owner'},text:'next'}),/stopping/u);
+    await assert.rejects(bot.send(target,'another'),/stopping/u);
+    finish.resolve();
+    const result=await running;
+    assert.equal(result.handle.parts[0].id,'last-accepted');
+    await stop;
+    assert.equal(stopped,true);
+  } finally { finish.resolve();await bot.dispose(); }
 });

@@ -7,7 +7,7 @@ import { apply } from '../../src/index.js';
 export const settled=()=>setImmediate();
 export const text=value=>({type:'text',text:value});
 
-export function setup(t,{im=true}={}) {
+export function setup(t,{im=true,connector}={}) {
   const dshHome=mkdtempSync(join(tmpdir(),'dsh-tasks-'));
   const events={},commands={},tools={},starts=[],sent=[],statuses=[];
   const sessionId='im-parent',trigger={key:'bot|123',chat:{key:'bot|x',source:'bot-source',ref:{id:'x'},bot:'bot'},
@@ -29,6 +29,7 @@ export function setup(t,{im=true}={}) {
       return {result:Promise.resolve({stopReason:'completed',output:[{type:'reasoning',text:'secret'},text('done')]}),async dispose(){}};
     }}
   };
+  if(connector)services.imConnector=connector;
   if(im)Object.assign(services,{assistantNativeIm:native,im:{
     sessions:{get:id=>id===sessionId ? dispatcher : undefined,of:id=>id===sessionId ? dispatcher : undefined,
       forChat:()=>[dispatcher],agent:()=>parent,trigger:()=>trigger},

@@ -98,7 +98,7 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
 
   // 离线诊断不启动 IM，也不把没有平台探针误判为连接失败。
   add('消息通道', 'ok', '未探测平台连通性；请在 DSH Web 的 IM 连接器中查看各机器人状态');
-  add('升级方式', 'ok', '仅支持本机维护升级，原生 IM 不支持在线热切换');
+  add('升级方式', 'ok', '本机维护升级；已配置的 DSH IM 管理员也可确认同基座停机维护，不支持在线热切换');
 
   for (const check of diagnostics) {
     const status = check.skipped || check.ok ? 'ok' : (check.severity ?? 'error') === 'error' ? 'fail' : 'warn';

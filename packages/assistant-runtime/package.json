@@ -13,6 +13,7 @@
     "./workspace": "./src/workspace.js",
     "./state-files": "./src/state-files.js",
     "./audit": "./src/audit.js",
+    "./im-admin": "./src/im-admin.js",
     "./heartbeat": "./src/heartbeat.js",
     "./lock": "./src/lock.js",
     "./json-store": "./src/json-store.js",

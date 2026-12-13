@@ -4,6 +4,7 @@ import { createSessionModel } from '@junjiangao/assistant-runtime/session-model'
 import { canonicalWorkspacePath,ensureWorkspace } from '@junjiangao/assistant-runtime/workspace';
 import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
 import { createRoleSession,describeRole } from './agent-routing.js';
+import { matchRoleBinding } from './role-bindings.js';
 import { createAgentSettings } from './agent-settings.js';
 import { registerAgentSettings,createRoleSessionHandler } from './agent-settings-web.js';
 import { createRoleWorkspaces } from './workspace.js';
@@ -18,11 +19,14 @@ export function apply(ctx,rawConfig={}) {
   const dshHome=runtime.dshHome,dir=join(dshHome,'assistant'),workspaceDir=join(dshHome,'workspace');
   const profileDir=ctx.get('profileContext')?.dir ?? dir;
   const warn=(/** @type {string} */ text)=>ctx.logger.warn('[assistant-roles] '+text);
-  const settings=createAgentSettings({path:join(profileDir,'assistant-agent-settings.json'),rawAgents:config.agents,
+  const settings=createAgentSettings({path:join(profileDir,'assistant-agent-settings.json'),rawAgents:config.agents,rawBindings:config.roleBindings,
     taskTimeoutMs:validateTaskTimeout(config.taskTimeoutMs ?? 1800000),workspaceDir});
   const routing={
     get enabled(){return settings.routing().enabled;},
-    get roles(){return settings.routing().roles;}
+    get roles(){return settings.routing().roles;},
+    get bindings(){return settings.routing().bindings;},
+    /** @param {Parameters<typeof matchRoleBinding>[0]} event */
+    match(event){return matchRoleBinding(event,settings.routing().bindings);}
   };
   const workspaces=createRoleWorkspaces({dshHome,dir,workspaceDir,registry:()=>ctx.get('workspaceRegistry'),roles:()=>routing.roles,warn});
 
@@ -50,7 +54,8 @@ export function apply(ctx,rawConfig={}) {
     resolveSessionScope(id) {
       const task=ctx.get('assistantTasks')?.findChild(id);
       if(task)return {roleId:task.role.id,memoryScope:JSON.stringify(['task',task.id])};
-      const roleId=workspaces.get(id)?.roleId;
+      const record=ctx.get('im')?.sessions.get(id);
+      const roleId=workspaces.get(id)?.roleId ?? (record?.owner==='assistant-native-im' ? record.meta?.roleId : undefined);
       if(roleId)return {roleId,memoryScope:JSON.stringify(['role',roleId])};
     },
     /** @param {string} roleId */
@@ -65,7 +70,8 @@ export function apply(ctx,rawConfig={}) {
   const persona=target=>target.effect(()=>target.get('systemPrompt').section({name:'assistant-role-persona',order:100,interpolate:false,
     text:(/** @type {any} */ context)=>{
       const id=context?.session?.id;if(typeof id!=='string')return '';
-      const role=workspaces.get(id) ?? ctx.get('assistantTasks')?.findChild(id)?.role ??
+      const record=ctx.get('im')?.sessions.get(id);
+      const role=workspaces.get(id) ?? (record?.owner==='assistant-native-im' ? record.meta : undefined) ?? ctx.get('assistantTasks')?.findChild(id)?.role ??
         (dispatcher(id) ? routing.roles.get('default') : undefined);
       return role?.persona ? '## 当前角色人格\n\n'+role.persona : '';
     }}),'assistant-roles: persona');
@@ -86,6 +92,8 @@ export function apply(ctx,rawConfig={}) {
       name:'agent', description:'列出角色，或切换当前会话的角色、人格与预设',
       async handler(/** @type {any} */ {agent,rawInput}) {
         const id=agent.id,home=dispatcher(id),current=workspaces.get(id);
+        const native=ctx.get('assistantNativeIm');
+        if(native?.commandTrigger(id))return await native.switchRole(id,rawInput.trim());
         if(!home && (!current || id.startsWith('im-') || ctx.get('im')?.sessions.of(id)))
           return {kind:'error',text:'请在已绑定的独立 DSH 会话中切换角色。'};
         const args=rawInput.trim();

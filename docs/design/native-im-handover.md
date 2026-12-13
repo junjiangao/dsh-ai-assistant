@@ -1,0 +1,38 @@
+# 原生 IM 与常驻平台连接的分界
+
+**这是一份缺口分析，不是已经交付的在线模式。** [重构前的验收要求][prior]区分默认的停机维护与可选的常驻入口。现在管理员可从原聊天[确认同基座维护](rust-operations-cli.md#im-与升级的边界)，但停止服务也会停止原生适配器。[CLI](../../src/main.rs) 对 `--channel-online` 在准备候选前[明确拒绝](../../src/upgrade_target.rs)，不会悄悄换成维护。以下对照 DSH `0.3.0-rc.1` 的固定源码，不代表平台或 systemd 实测。
+
+## 可以把长连接单独留在进程外吗？
+
+原则上可以把**平台协议连接**留在常驻进程中，不启动第二个 IM Host。仅把消息转发给新进程不能满足原场景：[宿主仅允许单进程独占 IM 存储][constraints]，而[本项目的适配器](../../packages/assistant-native-im/src/transport.js)目前在同一生命周期内构造平台客户端、接收消息、获取资源、调用平台发送和关闭连接。应在 `registerNativePlatform` 的 `build` 边界分开两者，不能直接让两个业务进程共用存储。
+
+| 唯一负责者 | 需要保留或新增的行为 |
+| --- | --- |
+| 原生 DSH 进程 | Connector、来源准入、Satori 适配器、命令、会话、审批、工具、调度和[发布意图与回执][send]。适配器收到帧后仍走 `acceptNative` → `receive`；发送仍走 `ctx.im.send` 和 Satori。常驻进程不能自行决定发给谁、是否重发或执行哪个命令。 |
+| 常驻协议进程（未实现） | 独占每个平台账号的登录、轮询、回调、长连接及平台凭据。接收期间只做协议校验、受限持久暂存、平台 ACK、按序转交；只为当前获准消费的业务代执行已授权的协议调用，回传原始分段结果或明确的未知状态。不能再开一套消息历史、业务任务、权限或发布账本。 |
+| [Rust 事务](../../src/upgrade_transaction.rs) | 延用同一实例锁、目标计划、候选准备、停启与离线恢复。在线路径另外需要协议版本、全部启用账号和代次核验，以及可恢复的停派、排空、撤权和接管；候选在接管前不读生产凭据、真实会话或执行副作用。 |
+
+[Connector 启动适配器前会读取 secret][connector]，所以不能只把适配器的 `connect()` 改成连本机 socket。需要为分离配置明确授权的本地账号引用、可撤销的凭据托管，以及 Web 改密、停用、删除和版本变更的处理；临时附件引用不能直接改用公开账号 ID 作为密钥。旧网关、旧配置和旧收件库都不是新协议的兼容入口。
+
+## 切换前要核实什么
+
+1. **分开两个确认点。** 暂存以来源、机器人、稳定平台事件 ID 编址，保留聊天、话题和发送者。按账号限制容量和保留时间，保护尚未获准的内容；不提前下载附件。落盘后才能推进平台游标或确认暂存。原生适配器要在匹配的来源规则就绪后才取件；等 [DSH 确认普通消息已处理入站][intake] 后才能结清对应暂存，不能把它当作 Agent 已执行或结果已送达。权限改变时按现有来源重验，不将历史帧投给替换的机器人。暂存到恢复的时间不能超过宿主有效去重窗口；无法证明时须人工核对。
+2. **按钮不是普通消息。** [入站只为 message 建立该持久记录][intake]，[按钮通过事件派发][button]。不能在升级后把点击当普通文本、重新批准或通过旧确认码执行；过期交互应提示原用户重新操作。连接中断、超时、部分发送及结果未知均不得盲目重放；只依据 DSH 的实际回执结算。
+3. **排空不是一次计数。** [公开 IM 状态][api]给出待派与待投递数，不是阻止新工作的屏障。[宿主停机清理][dispose]也不是等待一次业务升级完成的交接 API。先停派新帧并保留原连接，阻止新的业务工作进入旧代，再核实在途入站、工具、命令、审批、平台发送与回执是否可结算。包括 Web 或调度仍能触发执行的情况，无法排空就拒绝切换。旧代释放存储和消费权后，才可启动使用同一存储的新代并确认全部原账号接管；任何代次不明时暂停，不允许进程自行改走平台直连。
+4. **先按旧场景做离线回归。** 对下表每个平台及多账号正常流，用替身验证切换中持续收件、事务中断、同基座回退、回执未明不重发、旧代迟到拒绝及新代恢复原聊天。任一启用账号或适配器未覆盖、基座需变更、常驻进程自身需更新，都不应给出在线升级计划。真实平台连接连续性、丢失数和等待时间另须部署证据。
+
+| 平台 | 原生适配的具体限制 |
+| --- | --- |
+| [Telegram](../../packages/channel-telegram/src/platform.js) | `poll` 等待 `emit` 后才推进 offset；相册合并依赖已见消息，话题设置、按钮和预览也有状态。只能有一个轮询者和菜单发布者，不能缓存一份独立的业务准入策略。 |
+| [企微回调](../../packages/channel-wecom/src/server.js)与[长连接](../../packages/channel-wecom/src/bot-transport.js) | HTTP 回调等待 `accept`；WS 没有同等 ACK，且被动回复绑定原套接字、原请求和时间窗口。[媒体键](../../packages/channel-wecom/src/platform.js)只在内存映射中，需有归属、时限和失败回报；保留连接不能延长平台时限。 |
+| [Discord](../../packages/channel-discord/src/gateway.js) | 心跳的收到序号与等待 `dispatch` 后的 Resume 序号不同。进程内 Resume 状态不能代替持久暂存，不能用重连成功推断期间事件完整。 |
+| 飞书/Lark、QQ | 使用官方 Connector，不经过上述 `build` 边界。没有单独覆盖时，不能声称同一实例所有已启用账号都不断连。 |
+
+[prior]: https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/reliable-upgrade-and-messaging.md#L13-L25
+[constraints]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/README.zh.md#L286-L299
+[connector]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im-connector/src/index.ts#L482-L505
+[intake]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/intake.ts#L134-L186
+[button]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/outputs.ts#L132-L150
+[send]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/send.ts#L400-L428
+[api]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/api.ts#L708-L741
+[dispose]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/index.ts#L195-L218

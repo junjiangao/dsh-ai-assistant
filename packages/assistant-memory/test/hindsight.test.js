@@ -1,3 +1,4 @@
+import { attachIm } from './support/im.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -96,13 +97,11 @@ test('selected fact is retained; clean session after restart recalls the same ba
 test('IM uses a separate bank per bound conversation even without role routing; scoped errors never use the local default bank', async t => {
   const remote = await service(t), home = mkdtempSync(join(tmpdir(), 'dsh-hindsight-im-'));
   const host=boot(home);
-  const room=id=>id==='other' ? 'bot|two' : 'bot|one';
-  const managed=id=>['old','new','other'].includes(id);
-  host.services.set('im',{sessions:{of:id=>managed(id) ? {sessionId:id,bindings:[{chat:room(id)}]} : undefined}});
-  host.services.set('assistantNativeIm',{currentTrigger:id=>({chat:{key:room(id),source:'bot'}})});
+  const {bind}=attachIm(host);
   for (const id of ['old','new','other']) {
     const a=agent(id);
-    await host.step(a,[message('hi',{kind:'im'})]);
+    const {relay}=bind(id,{chat:id==='other'?'two':'one',type:'group'});
+    await host.step(a,[relay]);
     await host.tool('hindsight_recall').execute({query:'hi'},{agent:a});
     host.end(a);
     await assert.rejects(host.tool('hindsight_recall').execute({query:'hi'},{agent:a}),/作用域/);
@@ -151,4 +150,38 @@ test('无有效 IM 认领时不触发自动召回，也不能回退至个人 ban
   await host.step(group,[message('留在群聊',{kind:'im'})]);
   await assert.rejects(host.tool('hindsight_recall').execute({query:'方案'},{agent:group}),/作用域/);
   assert.equal(remote.calls.length,0);
+});
+
+
+test('显式开启自动召回后只使用当前私聊原文，群、混合输入及换人不可继承',async t=>{
+  const remote=await service(t),host=boot(mkdtempSync(join(tmpdir(),'dsh-private-')));
+  t.after(()=>host.disposeAll());
+  const {bind,routes}=attachIm(host);
+  const a=agent('im-a');
+  const {relay}=bind(a.id,{text:'用哪个构建系统？'});
+  await host.step(a,[relay]);
+  assert.deepEqual(remote.calls.map(c=>c.body.query),['用哪个构建系统？']);
+  await host.tool('hindsight_retain').execute({fact:'使用 Ninja。'},{agent:a});
+  host.end(a);
+  const b=agent('im-b');
+  await host.step(b,[bind(b.id).relay]);
+  assert.equal(remote.calls[0].bank,remote.calls[2].bank);
+  assert.match(host.context(b),/Ninja/u);
+  const next=bind(b.id,{sender:'u2'});
+  assert.equal(host.context(b),'');
+  await assert.rejects(host.tool('hindsight_recall').execute({query:'构建'},{agent:b}),/作用域/u);
+  await host.step(b,[next.relay]);
+  assert.notEqual(remote.calls[0].bank,remote.calls[3].bank);
+  assert.equal(host.context(b),'');
+  const count=remote.calls.length;
+  await host.step(b,[next.relay,message('计划',{kind:'schedule'})]);
+  await host.step(b,[next.relay,message('Web 任务')]);
+  await host.step(b,[bind(b.id,{type:'group'}).relay]);
+  await host.step(b,[bind(b.id,{text:''}).relay]);
+  const retry=bind(b.id,{text:'/retry'});
+  retry.message.command={name:'retry'};
+  await host.step(b,[retry.relay]);
+  routes.delete(b.id);
+  await host.step(b,[next.relay]);
+  assert.equal(remote.calls.length,count);
 });

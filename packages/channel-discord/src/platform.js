@@ -1,5 +1,6 @@
 import { openAsBlob } from 'node:fs';
 import { basename } from 'node:path';
+import { createButtons } from './buttons.js';
 import { createGateway } from './gateway.js';
 import { createRest, isId } from './rest.js';
 
@@ -12,9 +13,12 @@ export function normalizeMessage(msg,self) {
   if (![0,19].includes(msg?.type) || msg.webhook_id || msg.author?.bot || msg.author?.system ||
       !isId(msg.author?.id) || !isId(msg.id) || !isId(msg.channel_id)) return;
   const direct = !msg.guild_id;
-  const mentionsSelf = direct || msg.mentions?.some((/** @type {any} */ u)=>u.id === self) ||
-    msg.referenced_message?.author?.id === self;
-  const text = String(msg.content ?? '').replace(new RegExp('<@!?' + self + '>','gu'), '').trim();
+  const mention = new RegExp('<@!?' + self + '>','gu');
+  const content = String(msg.content ?? '');
+  // A reply may implicitly mention the bot. Guild messages require the
+  // explicit textual mention as well as Discord's structured mention.
+  if (!direct && (!msg.mentions?.some((/** @type {any} */ u)=>u.id === self) || !mention.test(content))) return;
+  const text = content.replace(mention, '').trim();
   const attachments = [];
   for (const item of msg.attachments ?? []) {
     if (!isId(item.id)) continue;
@@ -29,7 +33,7 @@ export function normalizeMessage(msg,self) {
   return {
     id:msg.id, chat:{id:msg.channel_id,type:direct ? 'direct' : 'group'},
     sender:{id:msg.author.id,name:msg.member?.nick ?? msg.author.global_name ?? msg.author.username},
-    text, attachments, mentionsSelf,
+    text, attachments, mentionsSelf:true,
     ...(Number.isFinite(time) ? {time} : {}),
     ...(msg.message_reference?.message_id ? {quote:{id:msg.message_reference.message_id}} : {}),
     referrer:{chat:msg.channel_id,message:msg.id}
@@ -52,13 +56,17 @@ function splitText(text) {
 
 /**
  * @param {{appId:string,secret:string,emit:(message:any)=>Promise<unknown>,
+ *   typing?:ReturnType<typeof import('./typing.js').createTyping>,
  *   status:(state:'online'|'offline')=>void}} config
  * @param {{rest?:ReturnType<typeof createRest>,gateway?:ReturnType<typeof createGateway>,
  *   fetch?:typeof fetch}} [io]
  */
-export function buildDiscord({appId,secret,emit,status}, io = {}) {
+export function buildDiscord({appId,secret,emit,status,typing}, io = {}) {
   if (!isId(appId) || !secret) throw refused('Discord 需要 Application ID 和 Bot token');
   const rest = io.rest ?? createRest(secret);
+  const cards = createButtons(appId, rest, emit);
+  /** @type {(()=>void)|undefined} */
+  let disconnect;
   const gateway = io.gateway ?? createGateway({token:secret, applicationId:appId, rest});
   /** @type {AbortController|undefined} */
   let controller;
@@ -72,13 +80,21 @@ export function buildDiscord({appId,secret,emit,status}, io = {}) {
       if ((await rest('GET','/users/@me',undefined,true,signal))?.id !== appId) throw refused('Discord 机器人身份不符');
       if (signal.aborted) return;
       loop = gateway(signal, (name,msg) => {
-        if (name !== 'MESSAGE_CREATE' || signal.aborted) return;
+        if (signal.aborted) return;
+        if (name === 'INTERACTION_CREATE') return cards.receive(msg,signal);
+        if (name !== 'MESSAGE_CREATE') return;
         const event = normalizeMessage(msg,appId);
         if (event) return emit(event);
-      }, ready => status(ready ? 'online' : 'offline'))
-        .catch(()=>{ if (!signal.aborted) status('offline'); });
+      }, ready => {
+        disconnect?.();
+        if (signal.aborted) return;
+        if (ready) disconnect = typing?.connect(appId, channel => rest('POST','/channels/'+channel+'/typing',undefined,true,signal));
+        status(ready ? 'online' : 'offline');
+      }).catch(()=>{ disconnect?.(); if (!signal.aborted) status('offline'); });
     },
     async stop() {
+      disconnect?.();
+      cards.clear();
       controller?.abort();
       await loop;
       controller = undefined;
@@ -100,8 +116,8 @@ export function buildDiscord({appId,secret,emit,status}, io = {}) {
       return result;
     },
     /** @param {{chat:{id:string},thread?:string|true}} target
-     * @param {{text?:string,quote?:string,file?:{path:string,name?:string},signal?:AbortSignal}} input */
-    async send(target, {text = '',quote,file,signal}) {
+     * @param {{text?:string,quote?:string,buttons?:import('./buttons.js').Action[],file?:{path:string,name?:string},signal?:AbortSignal}} input */
+    async send(target, {text = '',quote,buttons,file,signal}) {
       const channel = target.chat.id;
       if (!isId(channel) || (target.thread && target.thread !== true && target.thread !== channel)) {
         throw refused('Discord 线程请直接使用线程频道 ID');
@@ -113,7 +129,9 @@ export function buildDiscord({appId,secret,emit,status}, io = {}) {
       try {
         for (const [index,content] of chunks.entries()) {
           signal?.throwIfAborted();
+          const card = buttons && index === chunks.length - 1 ? cards.prepare(channel,buttons) : undefined;
           const payload = {
+            ...(card?.components.length ? {components:card.components} : {}),
             content,allowed_mentions:{parse:[],replied_user:false},flags:4,
             ...(index === 0 && isId(quote) ? {message_reference:{message_id:quote,fail_if_not_exists:false}} : {})
           };
@@ -126,6 +144,7 @@ export function buildDiscord({appId,secret,emit,status}, io = {}) {
           }
           const sent = await rest('POST','/channels/'+channel+'/messages',body,true,signal);
           if (!isId(sent?.id)) throw Object.assign(Error('Discord 消息回执未确认'),{published:'unknown'});
+          card?.confirm(sent.id);
           parts.push({id:sent.id});
         }
       } catch (error) {

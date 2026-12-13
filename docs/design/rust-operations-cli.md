@@ -65,7 +65,17 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 ### IM 与升级的边界
 
-当前只有本机维护升级。原生 DSH 会话与平台连接在同一进程；没有可验证的新旧进程交接，原生插件重载也不能承担升级事务。聊天命令 `/upgrade` 只说明限制，不运行任何 CLI。CLI 对 `--channel-online` 在准备候选和停服之前返回非零，`target-plan` 中为 `executable: false`、`reason: "native_im_handover_unsupported"`，不会改走停机操作。旧在线交接事务需用原版本完成。
+DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/im-session-commands/src/commands.ts) 负责命令准入与重复消息回执。[维护命令](../../packages/assistant-startup/src/upgrade.js)只在 daemon 注册，不交给模型。要启用，须在宿主唯一生效的 `im-session-commands` 配置中保留完整 `passthrough` 列表（含 `upgrade`），设置 `allow: admins` 并在 `admins` 列出用户 ID 或 `botId|用户ID`（建议后者）。**此设置同时限制宿主其他特权命令**；默认 `allow: all` 不足以执行维护。没有原始 IM 命令的 Web 调用、不可写入口或无法确定当前配置时也不执行。助手不保存另一份管理员名单。
+
+1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1；明确为可执行维护、用户服务运行中且 DSH 已匹配目标基线时，说明将停机和可能漏收消息，给出 5 分钟一次性确认码。重做预检、`/upgrade cancel`、过期或进程重启会使旧码失效。跨基座必须在本机维护。
+2. **明确确认停机**：原发起人从同一来源、机器人、聊天、话题和会话发送 `/upgrade run <确认码>`。Telegram 另发带「确认停机升级 / 取消」按钮的原生会话卡：宿主命令的普通文本回复不附带会话归属，因此不在其上挂按钮。只有卡片回执已确认、原消息和卡片仍在、DSH 将点击归于原会话且发起人仍具有当前命令权限和可写绑定时才处理。按钮和文字共用同一计划，任一方式确认或取消后均不能再用；卡片无法核实时保留文字命令。已有未决通知、事务或活跃升级单元，以及用户服务状态无法核实时均不启动。只有 DSH 确认原地址已收到停机提醒且权限仍有效，才原子记录 `run/upgrade-notice.json`，用独立的 `systemd-run --user --collect` 单元执行 `dsh-assistant upgrade --maintenance --sync --no-upgrade-dsh --expect-target <完整计划> --home <DSH_HOME>`。不接受聊天提供的参数、脚本、版本或仓库地址。Rust 再校验原生安装、目标身份、当前助手版本和 DSH 基线。提交单元不等于升级成功。
+3. **回报**：`/upgrade status` 查询状态。进程重启前后均核对活动单元、未恢复事务及结果的唯一日志关联；只按真实结果区分提交、跳过、失败、已回滚，缺少关联结果时报告未知。待恢复与终态分别向原消息投递一次。重新核验管理员、来源、机器人、会话绑定、原消息和连接状态，不猜最近聊天；入口不可用时暂缓，部分送达或回执未知不重发。主动通知不含原始输出或日志路径。未决通知无法核实时先在本机核查，不覆盖旧记录。
+
+「暂未收到关联结果」只是一次独立提醒，不占用终态回执。独立单元退出后如果只有上次操作的结果，仍保留本次通知；在新的明确维护取代它之前，迟到且匹配的结果仍可回报。缺失提醒发起后至少 10 分钟内不接受新维护；此后仍须重新预检、明确确认并复核活动单元、事务与待报结果。不会自动重跑升级。
+
+终态只保留已关联的 Rust 状态、`effectiveAssistant`（缺少时可取 `effectiveAppCommit`）和 `toDshVersion` 的有效值。原会话的 `/upgrade status` 可查看这次操作生效的版本；即使后续本机操作覆盖全局结果，也不把它混同于这次操作。显示的是事务当时的记录，不是主机当前版本探测，未核实的字段不展示。
+
+原生 IM 没有可验证的[新旧进程交接](native-im-handover.md)，插件重载不能替代升级事务。CLI 对 `--channel-online` 在准备候选和停服之前返回非零，`target-plan` 中为 `executable: false`、`reason: "native_im_handover_unsupported"`，不会改走停机操作。旧在线交接事务需用原版本完成。
 
 ## 服务健康、日志与生命周期
 

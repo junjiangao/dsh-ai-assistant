@@ -50,7 +50,7 @@ describe('doctor', () => {
     assert.equal(report.checks.filter((check) => check.status === 'fail').length, 0);
     assert.equal(report.checks.find((check) => check.name === '消息通道')?.status, 'ok');
     assert.match(report.text, /未探测平台连通性/u);
-    assert.match(report.text, /仅支持本机维护升级/u);
+    assert.match(report.text, /本机维护升级.*DSH IM 管理员.*同基座停机维护.*不支持在线热切换/u);
     assert.match(report.text, /助理诊断（DSH_HOME=/u);
     assert.match(report.text, /结论：可运行/u);
     const names = report.checks.map((check) => check.name);

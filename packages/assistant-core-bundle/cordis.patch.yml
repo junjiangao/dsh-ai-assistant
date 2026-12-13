@@ -153,6 +153,29 @@
       - agent
       - task
       - upgrade
+      - sessions
+      - resume
+      - assistant-stop
+      - assistant-new
+      - model
+      - think
+      - team_mode
+      - preset
+      - usage
+      - whoami
+      - plan
+      - assistant-plan-input
+      - goal
+      - input
+      - queue
+      - steer
+      - retry
+      - notify
+      - display
+      - topic
+      - answer
+      - skip
+      - delivery
   disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
 - id: im-connector
   disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
@@ -181,6 +204,7 @@
         - assistantStartup
         - im
         - imConnector
+        - assistantRoles
       disabled: !!js (process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')
     - id: assistant-model-fallback
       name: '@junjiangao/assistant-startup/model-fallback'
@@ -206,6 +230,32 @@
       disabled: true
       isolate:
         http: im
+      config:
+        passthrough:
+          - compact
+          - agent
+          - task
+          - upgrade
+          - sessions
+          - resume
+          - model
+          - think
+          - team_mode
+          - preset
+          - usage
+          - whoami
+          - plan
+          - goal
+          - input
+          - queue
+          - steer
+          - retry
+          - notify
+          - display
+          - topic
+          - answer
+          - skip
+          - delivery
     - id: channel-wecom
       name: '@junjiangao/channel-wecom/native'
       inject:

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, h, normalize } from '@deepseek-ai/cordis-plugin-im-core';
 import z from '@deepseek-ai/schemastery';
+import { resourceReferences } from './resource-reference.js';
 
 export { z };
 
@@ -14,12 +15,13 @@ function partsOf(value) {
   const values = Array.isArray(value) ? value : [value];
   return values.filter(part => typeof part?.id === 'string' && part.id.trim())
     .map(part => ({id:part.id, kind:'message', time:Date.now(),
-      ...(part.aliases?.length ? {aliases:part.aliases} : {}), ...(part.thread ? {thread:part.thread} : {})}));
+      ...(part.aliases?.length ? {aliases:part.aliases} : {}), ...(part.thread ? {thread:part.thread} : {}),
+      ...(part.referrer === undefined ? {} : {referrer:part.referrer})}));
 }
 
 /** A connector owns provisioning, credentials and admission. Only wire its platform protocol here. */
-/** @param {any} ctx @param {{platform:string,options:any,build:(options:any)=>any}} plugin */
-export function registerNativePlatform(ctx, {platform, options, build}) {
+/** @param {any} ctx @param {{platform:string,buttons?:boolean,albums?:boolean,options:any,build:(options:any)=>any}} plugin */
+export function registerNativePlatform(ctx, {platform, buttons = false, albums = false, options, build}) {
   // The three adapters may choose different text limits. Satori lowers rich elements through
   // its shared registry, while each transport remains responsible for platform chunk sizes.
   const elements = /** @type {any} */ (new ElementRegistry());
@@ -27,28 +29,62 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
   elements.register('p', (/** @type {any} */ el, /** @type {any} */ render) => [...render.render(el.children), '\n\n']);
   elements.register('br', () => '\n');
   for (const [tag, kind] of Object.entries(media)) {
-    elements.register(tag, (/** @type {any} */ el, /** @type {any} */ render) =>
-      ({tag, resource:render.resource(kind, el.attrs.src, {name:el.attrs.name, mime:el.attrs.mime})}));
+    elements.register(tag, (/** @type {any} */ el, /** @type {any} */ render) => {
+      // rc.1 im_send_file encodes image filenames as alt, including for
+      // data URLs. Do not treat arbitrary descriptive alt text as a path.
+      const {src,alt,mime} = el.attrs;
+      const name = el.attrs.name || (tag === 'img' && typeof alt === 'string' &&
+        /^[^\\/\u0000-\u001f]+\.(?:png|jpe?g|gif|webp)$/iu.test(alt) ? alt : undefined);
+      return {tag,resource:render.resource(kind,src,{name,mime})};
+    });
+  }
+  if (buttons) {
+    elements.register('button-group', (/** @type {any} */ el, /** @type {any} */ render) => render.render(el.children));
+    elements.register('button', (/** @type {any} */ el, /** @type {any} */ render) => {
+      const label = render.text(el.children).trim();
+      const {id,type,data} = el.attrs;
+      if (type !== 'action' || !label || typeof id !== 'string' || !id) return label;
+      return {action:{id,label,...(typeof data === 'string' ? {data} : {})}};
+    }, {variants:['action','inline']});
   }
   const textMode = {
     id:'assistant-platform',elements,limits:{},
     /** @param {any[]} nodes */
     assemble(nodes) {
+      /** @type {any[]} */
       const drafts = [];
       let text = '';
+      const actions = [];
       for (const node of nodes) {
         if (typeof node === 'string') text += node;
+        else if (node?.action) actions.push(node.action);
         else if (node?.resource) {
           drafts.push({text:text.trim(), ...node});
           text = '';
         }
       }
       if (text.trim() || drafts.length === 0) drafts.push({text:text.trim()});
+      if (actions.length) Object.assign(drafts.at(-1),{buttons:actions});
+      // Only group adjacent media in one native publication. A second IM
+      // operation, interleaved prose or buttons must not change ownership.
+      if (albums && !actions.length && drafts.length > 1 && ['img','video'].includes(drafts[0].tag) &&
+          drafts.every(item=>item.tag===drafts[0].tag && item.text.length<=1024)) {
+        const groups=[];
+        for (let i=0;i<drafts.length;i+=10) {
+          const album=drafts.slice(i,i+10);
+          groups.push(album.length===1 ? album[0] : {album});
+        }
+        return groups;
+      }
       return drafts;
     },
     /** @param {any} prepared */
     serialize({draft,resolved}) {
+      if (draft.album) return {album:draft.album.map((/** @type {any} */ item)=>({
+        kind:item.tag,caption:item.text,...resolved.get(item.resource)?.extra
+      }))};
       return {text:draft.text,
+        ...(draft.buttons ? {buttons:draft.buttons} : {}),
         ...(draft.resource ? {file:{kind:draft.tag, ...resolved.get(draft.resource)?.extra}} : {})};
     }
   };
@@ -58,6 +94,20 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
     modeOrder = ['platform'];
     /** @type {Map<string,string>} */
     resources = new Map();
+    /** @type {Set<Promise<unknown>>} */
+    admitted = new Set();
+    accepting = false;
+
+    /** @template T @param {()=>Promise<T>} operation @returns {Promise<T>} */
+    async whileAdmitted(operation) {
+      if (!this.accepting || !this.isActive) {
+        throw new PlatformError('retryable','Connector is stopping',{published:'no'});
+      }
+      const pending=Promise.resolve().then(operation);
+      this.admitted.add(pending);
+      try { return await pending; }
+      finally { this.admitted.delete(pending); }
+    }
 
     /** @param {any} context @param {any} config */
     constructor(context, config) {
@@ -65,6 +115,11 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
       if (typeof appId !== 'string' || !/^[a-z\d_.:-]+$/iu.test(appId)) throw new Error('invalid application id');
       super(context, config, {id:`${platform}:${appId}`,platform});
       this.selfId = options?.selfId || appId;
+      // Telegram file_id and Discord's channel/message/attachment tuple can
+      // be resolved again by the actual platform transport. WeCom bot URLs
+      // and decryption keys are deliberately not revived here.
+      this.stableResources = ['telegram','discord'].includes(platform) &&
+        typeof secret==='string' && secret ? resourceReferences(secret,this.id) : undefined;
       this.transport = build({ctx:context, appId, secret, options,
         emit:(/** @type {any} */ message)=>this.accept(message),
         status:(/** @type {'online'|'offline'} */ state)=>{
@@ -72,7 +127,7 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
           if (state === 'online') this.online(); else this.status=Status.RECONNECT;
         }});
       this.defineInternalRoute('/assistant-assets/:opaque', async request => {
-        const id = this.resources.get(request.params.opaque);
+        const id = this.stableResources?.open(request.params.opaque) ?? this.resources.get(request.params.opaque);
         const result = id === undefined ? undefined : await this.transport.readResource?.(id);
         if (!result) return new Response(null,{status:404});
         return result instanceof Response ? result
@@ -81,15 +136,42 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
     }
 
     async connect() {
+      this.accepting=true;
       try { await this.transport.start(); }
-      catch(error) { await this.transport.stop().catch(()=>{}); throw error; }
+      catch(error) { this.accepting=false; await this.transport.stop().catch(()=>{}); throw error; }
     }
-    async disconnect() { await this.transport.stop(); }
+
+    async disconnect() {
+      this.accepting=false;
+      if(this.admitted.size) {
+        /** @type {ReturnType<typeof setTimeout>|undefined} */ let timer;
+        try {
+          const deadline=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),10_000);});
+          const drained=await Promise.race([Promise.allSettled(this.admitted).then(()=>true),deadline]);
+          if (!drained) this.ctx.logger.warn('原生平台 %s 停止前有未结算的操作；请核对回执，不确认未完成请求。',this.id);
+        } finally { clearTimeout(timer); }
+      }
+      // Stop only this native transport. The DSH IM bundle owns the other
+      // bots and the session store; this is not a process handoff protocol.
+      await this.transport.stop();
+      this.resources.clear();
+    }
 
     /** Convert an already parsed, ordinary platform event. The promise is the DSH durable intake ACK.
      * @param {any} input */
     async accept(input) {
-      if (!this.isActive) throw new PlatformError('retryable','Connector is stopped',{published:'no'});
+      return this.whileAdmitted(()=>this.acceptNative(input));
+    }
+
+    /** @param {any} input */
+    async acceptNative(input) {
+      if (buttons && input.button) {
+        const button = {...input.button,bot:this};
+        if (!button.id || !button.chat?.id || !button.user?.id || !button.message?.id) {
+          throw new PlatformError('invalid','Button missing platform identity',{published:'no'});
+        }
+        return this.receive(this.session({type:'interaction/button',id:input.eventId,timestamp:button.time,button,referrer:button.referrer}));
+      }
       const {id,chat,thread,sender,time,referrer,quote} = input;
       if (!id || !chat?.id || !sender?.id) throw new PlatformError('invalid','Event missing platform identity',{published:'no'});
       // rc.1 parseCommand reads the first direct text child. normalize()
@@ -97,9 +179,12 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
       const elements = input.text?.trim() ? [h.text(input.text)] : [];
       for (const item of input.attachments ?? []) {
         if (!Object.hasOwn(media,item.kind) || typeof item.id !== 'string' || !item.id) continue;
-        const key=randomUUID();
-        this.resources.set(key,item.id);
-        if (this.resources.size > 4096) { const first=this.resources.keys().next().value; if(first) this.resources.delete(first); }
+        const stable=this.stableResources?.seal(item.id);
+        const key=stable ?? randomUUID();
+        if(!stable) {
+          this.resources.set(key,item.id);
+          if (this.resources.size > 4096) { const first=this.resources.keys().next().value; if(first) this.resources.delete(first); }
+        }
         elements.push(h(item.kind, {src:this.getInternalUrl('/assistant-assets/'+key),
           name:item.name,mime:item.mime}));
       }
@@ -107,6 +192,7 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
       const quoted = typeof quote === 'string' ? {id:quote}
         : quote?.text ? {id:quote.id,content:h('message',h.text(quote.text))} : quote;
       const message = {id,chat,sender,thread,referrer, ...(quoted ? {quote:quoted} : {}),
+        ...(albums && input.aliases?.length ? {aliases:input.aliases} : {}),
         content:h('message', ...elements), time:time ?? Date.now(),
         mentions:{self:input.mentionsSelf === true, all:false, users:[]}};
       await this.receive(this.session({type:'message',id:input.eventId ?? id,timestamp:message.time,message,referrer}));
@@ -127,18 +213,19 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
     async sendPayload(payload,target,sendContext) {
       let dir;
       try {
-        let file;
-        if (payload.file) {
-          if (!payload.file.bytes) throw new PlatformError('invalid','Missing prepared attachment',{published:'no'});
-          dir = await mkdtemp(join(tmpdir(),'dsh-im-out-'));
-          const name = basename(String(payload.file.name || 'attachment')).replace(/[\\/]/gu,'_');
-          const path = join(dir,'staged-'+(name === '.' || name === '..' ? 'attachment' : name));
-          await writeFile(path,payload.file.bytes,{mode:0o600});
-          file={path,name,kind:payload.file.kind};
+        const files = [];
+        for (const item of payload.album ?? (payload.file ? [payload.file] : [])) {
+          if (!item.bytes) throw new PlatformError('invalid','Missing prepared attachment',{published:'no'});
+          dir ??= await mkdtemp(join(tmpdir(),'dsh-im-out-'));
+          const name = basename(String(item.name || 'attachment')).replace(/[\\/]/gu,'_');
+          const path = join(dir,'staged-'+files.length+'-'+(name === '.' || name === '..' ? 'attachment' : name));
+          await writeFile(path,item.bytes,{mode:0o600});
+          files.push({path,name,kind:item.kind,...(item.caption ? {caption:item.caption} : {})});
         }
         sendContext.options?.signal?.throwIfAborted();
-        const receipts=partsOf(await this.transport.send(target,{text:payload.text,quote:sendContext.quote,file,
-          signal:sendContext.options?.signal}));
+        const receipts=partsOf(await this.transport.send(target,{text:payload.text,quote:sendContext.quote,
+          ...(payload.album ? {album:files} : {file:files[0]}),
+          ...(payload.buttons ? {buttons:payload.buttons} : {}), signal:sendContext.options?.signal}));
         if (!receipts.length) throw new PlatformError('fatal','Platform did not confirm publication');
         const [first,...rest]=receipts;
         // The native adapter hook returns one part. Preserve extra physical parts for the native sender below.
@@ -152,6 +239,11 @@ export function registerNativePlatform(ctx, {platform, options, build}) {
 
     /** @param {any} target @param {any} content @param {any} options */
     async send(target,content,options={}) {
+      return this.whileAdmitted(()=>this.publishNative(target,content,options));
+    }
+
+    /** @param {any} target @param {any} content @param {any} options */
+    async publishNative(target,content,options) {
       /** @param {any[]} parts */
       const expand = parts => parts.flatMap(item => [item,...(item.raw?.assistantParts ?? [])]);
       try {

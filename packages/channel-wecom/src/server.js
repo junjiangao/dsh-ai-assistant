@@ -1,3 +1,4 @@
+import { acceptsBridge } from './bridge.js';
 import { createServer } from 'node:http';
 import { computeSignature, decryptMessage, signatureMatches } from './crypto.js';
 import { parseXml } from './xml.js';
@@ -148,10 +149,28 @@ export function createInboundServer({ config, accept, serverFactory = createServ
     }
   }
 
+  /** @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res */
+  async function handleBridge(req, res) {
+    const headers = {'content-type':'application/json; charset=utf-8'};
+    if (req.method === 'GET') return reply(req, res, 200, '{"ok":true,"mode":"bridge"}', headers);
+    if (req.method !== 'POST') return reply(req, res, 405, 'method not allowed');
+    if (!config.bridge || !acceptsBridge(req, config.bridge.key)) return reply(req, res, 401, 'unauthorized');
+    let body;
+    try { body = await readBody(req); } catch { return reply(req, res, 413, 'too large'); }
+    let json;
+    try { json = JSON.parse(body); } catch { return reply(req, res, 400, 'bad json'); }
+    try { await accept(json); } catch { return reply(req, res, 500, 'persist failed'); }
+    reply(req, res, 200, '{"ok":true}', headers);
+  }
+
   server = serverFactory((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (url.pathname !== config.path) {
       reply(req, res, 404, 'not found');
+      return;
+    }
+    if (config.bridge) {
+      void handleBridge(req, res);
       return;
     }
     if (req.method === 'GET') {

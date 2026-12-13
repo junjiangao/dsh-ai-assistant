@@ -83,7 +83,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     longPoll: true,
     /** @param {{ offset: number, timeoutSeconds?: number, signal?: AbortSignal }} request */
     async getUpdates({ offset, timeoutSeconds = 0, signal }) {
-      return await call('getUpdates', { offset, timeout: timeoutSeconds, allowed_updates: ['message'] }, signal);
+      return await call('getUpdates', { offset, timeout: timeoutSeconds, allowed_updates: ['message', 'callback_query'] }, signal);
     },
     /** @param {{ chatId: number, threadId?: number, text: string, keyboard?: any, entities?: any[], replyTo?:string }} request */
     async sendMessage({ chatId, threadId, text, keyboard, entities, replyTo }) {
@@ -130,6 +130,10 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
       return await call('editMessageText', { chat_id: chatId, message_id: messageId, rich_message: { markdown },
         ...(keyboard === undefined ? {} : { reply_markup: keyboard }) });
     },
+    /** @param {{chatId:number,messageId:number}} request */
+    async deleteMessage({chatId,messageId}) {
+      return await call('deleteMessage', {chat_id:chatId,message_id:messageId});
+    },
     /** @param {{chatId:number,name:string}} request */
     async createForumTopic({ chatId, name }) {
       return await call('createForumTopic', { chat_id: chatId, name });
@@ -159,19 +163,21 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     },
     /** @param {'photo'|'video'|'audio'|'voice'|'animation'|'document'} kind @param {{chatId:number,threadId?:number,path:string,caption?:string,name?:string,replyTo?:string}} input */
     async sendMedia(kind, input) { return await uploadMedia(kind, input); },
-    /** @param {{chatId:number,threadId?:number,files:Array<{path:string,caption?:string}>}} input */
-    async sendAlbum({ chatId, threadId, files }) {
+    /** @param {{chatId:number,threadId?:number,replyTo?:string,files:Array<{path:string,caption?:string,kind?:string,name?:string}>}} input */
+    async sendAlbum({ chatId, threadId, replyTo, files }) {
       // 本地前置校验：明确没有发出任何请求 → published 'no'（core 可以安全降级/重发）。
       if (files.length < 2 || files.length > 10) throw Object.assign(new Error('相册需要 2 到 10 个媒体文件'), { telegramCode: 400, published: /** @type {const} */ ('no') });
-      // 相册只能同一种媒体：按后缀区分图片/视频；混排交给 core 降级成逐个发送。
-      const kind = files.map((file) => albumKindOf(file.path)).includes('video') ? 'video' : 'photo';
-      if (files.some((file) => albumKindOf(file.path) !== kind)) {
+      // Prefer Satori's explicit media type, including files without an extension.
+      const kinds = files.map(file=>file.kind === 'img' ? 'photo' : file.kind === 'video' ? 'video' : albumKindOf(file.path));
+      const kind = kinds[0];
+      if (kinds.some(value => value !== kind)) {
         throw Object.assign(new Error('相册不能混排图片与视频，已改为逐个发送'), { telegramCode: 400, published: /** @type {const} */ ('no') });
       }
       const limit = kind === 'video' ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
       const form = new FormData();
       form.append('chat_id', String(chatId));
       if (threadId !== undefined) form.append('message_thread_id', String(threadId));
+      if (replyTo) form.append('reply_parameters',JSON.stringify({message_id:Number(replyTo),allow_sending_without_reply:true}));
       const media = [];
       for (const [index, file] of files.entries()) {
         if ((await localSize(file.path)) > limit) {
@@ -179,7 +185,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
         }
         const field = kind + index;
         const bytes = await localBytes(file.path);
-        form.append(field, new Blob([bytes]), basename(file.path));
+        form.append(field, new Blob([bytes]), basename(file.name || file.path));
         media.push({ type: kind, media: 'attach://' + field, ...(file.caption ? { caption: file.caption.slice(0, 1024) } : {}) });
       }
       form.append('media', JSON.stringify(media));

@@ -87,3 +87,99 @@ test('每次新建会话的 IM 调度在重启后仍使用独立记忆',async t=
   assert.equal(restored.hasSession(parent.id),false);
   await restored.stop();
 });
+
+test('快回合在 DSH history 落盘前结束，只在宿主确认同一触发后投递一次',async t=>{
+  const {create,finish,services,events,run,sent,trigger}=schedule(t);
+  create();
+  const history=services.schedule.history;
+  services.schedule.history=()=>({records:[]});
+  await finish();
+  assert.equal(sent.length,0);
+  assert.match(await run(' list'),/1 个定时任务的投递待核对/);
+  assert.doesNotMatch(await run(' list',{...trigger,sender:{id:'other'}}),/定时任务/);
+  services.schedule.history=history;
+  events['schedule/changed']();
+  events['schedule/changed']();
+  await settled();
+  assert.equal(sent.length,1);
+  assert.doesNotMatch(await run(' list'),/待核对/);
+});
+
+test('重启仅恢复从未开始发送的定时结果；未知回执保留核对提示不再重投',async t=>{
+  const {create,finish,native,ctx,services,tasks,sent,statuses,parent,trigger}=schedule(t);
+  create();
+  native.connectorReady=()=>false;
+  await finish();
+  assert.equal(sent.length,0);
+  await tasks.stop();
+  native.connectorReady=()=>true;
+  statuses.push('uncertain');
+  const dir=join(services.assistantRuntime.dshHome,'assistant');
+  const restarted=installScheduleNotifications(ctx,dir);
+  await settled();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].content,'time');
+  await restarted.stop();
+  const next=installScheduleNotifications(ctx,dir);
+  await settled();
+  assert.equal(sent.length,1);
+  assert.equal(next.reviewCount({sessionId:parent.id,trigger}),1);
+  await next.stop();
+});
+
+test('普通归档前保留实际工作区和挂载预设，CAS 转到 new_once，仍通知原入口',async t=>{
+  const {create,services,events,parent,sent,tasks,target,finish}=schedule(t);
+  create({kind:'session',sessionId:parent.id});
+  const originalView=services.schedule.view;
+  const item={...originalView(),status:'active',target:{kind:'session',sessionId:parent.id},updatedAt:'2026-12-01T01:00:00Z'};
+  services.schedule.view=()=>item;
+  services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
+  services.agentPresets={presetForSession:()=> 'composed'};
+  const calls=[];
+  services.schedule.edit=async request=>{
+    calls.push(request);
+    item.target={kind:'new_once',sessionId:target};
+    return item;
+  };
+  await events['workspace/session-activity']({sessionId:parent.id},async()=>{
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].expectedUpdatedAt,item.updatedAt);
+    assert.deepEqual(calls[0].patch.target,{kind:'new_once',create:{cwd:'/work/original',agentPreset:'composed'}});
+    return [];
+  });
+  assert.equal(tasks.isScheduleSession(target),true);
+  assert.equal(sent.length,1);
+  assert.match(sent[0].content,/独立调度会话/);
+  services.schedule.view=originalView;
+  await finish();
+  assert.equal(sent.length,2);
+  assert.equal(sent[1].options.session,parent.id);
+});
+
+test('归档遇到用户已修改的任务，不覆盖其目标、不宣称已迁移',async t=>{
+  const {create,services,events,parent,sent,tasks,target}=schedule(t);
+  create({kind:'session',sessionId:parent.id});
+  services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
+  services.schedule.view=()=>({involvedSessionIds:[parent.id],status:'active',target:{kind:'session',sessionId:parent.id}});
+  let calls=0;
+  services.schedule.edit=async()=>{calls++;return {code:'schedule_conflict'};};
+  await events['workspace/session-activity']({sessionId:parent.id},async()=>[]);
+  assert.equal(calls,1);
+  assert.equal(tasks.isScheduleSession(target),false);
+  assert.equal(sent.length,0);
+});
+
+test('独立调度保留原角色人格和实际目录，但登记角色不能让它成为 Web 委派入口',async t=>{
+  const {create,services,events,parent,target,message,tools,tasks}=schedule(t);
+  const snapshots=new Map([[parent.id,{roleId:'qa',cwd:'/project',persona:'复核交付'}]]);
+  services.assistantRoles.workspaces.get=id=>snapshots.get(id);
+  services.assistantRoles.workspaces.record=async(id,role,cwd)=>snapshots.set(id,{roleId:role.id,persona:role.persona,cwd});
+  create();
+  const session={id:target,header:{cwd:'/project',agentPreset:'standard'}};
+  events['session/event'](session,{type:'turn/start',data:{turn:1}});
+  events['agent/inbox/claimed']({agent:{session},turn:1,message});
+  assert.deepEqual(snapshots.get(target),snapshots.get(parent.id));
+  assert.equal(tasks.isScheduleSession(target),true);
+  assert.throws(()=>tools.assistant_delegate.execute({role:'qa',prompt:'inspect'},
+    {agent:{id:target},callId:'not-web'}),/已绑定/);
+});

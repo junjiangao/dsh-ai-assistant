@@ -21,7 +21,7 @@ export function threadIdOf(message) {
 export function threadForSend(threadId, privateChat = false) {
   if (threadId === undefined || threadId === '' || (threadId === '1' && !privateChat)) return undefined;
   const numeric = Number(threadId);
-  return Number.isSafeInteger(numeric) ? numeric : undefined;
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : undefined;
 }
 
 /**
@@ -34,7 +34,7 @@ export function threadForSend(threadId, privateChat = false) {
 export function threadForAction(threadId) {
   if (threadId === undefined || threadId === '') return undefined;
   const numeric = Number(threadId);
-  return Number.isSafeInteger(numeric) ? numeric : undefined;
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : undefined;
 }
 
 /**
@@ -145,10 +145,12 @@ export function normalizeUpdate(update, self) {
   const entities = message.entities ?? message.caption_entities ?? [];
   const address = /^(\/[a-z][a-z0-9_]*)@([a-z0-9_]+)(?=\s|$)/iu.exec(body);
   if (address && address[2].toLowerCase() !== self.username) return;
-  const mentionsSelf = direct || Boolean(address) || String(message.reply_to_message?.from?.id) === self.id ||
-    entities.some((/** @type {any} */ e) =>
+  const named = Boolean(address) || entities.some((/** @type {any} */ e) =>
       (e.type === 'text_mention' && String(e.user?.id) === self.id) ||
       (e.type === 'mention' && body.slice(e.offset + 1, e.offset + e.length).toLowerCase() === self.username));
+  // Never claim an explicit mention of another user, including in trigger=all.
+  if (!direct && !named && entities.some((/** @type {any} */ e)=>['mention','text_mention'].includes(e.type))) return;
+  const mentionsSelf = direct || named || String(message.reply_to_message?.from?.id) === self.id;
   let text = address ? address[1] + body.slice(address[0].length) : body;
   if (mentionsSelf && self.username && text.toLowerCase().startsWith('@' + self.username + ' ')) {
     text = text.slice(self.username.length + 1).trimStart();

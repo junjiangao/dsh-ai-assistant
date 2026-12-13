@@ -1,9 +1,10 @@
+import { configuredRoleBindings } from './role-bindings.js';
 import { configuredRoles } from './agent-routing.js';
 import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
 
 const PATH = '/assistant-settings/agent';
 const MAX_BODY_BYTES = 131072;
-const ROLE_FIELDS = ['name', 'description', 'persona', 'preset', 'cwd', 'model'];
+const ROLE_FIELDS = ['name', 'description', 'persona', 'preset', 'presetLocked', 'cwd', 'model'];
 
 /** @typedef {ReturnType<import('./agent-settings.js').createAgentSettings>} AgentSettings */
 /** @typedef {Parameters<AgentSettings['save']>[0]} Update */
@@ -38,6 +39,11 @@ async function readUpdate(request) {
   if (typeof body?.revision !== 'string') throw new Error('配置版本无效，请重新载入');
   if (body.section === 'tasks' && hasOnlyFields(body, ['section', 'revision', 'taskTimeoutMs'])) {
     return { section: 'tasks', revision: body.revision, taskTimeoutMs: validateTaskTimeout(body.taskTimeoutMs) };
+  }
+  if (body.section === 'bindings' && hasOnlyFields(body, ['section', 'revision', 'bindings']) &&
+      (body.bindings === null || Array.isArray(body.bindings))) {
+    return { section: 'bindings', revision: body.revision,
+      bindings: body.bindings === null ? null : configuredRoleBindings(body.bindings) };
   }
   if (body.section !== 'roles' || !hasOnlyFields(body, ['section', 'revision', 'roles']) || !Array.isArray(body.roles)) {
     throw new Error('配置格式无效');
@@ -133,7 +139,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
     const before = settings.read();
     const conflict = { error: '此页签的配置已在别处更新，请重新载入' };
     if (update.revision !== (update.section === 'roles' ? before.roleRevision
-      : before.taskRevision)) {
+      : update.section === 'bindings' ? before.bindingRevision : before.taskRevision)) {
       return send(response, 409, conflict);
     }
     if (update.section === 'roles') {

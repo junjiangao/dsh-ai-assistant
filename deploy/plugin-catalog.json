@@ -25,7 +25,30 @@
           "compact",
           "agent",
           "task",
-          "upgrade"
+          "upgrade",
+          "sessions",
+          "resume",
+          "assistant-stop",
+          "assistant-new",
+          "model",
+          "think",
+          "team_mode",
+          "preset",
+          "usage",
+          "whoami",
+          "plan",
+          "assistant-plan-input",
+          "goal",
+          "input",
+          "queue",
+          "steer",
+          "retry",
+          "notify",
+          "display",
+          "topic",
+          "answer",
+          "skip",
+          "delivery"
         ]
       }
     },
@@ -79,7 +102,8 @@
       "inject": [
         "assistantStartup",
         "im",
-        "imConnector"
+        "imConnector",
+        "assistantRoles"
       ],
       "disabled": {
         "__jsExpr": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')"
