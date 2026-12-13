@@ -1,5 +1,16 @@
 {
   "daemonDisabled": "(process.argv.some((arg) => /^--(once|doctor|help)(=|$)/.test(arg) || arg === '-o' || arg === '-h') || !!process.env.DSH_ASSISTANT_MODE?.trim() && process.env.DSH_ASSISTANT_MODE.trim() !== 'daemon')",
+  "nativeIm": [
+    { "id": "im-http" },
+    { "id": "im-core" },
+    { "id": "im-markdown" },
+    { "id": "im", "inject": ["assistantNativeAccess"], "config": { "tools": { "readOnly": true } } },
+    { "id": "im-session-commands" },
+    { "id": "im-connector" },
+    { "id": "im-connector-ui", "disabled": true },
+    { "id": "im-connector-lark", "inject": ["assistantNativeIm"] },
+    { "id": "im-connector-qq", "inject": ["assistantNativeIm"] }
+  ],
   "always": [
     "assistant-runtime",
     "assistant-startup",

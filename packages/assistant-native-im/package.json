@@ -1,0 +1,20 @@
+{
+  "name": "@junjiangao/assistant-native-im",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "独立 assistant-native Profile 的准入和单一终稿出口",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./access": "./src/access.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": ["cordis.patch.yml", "src/"],
+  "dependencies": {
+    "@junjiangao/assistant-runtime": "file:../assistant-runtime"
+  }
+}

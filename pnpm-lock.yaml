@@ -69,6 +69,12 @@ importers:
         specifier: file:../assistant-runtime
         version: link:../assistant-runtime
 
+  packages/assistant-native-im:
+    dependencies:
+      '@junjiangao/assistant-runtime':
+        specifier: file:../assistant-runtime
+        version: link:../assistant-runtime
+
   packages/assistant-ops-bridge:
     dependencies:
       '@junjiangao/assistant-runtime':

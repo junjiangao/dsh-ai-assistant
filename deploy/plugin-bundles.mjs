@@ -29,6 +29,26 @@ export function generatePluginBundles({check=false}={}) {
     outputs.set(join(root,'packages',name,'cordis.patch.yml'),notice+'# 在 assistant-core-bundle 之后启用，用户 Profile 覆盖最后应用。\n'+dump(activation(ids)));
   }
   outputs.set(join(root,'packages/assistant-bundle/cordis.patch.yml'),notice+'# 默认全功能组合；基础 Web/身份/记忆/角色来自 assistant-core-bundle。\n'+dump(activation(catalog.slots.filter((/** @type {any} */ row)=>!always.has(row.id)).map((/** @type {any} */ row)=>row.id))));
+  // Separate layer after the pinned official im-bundle. Do not import optional upstream
+  // packages into the existing core/full profiles, or reinsert their platform adapters.
+  const daemonOnly = {__jsExpr:catalog.daemonDisabled};
+  const mode = {__jsExpr:"process.env.DSH_PERMISSION_MODE === 'read-only' ? 'read-only' : 'workspace-write'"};
+  outputs.set(join(root,'packages/assistant-native-im/cordis.patch.yml'),notice+
+    '# 仅供独立的 assistant-native Profile，在官方 dsh-im-bundle 之后应用。\n'+dump([
+      {id:'assistant-memory', disabled:true},
+      {id:'assistant-roles', disabled:true},
+      {id:'permission',config:{presets:{
+        'read-only':{sandbox:'read-only', approval:'ask'},
+        'workspace-write':{sandbox:'workspace-write', approval:'ask'}
+      },defaultPreset:mode}},
+      {id:'sandbox-policy',config:{mode}},
+      {id:'approval',config:{policy:'ask'}},
+      ...catalog.nativeIm.map((/** @type {any} */ row)=>({disabled:daemonOnly,...row})),
+      {insert:[
+        {id:'assistant-native-access',name:'@junjiangao/assistant-native-im/access',disabled:daemonOnly},
+        {id:'assistant-native-im',name:'@junjiangao/assistant-native-im',disabled:daemonOnly}
+      ]}
+    ]));
   for(const [path,text] of outputs) {
     if(check) {if(!existsSync(path) || readFileSync(path,'utf8')!==text)throw new Error('插件补丁生成文件过期：'+path);}
     else writeFileSync(path,text);
