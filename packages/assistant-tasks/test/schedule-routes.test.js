@@ -257,7 +257,8 @@ describe('调度回合的投递路由', () => {
     await host.ingest(inboundEvent({ rawId: 'rt-3', text: '日常对话', nextCursor: 4 }));
     await eventually(() => core.inFlightCount() === 1, { label: 'daily turn in flight' });
 
-    await deliver(fake, old, reminderFraming('schedule-1'), '该喝水了 💧');
+    // 原会话第 0 轮已结束。真实 DSH 的调度投递进入下一轮，不能伪装成已结算回合的重放。
+    await deliver(fake, old, reminderFraming('schedule-1'), '该喝水了 💧', 1);
     const sent = await eventually(() => adapter.outbox.find((entry) => entry.text.includes('该喝水了 💧')), { label: 'schedule delivery' });
     assert.equal(sent.chatId, '42', '旧会话退入 history 后仍投回原聊天');
     assert.equal(core.inFlightCount(), 1, '调度回合不得消耗日常在途名额');
@@ -273,7 +274,7 @@ describe('调度回合的投递路由', () => {
     await host.ingest(inboundEvent({ rawId: 'hs-2', text: '/new', nextCursor: 3 }));
     await settle(5);
     // 即使存在 routes.json 历史记录也不能证明任务归属。
-    await deliver(fake, old, reminderFraming('schedule-unbound'), '历史会话的提醒');
+    await deliver(fake, old, reminderFraming('schedule-unbound'), '历史会话的提醒', 1);
     assert.equal(adapter.outbox.some(entry => entry.text.includes('历史会话的提醒')), false);
     assert.match(auditTextOf(fake.home), /schedule-route-needs-review/u);
   });
@@ -570,5 +571,60 @@ describe('独立调度会话的角色上下文', () => {
     assert.match(guidance.text({ session: { id: sessionId } }), /new_once/u);
     assert.match(guidance.text({ session: { id: sessionId } }), /this_session/u);
     assert.equal(guidance.text({ session: { id: 'web-session' } }), '');
+  });
+});
+
+describe('DSH 原生调度目录', () => {
+  it('优先使用一次 catalog 快照，迁移只选 active，读取失败不改用不一致的分页结果', async () => {
+    const items = [message, { ...message, id: 'paused', status: 'paused' }];
+    const service = { catalog: async () => items, list: () => assert.fail('已有完整目录') };
+    assert.deepEqual(await listAllSchedules(service), {tasks: items, complete: true});
+    assert.deepEqual((await listAllSchedules(service, {active: true})).tasks, [message]);
+    service.catalog = async () => { throw new Error('目录暂不可用'); };
+    await assert.rejects(listAllSchedules(service), /目录暂不可用/u);
+  });
+
+  it('归档冷会话从单次只读投影继承当前预设，不恢复父 Agent', async t => {
+    const {fake, host} = await startCore();
+    t.after(() => fake.dispose());
+    const {sessionId} = await host.ingest(inboundEvent({rawId: 'cold-archive', text: '提醒我'}));
+    const task = {...message, target: {kind: 'session', sessionId}, involvedSessionIds: [sessionId]};
+    await captureSchedule(fake, sessionId, task);
+    fake.seedSchedule(task);
+    const schedule = fake.ctx.get('schedule');
+    schedule.catalog = async () => structuredClone(fake.scheduleItems);
+    schedule.list = () => assert.fail('已有原生快照');
+    fake.ctx.get('sessions').get = () => undefined;
+    let released = 0;
+    const cwd = join(fake.home, 'workspace');
+    fake.ctx.provide('sessionQuery', {
+      async observeSession(id) {
+        assert.equal(id, sessionId);
+        return {header: {cwd, agentPreset: 'initial'}, projections: {values: {agentPreset: 'selected'}},
+          [Symbol.dispose]() { released++; }};
+      }
+    });
+    fake.sessionController.resolveAgent = () => assert.fail('只读投影不应恢复 Agent');
+    await fake.archiveSession(sessionId);
+    assert.deepEqual(fake.scheduleEdits[0].patch.target.create, {cwd, agentPreset: 'selected'});
+    assert.equal(released, 1);
+  });
+
+  it('同一聊天不同 owner 或角色不是唯一来源，归档时不借当前会话迁移', async () => {
+    const route = {channel: 'telegram', account: 'default', chatId: '42'};
+    const items = [
+      {...message, id: 'owners', involvedSessionIds: ['session-1', 'other-owner']},
+      {...message, id: 'roles', involvedSessionIds: ['session-1', 'other-role']}
+    ];
+    const routes = createScheduleRoutes({
+      dir: mkdtempSync(join(tmpdir(), 'schedule-owners-')),
+      clock: {now: () => 1}, logger: {warn() {}}, owners: {telegram: ['7', '8']},
+      resolveOrigin: id => ({routeKey: 'telegram:default:42:', route, entry: {userId: id === 'other-owner' ? '8' : '7'}}),
+      workspaceRoleId: id => id === 'other-role' ? 'ops' : 'research',
+      schedule: () => ({catalog: async () => items, edit: () => assert.fail('归属未核对')})
+    });
+    assert.equal((await routes.reconcile(async () => ({items}))).ambiguous, 2);
+    assert.equal(routes.forSession('session-1'), undefined);
+    assert.equal(await routes.migrateArchived({sessionId: 'session-1'}), 0);
   });
 });

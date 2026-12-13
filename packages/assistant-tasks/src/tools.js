@@ -54,10 +54,10 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
       output: {
         schema: { type: 'object', additionalProperties: false, required: ['results'], properties: {
           results: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'state'],
-            properties: { id: { type: 'string' }, state: { type: 'string' }, evidence:{type:'string'}, stopReason:{type:'string'}, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
+            properties: { id: { type: 'string' }, state: { type: 'string' }, activeJobs: { type: 'integer' }, evidence:{type:'string'}, stopReason:{type:'string'}, role: { type: 'string' }, cwd: { type: 'string' }, delivery: { type: 'string' }, result: { type: 'string' } } } }
         } },
-        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,evidence?:string,stopReason?:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
-          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.stopReason, item.evidence, item.delivery].filter(Boolean).join(' · ') +
+        render: (/** @type {unknown} */ _args, /** @type {{results:Array<{id:string,state:string,activeJobs?:number,evidence?:string,stopReason?:string,role?:string,delivery?:string,result?:string}>}} */ { results }) =>
+          results.map((item) => ({ type: 'text', text: [item.id, item.role, item.state, item.activeJobs ? item.activeJobs + ' 个后台作业未结束' : undefined, item.stopReason, item.evidence, item.delivery].filter(Boolean).join(' · ') +
             (item.result === undefined ? '' : '\n' + item.result) }))
       },
       execute(/** @type {{tasks:string[]}} */ args, /** @type {any} */ exec) {
@@ -72,8 +72,9 @@ export function registerTaskTools(ctx,{tasks,roles,taskOrigin}) {
           const task = tasks.get(id);
           if (task === undefined || task.parentId !== origin.sessionId || task.owner !== origin.owner ||
               routeKeyOf(task.route) !== routeKeyOf(origin.route)) return { id, state: 'unavailable' };
-          const result = task.result;
+          const result = task.result, activeJobs = tasks.activeJobCount(task);
           return { id, role: task.role.id, state: task.state,
+            ...(activeJobs ? {activeJobs} : {}),
             ...(task.artifact ? {evidence:task.evidence ?? 'review'} : {}),
             ...(task.stopReason && task.stopReason !== 'completed' ? {stopReason:task.stopReason} : {}),
             ...(task.role.cwd === undefined ? {} : { cwd: task.role.cwd }),

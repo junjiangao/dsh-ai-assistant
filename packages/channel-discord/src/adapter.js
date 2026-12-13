@@ -116,7 +116,9 @@ export function createDiscordAdapter(config,getOwners,io={}) {
     capabilities:{edit:true,buttons:true,typing:true,streaming:false},
     entryDefaults:()=>({streaming:false,selected:{reply:'final',progress:'off'},source:{reply:'部署',progress:'部署'}}),
     showProgress:()=>false,
-    splitFinal:splitText, ackCallback:acknowledge,
+    // 核心给后续分段添加序号；不预留空间会让一次账本发送变成两次平台请求。
+    splitFinal:(text,limit=2000)=>text.length<=Math.min(limit,2000)?[text]:splitText(text,Math.min(limit,1968)),
+    ackCallback:acknowledge,
     async start(host){
       if(controller)return;controller=new AbortController();const signal=controller.signal;
       loop=gateway(signal,(name,msg)=>{if(!signal.aborted)dispatch(host,name,msg);},(ready,detail)=>{

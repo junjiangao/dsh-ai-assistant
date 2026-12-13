@@ -263,6 +263,17 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, isReachable, send
     get,
     findChild,
     recent: () => tasks.slice(-20).reverse(),
+    /**
+     * 子会话的原生 Job 归 DSH 管理。这里只投影运行数，不消费输出、转交
+     * 命令行或再次 jobs.start（后者会额外唤醒父会话）。
+     * @param {Task} task
+     */
+    activeJobCount(task) {
+      if (!active.has(task.id) || !authorized(task)) return 0;
+      const jobs = ctx.get('jobs')?.list?.(task.childId) ?? [];
+      return jobs.filter((/** @type {{owner?:string,status:string}} */ job) =>
+        job.owner === task.childId && (job.status === 'running' || job.status === 'stopping')).length;
+    },
     /** @param {string} childId */
     runningChild(childId) {
       const task = findChild(childId);

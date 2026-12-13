@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { bumpEpoch } from './choice-epoch.js';
-import { parseChoiceReply, renderOutgoing, requestPrefixFor, splitTextByBytes } from './render.js';;
+import { parseChoiceReply, renderOutgoing, requestPrefixFor, splitTextByBytes } from './render.js';
+
+/** @param {{message_id:string}} sent */
+function receiptId(sent) {
+  if (!sent?.message_id) throw Object.assign(Error('企业微信消息回执未确认'), { published: 'unknown' });
+  return String(sent.message_id);
+}
 
 /**
  * 企业微信/微信适配器（设计文档 §8）。
@@ -9,7 +15,7 @@ import { parseChoiceReply, renderOutgoing, requestPrefixFor, splitTextByBytes } 
  * 1. **不能编辑消息**：`capabilities.edit = false`，core 因此不走流式草稿，只在回合结束时发终稿；
  * 2. **没有 inline keyboard**：按钮翻成"请求短号 + 序号"的文本（`A1 · 1. 批准一次`），
  *    用户回 `A1 1` 才等价于点击（reviewer #3：单纯回 `1` 不再匹配，避免并发误批准）；
- * 3. **文本上限 2048 字节**：超长终稿在这里再切一次。
+ * 3. **平台按字节限长**：预先向核心提供可逐段记账的终稿；短号按钮仍需在渲染后分条。
  *
  * 入站不直接处理：回调先落盘收件箱（`inbox-store.js`），后台循环再串行消费（reviewer #2），
  * 因此进程在 ACK 之后崩溃也不会丢消息，重启后从未结算处继续。
@@ -368,6 +374,31 @@ export function createWecomAdapter({
     }
   }
 
+  const textBudget = Math.max(32, maxTextBytes);
+  // 为核心追加的「（序号/总数）\n」预留空间；极小预算仍由发送端按平台上限兜底。
+  /** @param {string} text @param {number} [limit] */
+  function splitFinal(text, limit = Infinity) {
+    const bytes = transport.openReply ? Math.min(20480, textBudget) : textBudget;
+    if (text.length <= limit && Buffer.byteLength(text) <= bytes) return [text];
+    return splitTextByBytes(text, bytes - 32, limit);
+  }
+
+  /** 非终稿（如带编号的交互）渲染后仍可能跨条；只要发出了部分内容，就不能整条重试。
+   * @param {string} chatId @param {string} text @param {boolean} [proactive] */
+  async function sendRendered(chatId, text, proactive) {
+    let lastId = '';
+    try {
+      for (const chunk of splitTextByBytes(text, textBudget)) {
+        lastId = receiptId(await transport.sendMessage({ chatId, text: chunk, ...(proactive ? { proactive: true } : {}) }));
+      }
+    } catch (error) {
+      if (lastId) throw Object.assign(Error('企业微信长消息部分已送达，请核对'), { published: 'unknown' });
+      throw error;
+    }
+    if (!lastId) throw Object.assign(Error('企业微信不接受空正文'), { published: 'no' });
+    return lastId;
+  }
+
   /**
    * @param {{ chatId: string }} chat
    * @param {string} text
@@ -378,20 +409,13 @@ export function createWecomAdapter({
     pruneExpired();
     const code = options.buttons === undefined || options.buttons.length === 0 ? undefined : allocateCode(options.buttons);
     const rendered = renderOutgoing(text, options.buttons, code === undefined ? {} : { code });
-    const chunks = splitTextByBytes(rendered.text, maxTextBytes);
-    /** @type {string[]} */
-    const ids = [];
-    for (const chunk of chunks) {
-      const sent = await transport.sendMessage({ chatId: chat.chatId, text: chunk, ...(options.proactive === true ? { proactive: true } : {}) });
-      ids.push(String(sent.message_id));
-    }
+    const messageId = await sendRendered(chat.chatId, rendered.text, options.proactive);
     // 只有**送达之后**才登记短号：发送失败时用户根本没看到这条请求，登记会留下点不中的幽灵条目。
     if (code !== undefined && rendered.options.length > 0) {
       pendingOf(chat.chatId).set(code, { options: rendered.options, expiresAt: clock.now() + requestTtlMs, revision: 1 });
-      const lastId = ids.at(-1);
-      if (lastId !== undefined) rememberMessage(chat.chatId, lastId, code);
+      rememberMessage(chat.chatId, messageId, code);
     }
-    return { messageId: ids.at(-1) ?? '' };
+    return { messageId };
   }
 
   /**
@@ -409,9 +433,7 @@ export function createWecomAdapter({
     if (buttons === undefined || buttons.length === 0) {
       const plain = renderOutgoing(text, undefined);
       if (plain.text.trim() === '') return 'unchanged';
-      for (const chunk of splitTextByBytes(plain.text, maxTextBytes)) {
-        await transport.sendMessage({ chatId: chat.chatId, text: chunk });
-      }
+      await sendRendered(chat.chatId, plain.text, options.proactive);
       return 'ok';
     }
     // 多选题重绘（core 的 questions.redrawQuestion 走这条路）：必须**沿用同一个短号**，
@@ -420,12 +442,7 @@ export function createWecomAdapter({
     const pendingEntries = pendingOf(chat.chatId);
     const code = remembered !== undefined && pendingEntries.has(remembered) ? remembered : allocateCode(buttons);
     const rendered = renderOutgoing(text, buttons, { code });
-    /** @type {string | undefined} */
-    let lastId;
-    for (const chunk of splitTextByBytes(rendered.text, maxTextBytes)) {
-      const sent = await transport.sendMessage({ chatId: chat.chatId, text: chunk });
-      lastId = String(sent.message_id);
-    }
+    const lastId = await sendRendered(chat.chatId, rendered.text, options.proactive);
     // 刷新选项与过期时间：用户接下来仍用同一个短号继续选/提交。
     // revision +1：正在处理的那次 ingest 返回后据此判断"回调期间被刷新过"，从而不删短号。
     const previous = pendingOf(chat.chatId).get(code);
@@ -434,7 +451,7 @@ export function createWecomAdapter({
       expiresAt: clock.now() + requestTtlMs,
       revision: (previous?.revision ?? 0) + 1
     });
-    if (lastId !== undefined) rememberMessage(chat.chatId, lastId, code);
+    rememberMessage(chat.chatId, lastId, code);
     return 'ok';
   }
 
@@ -446,7 +463,7 @@ export function createWecomAdapter({
   async function sendDocument(chat, { path, caption, proactive, sha256 }) {
     if (transport.sendDocument === undefined) throw new Error('channel-wecom: 此传输不支持发送文件');
     const sent = await transport.sendDocument({ chatId: chat.chatId, path, ...(sha256 ? { sha256 } : {}), ...(caption === undefined ? {} : { caption }), ...(proactive === true ? { proactive: true } : {}) });
-    return { messageId: String(sent.message_id) };
+    return { messageId: receiptId(sent) };
   }
 
   /** @returns {Promise<{ ok: boolean, detail?: string }>} */
@@ -503,10 +520,8 @@ export function createWecomAdapter({
     // core 据此决定"不流式编辑、只发终稿"，以及按钮不当键盘渲染。
     capabilities: { edit: false, buttons: false, typing: false, documentRetry: transport.id === 'wecom' || transport.id === 'bot' },
     transport,
-    ...(transport.openReply === undefined ? {} : {
-      openReply: transport.openReply,
-      splitFinal: (/** @type {string} */ text) => splitTextByBytes(text, Math.min(20480, maxTextBytes) - 32)
-    }),
+    splitFinal,
+    ...(transport.openReply === undefined ? {} : { openReply: transport.openReply }),
     start,
     stop,
     send,

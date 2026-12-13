@@ -11,6 +11,15 @@ import { threadForAction, threadForSend } from './normalize.js';
 import { clampText, inlineKeyboard } from './render.js';
 import { renderMarkdown, splitMarkdown } from './markdown.js';
 
+/** 不把缺失的 id 转成 "undefined" 交给核心记为已送达；回执不明也不能换格式重发。
+ * @param {{ message_id: number }} sent */
+function receiptId(sent) {
+  if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0) {
+    throw Object.assign(Error('Telegram 消息回执未确认'), { published: 'unknown' });
+  }
+  return String(sent.message_id);
+}
+
 /**
  * Telegram 适配器：长轮询 + 出站调用 + 探活。
  *
@@ -153,7 +162,7 @@ export function createTelegramAdapter({
           markdown: clampText(text, 32768),
           keyboard, ...replyFor(chat)
         });
-        return { messageId: String(result.message_id) };
+        return { messageId: receiptId(result) };
       } catch (error) {
         const code = /** @type {any} */ (error)?.telegramCode;
         if ((code !== 400 && code !== 404) || !mayRetry(error)) throw error;
@@ -165,7 +174,7 @@ export function createTelegramAdapter({
       ...content,
       keyboard, ...replyFor(chat)
     }));
-    return { messageId: String(result.message_id) };
+    return { messageId: receiptId(result) };
   }
 
   /**
@@ -207,7 +216,7 @@ export function createTelegramAdapter({
       : ['.mp4', '.mov'].includes(extension) ? 'video' : ['.mp3', '.m4a'].includes(extension) ? 'audio'
         : ['.ogg', '.opus'].includes(extension) ? 'voice' : extension === '.gif' ? 'animation' : 'document';
     if (kind !== 'document' && typeof transport.sendMedia === 'function') {
-      try { const media = await transport.sendMedia(kind, input); return { messageId: String(media.message_id) }; }
+      try { const media = await transport.sendMedia(kind, input); return { messageId: receiptId(media) }; }
       catch (error) { if (/** @type {any} */ (error)?.telegramCode !== 400 || !mayRetry(error)) throw error; }
     }
     const result = await transport.sendDocument({
@@ -216,7 +225,7 @@ export function createTelegramAdapter({
       path,
       ...(caption === undefined ? {} : { caption: clampText(caption, 1024) })
     });
-    return { messageId: String(result.message_id) };
+    return { messageId: receiptId(result) };
   }
 
   /**
@@ -484,14 +493,17 @@ export function createTelegramAdapter({
     ...(typeof transport.sendAlbum === 'function' ? {
       sendAlbum: (/** @type {import('@junjiangao/channel-core').ChatRef} */ chat, /** @type {Array<{path:string,caption?:string}>} */ files) => required(budget.run(chat.chatId, 'send', async () => {
         const sent = await transport.sendAlbum({ chatId: numericChatId(chat.chatId), threadId: threadForSend(chat.threadId, numericChatId(chat.chatId) > 0), files });
-        const ids = sent.map((/** @type {{message_id:number}} */ message) => String(message.message_id));
+        if (!Array.isArray(sent) || sent.length !== files.length || !sent.length) {
+          throw Object.assign(Error('Telegram 相册回执不完整，请核对'), { published: 'unknown' });
+        }
+        const ids = sent.map(receiptId);
         return { messageId: ids[0], messageIds: ids };
       }))
     } : {}),
     showProgress,
     typing: async (chat) => { await budget.run(chat.chatId, 'typing', () => typing(chat)); },
     preview: async (chat, draftId, text, override) => (await budget.run(chat.chatId, 'preview', () => preview(chat, draftId, text, override))) ?? true,
-    splitFinal: splitMarkdown,
+    splitFinal: (text, limit = 4080) => splitMarkdown(text, Math.min(4080, limit)),
     capabilities: { streaming: streaming !== 'off' }, ackCallback, react, probe, setCommandMenu };
   return adapter;
 }

@@ -8,7 +8,7 @@ import { hashText } from './util.js';
  * Task bodies reuse the channel ledger, never the parent's active turn or draft.
  * A retry must name the original receipt. It never rebuilds old segments from the
  * task result, since chunking and adapter limits may have changed since then.
- * @param {{reference:TaskReference, routeKey:string, text:string, chunks:string[],
+ * @param {{reference:TaskReference, routeKey:string, text:string, chunks:()=>Promise<string[]>,
  *   ledger:import('./stores.js').ChannelStores['ledger'], adapter:import('./protocol.js').ChannelAdapter,
  *   chat:import('./protocol.js').ChatRef, pacer:import('./rate-limit.js').ChatPacer, key:string}} options
  * @returns {Promise<TaskReceipt>}
@@ -21,12 +21,14 @@ export async function deliverTask({ reference, routeKey, text, chunks, ledger, a
   if (entry?.state === 'final') return { delivery:'sent', receiptId:entry.id, messageId:entry.messageId ?? undefined };
   if (entry && (!reference.receiptId || !entry.segments?.length ||
       entry.segments.some(part => part.status === 'unknown' || part.status === 'sending'))) return { delivery:'unknown' };
+  // A retry must not even invoke a new transport's splitter (possibly an RPC).
+  const initial = entry ? [] : await chunks();
   const receipt = entry ?? await ledger.open({routeKey,sessionId,turn:0,kind:'task'});
   const receiptId = receipt.id;
   const body = entry?.text ?? text;
   /** @type {import('./final-delivery.js').Segment[]} */
   const segments = entry?.segments ? structuredClone(entry.segments) :
-    chunks.map(text => ({kind:'text', text, status:'pending'}));
+    initial.map(text => ({kind:'text', text, status:'pending'}));
   const save = () => ledger.draft(receiptId, {segments,text:body});
   try {
     await deliverSegments({segments, save, send:async part => {

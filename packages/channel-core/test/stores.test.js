@@ -160,3 +160,18 @@ it('私聊话题迁移原子保留目标历史并在重启后只有一个会话�
   assert.equal(restored.routes.get(from), undefined);
   assert.deepEqual(restored.routes.knownSessions(to), ['move-me', 'keep-history']);
 });
+
+it('同一适配器 ID 换账号不复用另一账号的游标，默认账号兼容旧 offset', async () => {
+  const { dir } = fixture();
+  writeFileSync(join(dir, 'offset.json'), JSON.stringify({ version: 1, offset: 120 }));
+  const store = new ChannelStores({ dir, channel: 'wecom' });
+  assert.equal(store.cursor.get(), 120);
+  assert.equal(store.cursor.get('reports'), null);
+  await store.cursor.advance(7, 'reports');
+  await store.cursor.advance(3, 'alerts');
+  assert.equal((await store.cursor.advance(6, 'reports')).advanced, false);
+  const restored = new ChannelStores({ dir, channel: 'wecom' });
+  assert.equal(restored.cursor.get(), 120);
+  assert.equal(restored.cursor.get('reports'), 7);
+  assert.equal(restored.cursor.get('alerts'), 3);
+});

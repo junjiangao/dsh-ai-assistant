@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { PidLock,isAlive } from './lock.js';
+import { channelOffset } from './stores.js';
 import { openGatewayQueue } from './gateway-queue.js';
 import { listenGateway } from './gateway-rpc.js';
 import { createOwnerPolicy } from './owner-policy.js';
@@ -55,7 +56,7 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
         },
         cursor:{get:()=>{
           if(Object.hasOwn(queue.state.cursors,key))return queue.state.cursors[key];
-          try{return JSON.parse(readFileSync(join(home,'channels',id,'offset.json'),'utf8')).offset??null;}
+          try{return channelOffset(JSON.parse(readFileSync(join(home,'channels',id,'offset.json'),'utf8')),account);}
           catch(e){if(/** @type {any} */(e).code==='ENOENT')return null;throw e;}
         }},
         advanceCursor:async next=>{queue.advance(key,next);return {advanced:true};},
@@ -140,7 +141,7 @@ export async function createGatewayOwner({home,socketPath,owners={},expected,lis
       outbound++;
       try {
         if(method==='nativeOpen'){
-          const reply=adapter.openReply?.(...args);if(!reply)return null;
+          const reply=await adapter.openReply?.(...args);if(!reply)return null;
           const id=randomUUID();native.set(id,{reply,channel});return {id,mode:reply.mode};
         }
         if(['nativeUpdate','nativeFinish','nativeCancel'].includes(method)){

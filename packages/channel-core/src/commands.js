@@ -1,8 +1,7 @@
 import { readTurn } from '@junjiangao/assistant-runtime/turn';
-import { stageDevicePrompt } from './device-gate.js';
 import { isTemporaryRequestId, TEMP_RETIRED } from './permission-input.js';
 import { deliveryCode } from './stores.js';
-import { roleWorkspaceDir } from './entry-session.js';
+import { entryRequestId, roleWorkspaceDir, submitEntry } from './entry-session.js';
 import { describePartialAttachments, latestPartialAttachments } from './attachment-receipts.js';
 import { readonlyCopy } from './extensions.js';
 import { randomBytes } from 'node:crypto';
@@ -234,7 +233,17 @@ export function createCommands({ changePermission, extensions, isAuthorized, log
               : '未找到匹配的待核对分段，请在原会话查看 /delivery status。');
             return { handled: true };
           }
-          const receipt = latestPartialAttachments(context.stores.ledger.all(), binding.sessionId, context.routeKey, event.userId);
+          const entries = context.stores.ledger.all();
+          const receipt = latestPartialAttachments(entries, binding.sessionId, context.routeKey, event.userId);
+          const latest = entries.findLast(entry => entry.kind === 'user' && entry.routeKey === context.routeKey &&
+            entry.sessionId === binding.sessionId);
+          if (!receipt && latest?.state === 'aborted' && !latest.tombstone && ['', 'status', 'retry'].includes(args) &&
+              (latest.abandonReason === 'final-ack-unknown' || latest.abandonReason === 'final-failed')) {
+            const sent = latest.segments?.filter(part => part.status === 'sent').length ?? 0;
+            const reason = latest.abandonReason === 'final-ack-unknown' ? '回执待核对' : '投递失败';
+            await reply('回合 ' + latest.turn + ' · ' + reason + '，已确认 ' + sent + ' 段。请查看原聊天或 Web 会话，未重发正文。');
+            return { handled: true };
+          }
           if (receipt !== undefined && ['', 'status', 'retry'].includes(event.command.args)) {
             if (event.command.args === 'retry' && retryDelivery) {
               await retryDelivery(binding.sessionId, context.routeKey, event.userId);
@@ -765,7 +774,7 @@ export function createCommands({ changePermission, extensions, isAuthorized, log
    *
    * 只认 `source.kind === 'user'`：调度注入、文件变更提示、子代理回传都不是"用户说的话"，
    * 重放它们既没有意义也可能触发副作用。
-   * requestId 用入站事件的稳定标识（`retry:<channel>:<rawId>`）：重投/恢复命中 DSH 幂等，不重复执行。
+   * requestId 用入站事件的稳定标识（通道、账号、事件三元组）：重投/恢复命中 DSH 幂等，不重复执行。
    * @param {import('./protocol.js').InboundEvent} event
    * @param {{ route: { channel: string, account: string, chatId: string, threadId?: string }, routeKey: string, stores: import('./stores.js').ChannelStores }} context
    * @returns {Promise<string>}
@@ -788,16 +797,9 @@ export function createCommands({ changePermission, extensions, isAuthorized, log
     }
     state.markInFlight(context.routeKey, binding.sessionId);
     try {
-      const requestId = 'retry:' + JSON.stringify([event.channel, event.account, event.rawId]);
-      stageDevicePrompt(event, binding.sessionId, requestId);
-      await sessionController.prompt({
-        sessionId: binding.sessionId,
-        content: last,
-        // requestId 必须由**触发这次 /retry 的入站事件**派生，而不是时间戳：
-        // 崩溃恢复/平台重投同一个事件时，DSH 按 requestId 幂等，不会把同一轮再跑一遍。
-        requestId,
-        mode: 'queue'
-      }, new AbortController().signal);
+      await submitEntry(sessionController, event, {
+        sessionId: binding.sessionId, content: last, requestId: entryRequestId(event, true), mode: 'queue'
+      });
     } catch (error) {
       state.consumeInFlight(context.routeKey);
       return '重放失败：' + messageOf(error);

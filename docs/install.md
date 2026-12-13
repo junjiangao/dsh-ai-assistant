@@ -1,6 +1,6 @@
 # 安装与部署指南
 
-本文档说明 `dsh-assistant` CLI 与 `deploy/install.sh` 的职责关系，以及在空白 Linux 主机上的权限边界与完整安装步骤。
+本文说明常规 `assistant` 实例的安装与维护。飞书、Lark、QQ 使用[独立原生 IM 入口](notes/native-im.md)，不需要改动这里的实例。
 
 ---
 
@@ -121,8 +121,13 @@ pnpm add -g @deepseek-ai/dsh@0.3.0-rc.1
 
 ### 4.1 消息通道
 
+**新安装默认采用严格设备模式。** 配置机器人与白名单不等于开通普通平台聊天。请先读[设备说明](notes/device-companion.md)；没有已配对的本机客户端时使用 Web。已有实例沿用原来的准入设置，启用过严格模式的实例不会因移除环境变量而退回账号准入。
+
+以下平台交互说明适用于允许普通平台消息的实例。各通道独立配置，不需要复制账号凭据或迁移其他通道。切换前停止原入口，保留同一数据根中的会话绑定、待办、收据和送达记录；恢复时只启用原来的通道，避免同一机器人被重复消费。
+
 | 通道 | 启用配置 |
 | --- | --- |
+| Discord | 参见[私聊、频道及线程配置](notes/discord-channel.md)，默认关闭。 |
 | Telegram | 填写 BotFather 签发的 `TELEGRAM_BOT_TOKEN`，并用 `TELEGRAM_OWNER_ID` 配置一个或多个数字用户 ID（逗号分隔）。Token 为空或占位值时，默认 Profile 跳过 Telegram。 |
 | 企业微信智能机器人 | `DSH_WECOM_MODE=bot`，并设置 `DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和逗号分隔的成员白名单 `DSH_WECOM_ALLOWED_USERS`。 |
 | 企业微信自建应用 / 微信桥接 | 分别用 `DSH_WECOM_MODE=wecom` 或 `bridge`，按[模板](../deploy/templates/env.example)填写凭据和回调配置。两种模式默认监听本机，外部回调通过反向代理或隧道到达。 |
@@ -169,7 +174,7 @@ DSH_WECOM_WORK_SHOW_THINKING=false
 | 用量尾注 | `/display usage off\|compact\|detailed` | 关闭、显示总量或显示输入、输出和已记录的缓存用量 |
 | 忙时输入 | `/input queue\|steer` | 为当前入口选择排队或插话。发送 `/queue <消息>` 或 `/steer <消息>` 可临时覆盖，支持附带媒体 |
 
-`/display reset [字段]` 恢复指定展示设置或全部展示设置，`/input reset` 恢复输入默认值。用 `/think` 查看当前模型允许的推理档，直接发送 `/think high` 修改当前会话。Harness 的 `llm-deepseek.config.thinking` 约束 DeepSeek 的推理策略，`reasoningEffort` 设置默认档。用 `/team_mode on` 开启当前会话的智能体团队协作。可用的 `/plan` 和 `/permission` 由当前 Agent 预设提供，扩大权限需在 Harness 控制台操作。
+`/display reset [字段]` 恢复指定展示设置或全部展示设置，`/input reset` 恢复输入默认值。用 `/think` 查看当前模型允许的推理档，直接发送 `/think high` 修改当前会话。Harness 的 `llm-deepseek.config.thinking` 约束 DeepSeek 的推理策略，`reasoningEffort` 设置默认档。用 `/team_mode on` 开启当前会话的智能体团队协作。用 `/permission` 查询当前会话，切换条件见[会话权限](#消息通道会话权限)。
 
 群聊有多位 owner 时，可用 Profile 的 `channel-core.config.entryAdministrators` 指定聊天或 Topic 的管理者。每项填写 `channel`、`account`、`chatId`、`userId` 和可选的 `threadId`。多实例企微使用对应的适配器 ID。保留原有 `config` 中的其他字段。
 
@@ -338,19 +343,16 @@ DSH 的运行期插件管理依赖 `hmr` 服务。可在 Harness 插件管理中
 
 JavaScript 代码版本更新受 Node.js ESM 缓存影响，仍使用 `dsh-assistant upgrade --maintenance` 完成受管重启。热启停与配置重载不替代升级事务和失败回滚。
 
-## 消息通道临时权限
+## 消息通道会话权限
 
-`/permission` 查询及原有会话权限切换不变。若需要从 Telegram、企业微信或 Discord 私聊临时切换，将预设和任务写在同一条消息，例如：
+`/permission` 查询当前会话。旧的单轮临时权限命令不再执行，`temporaryPermissionPresets` 已忽略。旧队列中的此类请求不会按新权限重放；先核对权限，再单独发送任务。
 
-```text
-/permission temp read-only 整理这个工作区的配置差异，不修改文件
-/permission temp workspace-write 把本次整理结果保存为工作区里的 notes.md
-```
+只有部署方显式启用 `channel-core.config.allowSessionFullAccess` 后，已配对的本人才能在自己的独立空闲私聊会话中请求 Full access 并再次确认。修改作用于后续回合，直到主动切回；使用 `/permission workspace-write` 从 Full access 恢复。其他会话的默认值不变。详见[设备配对与配置范围](notes/device-companion.md)。
 
-此功能默认关闭。在实例的 Profile 为 `channel-core` 原有 `config` 增加
-`temporaryPermissionPresets: [read-only, workspace-write]`（按所需选其中一项或两项），保留原有配置。只接受宿主当前目录中名称、沙箱模式匹配且审批为 `ask` 的原生预设；不支持 Full access 或 Auto。不自动调整宿主的审批策略。
+## 语音转写
 
-- 仅白名单本人在当前已有会话的私聊使用，绑定原账号、聊天、话题及会话。不会转给群聊、其他角色、定时任务或其他会话。普通消息、Web 和原生权限设置不继承该授权。
-- 这条消息按独立回合排队，5 分钟内开始才有效；一轮结束或取消后权利失效。重启或授权失效后，尚未开始的临时任务不会退回原模式执行。混入插话的后续步骤不会继承临时权限。
-- `workspace-write` 不附带额外可写目录。临时权限只用于本机，不适用于已经选定远端的会话或本轮的跨主机工具调用。临时回合不启动后台 Bash 或持久终端，依旧遵守 DSH 单次显式审批。
-- 按 DSH 0.3.0-rc.1 的执行主机契约核对并做模拟回归，未连接真实消息平台或远程主机。
+原有 `DSH_ASSISTANT_STT_URL` 和 `DSH_ASSISTANT_STT_CMD` 二选一的配置可继续使用。要优先使用宿主转写，需先装配 DSH 的 `speechToText` 服务并配置可用的提供商，再设置 `DSH_ASSISTANT_STT_NATIVE=1`。例如，官方 `@deepseek-ai/dsh-experimental-voice-input-bundle` 包含云端和本地方案。确认音频处理位置后再启用；仅启用 Web 麦克风不会自动开启聊天附件转写。
+
+原生转写接收 16 kHz 单声道 PCM16 WAV。输入格式不同（例如 Ogg）时，可将 `DSH_ASSISTANT_STT_FFMPEG` 指向本机 ffmpeg 可执行文件，由助手先转换。
+
+原生服务未启用、没有可用的提供商或音频格式不适用时，才使用已配置的兼容转写器。开始转写后发生错误不再把音频转交其他提供商；没有转写结果时仍保留原附件。

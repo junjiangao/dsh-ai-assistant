@@ -332,5 +332,5 @@ export function createWecomBotTransport({
 
 /** @param {string} message */
 function unknownAck(message) {
-  return Object.assign(new Error(message), { code: 'WECOM_ACK_UNKNOWN' });
+  return Object.assign(new Error(message), { code: 'WECOM_ACK_UNKNOWN', published: 'unknown' });
 }

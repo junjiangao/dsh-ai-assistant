@@ -13,11 +13,11 @@
 
 ## 后续工作边界
 
-- 规划与选型以[远程工作助理架构收敛评估](docs/design/upstream-alignment.md)为入口。先确认核心场景，再以独立 Profile 验证官方 IM Host、Connector、托管会话、交互与结果回传。先记录官方默认行为，再按验证发现补充最小扩展。
+- 规划与选型以[远程工作助理架构收敛评估](docs/design/upstream-alignment.md)为入口。按目标版本的 DSH 默认核心链路可用来设计，以源码契约和受影响的定向检查为依据。真实机器人、全平台联调和部署反馈不是重构前置；不得把设计假设写成实测结果。
 - 现有架构和历史设计用于理解行为、回归风险和迁移成本。`channel-core`、角色体系、设备配对、共享网关、投递账本及各自存储均可重新评估。无需为保留旧模块而增加抽象，也无需为接入上游而一次性重写。日常缺陷修复按实际影响处理。
 - 机器人、聊天、工作区、会话与智能体的对应关系由场景决定。允许多个插件协作，明确各次提交、命令和投递的作用范围与幂等行为。分别核对聊天准入、工具权限、历史与记忆可见范围、审批归属和结果去向。
 - 日常 IM 直接工作是产品目标。评估设备签名等增强措施时，区分日常工作和高权限操作。现有严格模式见[设备说明](docs/notes/device-companion.md)，不得静默降低既有实例的授权要求。
-- 评估、原型验证和生产迁移分别按任务授权执行。原型隔离实例目录、凭据、索引和 IM 存储。设计文档中的候选方案不代表已批准停用通道、迁移数据、修改运行实例或对外发送消息。
+- 开发和生产迁移分别按任务授权执行。[独立原生 IM 入口](docs/notes/native-im.md)隔离实例目录、机器人、凭据、索引和 IM 存储。设计文档中的候选方案不代表已批准停用通道、迁移数据、修改运行实例或对外发送消息。
 
 ## 当前实现与源码入口
 
@@ -30,9 +30,10 @@
 | `assistant-startup` | [启动入口](packages/assistant-startup/src/index.js)消费运行时模式并注册身份、执行一次性任务和聚合诊断，独立的[模型回退插件](packages/assistant-startup/src/model-fallback.js)接入宿主模型流。 |
 | `channel-core` | [插件入口](packages/channel-core/src/index.js)装配会话路由、收据、投递账本、限速、提问与审批，扩展注册表与通用会话策略。[入站](packages/channel-core/src/inbound.js)向 DSH 提交会话消息，[出站](packages/channel-core/src/outbound.js)消费宿主事件。 |
 | `channel-telegram` / `channel-wecom` / `channel-discord` | 实现 [Telegram](packages/channel-telegram/src/index.js)、[企业微信](packages/channel-wecom/src/index.js)和 [Discord](packages/channel-discord/src/index.js) 的传输、归一化、渲染和平台交互，通过 `channelCore.registerAdapter` 接入核心。 |
+| `assistant-native-im` | [独立入口](deploy/native-im.mjs)仅用于 `assistant-native`，复用 DSH 的 Connector、托管会话与输出；不与现有平台入口争用账号。 |
 | `assistant-ops-bridge` | [运维桥](packages/assistant-ops-bridge/src/index.js)通过扩展 API 注册 `/upgrade` 和确认回调，[管理器](packages/assistant-ops-bridge/src/manager.js)保留受限 argv 与升级状态文件契约。 |
 | `assistant-tasks` | [任务能力](packages/assistant-tasks/src/index.js)独立提供角色委派、结果读取与调度路由；通道为可选注入。 |
-| `assistant-stt` | [独立转写插件](packages/assistant-stt/src/index.js)可选接入核心入站转换与状态项，单独注册 doctor 探针；[转写器](packages/assistant-stt/src/transcriber.js)实现 HTTP / 本地命令。 |
+| `assistant-stt` | [独立转写插件](packages/assistant-stt/src/index.js)可选接入核心入站转换与状态项，单独注册 doctor 探针；显式启用时优先使用[原生转写](packages/assistant-stt/src/native.js)，[兼容转写器](packages/assistant-stt/src/transcriber.js)实现 HTTP / 本地命令。 |
 | `assistant-roles` | [中性角色服务](packages/assistant-roles/src/index.js)提供人格、工作区、Web 配置与会话作用域；可选接入核心命令。 |
 | `assistant-memory` | [记忆插件](packages/assistant-memory/src/index.js)提供长期记忆读写工具和动态提示词注入，从可选角色服务获取角色或任务记忆作用域。 |
 | `src/` / `deploy/` | [Rust CLI](src/main.rs)提供运维入口，[升级事务](src/upgrade_transaction.rs)负责切换、回滚和恢复。[安装脚本](deploy/install.sh)装配 Profile、实例文件与 [systemd 用户单元](deploy/systemd/dsh-assistant.service.in)，[升级脚本](deploy/upgrade.sh)负责运行时准备及 Profile 安装等步骤。 |

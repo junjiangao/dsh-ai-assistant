@@ -1,6 +1,36 @@
 import { readFileSync,readdirSync,statSync } from 'node:fs';
 import { join } from 'node:path';
 
+/**
+ * 只读宿主的工作目录与已提交预设，不恢复 Agent 或复制事件日志。
+ * 旧入口保存的 preset 只在宿主缺少投影时使用；投影显式为 null 不等于缺失。
+ * @param {any} ctx @param {string} sessionId @param {string} [fallbackPreset]
+ * @returns {Promise<{cwd?:string,agentPreset?:string}>}
+ */
+export async function readSessionMetadata(ctx, sessionId, fallbackPreset) {
+  const session = ctx.get('sessions')?.get?.(sessionId);
+  if (session) {
+    const presets = ctx.get('agentPresets');
+    const preset = presets?.presetForSession
+      ? presets.presetForSession(session) : fallbackPreset ?? session.header?.agentPreset;
+    return { cwd: session.header?.cwd, agentPreset: preset ?? undefined };
+  }
+  const query = ctx.get('sessionQuery');
+  if (!query?.observeSession) return { agentPreset: fallbackPreset };
+  let observation;
+  try { observation = await query.observeSession(sessionId); }
+  catch (error) {
+    // 旧会话已丢失时 /new 仍可从入口快照重新建会话。
+    if (/** @type {any} */ (error)?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return { agentPreset: fallbackPreset };
+    throw error;
+  }
+  try {
+    const values = observation.projections?.values;
+    const preset = values && 'agentPreset' in values ? values.agentPreset : fallbackPreset ?? observation.header?.agentPreset;
+    return { cwd: observation.header?.cwd, agentPreset: preset ?? undefined };
+  } finally { observation[Symbol.dispose](); }
+}
+
 /** 只读现有文件，提供绑定事实；作用域解释由 assistant-roles 唯一负责。 @param {string} dshHome */
 export function createSessionMetadataIndex(dshHome) {
   /** @type {Map<string,{stamp:string,value:any}>} */

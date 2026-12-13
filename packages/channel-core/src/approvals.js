@@ -5,7 +5,7 @@ const MAX_WAIT_MS = 600_000;
 /** @typedef {{nonce:string,sessionId:string,routeKey:string,route:any,owner?:string,timer?:ReturnType<typeof setTimeout>,signal?:AbortSignal,resolve:(outcome:ApprovalOutcome)=>void,settled:boolean,settle?:(outcome:ApprovalOutcome)=>boolean}} PendingApproval */
 
 /**
- * Telegram 审批桥：只在当前进程等待，旧进程的按钮不会恢复成有效授权。
+ * 消息通道审批桥：只在当前进程等待，旧进程的按钮不会恢复成有效授权。
  *
  * 认领范围只有本通道路由绑定的会话：没有路由（例如 Web 控制台直接开的会话）一律 `next()`，
  * 交还给 api-remotes/浏览器那一路的应答方，避免同一个审批被两边同时挂起。
@@ -24,7 +24,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     if (resolved === undefined) return await next();
     const route = resolved.route;
     const adapter = adapterFor(route.channel);
-    if (resolved.denied || adapter?.send === undefined || disposed) return 'unavailable';
+    if (resolved.denied || adapter?.send === undefined || (adapter.account ?? 'default') !== route.account || disposed) return 'unavailable';
     const nonce = randomBytes(12).toString('base64url');
     const data = (/** @type {'y'|'n'} */ decision) => `ap:${nonce}:${decision}`;
     /** @type {PendingApproval} */
@@ -63,7 +63,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
       if (entry.settled) return;
       const task = resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n';
       const sent = await sendDirect(route, task + `⚠️ 请求批准：${tool}\n${reason}\n\n仅批准本次操作。\n编号 ap-${nonce}`, {
-        buttons: [[{ label: '批准一次', data: data('y') }, { label: '拒绝', data: data('n') }]]
+        owner: entry.owner, buttons: [[{ label: '批准一次', data: data('y') }, { label: '拒绝', data: data('n') }]]
       });
       if (sent?.messageId === undefined) settle('unavailable');
     }).catch(() => {
@@ -97,7 +97,7 @@ export function createApprovals({ resolveRoute, adapterFor, sendDirect, timeoutM
     }
     entry.settle?.(match[2] === 'y' ? 'allowed-once' : 'rejected');
     await adapter?.ackCallback?.(event.callback.id, match[2] === 'y' ? '已批准一次' : '已拒绝');
-    await sendDirect(entry.route, match[2] === 'y' ? '✅ 已批准本次操作。' : '⛔ 已拒绝本次操作。');
+    await sendDirect(entry.route, match[2] === 'y' ? '✅ 已批准本次操作。' : '⛔ 已拒绝本次操作。', { owner });
     return { handled: true, detail: 'approval-decided' };
   }
 

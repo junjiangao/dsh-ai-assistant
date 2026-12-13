@@ -1,6 +1,7 @@
 import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { registerHistorySearch } from './history.js';
 import { memoryAudience } from './audience.js';
 import { hindsightConfig, installHindsight } from './hindsight.js';
 import { resolveMemoryConfig } from './config.js';
@@ -64,6 +65,7 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.provide('assistantMemory', {
     version: VERSION,
+    historySearch: registerHistorySearch(ctx, id => !audience(id, true).shared),
     /** @param {string} id */
     scopeLabel(id) {
       const { label, shared } = audience(id, true);

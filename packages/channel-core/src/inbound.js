@@ -1,5 +1,5 @@
 import { devicePolicyChat, isDeviceInput } from './device-gate.js';
-import { entrySessionBinding, entrySessionRequest, roleWorkspaceDir } from './entry-session.js';
+import { entryRequestId, entrySessionBinding, entrySessionRequest, roleWorkspaceDir, submitEntry } from './entry-session.js';
 import { createHash } from 'node:crypto';
 import { assertInboundEvent } from './protocol.js';
 import { routeKey, truncate } from './util.js';
@@ -84,7 +84,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
   async function settle(event, status, extra = {}, digest = contentDigest(event)) {
     const stores = storeFor(event.channel);
     await stores.receipts.add(receiptKey(event), digest);
-    const advanced = isDeviceInput(event) ? {advanced:false} : await stores.cursor.advance(event.nextCursor);
+    const advanced = isDeviceInput(event) ? {advanced:false} : await stores.cursor.advance(event.nextCursor, event.account);
     audit.record('inbound', {
       channel: event.channel,
       account: event.account,
@@ -129,7 +129,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       if (previous !== undefined && previous !== digest) {
         logger.warn(`channel-core: 重复事件 ${key} 的内容与首次落盘不一致（首次 ${previous}，本次 ${digest}），保留首次记录`);
       }
-      if (!isDeviceInput(event)) await stores.cursor.advance(event.nextCursor);
+      if (!isDeviceInput(event)) await stores.cursor.advance(event.nextCursor, event.account);
       logger.debug(`channel-core: 重复事件 ${key}，已忽略`);
       return { status: 'duplicate' };
     }
@@ -144,7 +144,10 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
 
     if (admitPlatform && !(await admitPlatform(event))) return await settleEvent('accepted', { detail: 'platform-filtered' });
     if (event.otherBotCommand) return await settleEvent('accepted', { detail: 'other-bot-command' });
-    const command = event.command ?? commands.parse(event.text);
+    // Buttons have a single owner. A platform's accompanying text is never a command
+    // or a new prompt, even when the callback has already expired.
+    if (event.kind === 'callback' && !event.callback) return await settleEvent('accepted', { detail: 'callback-unhandled' });
+    const command = event.callback === undefined ? event.command ?? commands.parse(event.text) : undefined;
     if (event.callback === undefined) {
       const claim = claimGroup?.(event, command !== undefined || event.unrecognizedCommand === true);
       if (claim !== undefined) {
@@ -157,13 +160,14 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     const rk = selected?.key ?? routeKey(event);
     const route = { channel: event.channel, account: event.account, chatId: event.chatId, ...(event.threadId === undefined ? {} : { threadId: event.threadId }) };
 
-    const platformText = await platformCommand?.(event);
+    const platformText = event.callback === undefined ? await platformCommand?.(event) : undefined;
     if (isAuthorized && !isAuthorized(event)) return await settleEvent('denied');
     if (platformText !== undefined) {
       await notice?.(route, platformText);
       return await settleEvent('command', { detail: 'platform-command' });
     }
 
+    const requestId = entryRequestId(event);
     // 3. 命令拦截：不进模型上下文。
     const promptMode = /** @type {'queue'|'steer'|undefined} */ (
       command && (command.name === 'queue' || command.name === 'steer') &&
@@ -175,7 +179,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       if (command.name === 'plan' && event.attachments?.length && command.args !== 'off' && stores.routes.get(rk)) {
         await prepareAttachments?.(event);
         const planEvent = { ...event, text:command.args };
-        try { await transformInbound?.(planEvent, {requestId:`${event.channel}:${event.rawId}`,sessionId:stores.routes.get(rk)?.sessionId}); }
+        try { await transformInbound?.(planEvent, {requestId,sessionId:stores.routes.get(rk)?.sessionId}); }
         catch (error) { return {status:'failed',error}; }
         if (isAuthorized && !isAuthorized(event)) return await settleEvent('denied');
         command.args = (composeContent(planEvent, config.maxPromptChars, undefined) ?? [])
@@ -184,7 +188,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
       const handled = await commands.handle({ ...event, command }, { route, routeKey: rk, stores, role: selected?.role });
       if (handled.handled) return await settleEvent('command', { detail: command.name });
     }
-    if (command === undefined && event.unrecognizedCommand) {
+    if (event.callback === undefined && command === undefined && event.unrecognizedCommand) {
       await notice?.(route, '未识别该命令。发 /help 查看列表。');
       return await settleEvent('command', { detail: 'unknown-command' });
     }
@@ -211,7 +215,6 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
     if (event.callback !== undefined) return await settleEvent('accepted', { detail: 'callback-unhandled' });
     if (selected?.invalid) return await rejectRole(event, route, '角色绑定引用了不存在的角色。', digest);
 
-    const requestId = `${event.channel}:${event.rawId}`;
     const display = entryPolicy?.(route);
     const requestedMode = promptMode ?? display?.policy.input ?? 'queue';
     const steeringActive = requestedMode === 'steer' && (hasActiveTurn?.(rk) ?? false);
@@ -357,7 +360,7 @@ export function createInbound({ sessionAllowed=()=>true,config, isAuthorized, tr
             trackedReactionSession = sessionId;
           }
           rememberInput?.(sessionId, requestId, event);
-          await sessionController.prompt({ sessionId, content, requestId, mode: inserting ? 'steer' : 'queue' }, new AbortController().signal);
+          await submitEntry(sessionController, event, { sessionId, content, requestId, mode: inserting ? 'steer' : 'queue' });
           submitted = true;
           failure = undefined;
           break;

@@ -39,7 +39,7 @@ import { shortId } from './util.js';
  * @param {(channel: string) => import('./protocol.js').ChannelAdapter | undefined} deps.adapterFor
  * @param {() => { answer: (agent: any, callId: string, batch: { answers: Answer[] }) => boolean } | undefined} deps.userQuestions
  * @param {{ resolveAgent: (sessionId: string) => Promise<{ agent?: any, error?: any }> }} deps.sessionController
- * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { throws?: boolean, buttons?: import('./protocol.js').Button[][] }) => Promise<{ messageId?: string }>} deps.sendDirect
+ * @param {(chat: { channel: string, chatId: string, threadId?: string }, text: string, options?: { owner?:string, throws?: boolean, buttons?: import('./protocol.js').Button[][] }) => Promise<{ messageId?: string }>} deps.sendDirect
  */
 export function createQuestions({ sessionAllowed=()=>true,config, clock, logger, audit, resolveRoute, adapterFor, userQuestions, sessionController, sendDirect }) {
   /** @type {Map<string, ActiveQuestion>} */
@@ -65,7 +65,9 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
     const timed = request.wait?.timed === true;
     /** @type {import('./stores.js').PendingQuestion} */
     const record = {
-      id: callId ?? shortId('q-'),
+      // Tool call IDs are scoped to a session, not a bot or a workspace.
+      // Keep the original callId separately for DSH late answers.
+      id: callId === undefined ? shortId('q-') : JSON.stringify([sessionId, callId]),
       routeKey: resolved.routeKey,
       ...(resolved.owner === undefined ? {} : { owner: resolved.owner }),
       sessionId,
@@ -86,10 +88,17 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
 
     const chat = chatOf(record);
     const rendered = renderQuestions(record);
-    const sent = await sendDirect(chat, (resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n') + rendered.text, { buttons: rendered.buttons });
-    if (sent.messageId === undefined) {
-      logger.warn(`channel-core: 提问消息未能投递（${record.routeKey}），交还给下一个应答方`);
-      return await next();
+    let sent;
+    try {
+      sent = await sendDirect(chat, (resolved.taskId === undefined ? '' : '任务 ' + resolved.taskId + '\n') + rendered.text,
+        { owner: record.owner, buttons: rendered.buttons, throws: true });
+    } catch (error) {
+      // Only a definite platform rejection permits another answerer. Otherwise
+      // Web could ask a second time after an IM send whose ACK was lost.
+      if (/** @type {any} */ (error)?.published === 'no') return await next();
+    }
+    if (sent?.messageId === undefined) {
+      throw userQuestionError('提问回执未确认，请在原会话核对。', 'PROVIDER_ERROR');
     }
     record.messageId = sent.messageId;
     await resolved.stores.approvals.put(record);
@@ -161,7 +170,10 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
     const decoded = event.callback === undefined ? undefined : decodeCallback(event.callback.data);
     const keys = new Set([route.routeKey, ...(route.extraRouteKeys ?? [])]);
     const pending = [...keys].flatMap((key) => route.stores.approvals.pendingForRoute(key));
-    const owned = pending.filter(record=>sessionAllowed(record.sessionId) && (record.owner===undefined || record.owner===event.userId));
+    const owned = pending.filter(record => sessionAllowed(record.sessionId) &&
+      record.channel === event.channel && record.account === event.account &&
+      record.chatId === event.chatId && record.threadId === event.threadId &&
+      (record.owner === undefined || record.owner === event.userId));
     if (event.callback !== undefined) {
       if (decoded === undefined) return { handled: false };
       const match = owned.find((record) => record.shortId === decoded.recordShortId);
@@ -355,7 +367,7 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
    */
   async function redrawQuestion(record) {
     const adapter = adapterFor(record.channel);
-    if (adapter === undefined || record.messageId === undefined) return;
+    if (adapter === undefined || (adapter.account ?? 'default') !== record.account || record.messageId === undefined) return;
     const rendered = renderQuestions(record);
     try {
       await adapter.edit(chatOf(record), record.messageId, rendered.text, { buttons: rendered.buttons });
@@ -433,7 +445,7 @@ export function createQuestions({ sessionAllowed=()=>true,config, clock, logger,
    */
   async function editQuestionMessage(record, text) {
     const adapter = adapterFor(record.channel);
-    if (adapter === undefined || record.messageId === undefined) return;
+    if (adapter === undefined || (adapter.account ?? 'default') !== record.account || record.messageId === undefined) return;
     try {
       await adapter.edit(chatOf(record), record.messageId, text, {});
     } catch (error) {
@@ -593,10 +605,10 @@ export function userQuestionError(message, code) {
 
 /**
  * @param {import('./stores.js').PendingQuestion} record
- * @returns {{ channel: string, chatId: string, threadId?: string }}
+ * @returns {{ channel: string, account: string, chatId: string, threadId?: string }}
  */
 function chatOf(record) {
-  return { channel: record.channel, chatId: record.chatId, ...(record.threadId === undefined ? {} : { threadId: record.threadId }) };
+  return { channel: record.channel, account: record.account, chatId: record.chatId, ...(record.threadId === undefined ? {} : { threadId: record.threadId }) };
 }
 
 /**

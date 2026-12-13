@@ -1,3 +1,5 @@
+import { stageDevicePrompt } from './device-gate.js';
+
 /** @typedef {import('@junjiangao/assistant-runtime/role-types').AssistantRole} Role */
 /** @typedef {import('./protocol.js').InboundEvent} Event */
 
@@ -22,4 +24,23 @@ export function entrySessionBinding(event, created, requestedCwd) {
     ...(event.chatType === undefined ? {} : { chatType: event.chatType }),
     ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
     ...(event.topic?.name === undefined ? {} : { topic: event.topic.name }) };
+}
+
+/** DSH deduplicates inside a session. Keep existing request IDs across upgrades:
+ * account isolation belongs to the route and receipt, not a second prompt queue.
+ * @param {Event} event @param {boolean} [retry] */
+export function entryRequestId(event, retry = false) {
+  return retry ? 'retry:' + JSON.stringify([event.channel, event.account, event.rawId])
+    : event.channel + ':' + event.rawId;
+}
+
+/** The only prompt boundary for normal messages, steering and explicit /retry.
+ * Stage the original signed event immediately before entering DSH; never reconstruct
+ * device authority from a stored message or a delivery receipt.
+ * @param {{prompt:(request:any, signal:AbortSignal)=>Promise<unknown>}} controller
+ * @param {Event} event
+ * @param {{sessionId:string, requestId:string, content:unknown, mode:'queue'|'steer'}} request */
+export async function submitEntry(controller, event, request) {
+  stageDevicePrompt(event, request.sessionId, request.requestId);
+  return await controller.prompt(request, new AbortController().signal);
 }

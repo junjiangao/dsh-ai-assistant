@@ -100,6 +100,21 @@ test('主会话按 ID 汇总完成和失败结果，其他会话及子任务无�
     assert.deepEqual(firstRun.spec.prompt, [{ type: 'text', text: '角色职责：核验资料来源\n\n任务：对比文档' }]);
     assert.match(firstRun.spec.label, /^资料员 /u);
     const child = { id: firstRun.spec.childId };
+    fake.ctx.provide('jobs', {
+      list(owner) {
+        if (owner !== child.id) return [];
+        return [{owner, status: 'running', label: '仅限子会话'}, {owner, status: 'stopping'},
+          {owner, status: 'completed'}, {status: 'running'}];
+      }
+    });
+    const running = read.execute(request, exec).results;
+    assert.equal(running[0].activeJobs, 2);
+    assert.equal(running[1].activeJobs, undefined);
+    const row = fake.ctx.get('assistantTasks').recentRuns().find(item => item.id === task);
+    await host.ingest(inboundEvent({ command: { name: 'task', args: 'status ' + task } }));
+    assert.match(row.outcome.execution, /2 个后台作业未结束/u);
+    assert.ok(adapter.lastText().includes(row.outcome.execution));
+    assert.doesNotMatch(JSON.stringify([running, row, adapter.lastText()]), /仅限子会话/u);
     assert.throws(() => read.execute(request, { agent: child }), /原会话/u);
     assert.throws(() => delegate.execute(args, { agent: child, callId: 'child-delegate' }), /授权/u);
     firstRun.result.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '已核验资料' }] });

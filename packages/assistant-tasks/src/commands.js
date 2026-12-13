@@ -11,7 +11,7 @@ export function createTaskCommand({tasks,roles,core,reviewCount}) {
     const enabled=tasks !== undefined && agentRouting?.enabled;
     const owned = enabled ? tasks.list(context.route, event.userId) : [];
     if (action === 'list' || action === undefined) {
-      const rows=owned.slice(-10).reverse().map(describeTask);
+      const rows=owned.slice(-10).reverse().map(task => describeTask(task, tasks.activeJobCount(task)));
       const count=reviewCount(route,event.userId,command.sessionId ? roles.workspaces.get(command.sessionId)?.roleId : undefined);
       if(count)rows.unshift('本入口有 '+count+' 个定时任务的投递待核对，请检查调度目标和入口归属。');
       return rows.join('\n') || (enabled ? '当前话题没有后台任务。' : '当前未配置后台委派。');
@@ -28,7 +28,7 @@ export function createTaskCommand({tasks,roles,core,reviewCount}) {
     const task = owned.find((item) => item.id === reference);
     if (task === undefined) return '当前话题未找到该任务。';
     if (action === 'status') {
-      return describeTask(task) +
+      return describeTask(task, tasks.activeJobCount(task)) +
         (task.delivery === 'partial' || task.delivery === 'rejected' ? '\n只续发明确未达的分段：/task retry '+task.id : '') +
         (task.role.cwd ? '\n工作区 ' + task.role.cwd : '') + (task.result ? '\n' + task.result : '');
     }

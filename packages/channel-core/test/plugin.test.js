@@ -254,3 +254,23 @@ describe('入站管线', () => {
     }
   });
 });
+it('具名企微账号回执未知后可查，查询和补发命令不重新开始工作', async t => {
+  const { fake, core } = await startCore({ owners: { reports: ['7'] } });
+  t.after(() => fake.dispose());
+  const { adapter, failNextSend, outbox } = createFakeAdapter({ id: 'reports' });
+  adapter.account = 'daily';
+  adapter.capabilities = { edit: false };
+  const host = core.registerAdapter(adapter);
+  await adapter.start(host);
+  const ingest = text => host.ingest(inboundEvent({ channel: 'reports', account: 'daily', text }));
+  const { sessionId } = await ingest('列出今天的进度');
+  failNextSend(Object.assign(Error('未确认'), { published: 'unknown' }));
+  fake.appendSessionEvent(sessionId, { type: 'turn/start', data: { turn: 0 } });
+  fake.appendSessionEvent(sessionId, { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } });
+  await eventually(() => core.inFlightCount() === 0);
+  await ingest('/delivery status');
+  await ingest('/delivery retry');
+  assert.equal(fake.prompts.length, 1);
+  assert.equal(outbox.length, 2);
+  assert.ok(outbox.every(row => row.text.includes('回执待核对') && row.text.includes('未重发正文')));
+});

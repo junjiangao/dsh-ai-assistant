@@ -1,5 +1,5 @@
 import { taskOutcome } from './outcomes.js';
-import { createSessionMetadataIndex } from '@junjiangao/assistant-runtime/session-metadata';
+import { createSessionMetadataIndex, readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
 import { join } from 'node:path';
 import { createTasks } from './tasks.js';
 import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
@@ -39,28 +39,11 @@ export function apply(ctx) {
     isReachable:async task=>task.route.channel!=='web' && await core()?.isRouteReachable(task.route)===true,
     send:(task,text)=>{const channel=core();if(!channel)throw new Error('消息核心不可用');return channel.sendMessage(task.route,text,{throws:true,owner:task.owner,task:{childId:task.childId,receiptId:task.receiptId}});},
     prepareWorkspace:role=>roleWorkspaces.prepare(role,join(runtime.dshHome,'workspace')),
-    attachWorkspace:(id,role,cwd)=>roleWorkspaces.record(id,role,cwd)});
+    attachWorkspace:async(id,role,cwd)=>roleWorkspaces.record(id,role,cwd,{preset:(await readSessionMetadata(ctx,id)).agentPreset})});
   // No periodic task starts before a split worker has claimed and checked its fence.
   if(process.env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET!==undefined) {
     tasks.setUpgradeFenced(core()?.gatewayWorkerStatus?.()?.state!=='active');
   }
-  /**
-   * 会话自身的元数据：header 里的 `cwd` 与宿主的当前 preset 投影（`dsh-session/src/types.ts` 的 SessionWireHeader）。
-   * 归档迁移靠它保留原会话的实际目录与 preset，而不是回退到角色配置的默认值。
-   * @param {string} sessionId
-   * @returns {{ cwd?: string, agentPreset?: string }}
-   */
-  function sessionMetaOf(sessionId) {
-    const session = /** @type {any} */ (ctx.get('sessions'))?.get?.(sessionId);
-    const header = session?.header;
-    if (header === undefined || header === null) return {};
-    const preset = ctx.get('agentPresets')?.presetForSession?.(session) ?? header.agentPreset;
-    return {
-      ...(typeof header.cwd === 'string' && header.cwd !== '' ? { cwd: header.cwd } : {}),
-      ...(typeof preset === 'string' && preset !== '' ? { agentPreset: preset } : {})
-    };
-  }
-
   // 定时任务 → 物理聊天入口。宿主的 schedule 只认识会话，不认识聊天；这张表补上那一层。
   const scheduleRoutes = createScheduleRoutes({
     dir: config.channelsDir,
@@ -72,7 +55,7 @@ export function apply(ctx) {
     archivedSessionIds: () => /** @type {any} */ (ctx.get('workspaceRegistry'))?.archivedSessionIds ?? [],
     cwdOf: (sessionId) => roleWorkspaces.get(sessionId)?.cwd,
     workspaceRoleId: (sessionId) => roleWorkspaces.get(sessionId)?.roleId,
-    sessionMeta: sessionMetaOf,
+    sessionMeta: sessionId => readSessionMetadata(ctx,sessionId),
     roleOf: (roleId) => agentRouting.roles.get(roleId),
     send: (chat, text, owner) => core()?.sendMessage(chat,text,{owner}) ?? Promise.resolve()
   });
@@ -105,7 +88,7 @@ export function apply(ctx) {
     const target = task.target;
     const targetSessionId = target.kind === 'session' || target.kind === 'new_once' ? target.sessionId : undefined;
     const roleId = roleWorkspaces.get(sessionId)?.roleId;
-    const meta = sessionMetaOf(sessionId);
+    const meta = await readSessionMetadata(ctx, sessionId);
     await scheduleRoutes?.bind(task.id, {
       channel: origin.route.channel,
       account: origin.route.account,
@@ -134,7 +117,7 @@ export function apply(ctx) {
   let reconcileDirty = false;
   function reconcileScheduleRoutes() {
     const service = /** @type {any} */ (ctx.get('schedule'));
-    if (closing || typeof service?.list !== 'function' || scheduleRoutes === undefined) return Promise.resolve(undefined);
+    if (closing || (!service?.catalog && !service?.list)) return Promise.resolve(undefined);
     if (reconcileTask !== undefined) {
       reconcileDirty = true;
       return reconcileTask;
@@ -143,7 +126,7 @@ export function apply(ctx) {
       try {
         do {
           reconcileDirty = false;
-          // 分页拉全量：只读第一页会把页外任务当成已删除，进而清掉它们的路由记录。
+          // 单次读取 DSH 的目录快照，旧宿主才需要逐页读取。
           const page = await listAllSchedules(service);
           await scheduleRoutes.reconcile(async () => ({ items: page.tasks, complete: page.complete }));
         } while (reconcileDirty && !closing);
@@ -214,8 +197,8 @@ export function apply(ctx) {
         // Persist the observed scope without changing the existing schedule ledger schema.
         roles.resolveSessionScope(id);
         const role=agentRouting.roles.get(binding.roleId);
-        const cwd=sessionMetaOf(id).cwd ?? binding.cwd;
-        if(role && cwd)void track(roleWorkspaces.record(id,role,cwd)).catch(error=>logger.warn('调度会话工作区快照失败：'+String(error)));
+        const cwd=session.header?.cwd ?? binding.cwd;
+        if(role && cwd)void track(roleWorkspaces.record(id,role,cwd,{preset:session.header?.agentPreset ?? binding.preset})).catch(error=>logger.warn('调度会话工作区快照失败：'+String(error)));
       }
     }
     const remember=(/** @type {string} */ callId,/** @type {string} */ name)=>{if(toolCallNames.size>=500)toolCallNames.clear();toolCallNames.set(JSON.stringify([id,callId]),name);};
@@ -228,7 +211,7 @@ export function apply(ctx) {
   },{global:true});
   const service={...tasks,upgradeIdle:()=>tasks.upgradeIdle() && pending.size===0,forSession:scheduleRoutes.forSession,roleOfSession:(/** @type {string} */ id)=>tasks.findChild(id)?.role,
     recentRuns:()=>tasks.recent().map(task=>({id:task.id,role:task.role.id,cwd:task.role.cwd,route:routeKeyOf(task.route),
-      state:task.state,delivery:task.delivery,dependsOn:task.dependsOn,stopReason:task.stopReason,outcome:taskOutcome(task)})),
+      state:task.state,delivery:task.delivery,dependsOn:task.dependsOn,stopReason:task.stopReason,outcome:taskOutcome(task,tasks.activeJobCount(task))})),
     schedules:scheduleRoutes};
   ctx.provide('assistantTasks',service);
   /** @param {unknown} id */

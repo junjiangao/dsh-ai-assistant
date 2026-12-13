@@ -14,6 +14,7 @@ export async function deliverSegments({ segments, save, send }) {
     await save();
     try {
       const result = await send(part);
+      if (typeof result?.messageId !== 'string') throw Object.assign(Error('缺少平台回执'), { published: 'unknown' });
       part.messageId = result.messageId;
       if ('messageIds' in result && Array.isArray(result.messageIds)) part.messageIds = result.messageIds;
       part.status = 'sent';
@@ -43,8 +44,8 @@ export async function deliverSegments({ segments, save, send }) {
         return await deliverSegments({ segments, save, send });
       }
       part.status = state === 'no' ? 'pending' : 'unknown';
-      part.error = limited ? '平台限流'
-        : state === 'unknown' ? '平台回执未确认'
+      part.error = state === 'unknown' ? '平台回执未确认'
+        : limited ? '平台限流'
           : code === undefined ? '平台拒绝（未发布）' : '平台拒绝 · ' + code;
       await save();
       throw error;
@@ -75,10 +76,33 @@ export async function sendSegment(adapter, chat, pacer, key, part) {
     if (!upload || !path) throw new Error('文件投递能力不可用');
     return await pacer.run(key, () => upload(chat, { path, caption: part.caption }));
   }
+  const options = {
+    ...(adapter.splitFinal ? { markdown: true } : {}),
+    ...(part.proactive ? { proactive: true } : {})
+  };
   const messageId = part.editId;
   if (messageId) {
-    await pacer.run(key, () => adapter.edit(chat, messageId, part.text ?? '', { markdown: true }));
+    await pacer.run(key, () => adapter.edit(chat, messageId, part.text ?? '', options));
     return { messageId };
   }
-  return await pacer.run(key, () => adapter.send(chat, part.text ?? '', { markdown: true }));
+  return await pacer.run(key, () => adapter.send(chat, part.text ?? '', options));
+}
+
+/** A transport with native albums can combine only homogeneous photos or videos.
+ * Other kinds remain individual, receipted uploads.
+ * @param {Array<{path:string, description?:string}>} files
+ * @param {boolean} albums
+ * @returns {Segment[]} */
+export function mediaSegments(files, albums) {
+  const kinds = files.map(file => /\.(jpe?g|png|webp)$/iu.test(file.path) ? 'photo'
+    : /\.(mp4|mov)$/iu.test(file.path) ? 'video' : 'file');
+  const size = albums && kinds[0] !== 'file' && kinds.every(kind => kind === kinds[0]) ? 10 : 1;
+  /** @type {Segment[]} */
+  const segments = [];
+  for (let offset = 0; offset < files.length; offset += size) {
+    const group = files.slice(offset, offset + size).map(file => ({ path: file.path, caption: file.description }));
+    segments.push(group.length === 1 ? { kind: 'file', ...group[0], status: 'pending' }
+      : { kind: 'album', files: group, status: 'pending' });
+  }
+  return segments;
 }

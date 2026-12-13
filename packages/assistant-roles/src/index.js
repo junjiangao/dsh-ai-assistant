@@ -1,3 +1,4 @@
+import { readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
 import { join } from 'node:path';
 import { legacyPluginConfig } from '@junjiangao/assistant-runtime/legacy-config';
 import { canonicalWorkspacePath,ensureWorkspace } from '@junjiangao/assistant-runtime/workspace';
@@ -43,10 +44,13 @@ export function apply(ctx,rawConfig={}) {
   async function sessionMatches(id,role,actualCwd) {
     const cwd=workspaces.prepare(role,workspaceDir),saved=workspaces.get(id);
     if(saved)return saved.cwd===cwd && saved.roleId===role.id;
-    if(actualCwd===undefined)actualCwd=(await ctx.get('sessionController').list({},new AbortController().signal)).items?.find((/** @type {any} */ item)=>item.sessionId===id)?.cwd;
+    // 旧记录没有角色快照时只查询该会话，不枚举整个工作区或唤醒 Agent。
+    const meta=await readSessionMetadata(ctx,id);
+    actualCwd=meta.cwd ?? actualCwd;
     if(typeof actualCwd!=='string' || canonicalWorkspacePath(actualCwd)!==cwd)return false;
-    const {persona:_persona,...historical}=role;
-    await workspaces.record(id,historical,cwd);return true;
+    // 今日角色的预设和人格不是历史会话的创建事实。
+    const {persona:_persona,preset:_preset,...historical}=role;
+    await workspaces.record(id,historical,cwd,{preset:meta.agentPreset});return true;
   }
   const scope=createRoleScopeResolver({dshHome,enabled:()=>routing.enabled,role:id=>routing.roles.get(id),snapshot:id=>workspaces.get(id),
     task:id=>ctx.get('assistantTasks')?.findChild?.(id),

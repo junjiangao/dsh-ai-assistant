@@ -60,7 +60,7 @@ async function harness({ channel = 'telegram', editIntervalMs = 20, maxMessageCh
     pacer,
     resolveRoute,
     adapterFor: (id) => (id === channel ? adapter.adapter : undefined),
-    allRoutes, entryPolicy, reactions,
+    allRoutes, entryPolicy, reactions, storeFor: () => stores,
     ...(sessionAllowed === undefined ? {} : { sessionAllowed }),
     ...(authorize === undefined ? {} : { authorize }),
     ...(isAuthorized === undefined ? {} : { isAuthorized })
@@ -850,4 +850,63 @@ it('实时长回合按起止序号分批读取，不受恢复扫描上限或后�
   await h.outbound.onSessionEvent(session,rows.at(-1));
   assert.equal(cursor,first+rows.length);
   assert.equal(h.adapter.lastText(),'本轮结论');
+});
+
+it('Discord 终稿已送达的首段、未确认的续段均不随回合重放而重发', async () => {
+  const h = await harness({ channel: 'discord' });
+  h.adapter.adapter.splitFinal = () => ['正文', '续段'];
+  const sent = [];
+  h.adapter.adapter.send = async (_chat, text) => {
+    sent.push(text);
+    if (sent.length === 2) throw Object.assign(Error('未确认'), { published: 'unknown' });
+    return { messageId: 'first' };
+  };
+  const replay = async () => {
+    await h.sessionEvent('session-1', { type: 'turn/start', data: { turn: 1 } });
+    await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1 } });
+  };
+  await replay();
+  await replay();
+  await h.outbound.recoverInterrupted();
+  assert.deepEqual(sent, ['正文', '（2/2）\n续段']);
+  const entries = h.stores.ledger.all();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].abandonReason, 'final-ack-unknown');
+  assert.deepEqual(entries[0].segments.map(part => part.status), ['sent', 'unknown']);
+});
+
+it('企微原生回复只负责第一段，后续主动消息复用同一份分段回执', async () => {
+  const h = await harness({ channel: 'wecom' });
+  const sent = [];
+  const reply = { mode: 'stream', update() {}, async finish(text) {
+    sent.push(['native', text]);
+    return { messageId: 'native-1' };
+  } };
+  h.adapter.adapter.openReply = () => reply;
+  h.adapter.adapter.splitFinal = () => ['首段', '后续'];
+  h.adapter.adapter.send = async (_chat, text, options) => {
+    sent.push([options.proactive, text]);
+    return { messageId: 'send-2' };
+  };
+  h.outbound.trackReply('session-1', 'request', reply);
+  h.outbound.onInputClaim({ agent: { id: 'session-1' }, turn: 1,
+    message: { source: { kind: 'user', rpcId: 'request' } } });
+  await h.sessionEvent('session-1', { type: 'turn/end', data: { turn: 1 } });
+  assert.deepEqual(sent, [['native', '首段'], [true, '（2/2）\n后续']]);
+  const entry = h.stores.ledger.findByTurn('session-1', 1);
+  assert.equal(entry.state, 'final');
+  assert.deepEqual(entry.messageIds, ['native-1', 'send-2']);
+});
+
+it('任务按平台拆段，重读已送达记录不重新切分和发布', async () => {
+  const h = await harness({ channel: 'discord' });
+  const route = { channel: 'discord', account: 'default', chatId: '42', threadId: 'topic' };
+  const task = { childId: 'child-2' };
+  let plans = 0;
+  h.adapter.adapter.splitFinal = text => { plans++; return [text.slice(0, 2), text.slice(2)]; };
+  const receipt = await h.outbound.sendDirect(route, '报告完成', { task, owner: '7' });
+  assert.equal(receipt.delivery, 'sent');
+  assert.equal((await h.outbound.sendDirect(route, '报告完成', { task, owner: '7' })).delivery, 'sent');
+  assert.equal(plans, 1);
+  assert.deepEqual(h.adapter.outbox.map(row => [row.threadId, row.text]), [['topic', '报告'], ['topic', '（2/2）\n完成']]);
 });

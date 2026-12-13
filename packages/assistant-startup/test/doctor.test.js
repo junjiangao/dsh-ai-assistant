@@ -193,3 +193,22 @@ describe('doctor', () => {
     assert.match(wecom?.detail ?? '', /ECONNREFUSED/u);
   });
 });
+
+it('只读核对原生模型重试、不同备用路由和搜索状态，不发起推理或索引查询', async () => {
+  const fixture = healthyHome();
+  const current = { provider: 'p', model: 'a' };
+  const services = {
+    agentDefaultModel: { currentSelection: () => current },
+    llm: { providerRetryPolicy: () => ({ mode: 'normal', maxRetries: 3 }) },
+    loader: { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm-retry' }, fiber: { uid: 1 } }] },
+    assistantModelFallback: { providers: () => [current, { provider: 'p', model: 'b' }] },
+    assistantMemory: { historySearch: () => true },
+    sessionQuery: { searchEvents() { assert.fail('不可查询私有数据'); } }
+  };
+  const report = await runDoctor({
+    ctx: { get: key => services[key] ?? fixture.ctx.get(key) },
+    config: { dshHome: fixture.home, probeTimeoutMs: 1000 }, env: fixture.env, now: fixture.now
+  });
+  assert.match(report.text, /最多重试 3 次.*1 条备用路由/u);
+  assert.match(report.text, /当前私有会话的 DSH 搜索/u);
+});

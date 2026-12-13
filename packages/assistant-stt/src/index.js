@@ -1,5 +1,6 @@
 import { accessSync, constants } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { speechRoute } from './native.js';
 import { createTranscriber, resolveSttConfig } from './transcriber.js';
 
 export const name='assistant-stt';
@@ -54,20 +55,43 @@ function legacyConfig(ctx) {
   return {};
 }
 
+/** @param {string} command */
+function executable(command) {
+  const candidates = isAbsolute(command) || command.includes('/') ? [command]
+    : (process.env.PATH ?? '').split(delimiter).map(dir => join(dir, command));
+  return candidates.some(path => { try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
+}
+
+/** @param {ReturnType<ReturnType<typeof speechRoute>['status']>} state */
+function describeRoute(state) {
+  const { native, fallback } = state;
+  if (!native.configured) return fallback === 'off' ? '未启用' : fallback;
+  const provider = !native.available ? '未装配' : !native.ready ? '提供方未就绪'
+    : native.provider + (native.location === 'cloud' ? '（云端）' : '（本机）');
+  return 'DSH ' + provider + (fallback === 'off' ? '' : '；补充：' + fallback);
+}
+
 /** @param {any} ctx @param {Record<string,unknown>} [rawConfig] */
 export function apply(ctx,rawConfig={}) {
   const runtime=ctx.get('assistantRuntime');
   const logger={info:(/** @type {string} */ text)=>ctx.logger.info(text),warn:(/** @type {string} */ text)=>ctx.logger.warn(text)};
   const config=()=>resolveSttConfig(process.env,{...legacyConfig(ctx),...rawConfig});
-  const engine=()=>createTranscriber({config:config(),logger});
+  const engine=(selected=config())=>speechRoute({
+    config:selected,speech:()=>ctx.get('speechToText'),fallback:createTranscriber({config:selected,logger})
+  });
   if(runtime.mode==='doctor')ctx.effect(()=>runtime.registerDoctorCheck({id:'assistant.stt',label:'语音转写',network:false,run:()=>{
     try {
       const selected=config();
+      if(selected.native){
+        const state=engine(selected).status();
+        const problems=[];
+        if(selected.ffmpeg && !executable(selected.ffmpeg))problems.push('ffmpeg 不可执行');
+        if(selected.enabled && selected.mode==='cmd' && !executable(selected.command?.[0] ?? ''))problems.push('本地转写命令不可执行');
+        return {ok:state.native.ready && !problems.length,detail:[describeRoute(state),'诊断不发送音频请求',...problems].join('；')};
+      }
       if(!selected.enabled)return {ok:true,skipped:true,detail:'未配置语音转写'};
       if(selected.mode==='cmd') {
-        const command=selected.command?.[0] ?? '';
-        const candidates=isAbsolute(command) || command.includes('/') ? [command] : (process.env.PATH ?? '').split(delimiter).map(dir=>join(dir,command));
-        const found=candidates.some(path=>{try{accessSync(path,constants.X_OK);return true;}catch{return false;}});
+        const found=executable(selected.command?.[0] ?? '');
         return {ok:found,detail:found ? '本地转写命令可执行' : '本地转写命令不存在或不可执行'};
       }
       return {ok:true,detail:'HTTP 转写已配置；诊断不发送音频请求'};
@@ -77,13 +101,14 @@ export function apply(ctx,rawConfig={}) {
     /** @param {any} target */
     const attach=target=>target.effect(()=>{
       const core=target.get('channelCore');
-      const transcriber=engine();
-      const disposers=[core.registerStatusProvider({id:'assistant.stt',label:'语音转写',read:()=>transcriber.enabled ? transcriber.mode : '未启用'})];
-      if(transcriber.enabled)disposers.push(core.registerInboundTransform({id:'assistant.stt',order:100,
+      const selected=config();
+      const transcriber=engine(selected);
+      const disposers=[core.registerStatusProvider({id:'assistant.stt',label:'语音转写',read:()=>describeRoute(transcriber.status())})];
+      if(selected.native || selected.enabled)disposers.push(core.registerInboundTransform({id:'assistant.stt',order:100,
         transform:createSttTransform({transcribe:input=>transcriber.transcribe(input),audit:{record:core.recordAudit},logger})}));
       return ()=>{for(const dispose of disposers.reverse())dispose();};
     },'assistant-stt: inbound');
     if(typeof ctx.inject==='function')ctx.inject(['channelCore'],attach);else if(ctx.get('channelCore'))attach(ctx);
   }
-  ctx.provide('assistantStt',{status:()=>({enabled:config().enabled,mode:config().mode}),transcribe:(/** @type {{path:string}} */ input)=>engine().transcribe(input)});
+  ctx.provide('assistantStt',{status:()=>engine().status(),transcribe:(/** @type {{path:string}} */ input)=>engine().transcribe(input)});
 }

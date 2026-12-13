@@ -98,17 +98,19 @@ export function parseChoiceReply(text) {
  * 按 UTF-8 字节切分长文本，优先在空行、其次在换行、最后在字符边界硬切。
  * @param {string} text
  * @param {number} maxBytes
+ * @param {number} [maxChars] 核心的单段字符预算（UTF-16 单位），独立于平台的字节限制。
  * @returns {string[]}
  */
-export function splitTextByBytes(text, maxBytes) {
-  const limit = Math.max(64, maxBytes);
+export function splitTextByBytes(text, maxBytes, maxChars = Infinity) {
+  const limit = Math.max(32, maxBytes);
+  const chars = Math.max(2, maxChars);
   const source = String(text ?? '');
-  if (Buffer.byteLength(source, 'utf8') <= limit) return source === '' ? [] : [source];
+  if (source.length <= chars && Buffer.byteLength(source, 'utf8') <= limit) return source === '' ? [] : [source];
   /** @type {string[]} */
   const chunks = [];
   let rest = source;
-  while (Buffer.byteLength(rest, 'utf8') > limit) {
-    const cut = cutPoint(rest, limit);
+  while (rest.length > chars || Buffer.byteLength(rest, 'utf8') > limit) {
+    const cut = cutPoint(rest, limit, chars);
     const head = rest.slice(0, cut).trimEnd();
     if (head !== '') chunks.push(head);
     rest = rest.slice(cut).trimStart();
@@ -121,15 +123,17 @@ export function splitTextByBytes(text, maxBytes) {
  * 找一个不超过 limit 字节的切点：先试空行、再试单行，最后在字符边界硬切。
  * @param {string} text
  * @param {number} limit
+ * @param {number} chars
  * @returns {number}
  */
-function cutPoint(text, limit) {
-  const index = indexAtBytes(text, limit);
+function cutPoint(text, limit, chars) {
+  let index = Math.min(chars, indexAtBytes(text, limit));
   if (index >= text.length) return text.length;
+  if (/[\uD800-\uDBFF]/u.test(text[index - 1])) index -= 1;
   const floor = Math.max(1, Math.floor(index / 4));
-  const paragraph = text.lastIndexOf('\n\n', index);
+  const paragraph = text.lastIndexOf('\n\n', index - 2);
   if (paragraph >= floor) return paragraph + 2;
-  const line = text.lastIndexOf('\n', index);
+  const line = text.lastIndexOf('\n', index - 1);
   if (line >= floor) return line + 1;
   return Math.max(1, index);
 }

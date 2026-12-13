@@ -6,11 +6,11 @@ import { basename } from 'node:path';
  * 语音转写（设计文档 §7.7）。零三方依赖：HTTP 走 Node 内建 `fetch` + `FormData` + `Blob`，
  * 本地命令走 `execFile`（**不经过 shell**，参数逐项传递）。
  *
- * 两种互斥的模式，由环境变量选择（HTTP 优先）：
+ * 现有 Provider 补充，由环境变量选择（HTTP 优先）。原生转写选择见 native.js：
  * - `DSH_ASSISTANT_STT_URL`：OpenAI 兼容的 multipart 转写接口（`/audio/transcriptions` 形状）；
  * - `DSH_ASSISTANT_STT_CMD`：本地可执行文件，音频路径作为**最后一个参数**传入，stdout 即转写结果。
  *
- * 没配置任何一项时 `enabled === false`，入站流程完全不变（只保留附件说明）。
+ * enabled 仅表示补充 Provider 配置；native 独立启用 DSH 转写。
  */
 
 /** 默认超时：转写是同步阻塞入站的，卡住比失败更糟。 */
@@ -22,6 +22,8 @@ export const DEFAULT_STT_MODEL = 'whisper-1';
 /**
  * @typedef {object} SttConfig
  * @property {boolean} enabled
+ * @property {boolean} [native]
+ * @property {string} [ffmpeg]
  * @property {'http'|'cmd'} mode
  * @property {string} [url]
  * @property {string} [apiKey]
@@ -39,6 +41,11 @@ export const DEFAULT_STT_MODEL = 'whisper-1';
  * @returns {SttConfig}
  */
 export function resolveSttConfig(env = process.env, raw = {}) {
+  const native = raw.native ?? env.DSH_ASSISTANT_STT_NATIVE;
+  const speech = {
+    native: native === true || native === '1' || native === 'true',
+    ffmpeg: stringOrUndefined(raw.ffmpeg) ?? stringOrUndefined(env.DSH_ASSISTANT_STT_FFMPEG)
+  };
   const url = stringOrUndefined(raw.url) ?? stringOrUndefined(env.DSH_ASSISTANT_STT_URL);
   const commandText = stringOrUndefined(raw.command) ?? stringOrUndefined(env.DSH_ASSISTANT_STT_CMD);
   const model = stringOrUndefined(raw.model) ?? stringOrUndefined(env.DSH_ASSISTANT_STT_MODEL) ?? DEFAULT_STT_MODEL;
@@ -57,7 +64,7 @@ export function resolveSttConfig(env = process.env, raw = {}) {
       throw new Error('assistant-stt: DSH_ASSISTANT_STT_URL 必须是 http(s) 地址：' + JSON.stringify(url));
     }
     return {
-      enabled: true,
+      ...speech, enabled: true,
       mode: 'http',
       url,
       ...(apiKey === undefined ? {} : { apiKey }),
@@ -70,10 +77,10 @@ export function resolveSttConfig(env = process.env, raw = {}) {
   if (commandText !== undefined) {
     const command = splitCommand(commandText);
     if (command.length === 0) throw new Error('assistant-stt: DSH_ASSISTANT_STT_CMD 不能为空');
-    return { enabled: true, mode: 'cmd', command, model, ...(language === undefined ? {} : { language }), timeoutMs };
+    return { ...speech, enabled: true, mode: 'cmd', command, model, ...(language === undefined ? {} : { language }), timeoutMs };
   }
 
-  return { enabled: false, mode: 'http', model, ...(language === undefined ? {} : { language }), timeoutMs };
+  return { ...speech, enabled: false, mode: 'http', model, ...(language === undefined ? {} : { language }), timeoutMs };
 }
 
 /**

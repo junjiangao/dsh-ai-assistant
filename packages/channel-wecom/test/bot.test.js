@@ -179,7 +179,7 @@ test('同群两个入站各自建立回复流，丢失终帧回执时不补发�
   first.update('部分正文', '正在执行 check');
   await new Promise((resolve) => setTimeout(resolve, 28));
   const pending = second.finish('二号终稿');
-  const checked = assert.rejects(pending, { code: 'WECOM_ACK_UNKNOWN' });
+  const checked = assert.rejects(pending, { code: 'WECOM_ACK_UNKNOWN', published: 'unknown' });
   await first.finish('一号终稿');
   await Promise.all([checked, new Promise((resolve) => setTimeout(resolve, 120))]);
   const one = frames.filter((row) => row.headers.req_id === 'r1').map((row) => row.body.stream);
@@ -265,6 +265,19 @@ test('超过首帧窗口后不再拿过期 req_id 发被动回复，改走主动
   assert.equal((await reply.finish('终稿')).messageId, 'sent');
   assert.deepEqual(proactive, ['终稿']);
   assert.deepEqual(frames, []);
+});
+
+test('核心语义的未知回执不能从被动回复再降级为主动发送', async () => {
+  let attempts = 0;
+  const reply = createBotReply({
+    mode: 'stream', receivedAt: Date.now(), showThinking: false, queued: false, maxBytes: 2048,
+    active: () => true,
+    respond: async () => { attempts++; throw Object.assign(Error('回执待核对'), { published: 'unknown' }); },
+    proactive: async () => assert.fail('不得重发')
+  });
+  await assert.rejects(reply.finish('终稿'), {published:'unknown'});
+  await assert.rejects(reply.finish('终稿'), {published:'unknown'});
+  assert.equal(attempts, 1);
 });
 
 test('关闭流式（mode=off）时所有分段都走主动发送的同一条串行队列，严格按顺序发出', async () => {

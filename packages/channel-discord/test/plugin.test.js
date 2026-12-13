@@ -10,6 +10,25 @@ import {eventually,settle} from '../../channel-core/test/support/wait.js';
 const env={DISCORD_BOT_TOKEN:'fixture',DSH_DISCORD_APPLICATION_ID:'101',DSH_DISCORD_OWNER_IDS:'201',DSH_DISCORD_ALLOWED_CHANNEL_IDS:'401,402'};
 const config=configuration(env);
 
+test('Discord 线程的每个终稿账本段（含序号）对应一次平台发送和一个回执',async()=>{
+  const sent=[];
+  const adapter=createDiscordAdapter(config,()=>['201'],{rest:async(method,path,body)=>{
+    if(method==='GET')return {id:'101'};
+    sent.push({path,text:body.content});return {id:String(700+sent.length)};
+  }});
+  const text='项目进展🚀'.repeat(1100);
+  const chunks=await adapter.splitFinal(text,3984);
+  assert.equal(chunks.join(''),text);
+  assert.equal(adapter.splitFinal('字'.repeat(2000),3984).length,1);
+  for(const [i,part] of chunks.entries()){
+    const body=i?'（'+(i+1)+'/'+chunks.length+'）\n'+part:part;
+    const receipt=await adapter.send({chatId:'guild-402'},body);
+    assert.equal(receipt.messageId,String(701+i));
+    assert.deepEqual(sent[i],{path:'/channels/402/messages',text:body});
+  }
+  assert.equal(sent.length,chunks.length);
+});
+
 test('Discord 插件入口：owner 私聊、获准频道和线程分别创建会话，终稿逐一回原处，未授权不触发',async t=>{
   const {fake,core}=await startCore({config:{typingIntervalMs:0,rate:{perMinute:6000,burst:100},pushIdentityDiff:false}});
   t.after(async()=>{await fake.dispose();rmSync(fake.home,{recursive:true,force:true});});

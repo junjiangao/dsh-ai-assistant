@@ -43,19 +43,26 @@ import { routeKey } from '@junjiangao/assistant-runtime/util';
 export { parseReminderScheduleIds } from '@junjiangao/assistant-runtime/schedule-source';
 
 /**
- * 拉全量任务列表（契约 §7：list 分页返回 {items, shown, total, limit, offset}，默认每页 100 条）。
+ * RC1 的 catalog() 一次返回同一快照中的全部条目，无需激活会话。只有缺少该接口才走旧版 list。
  *
  * 只读第一页会把页外任务当成"已被删除"，进而清掉它们的路由记录——任务一多就静默丢投递目标。
  * 这里按 limit/offset 翻到底：覆盖 total、遇到空页或不足一页就停。
  *
  * `complete === false` 只会在两种情况下出现：宿主分页契约异常（total 缺失且永远满页）或任务数
  * 超过安全上限。调用方**必须**据此放弃"没读到就是已删除"的推断，否则一次截断就会删掉页外路由。
- * @param {{ list: (request: any) => Promise<any> }} service
+ * @param {{ catalog?: () => Promise<any[]>, list?: (request: any) => Promise<any> }} service
  * @param {{ active?: boolean }} [request]
  * @param {{ pageSize?: number, maxItems?: number }} [options]
  * @returns {Promise<{ tasks: any[], complete: boolean }>}
  */
 export async function listAllSchedules(service, request = {}, { pageSize = 100, maxItems = 10000 } = {}) {
+  if (service.catalog) {
+    const entries = await service.catalog();
+    if (!Array.isArray(entries)) throw new Error('宿主定时任务目录不可用');
+    const tasks = request.active === undefined ? entries : entries.filter(item => (item.status === 'active') === request.active);
+    return { tasks, complete: true };
+  }
+  if (!service.list) throw new Error('宿主定时任务列表不可用');
   /** @type {any[]} */
   const tasks = [];
   let offset = 0;
@@ -71,15 +78,6 @@ export async function listAllSchedules(service, request = {}, { pageSize = 100, 
     // 防御：宿主分页契约异常（total 缺失且永远满页）或任务过多时不死循环，但要如实报告"没拉全"。
     if (tasks.length >= maxItems) return { tasks, complete: false };
     offset += rows.length;
-  }
-}
-
-/** @param {string} text @returns {unknown} */
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
   }
 }
 
@@ -331,7 +329,7 @@ export function createScheduleRoutes({
   }
 
   /**
-   * 目标任务的候选物理入口：把 `involvedSessionIds` 逐个回溯到聊天，按路由键去重。
+   * 目标任务的候选入口：聊天相同但 owner 或角色不同也不能合为一个来源。
    * @param {any} item
    * @returns {Array<{ origin: Origin, sessionId: string }>}
    */
@@ -342,7 +340,7 @@ export function createScheduleRoutes({
       if (typeof sessionId !== 'string') continue;
       const origin = resolveOrigin(sessionId);
       if (origin === undefined) continue;
-      const key = routeKey(origin.route);
+      const key = JSON.stringify([routeKey(origin.route), origin.entry.userId, workspaceRoleId?.(sessionId)]);
       if (!found.has(key)) found.set(key, { origin, sessionId });
     }
     return [...found.values()];
@@ -385,7 +383,9 @@ export function createScheduleRoutes({
       const target = targetOfItem(item);
       const existing = get(id);
       if (existing !== undefined) {
-        await syncTarget(id, target);
+        if (existing.targetKind !== target.targetKind || existing.targetSessionId !== target.targetSessionId) {
+          await syncTarget(id, target);
+        }
         continue;
       }
       const candidates = candidatesOf(item);
@@ -429,7 +429,7 @@ export function createScheduleRoutes({
    */
   async function migrateArchived(input = {}) {
     const service = schedule?.();
-    if (typeof service?.list !== 'function' || typeof service?.edit !== 'function') return 0;
+    if ((!service?.catalog && !service?.list) || typeof service?.edit !== 'function') return 0;
     const archived = new Set(archivedSessionIds?.() ?? []);
     if (typeof input.sessionId === 'string') archived.add(input.sessionId);
     if (archived.size === 0) return 0;
@@ -451,7 +451,8 @@ export function createScheduleRoutes({
       if (id === undefined || target?.kind !== 'session' || typeof target.sessionId !== 'string') continue;
       if (!archived.has(target.sessionId)) continue;
       const record = get(id);
-      const chat = chatOf(record) ?? chatOfOrigin(target.sessionId);
+      // 有记录时只认既有归属，不能用当前会话覆盖已标记的歧义。
+      const chat = record === undefined ? chatOfOrigin(target.sessionId) : chatOf(record);
       if (chat === undefined) continue;
       const owner = chat.owner;
       if (typeof owner !== 'string' || !(owners?.[chat.route.channel] ?? []).includes(owner)) continue;

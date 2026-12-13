@@ -211,3 +211,37 @@ describe('提问应答', () => {
     await core.fake.dispose();
   });
 });
+
+it('两个话题的同名宿主 callId 各自只回答原会话', async t => {
+  const { host, fake, adapter } = await startCore({ config: { rate: { burst: 10 } } });
+  t.after(() => fake.dispose());
+  const ask = async threadId => {
+    const { sessionId } = await host.ingest(inboundEvent({ threadId }));
+    const request = requestFor(sessionId, { questions: simpleQuestions, callId: 'question-1' });
+    const answer = fake.dispatchWaterfall('user-questions/request', request);
+    const message = await eventually(() => adapter.outbox.find(row => row.threadId === threadId && row.buttons));
+    return { message, answer };
+  };
+  const first = await ask('10');
+  const second = await ask('20');
+  const result = await host.ingest(inboundEvent({ threadId: '20', kind: 'callback', text: '/status',
+    callback: { id: 'selection', data: second.message.buttons[0][0].data } }));
+  assert.equal(result.status, 'answered');
+  assert.deepEqual((await second.answer).answers[0].selected, ['发布']);
+  const other = await host.ingest(inboundEvent({ threadId: '10', text: '再核对一下' }));
+  assert.equal(other.status, 'answered');
+  assert.equal((await first.answer).answers[0].custom, '再核对一下');
+  assert.equal(fake.prompts.length, 2);
+});
+
+it('已认领的 IM 提问若平台回执未知，不再让 Web 重发一份', async t => {
+  const core = await startCore();
+  t.after(() => core.fake.dispose());
+  const sessionId = await bindSession(core);
+  core.adapter.failNextSend(Object.assign(Error('未确认'), { published: 'unknown' }));
+  let fallback = 0;
+  const request = requestFor(sessionId, { questions: simpleQuestions });
+  await assert.rejects(core.fake.dispatchWaterfall('user-questions/request', request, async () => { fallback++; }),
+    { code: 'PROVIDER_ERROR' });
+  assert.equal(fallback, 0);
+});

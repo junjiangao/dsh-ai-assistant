@@ -4,7 +4,7 @@ import { sendDocuments } from './attachment-delivery.js';
 import { authorizedAdapter } from './authorized-adapter.js';
 import { parseRouteKey } from './util.js';
 import { deliverTask } from './task-delivery.js';
-import { deliverSegments, sendSegment } from './final-delivery.js';
+import { deliverSegments, mediaSegments, sendSegment } from './final-delivery.js';
 import { sessionUsage } from './commands.js';
 import { randomInt } from 'node:crypto';
 import { win32 } from 'node:path';
@@ -540,6 +540,15 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     return best;
   }
 
+  /** Work and task receipts must use the same platform-specific chunk boundaries.
+   * @param {import('./protocol.js').ChannelAdapter} adapter @param {string} text */
+  async function resultChunks(adapter, text) {
+    const limit = Math.max(200, Math.min(config.maxMessageChars, 4096) - 16);
+    const chunks = await adapter.splitFinal?.(text, limit) ?? splitForDelivery(text, config);
+    if (!chunks.length) throw Error('平台未返回可发送的终稿分段');
+    return chunks.map((chunk, index) => chunkText(index, chunks.length, chunk));
+  }
+
   /**
    * @param {import('./protocol.js').ChatRef & { channel: string, account?:string }} chat
    * @param {string} text
@@ -558,18 +567,23 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       if (options.throws === true) throw new Error(reason);
       return {};
     }
-    const chunks = splitForDelivery(text, config);
     const chatKey = chatKeyOf(chat);
     if (options.task) {
       const stores = storeFor?.(chat.channel);
       if (!stores || !owner || (authorize && !authorize(route,owner))) throw new Error('任务投递入口不可用');
-      return await deliverTask({reference:options.task, routeKey:routeKey(route), text,
-        chunks:chunks.map((chunk,index) => chunkText(index,chunks.length,chunk)),
-        ledger:stores.ledger, adapter, chat, pacer, key:chatKey});
+      const key = finalKey(options.task.childId, 0);
+      if (finalizing.has(key)) return { delivery: 'unknown' };
+      finalizing.add(key);
+      try {
+        return await deliverTask({reference:options.task, routeKey:routeKey(route), text,
+          chunks:() => resultChunks(adapter, text),
+          ledger:stores.ledger, adapter, chat, pacer, key:chatKey});
+      } finally { finalizing.delete(key); }
     }
     try {
       /** @type {{ messageId?: string }} */
       let last = {};
+      const chunks = splitForDelivery(text, config);
       for (const [index, chunk] of chunks.entries()) {
         const isLast = index === chunks.length - 1;
         // 按钮挂最后一条：长问题分条时，操作入口跟着结尾。
@@ -585,6 +599,14 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     }
   }
 
+  /** Start, claim and end all honour the existing result. Replayed input must
+   * not create a fresh open entry that hides a final, partial or unknown receipt.
+   * @param {DeliveryRoute} resolved @param {string} sessionId @param {number} turn */
+  function resultClaimed(resolved, sessionId, turn) {
+    const prior = resolved.stores.ledger.findByTurn(sessionId, turn);
+    return prior && (prior.state !== 'open' || prior.segments !== undefined || prior.finalPending);
+  }
+
   /**
    * 回合开始：登记账本与本次投递的草稿状态。
    * @param {DeliveryRoute} resolved
@@ -597,7 +619,8 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     if(!sessionAllowed(sessionId))return undefined;
     const routeKey = resolved.routeKey;
     const existing = deliveries.get(keyOf(routeKey, sessionId, turn));
-    if (existing !== undefined && !existing.finalized) return existing;
+    if (existing !== undefined) return existing.finalized ? undefined : existing;
+    if (resultClaimed(resolved, sessionId, turn)) return;
     if(!admitDelivery(resolved.route.channel,sessionId))return undefined;
     /** @type {Delivery} */
     const delivery = {
@@ -620,7 +643,6 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       presentation,
       showProgress: presentation === undefined ? (adapterFor(resolved.route.channel)?.showProgress?.() ?? true) : presentation.policy.progress === 'on',
       previewDisabled: false,
-      extraMessageIds: [],
       text: '',
       steps: new Map(),
       tools: new Map(),
@@ -905,8 +927,9 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
       const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0;
       const kind = turnKind(sessionId, resolved.routeKey);
       const started = beginTurn(resolved, sessionId, turn, kind);
-      started?.tools.clear();
-      if (started && Number.isSafeInteger(event.seq)) started.fromSeq = event.seq;
+      if (!started) return;
+      started.tools.clear();
+      if (Number.isSafeInteger(event.seq)) started.fromSeq = event.seq;
       state.setTurn(resolved.routeKey, turn);
       heartbeat.update({ inFlight: state.inFlightCount });
       return;
@@ -976,8 +999,7 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     if (finalizing.has(turnKey)) return;
 
     // 重复 turn/end（重放、恢复、上游重复发射）不能让同一回合出现第二份终稿。
-    const prior = resolved.stores.ledger.findByTurn(sessionId, turn);
-    if (prior !== undefined && (prior.state === 'final' || prior.state === 'aborted' || prior.segments !== undefined)) {
+    if (resultClaimed(resolved, sessionId, turn)) {
       const stale = deliveries.get(keyOf(resolved.routeKey, sessionId, turn));
       if (stale !== undefined) {
         stale.finalized = true;
@@ -1021,95 +1043,70 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
         (complete ? '' : '\n\n⚠️ 本轮记录过长或不可用，完整结果请回原会话核对。');
       const usage = usageFooter(complete ? events : [], turn, current.presentation?.policy.usage ?? 'off');
       const finalText = [summary, usage].filter(Boolean).join('\n\n');
-      const chunks = await adapter?.splitFinal?.(finalText, Math.max(200, Math.min(config.maxMessageChars, 4096) - 16))
-        ?? splitForDelivery(finalText, config);
-      const hash = hashText(finalText);
-
       if (adapter === undefined) throw new Error(`通道 ${current.channel} 未注册`);
-      // 第一条复用流式那条消息；超长终稿的其余部分作为新消息补发，保证一份终稿不丢内容。
-      const first = chunks[0] ?? '';
-      const options = { ...(adapter.splitFinal === undefined ? {} : { markdown: true }), ...(nativeChannel && current.kind === 'user' ? { proactive: true } : {}) };
-      if (nativeChannel && current.kind === 'user') {
-        const entry = await current.ledgerReady;
-        await current.stores.ledger.draft(entry.id, { finalPending: true, text: finalText });
-      }
-      if (current.channel === 'telegram') {
-        const ledger = await current.ledgerReady;
-        /** @type {import("./final-delivery.js").Segment[]} */
-        const segments = [
-          ...chunks.map((text, index) => ({ kind: /** @type {const} */ ('text'), text: index ? `（${index + 1}/${chunks.length}）\n${text}` : text,
-            status: /** @type {const} */ ('pending'),
-            replyTo: current.presentation?.policy.anchor === 'off' || (index > 0 && current.presentation?.policy.anchor !== 'all') ? null : current.replyTo ?? null,
-            ...(index === 0 && current.messageId ? { editId: current.messageId } : {}) })),
-          ...current.deliverables.map((file) => adapter.sendDocument
-            ? { kind: /** @type {const} */ ('file'), path: file.path, caption: file.description, status: /** @type {const} */ ('pending') }
-            : { kind: /** @type {const} */ ('text'), text: '📎 交付物：\n- ' + win32.basename(file.path), status: /** @type {const} */ ('pending') })
-        ];
-        // 相册只能装同一种媒体：图片与视频各自成组，图片+视频混排（或含其它类型）仍逐件发送。
-        const mediaKinds = current.deliverables.map((file) => /\.(jpe?g|png|webp)$/iu.test(file.path) ? 'photo' : /\.(mp4|mov)$/iu.test(file.path) ? 'video' : 'file');
-        if (adapter.sendAlbum && current.deliverables.length > 1 && mediaKinds[0] !== 'file' && mediaKinds.every((kind) => kind === mediaKinds[0])) {
-          segments.splice(chunks.length);
-          for (let offset = 0; offset < current.deliverables.length; offset += 10) {
-            const files = current.deliverables.slice(offset, offset + 10).map((file) => ({ path: file.path, caption: file.description }));
-            segments.push(files.length === 1 ? { kind: 'file', path: files[0].path, caption: files[0].caption, status: 'pending' } : { kind: 'album', files, status: 'pending' });
-          }
-        }
-        const save = () => current.stores.ledger.draft(ledger.id, { segments, text: finalText });
-        await deliverSegments({ segments, save, send: (part) => sendSegment(adapter, chat, pacer, chatKey, part) });
-        const ids = segments.flatMap((part) => part.messageIds ?? [part.messageId]).filter((id) => id !== undefined);
-        await current.stores.ledger.finalize(ledger.id, { messageId: ids[0] ?? '', messageIds: ids, text: finalText, finalHash: hash });
-        audit.record('outbound-final', { channel: current.channel, sessionId, turn, finalHash: hash, turnKind: current.kind, written: true });
-        return;
-      }
-      if (current.reply !== undefined) {
-        if (!canDeliver(current)) throw new Error('投递目标已撤销');
-        current.messageId = (await current.reply.finish(first)).messageId;
-      } else if (current.messageId === null || !canEdit(current.channel)) {
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, first, options));
-        current.messageId = sent.messageId;
-      } else {
-        await pacer.run(chatKey, async () => await adapter.edit(chat, /** @type {string} */ (current.messageId), first, adapter.splitFinal === undefined ? {} : { markdown: true }));
-      }
-      for (let index = 1; index < chunks.length; index += 1) {
-        const prefix = `（${index + 1}/${chunks.length}）\n`;
-        const sent = await pacer.run(chatKey, async () => await adapter.send(chat, `${prefix}${chunks[index]}`, options));
-        current.extraMessageIds.push(sent.messageId);
-      }
+      const chunks = await resultChunks(adapter, finalText);
+      const hash = hashText(finalText);
       const ledgerEntry = await current.ledgerReady;
-      // 交付物：present 产出的文件在终稿之后作为附件发出；通道不支持附件时只列文件名，不发送宿主路径或文件描述。
-      if (current.deliverables.length > 0) {
-        if (typeof adapter.sendDocument === 'function') {
-          const messageIds = [current.messageId, ...current.extraMessageIds];
-          /** @type {import('./final-delivery.js').Segment[]} */
-          const segments = [{ kind: 'text', status: 'sent', messageIds },
-            ...current.deliverables.map(file => ({
-              kind: /** @type {const} */ ('file'), status: /** @type {const} */ ('pending'),
-              path: file.path, caption: file.description, ownerId: current.kind === 'user' ? current.owner : undefined,
-              proactive: options.proactive
-            }))];
-          const ledger = current.stores.ledger;
-          await ledger.draft(ledgerEntry.id, { messageId: current.messageId, messageIds, segments, text: finalText, finalPending: false });
-          await sendDocuments({ segments, adapter, chat, pacer, key: chatKey + ':doc', retry: false,
-            save: () => ledger.draft(ledgerEntry.id, { segments }) });
-          if (segments.some(part => part.status !== 'sent')) {
-            await ledger.abandon(ledgerEntry.id, 'attachment-incomplete');
-            audit.record('outbound-partial', { channel: current.channel, sessionId, turn, attachments: segments.slice(1).map(part => part.status) });
-            const receipt = ledger.findByTurn(sessionId, turn);
-            if (receipt && !receipt.tombstone) {
-              const notice = describePartialAttachments(receipt);
-              await pacer.run(chatKey, () => adapter.send(chat, notice, options))
-                .catch(() => logger.warn('channel-core: 附件投递提示发送失败，请使用 /delivery status 核对'));
-            }
-            return;
+      const ledger = current.stores.ledger;
+      const options = nativeChannel && current.kind === 'user' ? { proactive: true } : {};
+
+      // One ordered body receipt for all transports. A bound native reply owns the
+      // first part exclusively; it never falls through to send() on a lost ACK.
+      /** @type {import('./final-delivery.js').Segment[]} */
+      const segments = chunks.map((text, index) => ({
+        kind: 'text', status: 'pending', text, ...options,
+        replyTo: current.presentation?.policy.anchor === 'off' || (index > 0 && current.presentation?.policy.anchor !== 'all')
+          ? null : current.replyTo ?? null,
+        ...(index === 0 && !current.reply && current.messageId && canEdit(current.channel) ? { editId: current.messageId } : {})
+      }));
+      // Telegram retains resumable media operations. Other adapters verify the
+      // local artifact separately before an explicit attachment-only retry.
+      if (!adapter.sendDocument) {
+        for (const file of current.deliverables) {
+          segments.push({ kind: 'text', text: '📎 交付物：\n- ' + win32.basename(file.path), status: 'pending', ...options });
+        }
+      } else if (current.channel === 'telegram') {
+        segments.push(...mediaSegments(current.deliverables, !!adapter.sendAlbum));
+      }
+      await deliverSegments({
+        segments,
+        save: () => ledger.draft(ledgerEntry.id, { segments, text: finalText, finalPending: true }),
+        send: async part => {
+          if (part === segments[0] && current.reply) {
+            if (!canDeliver(current)) throw new Error('投递目标已撤销');
+            return await current.reply.finish(part.text ?? '');
           }
-        } else {
-          const listing = current.deliverables.map((file) => `- ${win32.basename(file.path)}`).join('\n');
-          await pacer.run(chatKey, async () => await adapter.send(chat, splitForDelivery(`📎 交付物：\n${listing}`, config)[0] ?? '', {}));
+          return await sendSegment(adapter, chat, pacer, chatKey, part);
+        }
+      });
+      const messageIds = segments.flatMap(part => part.messageIds ?? (part.messageId !== undefined ? [part.messageId] : []));
+      current.messageId = messageIds[0] ?? '';
+      if (current.channel !== 'telegram' && current.deliverables.length && adapter.sendDocument) {
+        /** @type {import('./final-delivery.js').Segment[]} */
+        const segments = [{ kind: 'text', status: 'sent', messageIds },
+          ...current.deliverables.map(file => ({
+            kind: /** @type {const} */ ('file'), status: /** @type {const} */ ('pending'),
+            path: file.path, caption: file.description, ownerId: current.kind === 'user' ? current.owner : undefined,
+            proactive: options.proactive
+          }))];
+        await ledger.draft(ledgerEntry.id, { messageId: current.messageId, messageIds, segments, text: finalText, finalPending: false });
+        await sendDocuments({ segments, adapter, chat, pacer, key: chatKey + ':doc', retry: false,
+          save: () => ledger.draft(ledgerEntry.id, { segments }) });
+        if (segments.some(part => part.status !== 'sent')) {
+          await ledger.abandon(ledgerEntry.id, 'attachment-incomplete');
+          audit.record('outbound-partial', { channel: current.channel, sessionId, turn, attachments: segments.slice(1).map(part => part.status) });
+          const receipt = ledger.findByTurn(sessionId, turn);
+          if (receipt && !receipt.tombstone) {
+            const notice = describePartialAttachments(receipt);
+            await pacer.run(chatKey, () => adapter.send(chat, notice, options))
+              .catch(() => logger.warn('channel-core: 附件投递提示发送失败，请使用 /delivery status 核对'));
+          }
+          return;
         }
       }
-      const written = await resolved.stores.ledger.finalize(ledgerEntry.id, {
-        messageId: /** @type {string} */ (current.messageId),
-        messageIds: [/** @type {string} */ (current.messageId), ...current.extraMessageIds],
+      const written = await ledger.finalize(ledgerEntry.id, {
+        messageId: current.messageId,
+        messageIds,
         text: finalText,
         finalHash: hash
       });
@@ -1129,11 +1126,11 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
     } catch (error) {
       state.recordError(error);
       logger.error(`channel-core: 终稿投递失败（${chatKey}）：${messageOf(error)}`);
-      const unknown = /** @type {{code?:string}} */ (error)?.code === 'WECOM_ACK_UNKNOWN';
       await current.ledgerReady.then(async (entry) => {
-        if (current.channel === 'telegram' && resolved.stores.ledger.findByTurn(sessionId, turn)?.segments) return;
-        await resolved.stores.ledger.abandon(entry.id,
-        unknown ? 'final-ack-unknown' : `final-failed:${messageOf(error)}`);
+        const parts = resolved.stores.ledger.findByTurn(sessionId, turn)?.segments;
+        if (current.channel === 'telegram' && parts) return;
+        const unknown = parts?.some(part => part.status === 'unknown' || part.status === 'sending');
+        await resolved.stores.ledger.abandon(entry.id, unknown ? 'final-ack-unknown' : 'final-failed');
       }).catch(() => undefined);
     } finally {
       stopTyping(current);
@@ -1260,6 +1257,11 @@ export function createOutbound({ admitDelivery=()=>true,sessionAllowed=()=>true,
             await candidate.stores.ledger.finalize(entry.id, { messageId: ids[0] ?? '', messageIds: ids, text: entry.text, finalHash: hashText(entry.text) });
           } catch (error) { logger.warn('Telegram 终稿恢复待处理 · ' + messageOf(error)); }
           continue;
+        }
+        if (entry.finalPending && entry.segments?.some(part => part.status === 'sending')) {
+          const segments = structuredClone(entry.segments);
+          for (const part of segments) if (part.status === 'sending') part.status = 'unknown';
+          await candidate.stores.ledger.draft(entry.id, { segments });
         }
         const rawAdapter = adapterFor(candidate.route.channel);
         const adapter = !authorize ? rawAdapter : authorizedAdapter(rawAdapter,()=>adapterFor(candidate.route.channel)===rawAdapter && authorize(candidate.route,candidate.entry?.userId ?? ('owner' in candidate ? candidate.owner : undefined)));
@@ -1432,7 +1434,6 @@ async function draftRecord(delivery, patch) {
  * @property {import('./entry-settings.js').EntryView|undefined} presentation
  * @property {boolean} showProgress
  * @property {boolean} previewDisabled
- * @property {string[]} extraMessageIds 终稿分条时补发的消息
  * @property {string} text 助手正文（不含工具状态行）
  * @property {Map<number, string|null>} steps null 表示该步是工具调用，正文不保留它的旁白
  * @property {Map<string, string>} tools 正在执行的工具：callId → 名称

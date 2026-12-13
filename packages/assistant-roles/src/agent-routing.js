@@ -7,11 +7,7 @@ import { createSessionInWorkspace, defaultWorkspaceTitle } from '@junjiangao/ass
 
 /** @typedef {import('@junjiangao/assistant-runtime/role-types').AssistantRole} AgentRole */
 
-/** @param {AgentRole} role */
-export function describeRole(role) {
-  const label = role.name === undefined ? role.id : `${role.id}（${role.name}）`;
-  return role.description === undefined ? label : `${label} · ${role.description}`;
-}
+export { describeRole } from '@junjiangao/assistant-runtime/role-types';
 
 /** @param {unknown} input @param {number} limit @returns {input is string | undefined} */
 function optionalLabel(input, limit) {

@@ -2,11 +2,11 @@
 
 此清单记录尚未完成的能力验证与候选工作。实现限制及权威未验证项见 [`docs/notes/implementation-notes.md`](../notes/implementation-notes.md)。变更验证遵循 [`AGENTS.md`](../../AGENTS.md) 约定：按影响范围执行最小必要定向验证，全量 `pnpm verify` / `cargo test --locked` 仅在明确授权范围内运行。
 
-## 待验证的下一阶段方向
+## DSH 原生能力与兼容入口
 
-[远程工作助理架构收敛评估](upstream-alignment.md)覆盖全部业务包和部署运维。优先明确远程工作场景，再用独立 Profile 验证 DSH 原生 IM。下列既有实施记录供对照，模块去留另行决策。
+[架构与迁移说明](upstream-alignment.md)按 P0 原生 IM、P1 现有通道、P2 宿主复用、P3 清理记录实现与保留项。依据目标版本的源码契约与定向检查推进；下方真实账号、服务与多端场景仅用于部署后的反馈，不是本次重构的前置条件。反馈先按入口、会话与权限、结果投递定位，不重复执行已经完成的工作。
 
-## 当前主线（已批准实施）
+## 已有实现记录
 
 ### 插件化架构演进（M1a–M4b 全部完成）
 
@@ -14,7 +14,7 @@
 
 基于 DeepSeek Harness 的四层插件模型，按 M1a–M4b 渐进建立最小 `assistant-runtime`（含独立 `doctor` 探针引导）、`channel-core` 扩展点（命令/回调/入站转换/出站路由解析/`owners` 契约）、剥离运维桥与 STT、抽离中性 `assistant-roles` 与 `assistant-tasks`（统一承接后台任务与 `schedule-routes`），并在 M4 支持单包即插件、纯 Web / 全功能双组合、递归依赖闭包与通道热卸载/热重载。详见 [插件化架构演进设计与实施计划](plugin-architecture-plan.md)。
 
-## 待验收与待做
+## 部署后按需跟进
 
 ### Agent 角色与任务汇总
 
@@ -34,7 +34,7 @@
 
 ### Telegram 真实环境验收
 
-群触发、独立 typing、持久接收、相册、私聊 Topic、引用、选择器和分段恢复见 [Telegram 完善计划](telegram-hermes-improvement-plan.md)。新增核心能力已做模拟平台和固定 Harness 回归，真实账号仍需按该文档矩阵验证。
+群触发、独立 typing、持久接收、相册、私聊 Topic、引用、选择器和分段恢复见 [Telegram 完善计划](telegram-hermes-improvement-plan.md)。新增核心能力已做模拟平台和固定 Harness 回归，实际使用出现问题时按受影响功能跟进。
 
 验证私聊原生草稿、群组编辑流、Markdown 终稿与原生表格降级、话题角色、命令菜单和 typing，以及 `/compact` 和 `/goal` 在真实 DSH 会话中的端到端效果。
 
@@ -50,11 +50,11 @@
 
 ### 定时推送真机验收（`schedule-routes`）
 
-验证 IM 创建的 `new`/`new_once` 定时任务通过 `schedule-routes` 投回原聊天与 Topic；Web 创建及无唯一来源的任务通过默认通知路由兜底。覆盖创建捕获、变更对账、普通归档前迁移（注意 `stopActivity` 强制归档为宿主删任务路径）、owner 撤销与跨重启恢复。已有 WeCom 私聊 `new_once + notify` 真机记录，尚未覆盖上述全部路径。
+验证 IM 创建的 `new`/`new_once` 定时任务通过 `schedule-routes` 投回原聊天与 Topic；Web 创建的任务留在 Web，来源不明确时进入待核对，不转到默认聊天。覆盖创建捕获、变更对账、普通归档前迁移（注意 `stopActivity` 强制归档为宿主删任务路径）、owner 撤销与跨重启恢复。已有 WeCom 私聊 `new_once + notify` 真机记录，尚未覆盖上述全部路径。
 
 ### 语音转写真机验收
 
-验证真实 Telegram / 企业微信语音消息经本地 whisper 或 OpenAI 兼容服务转写后的内容质量、超时降级与大文件处理行为。
+按实际语音格式记录 DSH 原生或兼容转写器的识别质量与等待时间；出现错误时区分格式转换、服务选择和已提交的转写请求。
 
 ### 企业微信通道真机验收
 
@@ -68,7 +68,7 @@
 
 ## 候选能力
 
-- 支持更多消息通道（飞书、Slack、Discord 等），并为每种通道明确定义授权与路由规则。
+- 根据实际需要评估 Slack 等新通道，标明接纳与路由范围。飞书、Lark、QQ 的独立单人入口不等于群组协作。
 - 项目级共享记忆、目录授权与跨 owner 成员协作（需显式授权边界后单独设计，不混入当前单 owner 多角色验收）。
 
 ## 当前不计划

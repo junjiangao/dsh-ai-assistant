@@ -60,6 +60,41 @@ function appendInbox(dir, entry) {
 const APPROVAL_BUTTONS = [[{ label: '批准一次', data: 'ap:nonce-1:y' }], [{ label: '拒绝', data: 'ap:nonce-1:n' }]];
 
 describe('企业微信适配器（收件箱与短号交互）', () => {
+  it('无原生回复的企业微信也预切终稿，核心的每个分段可独立结算', async () => {
+    const h = await harness();
+    try {
+      const text = '进展🚀'.repeat(1200);
+      const chunks = h.adapter.splitFinal(text, 3984);
+      assert.equal(chunks.join(''), text);
+      const small = h.adapter.splitFinal(text, 203);
+      assert.equal(small.join(''), text);
+      assert.ok(small.every(part => part.length <= 203 && part.isWellFormed()));
+      for (const [i, part] of chunks.entries()) {
+        const body = i ? '（' + (i + 1) + '/' + chunks.length + '）\n' + part : part;
+        const receipt = await h.adapter.send({ chatId: 'zhangsan' }, body);
+        assert.equal(receipt.messageId, 'sim-' + (i + 1));
+        assert.equal(outbox(h.sim)[i].text, body);
+      }
+      assert.equal(outbox(h.sim).length, chunks.length);
+    } finally { await h.adapter.stop(); }
+  });
+
+  it('多条交互消息部分已发时不让核心整批重试；未发出时保留平台拒绝语义', async () => {
+    const h = await harness();
+    try {
+      let sends = 0;
+      h.transport.sendMessage = async () => {
+        if (++sends === 1) return {message_id:'part-one'};
+        throw Object.assign(Error('暂时限流'), {published:'no',retryAfterMs:100});
+      };
+      const chat = {chatId:'zhangsan'};
+      await assert.rejects(h.adapter.send(chat, '正文'.repeat(500), {buttons:APPROVAL_BUTTONS}), {published:'unknown'});
+      assert.equal(sends, 2);
+      assert.deepEqual(h.adapter.pendingFor(chat.chatId), []);
+      await assert.rejects(h.adapter.send(chat, '正文'), {published:'no',retryAfterMs:100});
+    } finally { await h.adapter.stop(); }
+  });
+
   it('设备专用模式只确认原生回调，不把正文或附件写入收件箱', async () => {
     const h = await harness({ deviceRequired: true });
     try {

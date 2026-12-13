@@ -64,3 +64,35 @@ test('Web 可为已保存角色创建原生会话',async t=>{
   const response=await fetch(origin,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({roleId:'ops'})});
   assert.equal(response.status,201);assert.deepEqual(created,['ops']);assert.equal((await response.json()).sessionId,'web-role-session');
 });
+
+test('补录旧会话只读宿主工作区与预设投影，不重复挂接或套用当前角色人格', async t => {
+  const fake = createFakeDsh();
+  t.after(() => fake.dispose());
+  runtime(fake.ctx, {home: fake.home, watchdog: {enabled: false}});
+  const cwd = join(fake.home, 'workspace');
+  const registry = fake.ctx.get('workspaceRegistry');
+  await registry.create(cwd, '项目');
+  await (await registry.resolveByPath(cwd)).attachSession('cold');
+  fake.ctx.provide('sessionQuery', {
+    async observeSession(id) {
+      assert.equal(id, 'cold');
+      return {
+        header: {cwd, agentPreset: 'initial'},
+        projections: {values: {agentPreset: 'selected'}},
+        [Symbol.dispose]() { released++; }
+      };
+    }
+  });
+  let released = 0;
+  fake.sessionController.list = () => assert.fail('不应扫描所有会话');
+  fake.sessionController.resolveAgent = () => assert.fail('不应恢复 Agent');
+  apply(fake.ctx, {agents: {ops: {persona: '新定义', preset: 'standard'}}});
+  const roles = fake.ctx.get('assistantRoles');
+  assert.equal(await roles.sessionMatches('cold', roles.routing.roles.get('ops')), true);
+  const record = roles.workspaces.get('cold');
+  assert.equal(record.preset, 'selected');
+  assert.equal(record.persona, undefined);
+  assert.equal(record.pending, false);
+  assert.equal(fake.workspaceAttaches.length, 1);
+  assert.equal(released, 1);
+});

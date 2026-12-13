@@ -497,6 +497,28 @@ describe('/upgrade Telegram 按钮回调与 TTL / 一次性语义', () => {
 });
 
 describe('/upgrade 阶段二：执行、重入保护与状态查询', () => {
+  it('共享入口的文字确认与预检同为在线升级，只由网关回报结果', async () => {
+    const plan = { ...MATCHED_PLAN, mode: 'channel-online', executable: true, reason: null,
+      source: 'pnpm', unitRunning: true };
+    const env = { DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET: '/example/control.sock' };
+    const { calls, runner } = makeRunner((command, args) => args.includes('--dry-run')
+      ? { code: 0, stdout: 'upgrade: target-plan ' + JSON.stringify(plan) }
+      : { code: 0 });
+    const core = await startCore({ config: { upgrade: { runner, env } } });
+    try {
+      const text = await checkForRun(core, 'online-check', '42');
+      await core.host.ingest(inboundEvent({ rawId: 'online-confirm', text, threadId: '42' }));
+      assert.match(core.adapter.lastText(), /已开始在线升级/u);
+      assert.doesNotMatch(core.adapter.lastText(), /已开始维护升级|会短暂断开/u);
+      assert.equal(calls.filter(({ args }) => args.includes('--channel-online')).length, 2);
+      assert.equal(calls.some(({ args }) => args.includes('is-active')), false);
+      const notice = JSON.parse(readFileSync(join(core.fake.home, 'run', 'upgrade-notice.json'), 'utf8'));
+      assert.equal(notice.chat.threadId, '42');
+    } finally {
+      await core.fake.dispose();
+    }
+  });
+
   it('文本确认不能绕过预检、串话题、复用旧目标或过期计划', async () => {
     let now = 1_700_000_000_000;
     let preview = MATCHED_PLAN;

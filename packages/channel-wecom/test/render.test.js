@@ -65,6 +65,15 @@ describe('按字节分条', () => {
     assert.equal(chunks[1], 'b'.repeat(600));
   });
 
+  it('换行符也占预算，下一处换行越界时选前一个完整分隔符', () => {
+    const first = '本次更新内容';
+    const second = '进度正常';
+    const body = first + '\n\n' + second;
+    assert.deepEqual(splitTextByBytes(body + '\n\n完成', 32), [first, second + '\n\n完成']);
+    const lines = first + '\n' + second;
+    assert.deepEqual(splitTextByBytes(lines + '\n完成', 2048, lines.length), [first, second + '\n完成']);
+  });
+
   it('短文本不切；不会把代理对切成两半', () => {
     assert.deepEqual(splitTextByBytes('短', 2048), ['短']);
     assert.deepEqual(splitTextByBytes('', 2048), []);

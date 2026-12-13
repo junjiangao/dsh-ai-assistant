@@ -56,13 +56,37 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   const identity = loadIdentity({ dshHome: config.dshHome });
   const missing = identity.files.filter((file) => !file.exists).map((file) => file.label);
   const problems = identityProblems(identity);
-  const present = identity.files.filter((file) => file.exists);
+  const present = identity.files.filter((file) => file.exists && file.label !== 'AGENTS');
   if (missing.includes('SOUL') && missing.includes('SYSTEM')) {
     add('身份', 'warn', `SOUL/SYSTEM 都不存在（${config.dshHome}/identity/）；助理会以默认人格运行`);
   } else {
     add('身份', problems.length > 0 ? 'warn' : 'ok', problems.length > 0
       ? `${present.map((file) => `${file.label} ${file.bytes}B`).join('、')}；${problems.join('；')}`
       : present.map((file) => `${file.label} ${file.bytes}B`).join('、'));
+  }
+
+  add('工作区指令', 'ok', 'AGENTS.md 由 DSH 预设加载；全局文件' + (missing.includes('AGENTS') ? '未设置' : '存在'));
+
+  // No calls or dummy prompts: the policy belongs to the primary provider;
+  // fallback routes are a separate, explicitly configured stream extension.
+  try {
+    const selection = ctx.get?.('agentDefaultModel')?.currentSelection?.();
+    if (selection) {
+      const entries = ctx.get?.('loader')?.entries?.();
+      const active = entries && [...entries].some(row =>
+        row.options?.name === '@deepseek-ai/dsh-llm-retry' && row.fiber?.uid != null);
+      const policy = ctx.get?.('llm')?.providerRetryPolicy?.(selection.provider);
+      const backups = ctx.get?.('assistantModelFallback')?.providers?.() ?? [];
+      const count = backups.filter((/** @type {{provider:string,model:string}} */ route) =>
+        selection.provider !== route.provider || selection.model !== route.model).length;
+      const unlimited = active && policy?.mode === 'always';
+      const retry = !entries ? '未确认重试插件' : !active ? '重试插件未启用' :
+        !policy ? '未取得重试策略' : unlimited ? '持续重试直到取消或成功' : '最多重试 ' + policy.maxRetries + ' 次';
+      add('模型恢复', unlimited ? 'warn' : 'ok', 'DSH 默认模型：' + retry + '；' +
+        (count ? count + ' 条备用路由，同一步仅尝试一轮' : '无额外备用路由'));
+    }
+  } catch {
+    add('模型恢复', 'warn', '无法读取默认提供方的重试策略');
   }
 
   // 3. 心跳
@@ -165,6 +189,12 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
 
   // 11. 长期记忆（assistant-memory 提供状态；组合里没有它时只报告目录）
   const memoryService = /** @type {any} */ (ctx.get?.('assistantMemory'));
+  if (memoryService?.historySearch) {
+    const search = ctx.get?.('sessionQuery');
+    const status = !search?.searchEvents ? '未装配 DSH 查询服务' : search.config?.openAt === 'never'
+      ? 'DSH 已禁用内容索引' : memoryService.historySearch() ? '已注册仅限当前私有会话的 DSH 搜索' : '历史搜索工具未注册';
+    add('历史搜索', 'ok', status + '；未读取历史');
+  }
   if (memoryService?.status !== undefined) {
     try {
       const status = memoryService.status();

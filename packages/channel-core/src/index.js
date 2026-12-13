@@ -1,5 +1,5 @@
 import { requireDevice } from './device-mode.js';
-import { createDeviceGate, stageDevicePrompt } from './device-gate.js';
+import { createDeviceGate } from './device-gate.js';
 import { startDeviceIpc } from './device-ipc.js';
 import { createGatewayWorker, gatewayWorkerConfig } from './gateway-worker.js';
 export { skipDirectTransport } from './gateway-worker.js';
@@ -351,12 +351,14 @@ export function mount(ctx, rawConfig = {}, io={}) {
     if(!sessionAllowed(sessionId))return undefined;
     const special=extensions.interactionRoute(sessionId);
     if(special)return {...special,routeKey:special.scope,stores:storeFor(special.route.channel),
-      denied:special.denied || (deviceRequired && !authorizeOutbound(special.route,special.owner))};
+      denied:special.denied || !authorizeOutbound(special.route,special.owner)};
     if(extensions.suppressSession(sessionId))return undefined;
-    const origin=resolveOrigin(sessionId);
+    // History lets the user resume a session, but is not permission to send a
+    // new approval there. Tasks can still claim their explicit route above.
+    const origin=deviceRequired ? resolveOrigin(sessionId) : resolveRoute(sessionId);
     if(!origin)return undefined;
     const owner=origin.entry.userId;
-    return {...origin,owner,denied:deviceRequired ? !authorizeOutbound(origin.route,owner) : owner!==undefined && !ownerPolicy.authorized(origin.route,owner)};
+    return {...origin,owner,denied:origin.entry.sessionId!==sessionId || !authorizeOutbound(origin.route,owner)};
   };
   const questions = createQuestions({
     sessionAllowed,config,
@@ -370,10 +372,18 @@ export function mount(ctx, rawConfig = {}, io={}) {
     sendDirect: outbound.sendDirect
   });
   const approvals = createApprovals({ resolveRoute: resolveInteractionRoute, adapterFor, sendDirect: outbound.sendDirect });
-  ctx.on('approval/request', (/** @type {any} */ request, /** @type {any} */ next) => {
-    outbound.waitForReplyInput(request?.agent?.id);
-    return approvals.request(request, next);
-  }, { global: true, prepend: true });
+  // Both DSH waterfalls have the same ownership boundary. No route means next()
+  // (Web/native IM); a known but unauthorised route is never handed to a fallback.
+  const interactions = /** @type {const} */ ([
+    ['approval/request', approvals.request],
+    ['user-questions/request', questions.handleRequest]
+  ]);
+  for (const [name, answer] of interactions) {
+    ctx.on(name, (/** @type {any} */ request, /** @type {any} */ next) => {
+      outbound.waitForReplyInput(request?.agent?.id ?? request?.agent?.session?.id);
+      return answer(request, next);
+    }, { global: true, prepend: true });
+  }
   /** @param {any} request @param {import('@junjiangao/assistant-runtime/role-types').AssistantRole} [role] */
   const createForRole=async(request,role)=>{
     if(roleService())return await roleService().createSession(request,role);
@@ -478,10 +488,7 @@ export function mount(ctx, rawConfig = {}, io={}) {
       track: outbound.trackReply,
       take: outbound.takeReply
     },
-    rememberInput: (sessionId,requestId,event)=>{
-      if (deviceGate) stageDevicePrompt(event,sessionId,requestId);
-      outbound.rememberInput(sessionId,requestId,event);
-    },
+    rememberInput: outbound.rememberInput,
     admitPlatform: async (event) => await adapterFor(event.channel)?.admit?.(event, entryPolicy(event)) ?? true,
     platformCommand: async (event) => await adapterFor(event.channel)?.command?.(event),
     claimGroup: createGroupClaims({ policies: groupPolicies, dir: config.channelsDir, warn: logger.warn }),
@@ -546,11 +553,6 @@ export function mount(ctx, rawConfig = {}, io={}) {
   ctx.on('agent/assistant-stream',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id ?? payload?.agent?.session?.id,()=>outbound.onAssistantStream(payload)),{global:true});
   ctx.on('agent/inbox/claimed',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputClaim(payload)),{global:true});
   ctx.on('agent/inbox/discarded',(/** @type {any} */ payload)=>dispatchSession(payload?.agent?.id,()=>outbound.onInputDiscard(payload)),{global:true});
-  ctx.on('user-questions/request', (/** @type {any} */ request, /** @type {any} */ next) => {
-    outbound.waitForReplyInput(request?.agent?.id);
-    return questions.handleRequest(request, next);
-  }, { global: true, prepend: true });
-
   // ── 服务面 ────────────────────────────────────────────────────────────────
   /**
    * 适配器注册入口。
@@ -626,10 +628,10 @@ export function mount(ctx, rawConfig = {}, io={}) {
           return await serializeEntry(event,async()=>{lifecycle.assertValid();return await inbound.ingest(event,options);});
         });}catch(error){return {status:'failed',detail:'adapter-unavailable',error};}
       },
-      cursor:{get:()=>store.cursor.get()},
+      cursor:{get:()=>store.cursor.get(account)},
       advanceCursor:async next=>{
         if(!active() || lifecycle.phase!=='active' && currentOperation()?.token!==lifecycle.token)return {advanced:false};
-        assertOperationActive();return await store.cursor.advance(next);
+        assertOperationActive();return await store.cursor.advance(next, account);
       },
       reportPoll:ts=>{if(active()){state.recordPoll(ts);heartbeat.update({lastPoll:ts});}},
       reportError:error=>{if(active()){state.recordError(error);heartbeat.update({lastError:state.lastError});audit.record('adapter-error',{channel:adapter.id,error:String(error)});}},

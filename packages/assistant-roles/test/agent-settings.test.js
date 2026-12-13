@@ -55,7 +55,7 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   });
   const handler = createAgentSettingsHandler({
     webServer: { protocol: 'http:' }, settings,
-    agentPresets: () => ({ async list() { return [{ id: 'standard', name: '标准' }]; } }),
+    agentPresets: () => ({ async list() { return [{ id: 'standard', name: '标准' }, { id: 'unloaded', broken: '未能装配' }]; } }),
     modelController: () => ({ async catalog() {
       return { groups: [{ id: 'provider', models: [{ id: 'model', reasoning: { efforts: [{ id: 'low' }] } }] }] };
     } }),
@@ -79,6 +79,7 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.equal((await putRoles([newRole, newRole])).status, 400);
   assert.equal((await putRoles([{ id: 'ops', presetLocked: true }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, preset: 'missing' }])).status, 400);
+  assert.equal((await putRoles([{ ...newRole, preset: 'unloaded' }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, model: { ...newRole.model, reasoningEffort: 'missing' } }])).status, 400);
   assert.equal((await put({ section: 'tasks', revision: first.taskRevision, taskTimeoutMs: 86400001 })).status, 400);
 

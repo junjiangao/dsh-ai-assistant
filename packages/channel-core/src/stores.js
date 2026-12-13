@@ -13,6 +13,17 @@ export function deliveryCode(entry) {
 }
 
 /**
+ * Old offset.json had no account attribution. Only the default slot may use it;
+ * changing a named bot must not skip new messages using the last bot's offset.
+ * @param {unknown} data @param {string} [account]
+ */
+export function channelOffset(data, account = 'default') {
+  const cursor = /** @type {{offset?:unknown, accounts?:Record<string,unknown>} | null} */ (data);
+  const value = account === 'default' ? cursor?.offset : cursor?.accounts?.['@' + account];
+  return typeof value === 'number' || typeof value === 'string' ? value : null;
+}
+
+/**
  * 通道级持久状态。文件布局对应设计文档 §10：
  * `$DSH_HOME/channels/<channel>/{offset,receipts,routes,ledger,approvals}.json`。
  */
@@ -77,26 +88,25 @@ export class ChannelStores {
   get cursor() {
     const self = this;
     return {
-      /** @returns {number | string | null} */
-      get() {
-        const cursorData = self.#cursorStore.data;
-        if (typeof cursorData !== 'object' || cursorData === null) return null;
-        const value = /** @type {{offset?: unknown}} */ (cursorData).offset;
-        return typeof value === 'number' || typeof value === 'string' ? value : null;
+      /** @param {string} [account] */
+      get(account) {
+        return channelOffset(self.#cursorStore.data, account);
       },
       /**
        * @param {number | string} next
+       * @param {string} [account]
        * @returns {Promise<{ advanced: boolean, offset: number | string }>}
        */
-      async advance(next) {
+      async advance(next, account = 'default') {
         return await self.#cursorStore.update((data) => {
-          const current = data.offset;
+          const current = channelOffset(data, account);
           if (typeof current === 'number' && typeof next === 'number') {
             if (next <= current) return { advanced: false, offset: current };
           } else if (current === next) {
             return { advanced: false, offset: current };
           }
-          data.offset = next;
+          if (account === 'default') data.offset = next;
+          else (data.accounts ??= {})['@' + account] = next;
           return { advanced: true, offset: next };
         });
       }

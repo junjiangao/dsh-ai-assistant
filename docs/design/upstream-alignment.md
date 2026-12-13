@@ -1,19 +1,18 @@
 # 远程工作助理的上游能力对照与架构收敛计划
 
-2026-12-13 · 第一轮静态评估 · 待原型验证
+2026-12-13 · 修订 1.1 · DSH `0.3.0-rc.1`
 
-**产品目标是让用户通过日常 IM 远程使用工作环境中的 DeepSeek Harness（DSH），从安排工作、跟进执行到收到成果。** 下一步先用独立 Profile 验证官方 IM Host 能完成哪些工作，再决定 Assistant 需要补充哪些能力。现有模块、协议、存储格式和默认策略均可重新评估。
+**产品目标是让用户通过日常 IM 远程使用工作环境中的 DeepSeek Harness（DSH），从安排工作、跟进执行到收到成果。** 原生 IM 使用独立 Profile；现有 Telegram、企业微信和 Discord 保持原入口。两者使用同一套 DSH 会话与工作区能力，不复制机器人或互相转发任务。
 
-本文记录规划依据和验证顺序。尚未完成迁移、真实机器人联调或功能等价验收。当前部署行为仍以实现和[已知限制](../notes/implementation-notes.md)为准。
+**实施前提**：按 DSH 核心链路默认可用来设计，核对固定版本源码和受影响的配置、接口与定向回归。真实账号、跨端联调和部署后的反馈用于后续改进，不是重构前置。本文不代表已完成实机验收或部署。
 
 ## 1. 判断依据
 
 | 对象 | 评估时的状态 | 对规划的影响 |
 | --- | --- | --- |
-| Assistant | `main`，`c04d40a`，共 13 个业务包，另有 Rust CLI 和部署脚本 | 用于盘点已有行为、用户数据和迁移成本 |
+| Assistant | 本轮起点 `73c334b`，运行实现与 `c04d40a` 相同 | 已有实例不自动切换入口，不迁移凭据、会话、未完成任务或送达记录 |
 | DSH | [dsh-v0.3.0-rc.1][upstream]，`bb6cdc3826`，与[项目基线](../../deploy/gen-preset.mjs)一致 | 本地上游的 `packages/` 和 `vendor/im/` 与标签一致。IM 等实验性接口需随版本复查 |
-| 本机 Assistant 服务 | 评估时运行进程指向的安装包为 `0.3.0-alpha.1` | 不能据此认定已在 rc.1 上完成验收 |
-| 本机 Desktop | 据环境同步，rc.1 已加载 IM Bundle 和智能体会话搜索，机器人未绑定，搜索未实测 | 独立 Assistant Profile 需单独装配，凭据、索引及 IM 存储分开 |
+| 发布与部署 | 开发分支不等于已发布版本 | 以对应 Release 的 `release-manifest.json` 核对助手提交和 DSH 基线 |
 
 按以下顺序选择实现方式。
 
@@ -26,7 +25,7 @@
 
 ## 2. 从工作场景定义验收
 
-首个原型以一位已授权用户、一个测试机器人、一个工作区为起点。以下为建议的验收场景，范围在阶段 0 确认。
+下面是产品目标，不是所有入口都已支持的功能清单。原生入口先限定一位用户、一个私聊、一个专用机器人和一个工作目录。现有通道保留各自的平台能力。
 
 | 场景 | 用户能观察到的结果 |
 | --- | --- |
@@ -39,92 +38,59 @@
 | 附件与语音 | 文件、图片和语音能参与工作。转写失败时说明原因，保留可用原件 |
 | 重启与恢复 | 能说明已接收、待处理和送达未知的消息如何恢复。恢复通知不重复执行工作 |
 
-### 当前最直接的产品冲突
+### 现有实例与新入口的区别
 
 [新安装模板](../../deploy/templates/env.example)设置 `DSH_IM_DEVICE_MODE=strict`。[安装脚本](../../deploy/install.sh)只在环境文件缺失时复制模板。[设备模式](../../packages/channel-core/src/device-mode.js)还会保留迁移标记。因此新装默认值不能代表所有已有实例。
 
 严格模式下，[通道入口](../../packages/channel-core/src/index.js)拒绝普通平台入站和附件，业务结果通过配对设备读取。[设备说明](../notes/device-companion.md)覆盖本机接口和 SDK，尚无配套移动客户端或跨机器通信。该路径无法单独满足手机 IM 直接工作的场景。
 
-建议验证普通 IM 在明确的用户、聊天、工作区与 DSH 工具权限下完成日常工作的可行性。逐项评估哪些操作确实需要额外确认或设备签名。设备配对可作为高可信访问选项。**本计划不变更现有授权设置，也不将普通 IM 身份视为设备签名的等价替代。** 已启用严格模式的实例若需切换，应明确告知权限变化并由管理员选择。
+普通平台身份不等于设备签名。不要修改已有准入策略来开启原生 IM。它使用新的数据根和单独的机器人，只接纳配置的私聊与发送者，不提供聊天提权入口。
 
-## 3. 优先验证的 IM 方案
+## 3. 消息与交付
 
-候选链路由平台适配器和 Connector 接入 [IM Host][im]。宿主完成接纳、持久化与分发，插件通过 `im/message` 选择工作会话。DSH 执行工作，用户通过 IM 工具或输出渲染器收到结果。
+### P0：独立原生 IM
 
-| 环节 | rc.1 已有机制 | 首轮需要回答的问题 |
+按[原生入口指南](../notes/native-im.md)显式生成 `assistant-native`。它在基础组合之后装配[官方 IM Bundle][bundle]和[助手插件](../../packages/assistant-native-im/src/index.js)，不启动常规通道核心或共享消息入口。
+
+| 环节 | DSH 负责 | 助手的选择 |
 | --- | --- | --- |
-| 机器人管理 | [Connector][connector] 管理平台注册、凭据、启停和接纳规则，[组合包][bundle]挂载飞书/Lark、QQ 与 Web 页面 | Assistant Profile 如何按需挂载，启动时规则是否先于适配器连接生效 |
-| 消息接收 | 平台事件去重、持久化后 ACK、按聊天串行分发、失败后重试 | ACK 与工作完成分开展示。监听器重试沿用稳定投递 ID，验证重启后不重复提交 |
-| 路由 | 命令或路由插件先处理，首个返回 `handled` 的监听器终止事件链。未接管的定向消息可交给 Dispatcher | 先实测默认行为。仅为工作区选择、隐私隔离或交互归属等明确缺口增加路由 |
-| 会话 | [ImSessions][api] 支持 `ensure`、`deliver`、`deliveredTo`、聊天和线程绑定、工具限制及父会话 | 对照当前 [sessionController.prompt](../../packages/channel-core/src/inbound.js) 的插入与排队行为，验证 Web 可见性和旧会话接续 |
-| 命令 | [官方命令插件][commands] 提供停止、重置、状态、帮助及命令透传 | 核对命令作用范围、管理员和回复目标，尤其是一个聊天绑定多个会话时 |
-| 审批与提问 | DSH 提供 [审批][approval]、[提问][questions] 和 IM 交互事件 | 验证交互归属、取消、过期及 Web 分流，必要时补应答插件 |
-| 输出 | 默认 `output: none`，智能体通过 IM 工具主动发送。指定渲染器可发布轮次输出 | 对比主动发送和自动终稿。测试普通回答、主动通知、进度、附件及工具已发送后的终稿 |
-| 回执 | [发送服务][send]用 `operationId` 记录意图和结果 | 区分已确认、明确失败、部分发送及送达未知。相同 ID 返回原记录，流式发送不能按普通消息重放 |
+| 准入 | [Connector][connector] 管理应用、凭据和启停；[IM Host][im] 处理接收、持久化和分发 | 只接受专用机器人的目标用户和目标私聊。保持独立存储，同一账号只运行一个入口 |
+| 会话 | [Dispatcher][dispatcher] 和 [ImSessions][api] 托管会话、投递和命令 | 固定工作目录与模型，沿用 [`/status`、`/new` 等命令][commands]。用会话 ID 定位 Web 中的同一项工作，不创建镜像会话 |
+| 交互 | DSH 的[审批][approval]和[提问][questions] | 在 Web 处理，不在 IM 和 Web 各消费一次 |
+| 终稿 | 上游默认 `output: none` 不自动发终稿；[发送服务][send]按 `operationId` 记录结果 | 显式选用 `assistant-final`。按会话和回合关联 IM 输入，使用已提交正文，IM 工具只读。Web 输入不自动转回聊天，回执不明不重跑任务 |
 
-### 需要单独验证的边界
+### P1：已有入口
 
-- **会话共享。** [默认 Dispatcher][dispatcher]按接纳规则共享历史，多个聊天可进入同一会话。先验证单用户体验，再对比按工作区、聊天、话题划分的方案。若使用自定义路由，明确未接管消息是否允许进入默认分派。
-- **权限。** 会话的 `writable` 限制与插件直接回复的接纳检查不同。机器人接纳、聊天读写、工具执行、私人记忆和历史访问分别核对。
-- **交付。** 多个插件可以协作。按提交、命令、结果通知分别定义幂等键和恢复行为，不要求同一机器人所有环节由一个组件承担。
-- **恢复。** 官方 IM 存储目录限单进程独占，流式输出不能跨重启续传。会话重置会更换 ID，旧任务的通知目标需单独验证。以用户可接受的中断时间评估[共享入口](../notes/shared-im-gateway.md)是否值得保留。
+三个平台继续将事件交给 `channel-core`。适配器处理接收、归一化、分段和协议差异；[入站](../../packages/channel-core/src/inbound.js)统一提交 DSH 会话，提问与审批按会话和请求认领。[终稿投递](../../packages/channel-core/src/final-delivery.js)把执行完成与消息送达分开，保留原账号、聊天、话题和分段回执。
 
-### 平台选择
-
-| 平台 | 建议验证路径 |
+| 平台 | 保留理由 |
 | --- | --- |
-| 飞书/Lark、QQ | 先选一个已有测试条件的平台，直接使用官方连接器建立参照，避免把适配器问题与助理业务混在一起 |
-| Telegram | 官方 [MTProto 适配器][telegram]支持机器人和用户账号，[配置][tgconfig]另需应用 `apiId` 和 `apiHash`。比较补齐官方 Connector 和把现有 Bot API 传输接入官方体系两条路径。验收凭据成本、代理、话题、按钮、草稿、编辑、附件与恢复 |
-| 企业微信 | 上游 [WeCom 插件][wecom]提供 CLI、技能和授权，不能据此认定覆盖机器人收发。评估复用现有协议实现并提供官方适配器与 Connector，验证多实例、回调、分段和送达未知 |
-| Discord | 保留现有文本场景作为对照，待平台接入方式明确后验证私聊、频道与线程 |
+| Telegram | 保留 Bot API、话题、草稿和按钮。上游 [MTProto 适配器][telegram]的[配置][tgconfig]另需应用凭据，不能直接替换 Bot API |
+| 企业微信 | 保留 HTTP 回调、智能机器人长连接、多实例与附件行为。上游 [WeCom 插件][wecom]主要提供 CLI、技能和授权 |
+| Discord | 保留 Gateway、私聊、频道与线程的文本路由，不宣称支持平台语音或文件上传 |
 
-## 4. 全项目能力对照
+平台接收确认不是任务完成，任务完成也不代表消息已送达。只续发明确未达的分段。遇到未知回执，先在原入口核对记录，不使用 `/retry` 重跑任务补通知。
 
-表中每项均为候选决策。已有功能见[插件目录](../../deploy/plugin-catalog.json)与[当前实现说明](../notes/implementation-notes.md)。
+## 4. P2：宿主能力与助手职责
 
-| 项目范围 | 优先复用的上游能力 | Assistant 可能仍需承担的职责与收缩条件 |
+| 范围 | 直接复用 | 保留的扩展及原因 |
 | --- | --- | --- |
-| `assistant-core-bundle`、`assistant-bundle` | Profile、Bundle、Preset、[插件管理][plugins] | 保留可复现的组合、实例覆盖和模式门控。验证纯 Web、daemon、once、doctor 后简化生成补丁 |
-| `channel-core` | IM Host、托管会话、命令、发送回执、IM 工具 | 逐项验证后移除重复的收据、会话提交与投递实现。剩余业务按缺口扩展，不预设保留统一核心 |
-| `channel-telegram`、`channel-wecom`、`channel-discord` | 官方平台协议、适配器与 Connector | 按上一节的平台验收结果决定保留哪些传输与降级逻辑 |
-| `assistant-roles` | [Agent Preset][preset]、Workspace、Session、Skills、工作区指令 | 项目映射到工作区，工作上下文映射到会话，能力组合映射到预设。再判断是否需要人格、快捷切换和独立设置页 |
-| `assistant-tasks` | [Subagent][subagent]、[Team][team]、[Jobs][jobs]、[Schedule][schedule]、[Workflow][workflow] | 已使用原生调度和部分委派。分别验证跨目录权限、长期任务归属、成果检查、通知目标与送达，避免把不同生命周期视为等价 |
-| `assistant-memory` | [会话搜索][search]、工作区指令和 Skills | 结构化偏好、长期事实、记忆修订、可见范围与可选 Hindsight 按需保留。历史回忆优先查询原始会话 |
-| `assistant-stt` | [转写服务][stt]、DeepSeek 和 SenseVoice Provider | 先验证 `ctx.speechToText`，语音附件处理留在 IM 层。自定义 HTTP 和本地命令仅补缺失 Provider |
-| `assistant-startup` | Agent Instructions、默认模型、[LLM Retry][retry]、CLI | 保留必要身份和启动配置。官方请求重试与[跨模型回退](../../packages/assistant-startup/src/model-fallback.js)分别验证，测量叠加后的尝试次数、等待时间和费用 |
-| `assistant-runtime` | Cordis 生命周期、服务注册和宿主诊断 | 复查自建生命周期、锁、元数据与诊断。按常驻服务的故障恢复需求决定守护能力 |
-| `assistant-ops-bridge` | 命令注册、插件与配置管理 | 仅保留确有需求的受控运维入口，分别评估插件启停和整套部署升级 |
-| Rust CLI 与 `deploy/` | DSH CLI、宿主启动、插件安装 | 保留 Linux 服务、实例隔离、备份恢复及[升级事务](../../src/upgrade_transaction.rs)中未被覆盖的部分 |
+| Profile 与插件 | DSH 的 [Bundle、插件安装与生命周期][plugins] | 用实例补丁选择组合，保留启动模式和可选通道。只安装原生宿主并不会自动启用 IM 或终稿 |
+| 角色与工作区 | [Agent Preset][preset]、Session、`workspaceRegistry.resolveByPath` 与 `create` | [角色入口](../../packages/assistant-roles/src/agent-routing.js)记录角色与聊天的绑定。会话优先采用宿主实际目录和预设；共享目录不代表可跨用户读历史 |
+| 任务与调度 | [Subagent][subagent]、[Team][team]、[Jobs][jobs]、[Schedule][schedule] 按各自生命周期工作 | [任务插件](../../packages/assistant-tasks/src/index.js)保留业务依赖、来源与[成果和送达检查](../../packages/assistant-tasks/src/outcomes.js)。读取子会话的活跃 Job 数量，不额外启动 Job。调度优先读取原生目录，来源不明的批次待核对，Web 任务不投到默认聊天 |
+| 历史与记忆 | DSH `sessionQuery` 及现有 SQLite 索引 | [历史查询](../../packages/assistant-memory/src/history.js)限定当前私有会话；同一 `cwd` 不代表相同授权。可修订的长期偏好、可见范围与可选 Hindsight 独立保留 |
+| 语音 | 已启用且就绪的 [speechToText][stt] | [聊天转写](../install.md#语音转写)单独选择启用。保留兼容 HTTP 或本地命令，不把已提交的音频转发给第二个提供商 |
+| 身份与模型回退 | DSH 加载工作区指令、默认模型和[请求重试][retry] | 保留身份文本和显式配置的[备用路由](../../packages/assistant-startup/src/model-fallback.js)。同一步骤的宿主重试不重复执行已耗尽的备用链 |
+| 进程与运维 | Cordis 负责插件生命周期，DSH CLI 负责安装插件 | 常驻实例仍需独占锁、有序停服和进程看门狗。运维桥只负责预检、一次确认和回报，不替代 Rust [升级事务](../../src/upgrade_transaction.rs) |
 
-### 两项容易误判的能力
+本地维护允许停服，按目标助手的 pin 核对 DSH；已匹配就跳过基座包更新。常规聊天升级不改基座，一体化部署会短暂重连，已配置[共享入口](../notes/shared-im-gateway.md)的实例在全部满足条件时才在线交接。两种确认方式共用升级入口，在线交接不自动降为停机维护。助手可恢复原 Profile，DSH 安装本身不另作备份或自动降级。
 
-**会话搜索与长期记忆。** 当前[基础补丁](../../packages/assistant-core-bundle/cordis.patch.yml)已配置 `session-query-sqlite`。智能体的[搜索组合包][searchbundle]另有隔离的查询服务，默认索引为内存。需要持久化时为 Assistant 单独配置路径，验证重启检索。跨会话查询要求相同 `cwd`，该条件不能表达同目录下不同用户的授权范围。验证前不统一开放私人历史。
+## 5. P3：清理与恢复
 
-**工作执行与通知。** [现有任务实现](../../packages/assistant-tasks/src/index.js)在调度创建时记录来源。[任务结果](../../packages/assistant-tasks/src/outcomes.js)另行区分执行、成果和送达。应以后台任务、定时任务、会话重置后回传三个场景验证上游覆盖，不能仅凭官方已有调度器就移除来源绑定。
-
-## 5. 执行顺序与退出条件
-
-| 阶段 | 工作 | 进入下一阶段的依据 |
-| --- | --- | --- |
-| 0　确认需求 | 将第 2 节场景分为首版必需、可选和实验，明确授权范围、首个测试平台及可接受的中断时间 | 每项必需场景有可观察结果，列出不再要求沿用的旧行为 |
-| 1　官方能力验证 | 匹配 rc.1 的独立 Profile 先运行官方组合，记录默认结果，再逐个加入最小扩展 | 逐项标明原生满足、配置满足、需扩展、受阻或未测，给出证据与限制 |
-| 2　最小工作助理 | 打通 IM 指令、DSH 会话、工具执行、交互确认、结果回传和 Web 接续 | 一项真实工作可从手机发起并跟进到完成。说明重启、取消和无法送达时的用户体验 |
-| 3　平台迁移 | 以官方平台结果作参照，依次比较 Telegram、企业微信、Discord，复核飞书和 QQ | 每个平台单独记录功能差异、部署成本、旧数据处理与可恢复切换方案 |
-| 4　业务收敛 | 按工作区与预设、任务与通知、搜索与记忆、语音、模型和运维逐项评估 | 每项给出复用、补充、保留或移除决定及理由，可独立交付 |
-| 5　清理重复实现 | 核对调用方、旧配置、状态文件、未完成任务及回执，更新安装升级文档 | 替代路径完成对应场景验收，旧数据有明确处理方式，再移除旧代码 |
-| 6　持续跟随上游 | 每次基线升级复查公开接口、实验插件、默认行为及新增能力 | 更新对照记录，明确本轮可收缩项和仍存在的缺口 |
-
-### 首轮验证记录模板
-
-每次实验记录 DSH 版本、Profile 组合、平台、授权范围和测试时间。使用隔离的实例目录与测试账号，保留现有服务和用户数据。无真实平台条件时，区分模拟结果与待实测项。
-
-| 场景 | 官方默认行为 | 最小配置或扩展 | 证据与未测部分 | 去留决定 |
-| --- | --- | --- | --- | --- |
-| 手机发起工作并在 Web 接续 | 待测 | 待定 | 核对会话标识、工作目录、回复目标 | 待定 |
-| 交互确认后继续执行 | 待测 | 待定 | 核对应答归属、过期与取消 | 待定 |
-| 重启后接收后台结果 | 待测 | 待定 | 核对执行次数、回执和原聊天 | 待定 |
-
-在阶段 1 得出结论前，建议将新增开发集中在验证所需的最小范围。现有缺陷修复照常进行。本文不授权变更生产配置、迁移凭据或停用现有通道。
+- **去掉重复处理。** 当前 DSH 通过注册表解析目录，不逐项读取路径；工作区仅在旧注册表缺失原生查询时才扫描列表。宿主负责读取工作区指令，启动器不重复读取 `AGENTS.md` 正文。升级按钮和文字确认走同一条调用路径。旧的单轮临时权限不再作为配置选项，见[会话权限](../install.md#消息通道会话权限)。
+- **保留状态。** 不迁移既有 Profile、入口绑定、任务、调度来源和送达账本。停用前先处理待答请求并确认在途事项，切回时保留原数据根、账号和凭据。独立原生入口停用时只停止该进程，不向常规实例导入其数据。常规入口按平台独立启停；替换代码走受管升级，不靠并行启动同一机器人切换。
+- **判断何时可删。** 每次更新 DSH 基线时复核公开接口、Profile 装配、旧配置引用与未完成工作。无调用且无持久状态依赖的重复实现可直接清理。仍有状态或平台差异的扩展，仅在有等价替代和恢复办法时移除。
+- **按问题定位。** 收不到请求先核对入口与准入；工作区、权限或审批异常先对照原会话；工作已完成却没收到结果先核对原目标与回执。实机问题按部署反馈跟进，见[待办](backlog.md)。
 
 [upstream]: https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.1
 [im]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/im/README.zh.md
@@ -145,8 +111,5 @@
 [team]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/team/agent-team/README.zh.md
 [jobs]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/jobs/jobs/README.zh.md
 [schedule]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/schedule/schedule/README.zh.md
-[workflow]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/workflow/workflow/README.zh.md
-[search]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/tool-session-query/README.zh.md
 [stt]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/speech-to-text/README.zh.md
 [retry]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/llm/llm-retry/README.zh.md
-[searchbundle]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/session-search/cordis.patch.yml

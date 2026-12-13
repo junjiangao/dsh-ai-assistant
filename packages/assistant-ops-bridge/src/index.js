@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { createUpgradeManager } from './manager.js';
+import { createUpgradeManager, usesSharedGateway } from './manager.js';
 
 export const name = 'assistant-ops-bridge';
 export const inject = ['assistantRuntime', 'channelCore'];
@@ -14,6 +14,19 @@ export function apply(ctx, rawConfig = {}) {
   const logger = {info:(/** @type {string} */ text)=>ctx.logger.info(text),warn:(/** @type {string} */ text)=>ctx.logger.warn(text),error:(/** @type {string} */ text)=>ctx.logger.error(text)};
   const manager = createUpgradeManager({ ...options, dshHome:core.config.dshHome,runDir:core.config.runDir,
     clock:options.clock ?? {now:()=>Date.now()},logger,audit:{record:core.recordAudit},sendDirect:core.sendMessage });
+  // 按钮与文字确认使用同一个受限入口；两者均已由 core 校验当前操作人。
+  /**
+   * @param {import('@junjiangao/channel-core').CallbackContext | import('@junjiangao/channel-core').ChannelCommandContext} context
+   * @param {string} requestedBy
+   * @param {string} confirmation
+   */
+  async function runConfirmed(context, requestedBy, confirmation) {
+    const result = await manager.run({
+      chat: context.route, requestedBy, routeKey: context.routeKey, confirmation, onStarted: context.reply
+    });
+    if (!result.started) return result.text;
+  }
+
   ctx.effect(() => {
     /** @type {Array<()=>unknown>} */
     const disposers=[];
@@ -25,11 +38,9 @@ export function apply(ctx, rawConfig = {}) {
         if (action === 'cancel') return manager.consumePlan(confirmation, context.routeKey, context.actor)
           ? '已取消升级。' : '升级确认已失效，请重新查询。';
         if (action !== 'run') return '升级确认已失效，请重新查询。';
-        const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
-        const result=await manager.run({chat,requestedBy:context.actor,routeKey:context.routeKey,confirmation,onStarted:context.reply});
-        if (!result.started && result.text !== undefined) return result.text;
+        return runConfirmed(context, context.actor, confirmation);
       }));
-      disposers.push(core.registerCommand({name:'upgrade',input:'[check|run <确认码>|status]',description:'检查 DSH 版本并执行服务升级',permission:'owner',
+      disposers.push(core.registerCommand({name:'upgrade',input:'[check|run <确认码>|status]',description:'检查并升级助手服务',permission:'owner',
         async handler(/** @type {import('@junjiangao/channel-core').ChannelCommandContext} */ context) {
           const [rawAction, confirmation, extra] = context.command.args.trim().split(/\s+/u);
           const action=rawAction?.toLowerCase() || 'check';
@@ -45,15 +56,13 @@ export function apply(ctx, rawConfig = {}) {
             ]] : undefined;
             await context.reply(checked.text,buttons);
           } else if (action === 'run' && extra === undefined) {
-            const chat={channel:context.route.channel,account:context.route.account,chatId:context.route.chatId,...(context.route.threadId === undefined ? {} : {threadId:context.route.threadId})};
-            const result=await manager.run({chat,requestedBy:context.event.userId,routeKey:context.routeKey,confirmation:confirmation ?? '',onStarted:context.reply});
-            if (!result.started && result.text !== undefined) return result.text;
+            return runConfirmed(context, context.event.userId, confirmation ?? '');
           } else if (action === 'status') return await manager.status();
           else return '用法：/upgrade [check|run <确认码>|status]';
         }
       }));
       // 分离模式的常驻入口持有平台连接，也独占升级终态报告。
-      if (!(options.env ?? process.env).DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim()) {
+      if (!usesSharedGateway(options.env)) {
         disposers.push(core.onAdapterReady((/** @type {string} */ id)=>manager.reportPostRestart(id)));
       }
     } catch (error) {

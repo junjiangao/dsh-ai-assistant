@@ -6,6 +6,12 @@ const INITIAL_WINDOW_MS = 5000;
 const STREAM_WINDOW_MS = 360000;
 const UPDATE_MS = 1000;
 
+/** @param {unknown} error */
+function unconfirmed(error) {
+  const failure = /** @type {{code?:string,published?:string}|undefined} */ (error);
+  return failure?.published === 'unknown' || failure?.code === 'WECOM_ACK_UNKNOWN';
+}
+
 /** @typedef {import('@junjiangao/channel-core').NativeReply} NativeReply */
 /** @typedef {{firstMs?:number, windowMs?:number, updateMs?:number, closeBeforeMs?:number}} Timing */
 
@@ -54,7 +60,7 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
       last = text;
       lastSentAt = Date.now();
       state = 'open';
-    }, (error) => { state = error?.code === 'WECOM_ACK_UNKNOWN' ? 'uncertain' : 'expired'; });
+    }, (error) => { state = unconfirmed(error) ? 'uncertain' : 'expired'; });
     deadline = setTimeout(() => {
       void seal(showThinking ? '处理仍在进行，结果将在完成后发送。' : undefined).catch(() => undefined);
     }, Math.max(1, window - (timing.closeBeforeMs ?? 15000))).unref();
@@ -94,7 +100,7 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
           await frame(text, false);
           last = text;
         } catch (error) {
-          if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') state = 'uncertain';
+          if (unconfirmed(error)) state = 'uncertain';
         }
       });
       chain = next.catch(() => undefined).finally(() => {
@@ -138,7 +144,7 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
             state = 'closed';
             return { messageId };
           } catch (error) {
-            if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+            if (unconfirmed(error)) throw error;
             // Close the preview before sending the actual result by another route.
             await seal(showThinking ? '此处的流式回复已结束。' : undefined).catch(() => undefined);
           }
@@ -153,7 +159,7 @@ export function createBotReply({ mode, showThinking = true, receivedAt, queued, 
             try {
               return { messageId: await respond({ msgtype: 'markdown', markdown: { content: text } }, remaining) };
             } catch (error) {
-              if (/** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') throw error;
+              if (unconfirmed(error)) throw error;
             }
           }
         }

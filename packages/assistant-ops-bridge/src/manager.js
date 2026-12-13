@@ -59,6 +59,11 @@ export const UPGRADE_NOTICE_TTL_MS = 10 * 60 * 1000;
  * @property {number} [maxPollAttempts]
  */
 
+/** 预检、确认和通知归属使用同一入口判定。@param {NodeJS.ProcessEnv} [env] */
+export function usesSharedGateway(env = process.env) {
+  return Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim());
+}
+
 /**
  * 默认命令执行器：不抛异常，统一返回退出码与输出。
  * @type {CommandRunner}
@@ -129,7 +134,7 @@ export function createUpgradeManager(options) {
     const entry = pending.get(key);
     if (entry?.id !== id || entry.expires <= clock.now() || !entry.plan) return undefined;
     pending.delete(key);
-    if (entry.split !== Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim())) return undefined;
+    if (entry.split !== usesSharedGateway(env)) return undefined;
     return entry.plan;
   }
 
@@ -145,7 +150,7 @@ export function createUpgradeManager(options) {
     const entry = { id: randomBytes(12).toString('hex'), expires: clock.now() + confirmTTL };
     pending.set(key, entry);
     // 不传 --sync：旧版 Rust CLI 会在 --sync --dry-run 下切换在用的缓存。
-    const split = Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim());
+    const split = usesSharedGateway(env);
     const dryRun = await runner(dshAssistantBin, [
       'upgrade', '--dry-run', '--check-target', ...(split ? ['--channel-online'] : []), '--home', dshHome
     ], { timeoutMs: 60_000 });
@@ -221,7 +226,7 @@ export function createUpgradeManager(options) {
   }
 
   /**
-   * 阶段二：执行脱离 cgroup 的维护升级（`/upgrade run` 或 Telegram 确认回调）。
+   * 阶段二：按已确认的模式脱离 cgroup 执行升级（`/upgrade run` 或 Telegram 确认回调）。
    * @param {object} input
    * @param {{ channel: string, account?: string, chatId: string, threadId?: string }} input.chat
    * @param {string} input.requestedBy
@@ -250,7 +255,7 @@ export function createUpgradeManager(options) {
    * @returns {ReturnType<typeof run>}
    */
   async function startChecked(plan, chat, requestedBy, onStarted) {
-    const split = Boolean(env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim());
+    const split = usesSharedGateway(env);
     // 1. 重入保护：检查活跃升级单元、事务目录与未结束的升级通知。
     const active = await detectActiveUpgrade();
     if (active !== undefined) {
@@ -298,12 +303,12 @@ export function createUpgradeManager(options) {
 
     // 4. 在拉起独立升级单元前立即回复聊天，避免服务停止后用户收不到启动回执。
     const startLines = [
-      '🚀 已开始维护升级：',
-      '1. 复核 DSH 版本（聊天升级不更改基座）',
-      '2. 执行维护升级与自检',
-      '',
+      split ? '🚀 已开始在线升级：' : '🚀 已开始维护升级：',
+      '复核 DSH 版本（聊天升级不更改基座）。',
+      split ? '共享入口在交接期间继续收件，回复可能稍晚。未满足交接条件时不会改走停机维护。'
+        : '这是停机维护，升级时聊天通道会短暂断开。',
       `升级单元：${unitName}`,
-      '这是停机维护，升级时聊天通道会短暂断开。通道恢复后向本聊天回报结果；在线时可用 /upgrade status 查询。'
+      '结果将回报到本聊天；在线时可用 /upgrade status 查询。'
     ];
     await onStarted(startLines.join('\n'));
 
@@ -359,7 +364,7 @@ export function createUpgradeManager(options) {
       ...(fromDshVersion === undefined ? {} : { fromDshVersion })
     });
     // 预检失败不会重启 daemon；不能只靠下一次 adapter ready 才通知。
-    if (!env.DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET?.trim()) void reportPostRestart(chat.channel);
+    if (!split) void reportPostRestart(chat.channel);
     return { started: true, unitName, logPath };
   }
 
@@ -369,7 +374,6 @@ export function createUpgradeManager(options) {
    */
   async function status() {
     const notice = readNotice();
-    const result = readResult();
 
     if (notice !== undefined) {
       const unitState = await queryUnitState(notice.unitName);
@@ -406,6 +410,7 @@ export function createUpgradeManager(options) {
       return lines.join('\n');
     }
 
+    const result = readResult();
     if (result !== undefined) {
       return formatResultReport(result);
     }

@@ -4,21 +4,21 @@
 
 在完整保留 DSH 会话、工具、预设与本机 Web 控制台的基础上，提供多 IM 通道接入、跨会话长期记忆、定时任务主动推送、语音转写以及单服务常驻运行能力。
 
-Discord 机器人可选接入：[私聊、频道及线程的配置说明](docs/notes/discord-channel.md)。
+**先选择入口**：[常规安装](docs/install.md)使用 `assistant`，新实例的消息通道默认只接收[已配对设备](docs/notes/device-companion.md)的业务请求，未配对时可用 Web。旧实例保留已有准入策略。飞书、Lark 或 QQ 可另选[独立原生 IM 入口](docs/notes/native-im.md)，不会接管已有机器人。
 
-下一阶段的产品目标、上游能力对照和验证计划见[远程工作助理架构收敛评估](docs/design/upstream-alignment.md)。该文档描述候选方案，未改变当前安装默认值。
+两条入口的功能范围、状态归属与切换方式见[架构与迁移说明](docs/design/upstream-alignment.md)。以下命令和配置面向常规 `assistant` 实例。
 
 ## 核心能力
 
 | 能力 | 说明 |
 |---|---|
-| **多通道接入** | 按配置启用 **Telegram**（Bot API 长轮询、群话题与流式回复）、**企业微信 / 微信**（支持多实例）及 **Discord**（可选，当前仅文本）。各通道按适配器 ID 应用 owner 白名单。 |
+| **多通道接入** | 按配置启用 **Telegram**（Bot API 长轮询、群话题与流式回复）、**企业微信 / 微信**（支持多实例）及 [Discord](docs/notes/discord-channel.md)（可选，当前仅文本）。账号白名单不能代替严格模式下的设备配对。 |
 | **本机 Web 控制台** | daemon 模式下同步提供 DSH Web UI，仅绑定回环地址，远程维护通过 SSH 端口转发访问；IM 与 Web 会话审批自动隔离分流。 |
 | **跨会话长期记忆** | 默认在本地 Markdown 保存事实与偏好；可选[接入 Hindsight](docs/notes/hindsight-memory.md)，按工作区、IM 聊天和角色跨会话记住或查找项目决定。 |
 | **会话全文检索** | 默认启用 sqlite 会话索引（`openAt: first-search`，首次搜索才打开），跨重启可检索历史会话内容。 |
 | **会话日志不上传** | 默认关闭官方 API 的额外 Session Log 上传（`session-log-deepseek`）。模型请求仍按 DSH 规则发送当前上下文。 |
 | **定时推送与指令** | 支持将独立定时任务的产出推送至指定聊天，提供 `/status`、`/usage`、`/retry`、`/notify` 等快捷命令。 |
-| **语音消息转写** | 可选接入兼容的外部转写接口或本地命令，自动转写语音内容并保留原始附件。 |
+| **语音消息转写** | 可选用 DSH 原生转写服务、兼容的外部接口或本地命令，保留原始附件。 |
 | **常驻与自愈** | 默认由一个 systemd 用户服务托管，内置进程监测；可另设独立的[共享消息入口](docs/notes/shared-im-gateway.md)，在助手切换期间保持通道连接。 |
 | **独立插件与通道热重载** | 支持纯 Web / 全功能组合；原生插件行启停和配置重载按通道排空，超时封口并隔离停止失败的实例，其他通道及 Web 继续运行。代码升级仍使用受管重启。详见[安装指南](docs/install.md#通道热启停与配置重载)。 |
 
@@ -62,7 +62,7 @@ dsh-assistant install --channel stable
 
 ### 组合与独立能力
 
-默认 `--bundle full` 提供全部消息与运维能力；`--bundle core` 只安装 Web、身份、记忆、角色和进程守护。已有最小组合在升级或恢复时保留类型。个人助手设置页按实际启用能力展示页签。
+默认 `--bundle full` 提供常规通道与运维能力，不自动启动独立原生 IM 入口；`--bundle core` 只安装 Web、身份、记忆、角色和进程守护。已有最小组合在升级或恢复时保留类型。个人助手设置页按实际启用能力展示页签。
 
 在已安装的基础组合上可直接添加能力包，例如在仓库根目录执行：
 
@@ -104,16 +104,16 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 
 ## 配置概览
 
-完整配置项与说明见 [deploy/templates/env.example](deploy/templates/env.example)。
+基础配置见 [deploy/templates/env.example](deploy/templates/env.example)。通道配置仍受实例准入策略约束。
 
 | 配置类别 | 常用变量 | 说明 |
 |---|---|---|
 | **模型与权限** | `DEEPSEEK_API_KEY`、`DSH_PERMISSION_MODE` | 模型凭据（留空可复用 DSH 凭据库）与 DSH 文件写入策略（默认工作区受限模式） |
 | **Web 控制台** | `DSH_ASSISTANT_WEB_PORT` | 本机回环监听端口，默认 `18080` |
-| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | 有效 token 启用 Bot API，owner ID 可用逗号分隔。可选 `DSH_TELEGRAM_STREAMING` 和 `DSH_TELEGRAM_PROXY`。 |
+| **Telegram 通道** | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_OWNER_ID` | 配置 Bot API 凭据，owner ID 可用逗号分隔。可选 `DSH_TELEGRAM_STREAMING` 和 `DSH_TELEGRAM_PROXY`。 |
 | **企业微信 / 微信** | `DSH_WECOM_MODE`、`DSH_WECOM_ALLOWED_USERS`、`DSH_WECOM_INSTANCES` | 智能机器人使用 `bot` 长连接，企业应用和桥接默认在回环地址接收 HTTP 回调。可选 `DSH_WECOM_PROXY`。多实例部署见[安装指南](docs/install.md#42-企业微信多实例)。 |
-| **定时推送** | `DSH_ASSISTANT_NOTIFY_ROUTE` | 独立定时任务的默认 IM 推送路由（可由 `/notify` 覆盖） |
-| **语音转写（STT）** | `DSH_ASSISTANT_STT_URL` / `DSH_ASSISTANT_STT_CMD` | 可选；二选一，留空则仅保留音频附件 |
+| **定时推送** | `DSH_ASSISTANT_NOTIFY_ROUTE` | 默认通知目标，不接管 Web 任务或来源不明的提醒 |
+| **语音转写（STT）** | `DSH_ASSISTANT_STT_NATIVE`、`DSH_ASSISTANT_STT_URL` / `DSH_ASSISTANT_STT_CMD` | 可选；见[转写配置](docs/install.md#语音转写) |
 
 ## 使用说明
 
@@ -125,15 +125,16 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
 - `/think high` 直接调整当前会话的推理档。`/think` 查看模型支持的档位，`/think reset` 恢复该模型默认档
 - `/model [模型] [档位]` 查看或切换当前会话的模型。模型短名唯一时可省略供应商
 - `/team_mode [on|off|status]` 控制 Harness 智能体团队。`/plan` 和 `/permission` 使用当前会话可用的原生功能。
-- `/permission temp <read-only|workspace-write> <任务>`：本人私聊的一次任务临时使用指定沙箱模式，不更改原权限。需在 [Profile 启用](docs/install.md#消息通道临时权限)。
+- 权限切换作用于当前会话，不随单轮结束而复原。从 Full access 切回用 `/permission workspace-write`。见[配对与权限](docs/notes/device-companion.md)。
 - `/display` 查看聊天或 Topic 的投递设置。`/display progress off` 关闭等待、分析与工具进度提示，`/display replies final` 只保留最后回答
 - `/input [queue|steer]` 设置当前入口的忙时输入方式。`/queue <消息>` 和 `/steer <消息>` 仅对这一条输入生效
 - `/agent list`、`/agent use <角色>`、`/agent reset`：查看、切换或恢复当前入口的默认角色
 - `/task start <角色> <任务>`、`/task list`、`/task status <ID>`：分派和查看后台任务
 - `/task reply <ID> <内容>`、`/task cancel <ID>`：补充说明、回答任务提问或取消任务
+- `/task retry <ID>`：只在原会话续发该任务明确未达的分段，不重新执行任务
 - `/usage [turn|session]` 查看最近已完成回合或当前会话的用量
-- `/retry`：重试最近一次失败或中断的请求
-- `/notify [here|off|auto|status]` 管理定时任务结果的默认 IM 推送目标
+- `/retry` 会重新执行请求，不用于补发结果。送达不明时先核对原聊天与 `/delivery status`
+- `/notify [here|off|auto|status]` 管理默认通知目标，不覆盖定时任务的来源绑定
 - `/upgrade [check|run <确认码>|status]`：先预检，再确认同一助手目标（Telegram 内联按钮或各通道的文字确认码）。仅授权 owner 或入口管理员可执行；跨 DSH 基座版本只能在本地维护。默认一体化部署是停机维护；采用[共享消息入口](docs/notes/shared-im-gateway.md)后，Telegram、企微和 Discord 共用在线交接，全部已启用实例就绪才允许切换，否则不自动改走停机流程。可用 `/upgrade status` 查看进度和结果。
 
 完整命令、作用范围与 Telegram／企微兼容规则见[消息通道命令与设置](docs/design/im-command-and-settings-plan.md)。
@@ -156,13 +157,15 @@ ssh -N -L 18080:127.0.0.1:18080 <remote-host>
         model: vendor/backup-model
 ```
 
-出现限流、超时等错误时，备用路由可在主模型产生内容前接管请求。备用路由使用自己的推理配置，`/model` 和 `/status` 可显示近期已确认的回退。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。
+出现限流、超时等错误时，备用路由可在主模型产生内容前接管请求。备用路由使用自己的推理配置，`/model` 和 `/status` 可显示近期已确认的回退。可用 `timeout_ms` 限制备用路由的总用时，`attempt_timeout_ms` 限制单个备用路由首次产生内容的时间。主路由沿用 DSH 和供应商的请求超时。备用链耗尽后，DSH 对同一步骤的重试只走主路由，避免重复轮询备用模型。
 
-角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。具名角色默认有独立目录 `$DSH_HOME/role-workspaces/<roleId>`。各入口中的角色会话独立延续，在 DSH Web 中归到同一个角色工作区。
+角色可以从「个人助手」保存，也可以用 `channel-core.config.agents` 提供部署默认值。未指定 `cwd` 的具名角色默认共享工作目录；需要独立目录时为角色显式指定。工作区由 DSH 按路径复用，原有标题保留。共享目录不等于共享会话或私有历史。
 
-后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派目标、约束、验收项和前置任务，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
+后台任务通过 DSH 子代理执行，结果回到原聊天。主会话可用 `assistant_delegate` 分派目标、约束、验收项和前置任务，再用 `assistant_task_results` 按 ID 回读并汇总。也可用 `/task status <ID>` 查看执行与投递状态。任务状态列出子会话的活跃 Job 数量；任务结束不等同于成果验收通过或消息已送达。任务从开始执行起默认限时 30 分钟。角色配置示例、设置优先级和恢复行为见 [Agent 角色与后台任务](docs/design/agent-delegation.md)。
 
 ### 消息通道
+
+下面的普通平台交互适用于允许账号准入的已有实例。严格模式下，普通平台消息、按钮和附件不会进入助手，业务结果由配对设备读取。单独填写 Bot Token 不能开启普通聊天。
 
 启用企业微信智能机器人时，在实例环境文件中设置 `DSH_WECOM_MODE=bot`、`DSH_WECOM_BOT_ID`、`DSH_WECOM_BOT_SECRET` 和 `DSH_WECOM_ALLOWED_USERS`。支持接收图片、视频、文件及混合消息中的图片，并通过分片上传发送助手交付物。长连接的实际订阅状态可在「设置 → 个人助手 → 消息通道」按实例查看。
 
@@ -185,6 +188,7 @@ daemon 启动时会把该目录幂等登记为名为 **Assistant** 的工作区�
 
 - **会话全文检索默认开启（推荐）**：sqlite 索引位于 `~/.dsh-assistant/storages/session-query.sqlite`，
   `openAt: first-search` 让它在第一次搜索时才打开，启动阶段不额外占用资源。
+- **历史与记忆分开**：`session_history_search` 复用 DSH 索引，仅查询当前私有会话的历史对话，不跨会话、群聊或父会话。长期偏好仍由 `memory_read`、`memory_update` 和可选的 Hindsight 管理。
 - **Session Log 上传默认关闭**：`session-log-deepseek` 被显式设为 `enabled: false`，会话内容不会作为请求字段
   随模型调用发往官方 API。需要排查官方 API 问题时，可在 Web「设置 → 通用 → 在使用官方模型 API 时上传 Session Log」
   按需开启；该开关写入 profile 层，加载顺序在 bundle 补丁之后，因此能覆盖默认值。
@@ -235,7 +239,8 @@ packages/
   channel-wecom/      # 企业微信 / 微信适配器（可选）
   channel-discord/    # Discord 文本适配器（可选）
   assistant-startup/  # 启动器、身份装配与诊断入口
-  assistant-memory/   # 长期记忆管理与读写工具
+  assistant-memory/   # 会话历史查询、长期记忆管理与读写工具
+  assistant-native-im/ # 飞书、Lark、QQ 独立入口
   assistant-bundle/   # DSH bundle 与 preset 快照
 deploy/               # 安装脚本、preset 生成器、诊断脚本与 systemd 模板
 src/                  # Rust 运维 CLI 和离线备份

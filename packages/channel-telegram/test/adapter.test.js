@@ -398,6 +398,20 @@ describe('原生草稿与流式模式', () => {
   });
 
 
+  it('终稿文字、附件与相册必须提供完整回执，不能用缺失的 id 结算或自动重发', async () => {
+    const transport = stubTransport({ updates: [] });
+    transport.sendRichMessage = async () => ({});
+    transport.sendMedia = async () => ({});
+    transport.sendAlbum = async () => [{ message_id: 8 }];
+    const adapter = createTelegramAdapter({ transport });
+    const chat = { chatId: '42', threadId: '7' };
+    const files = [{ path: 'a.png' }, { path: 'b.png' }];
+    await assert.rejects(adapter.send(chat, '答案', { markdown: true }), { published: 'unknown' });
+    await assert.rejects(adapter.sendDocument(chat, files[0]), { published: 'unknown' });
+    await assert.rejects(adapter.sendAlbum(chat, files), { published: 'unknown' });
+    assert.equal(transport.calls.some(call => ['sendMessage','sendDocument'].includes(call.method)), false);
+  });
+
   it('published unknown 时不做发送降级：富文本失败直接上抛，不重发纯文本', async () => {
     const transport = stubTransport({ updates: [] });
     let rich = 0;

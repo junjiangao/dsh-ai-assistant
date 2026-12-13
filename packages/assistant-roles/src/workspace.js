@@ -56,8 +56,10 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     if (snapshot?.pending !== true || !currentRegistry || attaching.has(sessionId)) return;
     attaching.add(sessionId);
     try {
-      await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
-      if (await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
+      const { workspace } = await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
+      // RC1 已按持久化页头过滤 sessionIds，宿主完成归组时只清除本地待挂标记。
+      if (workspace?.sessionIds?.includes(sessionId) ||
+          await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
         save(sessionId, { ...records[sessionId], pending: false });
       }
     } catch (error) {
