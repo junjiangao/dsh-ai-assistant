@@ -26,3 +26,15 @@ git -C "$DSH_SOURCE" apply --check --index "$ASSISTANT_SOURCE/docs/design/upstre
 [`bb6cdc3-im-adopt-root.patch`](bb6cdc3-im-adopt-root.patch) 在宿主增加 `ImSessions.adoptRoot()` 和 `wasAdopted()`。宿主核对持久根的 ID、工作区、已挂载 preset、原入口修订与写权限；用户已有的 JSONL 会话不复制。接入后日期、会话 ID 和宿主历史仍来自原会话，IM 代次与原生回执由宿主处理。Web 先恢复原会话时仍施加接管入口的工具范围；不匹配则拒绝恢复，不静默降级。助手侧用户授权、选中入口和普通 Web 回合的投递隔离仍是单独的验收项。
 
 在相同固定 checkout，可用 `git -C "$DSH_SOURCE" apply --check --index "$ASSISTANT_SOURCE/docs/design/upstream-candidates/bb6cdc3-im-adopt-root.patch"` 验证补丁。补丁自带离线测试 `node --experimental-transform-types --test packages/experimental/im/tests/adopt-root.test.mjs`，要求上游工作区依赖已编译。已用固定宿主代码与脚本模型验证原 ID、回执、重开、重置、授权和 Web 工具范围。此补丁也使用有版本的存储：只供独立测试数据根，不是生产迁移或回退指引。
+
+## 交接停派与 Agent 准入
+
+[`bb6cdc3-handover-admission.patch`](bb6cdc3-handover-admission.patch) 与前三个补丁同属固定 RC 的候选。原生 IM 支持隔离候选使用 `startHeldForHandover` 在组合启动后继续停派；现有运行代可通过 `holdDispatchForHandover` 停止下一条派发和恢复，`waitHeldDispatch` 只等已经进入的处理结束，`releaseHeldDispatch` 只接受当前持有凭证。停派期间普通入站仍可持久写入；它不代表已调度，按钮和交互不排队重放。
+
+默认 AgentLoop 的 `tryHoldAgentAdmission` 只在无活跃回合、维护、Agent 创建或待处理队列时停止新的写入。用实际 DSH AgentLoop、原生 IM、Satori 替身和本地存储验证：停派不取消正在处理的回合，恢复前不运行下一条，拒绝过期持有凭证；没有对真实 Web 请求、调度器副作用、平台控制或生产数据做验收。该补丁不等于全宿主屏障，不管理进程、存储锁、配置变更或凭据。
+
+在独立且已编译的 DSH 工作区运行：
+
+```sh
+node --experimental-transform-types --test packages/experimental/im/tests/{agent-admission,im-dispatch}-handover.test.mjs
+```

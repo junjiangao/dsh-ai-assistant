@@ -13,14 +13,14 @@ const to = {generation:'new',dsh,build,assistant:'release:v1@sha256:'+'b'.repeat
 
 // The SQLite reception buffer and all generation routing are real. Only
 // platform I/O and the host/supervisor (not supplied by rc.1) are fixtures.
-async function fixture(t) {
+async function fixture(t, options={}) {
   const directory = mkdtempSync(join(tmpdir(),'native-handover-'));
   const journal = join(directory,'run','upgrade-transaction');
   mkdirSync(journal,{recursive:true});
   const marker = join(journal,'native-handover.json');
   const accounts = ['telegram:1','telegram:2','wecom:3','discord:4'].map((bot,i)=>
     ({source:'im-connector:'+i,bot,revision:'revision-'+i}));
-  const ingress = createResidentIngress({directory,accounts,retentionMs:60000});
+  const ingress = createResidentIngress({directory,accounts,retentionMs:60000,...options});
   t.after(async()=>{await ingress.close();rmSync(directory,{recursive:true,force:true});});
   const f = {ingress,marker,journal,calls:[],received:[],sent:[],links:new Map(),hooks:[],starts:[],stops:[]};
   f.emit = (i,id)=>f.hooks[i].emit({id,chat:{id:'chat',type:'group'},thread:{id:'topic'},sender:{id:'user'},text:'question'});
@@ -191,6 +191,15 @@ test('with no supervisor, a different pin or no matching isolated probe, the cur
   assert.equal(f.ingress.snapshot().paused,false);
   assert.equal(existsSync(f.marker),false);
   assert.ok(f.calls.every(c=>c==='prepare'));
+});
+
+test('an otherwise ready text-only process trial is never a production handover inventory',async t=>{
+  const f=await fixture(t,{payloadMode:'text-only'});
+  assert.equal((await f.switch()).status,'blocked');
+  assert.deepEqual(f.calls,[]);
+  assert.equal(f.ingress.snapshot().generation,'old');
+  assert.equal(f.ingress.snapshot().paused,false);
+  assert.equal(existsSync(f.marker),false);
 });
 
 test('a result with no positive platform receipt is never sent again; unproven global drain retains the old generation',async t=>{

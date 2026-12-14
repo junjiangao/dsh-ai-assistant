@@ -18,7 +18,7 @@ import { fsyncDir, writeJsonAtomicSync } from '../packages/assistant-runtime/src
  *   settle:(generation:string)=>Promise<{generation:string,settled:boolean}>,
  *   release:(generation:string)=>Promise<boolean>,
  *   claim:(target:Deployment)=>Promise<boolean>,
- *   open:(generation:string)=>boolean
+ *   open:(generation:string)=>boolean|Promise<boolean>
  * }} Supervisor
  */
 
@@ -119,7 +119,8 @@ export async function handover({ingress,supervisor:host,journal,from,to,idleTime
   let initial;
   try {
     const live = host.owner(), state = ingress.snapshot();
-    requireProof(live && same(live,old) && live.held === false && !state.paused && state.generation === old.generation);
+    requireProof(live && same(live,old) && live.held === false && !state.paused &&
+      state.payloadMode !== 'text-only' && state.generation === old.generation);
     initial = inventory(live,state);
     // A private, disposable candidate probe; no production context, chat,
     // accounts, credential references or store are passed here.
@@ -146,21 +147,21 @@ export async function handover({ingress,supervisor:host,journal,from,to,idleTime
   // even an ambiguous open() cannot authorize restarting the previous worker.
   let exposed = false;
   /** @param {Deployment} target @param {string} status */
-  function resume(target,status) {
+  async function resume(target,status) {
     const supervisor = /** @type {Supervisor} */ (host);
     const held = supervisor.owner()?.held;
     requireProof(typeof held === 'boolean');
     const live = check(target,held);
     if (target !== old) requireProof(held && quiet(live) && ingress.snapshot().drained);
     mark('resuming-'+status);
-    ingress.resume(target.generation,()=>{
-      // In this synchronous gate ALL adapter statuses are established,
+    await ingress.resumeVerified(target.generation,async()=>{
+      // ALL adapter acknowledgements are established,
       // but no held frame can have been forwarded yet.
       exposed = true;
       const mounted = ingress.snapshot();
       requireProof(mounted.generation === target.generation && !mounted.paused && mounted.fenced &&
         isDeepStrictEqual(initial,inventory(live,mounted,true)));
-      if (held) requireProof(supervisor.open(target.generation) === true);
+      if (held) requireProof(await supervisor.open(target.generation) === true);
       const opened = supervisor.owner();
       return !!opened && same(opened,target) && opened.held === false;
     });
@@ -200,13 +201,13 @@ export async function handover({ingress,supervisor:host,journal,from,to,idleTime
     const claimed = await host.claim(next);
     pendingTransfer = false;
     requireProof(claimed === true);
-    return resume(next,'activated');
+    return await resume(next,'activated');
   } catch {
     try {
       const state = ingress.snapshot();
       requireProof(!pendingTransfer && !exposed && state.paused && state.generation === old.generation &&
         state.online && state.uncertain === 0);
-      if (!released) return resume(old,'retained');
+      if (!released) return await resume(old,'retained');
       // The failed candidate must never have escaped its start barrier.
       const candidate = host.owner();
       if (candidate !== null) {
@@ -217,7 +218,7 @@ export async function handover({ingress,supervisor:host,journal,from,to,idleTime
       ingress.detach(next.generation);
       mark('restoring');
       requireProof(await host.claim(restore) === true);
-      return resume(restore,'restored');
+      return await resume(restore,'restored');
     } catch {
       // Neither hand over twice nor replay a possibly delivered message.
       let fenced = false, checkpoint = false;

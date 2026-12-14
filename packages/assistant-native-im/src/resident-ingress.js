@@ -2,7 +2,7 @@ import { openBuffer } from './resident-buffer.js';
 
 /** @typedef {import('./resident-buffer.js').Account} Account */
 /** @typedef {'online'|'offline'} Status */
-/** @typedef {{account:Account,ready:()=>boolean,accept:(frame:any)=>Promise<any>,status?:(value:Status)=>void}} Endpoint */
+/** @typedef {{account:Account,ready:()=>boolean,accept:(frame:any)=>Promise<any>,status?:(value:Status)=>void|Promise<void>}} Endpoint */
 /** @typedef {{start:()=>Promise<void>,stop:()=>Promise<void>,send:(target:any,input:any)=>Promise<any>,readResource?:(id:string)=>Promise<any>}} Client */
 /** @typedef {{emit:(frame:any)=>Promise<unknown>,status:(value:Status)=>void,canInteract?:(chat:string,message:string)=>boolean}} Hooks */
 
@@ -11,7 +11,7 @@ const unavailable=()=>Object.assign(Error('Native transport generation is not ac
 /** Protocol boundary, not a second IM host. Not selected by a production
  * profile. The caller owns credential routing, source readiness and the
  * business drain; this module only fences operations at the adapter seam.
- * @param {Parameters<typeof openBuffer>[0]} options */
+ * @param {Parameters<typeof openBuffer>[0] & {payloadMode?:'text-only'}} options */
 export function createResidentIngress(options) {
   const accounts=options.accounts.map(({source,bot,revision})=>Object.freeze({source,bot,revision}));
   if (!accounts.length || new Set(accounts.map(a=>a.bot)).size!==accounts.length ||
@@ -29,7 +29,7 @@ export function createResidentIngress(options) {
   const accepted=new Set(), operations=new Set();
   /** @type {string|null} */
   let generation=null;
-  let paused=true, forwarding=false, fenced=true, closed=false, failed=false;
+  let paused=true, forwarding=false, fenced=true, closed=false, failed=false, activating=false;
 
   /** @param {Account} account */
   function verify(account) {
@@ -98,6 +98,11 @@ export function createResidentIngress(options) {
   /** @param {Account} account @param {any} frame */
   async function stage(account,frame) {
     if (closed || failed) throw unavailable();
+    if (options.payloadMode==='text-only' && (frame.button || frame.attachments?.length)) {
+      // A text-only process trial must not acknowledge unsupported frames.
+      if (frame.button) return false;
+      throw unavailable();
+    }
     if (frame.button) {
       // rc.1 interactions have no durable receive record. Only a live
       // message card issued on this uninterrupted generation can be used.
@@ -124,8 +129,29 @@ export function createResidentIngress(options) {
     }
     workers.delete(id);
   }
+  /** @param {string} id */
+  function beginResume(id) {
+    const group=workers.get(id);
+    if (closed || !paused || !group || failed || activating || online.size!==accounts.length ||
+        (!fenced && id!==generation) || (fenced && (operations.size || accepted.size)) ||
+        counts().uncertain || accounts.some(a=>!ready(group.get(a.bot)))) throw unavailable();
+    // The claim is visible but grants neither platform output nor intake.
+    activating=true;
+    generation=id;
+    paused=false;
+    fenced=true;
+    return group;
+  }
+  /** @param {string} id @param {Map<string,Endpoint>} group */
+  function finishResume(id,group) {
+    if (generation!==id || closed || paused || failed || online.size!==accounts.length ||
+        counts().uncertain || accounts.some(a=>!ready(group.get(a.bot)))) throw unavailable();
+    fenced=false;
+    forwarding=true;
+    for (const {bot} of accounts) queueMicrotask(()=>pump(bot));
+  }
   const snapshot=()=>({
-    ...counts(),generation,paused,fenced,drained:fenced && !operations.size && !accepted.size,
+    ...counts(),generation,paused,fenced,payloadMode:options.payloadMode,drained:fenced && !operations.size && !accepted.size,
     inflight:operations.size+accepted.size,accounts:accounts.slice(),online:!failed && online.size===accounts.length
   });
   return {
@@ -141,7 +167,11 @@ export function createResidentIngress(options) {
         status:value=>{
           if (clients.get(bot)!==client) return;
           if (value==='online') online.add(bot); else online.delete(bot);
-          if (generation) workers.get(generation)?.get(bot)?.status?.(value);
+          if (generation) {
+            try {
+              void Promise.resolve(workers.get(generation)?.get(bot)?.status?.(value)).catch(fault);
+            } catch {fault();}
+          }
         }
       });
       clients.set(bot,client);
@@ -203,6 +233,9 @@ export function createResidentIngress(options) {
     /** Uncertain owner: prohibit new requests immediately, without
      * cancelling an already published operation. @param {string} id */
     fence(id) {requireOwner(id);pause();fenced=true;},
+    /** A lost active worker is different from intentional fencing. Keep
+     * its generation and block automatic reassignment. @param {string} id */
+    invalidate(id) {requireOwner(id);fault();},
     /** @param {string} id */
     async waitAccepted(id) {
       requireOwner(id);
@@ -220,29 +253,34 @@ export function createResidentIngress(options) {
       requireOwner(id);
       if (!paused || failed || counts().uncertain) throw unavailable();
     },
-    /** @param {string} id @param {()=>boolean} [verifyOpen] */
+    /** Same-process compatibility. @param {string} id @param {()=>boolean} [verifyOpen] */
     resume(id,verifyOpen=()=>true) {
-      const group=workers.get(id);
-      if (closed || !paused || !group || failed || online.size!==accounts.length ||
-          (!fenced && id!==generation) || (fenced && (operations.size || accepted.size)) ||
-          counts().uncertain || accounts.some(a=>!ready(group.get(a.bot)))) throw unavailable();
-      // No await between checking every account and switching the sole owner.
-      generation=id;
-      paused=false;
-      fenced=true;
+      const group=beginResume(id);
       try {
-        // Announce every mounted adapter before the supervisor's synchronous
-        // open/readback. No protocol work may escape a failed inventory.
-        for (const {bot} of accounts) group.get(bot)?.status?.(online.has(bot) ? 'online' : 'offline');
-        if (verifyOpen()!==true || generation!==id || closed || paused || failed ||
-            online.size!==accounts.length || accounts.some(a=>!ready(group.get(a.bot)))) throw unavailable();
-      } catch (error) {
-        pause();
-        throw error;
-      }
-      fenced=false;
-      forwarding=true;
-      for (const {bot} of accounts) queueMicrotask(()=>pump(bot));
+        for (const {bot} of accounts) {
+          const reported=group.get(bot)?.status?.('online');
+          if (typeof reported?.then==='function') {
+            void Promise.resolve(reported).catch(fault);
+            throw unavailable(); // asynchronous endpoints must use resumeVerified()
+          }
+        }
+        if (verifyOpen()!==true) throw unavailable();
+        finishResume(id,group);
+      } catch (error) {pause(); throw error;}
+      finally {activating=false;}
+    },
+    /** Keep intake and platform sends fenced until all worker LIVE status
+     * replies and a supervisor's host readback have arrived.
+     * @param {string} id @param {()=>boolean|Promise<boolean>} verifyOpen */
+    async resumeVerified(id,verifyOpen) {
+      const group=beginResume(id);
+      try {
+        const reported=await Promise.allSettled(accounts.map(async({bot})=>group.get(bot)?.status?.('online')));
+        if (reported.some(item=>item.status==='rejected')) throw unavailable();
+        if (paused || failed || closed || generation!==id || await verifyOpen()!==true) throw unavailable();
+        finishResume(id,group);
+      } catch (error) {pause(); throw error;}
+      finally {activating=false;}
     },
     async close() {
       if (closed) return;
@@ -260,7 +298,9 @@ export function createResidentIngress(options) {
 /** An explicit alternative build callback for registerNativePlatform, never
  * a fallback to direct login. Provisioning must supply a fresh host lifecycle
  * fence (including live Satori listener and connector revision) separately.
- * @param {ReturnType<typeof createResidentIngress>} ingress
+ * @param {{snapshot:()=>{accounts:Account[]},
+ *   attach:(id:string,endpoint:Endpoint)=>ReturnType<ReturnType<typeof createResidentIngress>['attach']> |
+ *    Promise<ReturnType<ReturnType<typeof createResidentIngress>['attach']>>}} ingress
  * @param {string} generation
  * @param {(account:Account)=>boolean} ready */
 export function residentBuild(ingress,generation,ready) {
@@ -268,11 +308,11 @@ export function residentBuild(ingress,generation,ready) {
   return function build({bot,source,ctx,emit,status}) {
     const account=ingress.snapshot().accounts.find(a=>a.bot===bot && a.source===source);
     if (!account) throw unavailable();
-    /** @type {ReturnType<typeof ingress.attach>|undefined} */
+    /** @type {Awaited<ReturnType<typeof ingress.attach>>|undefined} */
     let bound;
     return {
       async start() {
-        bound=ingress.attach(generation,{account,status,
+        bound=await ingress.attach(generation,{account,status,
           async accept(frame) {
             await emit(frame);
             if (frame.button) return;
