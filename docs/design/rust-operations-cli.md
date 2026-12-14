@@ -39,11 +39,25 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 **受管候选的中断核对。** 对新建的独立候选，[安装意图](../../src/upgrade_transaction/install_intent.rs)在执行部署脚本前写入 `request.json`，再随停服前检查点写入 `state.json`。两者记录同一 Git 完整提交或已校验的 Release 标签和归档摘要、DSH pin、新旧源码目录身份与原 Profile 清单摘要。提交前中断只允许按匹配的旧快照恢复，包括两次源码改名之间的空窗；不能在空窗内获准启动。已提交的事务只补写版本和结果，不重装；活动指针、目标 DSH 版本、已提交的 `package.json` 摘要等必须一致。证据缺失或冲突则保留现场，不根据退出码修复。摘要仅针对清单，不是整个依赖树的完整性证明；旧事务和自管 checkout 保持原流程。
 
+**Release 装配输入。** [正式打包器](../../deploy/build-release.mjs)从已打好的归档读取[固定文件集](../../deploy/release-profile-inputs.json)，在 `release-manifest.json` 增加 `profileInputs.files`。它覆盖安装、升级和装配脚本、核心及完整 Bundle 的清单和补丁、助手启动和原生 IM 插件声明及入口。Rust 先核对整包 SHA-256，再按编译时固定的清单查验解包文件和声明；把标签、归档摘要、DSH 基线和解包目录身份绑定到本次候选，受管维护请求和检查点保留相同的文件摘要并复核。旧版清单没有此字段时仅沿用原维护校验。该清单不提供额外的发布者签名，也不覆盖外部 DSH、官方 IM 包或全部运行依赖。
+
+内部非继承锁的 [Release 暂存](../../src/upgrade_transaction/release_inputs.rs) 仅对同基座、无版本锁的标准 `file:` 组合生成 `profile-input/package.json`：沿用原核心或完整组合，由正式 `profile-bundles.mjs` 指向本次候选并复核，`preparedProfile` 只记录组合、清单与两层用户补丁摘要。它不拷贝用户补丁、不安装依赖、不启动 DSH，也不产生可切换的宿主入口或升级成功回执。可用 `cargo test --locked --offline --bin dsh-assistant -- release_inputs::` 验证真实归档与清单准备；`cargo test --locked --offline --test cli -- release_inputs_follow` 覆盖 `upgrade --to`，部署脚本和 DSH 版本查询使用本地替身。
+
 [原生交接](native-im-handover.md)的未决标记只记录最近核实的阶段和写入者证据。恢复时，代次同名但租约文件、PID 或本次持有凭据不符，只能报告归属不明。即使完全相符，也不证明全部入口已放行或安装生效。交接审计不代替上述安装意图；当前没有连接常驻监督进程并协调安装、开闸与故障恢复的生产协议。
 
 **单锁安装交接试验（仅离线）**：Linux 上运行 `cargo test --locked --offline --bin dsh-assistant -- native_handover::installed --test-threads=1`，需 Node 24、Git 和 sha256sum。Rust 在临时数据根持同一把升级锁准备两份不同的本地 Git 提交和最小 Profile，通过继承管道接收 Node 监督进程的检查点。监督进程不能提供安装路径或指令；Rust 只在持久化本地意图、核实交接阶段和写租约空缺后切换源码指针与 Profile。入口加载前校验 Node 实际读取的 ESM 源码 SHA；开闸和回执时再核对目录身份、提交、清单、入口及写租约。候选在开闸前未就绪则恢复原目录并以新代次重新认领；首条回执丢失保留原代，换指针后回执丢失则不认领新代，开闸回执丢失保留候选，三者都留下阻断标记，不自动重试。
 
-这不是正式安装器或常驻服务：安装计划仅测试可构造，`__native-handover` 只能记录交接证据，`upgrade --channel-online` 仍拒绝执行。测试使用宿主、平台及收件回执替身，未证明完整依赖、DSH 全入口停派、全账号覆盖或断电恢复。源码与 Profile 是分步切换，部分完成时只允许保留现场对账，不发布 `upgrade-result.json`。
+[内部安装预检](../../src/upgrade_transaction/native_handover/installed.rs)要求候选由同一把非继承锁暂存并绑定安装意图。Git 试验核对记录的活动提交、两边实际 HEAD 与固定 DSH pin；对照 Git 对象检查 `deploy/gen-preset.mjs`、`entry.mjs` 和 `host.mjs`。两个最小 Profile 必须各自匹配源码入口及宿主、声明同一 IM bundle 基线，并保留相同的 `cordis.patch.yml`。清单、配置、入口和宿主摘要在切换时复核。首条检查点还需监督端读回活动入口及隔离候选入口，并核实旧代仍持有独占写租约；不满足时不建立交接记录，不换指针。
+
+**[双归档试验](../../src/upgrade_transaction/native_handover/installed/release.rs)也只供离线验收。** 新旧两包都必须保有本进程校验整包、提取并记录目录身份所得的证据，且归档本身包含 `deploy/resident/{entry,host}.mjs`。只读的 `resident-release.json` 不能替代这些证据。两份完整 `file:` Profile 采用 hoisted 布局，逐包核对已安装的 11 个项目文件与各自归档，并核对官方 IM 的固定版本、清单及补丁在两代一致。常驻进程实际加载的入口和共同宿主分别验 SHA。夹具入口在预热和接管时还会读取已装原生 IM 插件的文件摘要，不执行插件。
+
+[可选回归](../../src/upgrade_transaction/native_handover/resident/tests/release.rs)从 Git HEAD 取受管文件，给两份本地归档加入不同测试入口，通过真实离线 pnpm 装配。将 `DSH_TEST_PNPM` 指向本地 pnpm 可执行文件，`DSH_TEST_PNPM_HOME` 指向专用的可写离线缓存副本（含 `store/` 与 `.cache/`），`DSH_TEST_WORKSPACE` 指向同基座安装生成的 `pnpm-workspace.yaml`，运行 `cargo test --locked --offline --bin dsh-assistant -- native_handover::resident::tests::release --ignored --test-threads=1`。三条用例分别核对切换成功、开闸前恢复、开闸确认丢失后停止交接并保留现场。
+
+现有试验要求活动 `repo` 已是指向保留发行代的绝对符号链接；首次稳定版安装直接创建 `repo` 目录，这种实例不会自动迁移或进入交接。普通安装器和标准归档不提供上述常驻入口，只有离线夹具将本地计划交给锁持有者。正式 `__native-handover` 只能记录交接证据，`upgrade --channel-online` 仍拒绝执行。测试使用宿主、平台及收件回执替身，未证明完整依赖、DSH 全入口停派、全账号覆盖或断电恢复。源码与 Profile 是分步切换，部分完成时只允许保留现场对账，不发布 `upgrade-result.json`。
+
+合入验收还需让标准归档包含可核验的正式宿主入口与运行模块，先处理首次安装的普通目录，再由正式安装器安装、服务启动同一常驻进程。使用真实固定基座的装配和写入者做两代切换与恢复回归；只替换平台与模型端，不替换宿主或手工添加测试入口，也不将实机部署作为先决条件。
+
+对由正常安装器生成、已装好依赖的标准 `file:` Profile，可用 `node deploy/profile-preflight.mjs --measure-managed <实例根> <候选源码目录>` 只读核对。它验证实际装配顺序、准确的 IM Bundle 和已安装插件入口，并为 Profile 清单、两层用户覆盖和选定的装配文件输出摘要，不输出配置正文。拒绝开发链接、非本实例依赖、旧版或与候选不一致的入口。此核对不执行插件，不签发放行授权，不证明完整运行依赖或实际启动的进程；仍须由锁持有者及常驻进程分别核实。
 
 启动门控保存在独立 drop-in，受保护切换未完成时，默认启动任务不能抢跑半安装的 Profile。新版本或恢复后的旧版本只有在升级器显式授权本次开机的启动时才运行。升级期间临时要求停止请用 `dsh-assistant service stop`：维护意图随本次事务持久化，由 worker 与恢复单元共同遵守；裸 `systemctl stop` 无法区分升级器自己的停服，不用于表达新的维护停服意图。不可验证旧基座、恢复失败或受系统限流时保留日志供管理员处理。手动修复后 `dsh-assistant upgrade --recover --home <数据根>`，再按需启动。恢复不自行发送聊天内容，保留原事务的日志关联和本机结果。
 

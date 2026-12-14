@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct Temp(PathBuf);
+pub(in super::super) struct Temp(pub(in super::super) PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -24,7 +24,7 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-fn prepare(source: &Path, profile: &Path, casing: &str) -> Value {
+pub(in super::super) fn prepare(source: &Path, profile: &Path, casing: &str) -> Value {
     let pin = channel::extract_baseline(include_str!("../../../../deploy/gen-preset.mjs")).unwrap();
     fs::create_dir_all(source.join("deploy")).unwrap();
     fs::create_dir_all(profile).unwrap();
@@ -37,7 +37,7 @@ export async function boot(input) {
   const host=await start(input);
   const manifest=JSON.parse(readFileSync(new URL('./package.json',import.meta.url),'utf8'));
   host.assistant=manifest.assistant;
-  host.dsh=manifest.dsh;
+  host.dsh=manifest.dependencies['@deepseek-ai/dsh-im-bundle'];
   host.build=createHash('sha256').update(readFileSync(new URL('./host.mjs',import.meta.url))).digest('hex');
   if (input.mode==='claim') process.on('message',frame=>{
     if (host.held || host.connectorHeld) throw Error('not yet open');
@@ -58,11 +58,15 @@ export async function boot(input) {
         assert_eq!(blob, fs::read(source.join(file)).unwrap());
         fs::write(profile.join(file), blob).unwrap();
     }
-    let manifest = json!({"name":"offline", "assistant":assistant, "dsh":pin});
+    let manifest = json!({"name":"offline", "assistant":assistant,
+        "dependencies":{(IM):pin}, "dsh":{"profile":{"bundles":[IM]}}});
     fs::write(profile.join("package.json"), manifest.to_string()).unwrap();
+    fs::write(profile.join("cordis.patch.yml"), "[]\n").unwrap();
     json!({
         "assistant":assistant, "dsh":pin, "build":channel::sha256_file(&source.join("host.mjs")).unwrap(),
         "entrySha256":channel::sha256_file(&source.join("entry.mjs")).unwrap(),
+        "pinSha256":channel::sha256_file(&source.join(PIN)).unwrap(),
+        "configSha256":channel::sha256_file(&profile.join("cordis.patch.yml")).unwrap(),
         "manifestSha256":install_intent::manifest(profile).unwrap(),
         "source":install_intent::source(source).unwrap(), "profile":install_intent::source(profile).unwrap()
     })
@@ -86,13 +90,16 @@ impl Write for Ack {
     }
 }
 
-fn run(scenario: &str) {
+pub(in super::super) fn temporary(scenario: &str) -> Temp {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let temp = Temp(std::env::temp_dir().join(format!("native-{}-{scenario}-{stamp}", std::process::id())));
-    let home = &temp.0;
-    fs::create_dir(home).unwrap();
-    let guard = UpgradeLock::for_handover(home).unwrap();
-    let old = if scenario == "restored" {
+    fs::create_dir(&temp.0).unwrap();
+    temp
+}
+
+fn pair(guard: &UpgradeLock, retained: bool) -> (Candidate<'_>, Value, Value) {
+    let home = &guard.home;
+    let old = if retained {
         let previous = home.join("assistant-releases/retained/repo");
         let mut id = prepare(&previous, &home.join(PROFILE), "toLowerCase");
         std::os::unix::fs::symlink(&previous, home.join("repo")).unwrap();
@@ -101,6 +108,10 @@ fn run(scenario: &str) {
     } else {
         prepare(&home.join("repo"), &home.join(PROFILE), "toLowerCase")
     };
+    let state = channel::ChannelState {
+        current_commit:app_commit(&home.join("repo")), ..Default::default()
+    };
+    channel::save_state(home, &state).unwrap();
     let mut candidate = guard.stage().unwrap();
     let next = prepare(&candidate.root().join("repo"), &candidate.root().join("ready"), "toUpperCase");
     candidate.bind_install(None, None).unwrap();
@@ -110,10 +121,17 @@ fn run(scenario: &str) {
     assert_eq!(candidate.intent["previousManifest"], old["manifestSha256"]);
     assert_eq!(candidate.intent["dshPin"], next["dsh"]);
     assert_eq!(format!("commit:{}",candidate.intent["commit"].as_str().unwrap()), next["assistant"]);
-    let plan = Installation { staged: &candidate, proof: json!({
-        "candidateRepo":candidate.root().join("repo"), "old":old, "next":next
-    }) };
-    plan.check_paths(&guard, false).unwrap();
+    (candidate, old, next)
+}
+
+fn run(scenario: &str) {
+    let temp = temporary(scenario);
+    let home = &temp.0;
+    let guard = UpgradeLock::for_handover(home).unwrap();
+    let (candidate, old, next) = pair(&guard, scenario == "restored");
+    let plan = Installation::preflight(&guard, &candidate).unwrap();
+    assert_eq!(plan.evidence()["old"], old);
+    assert_eq!(plan.evidence()["next"], next);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/test/support/native-install-control.mjs");
     let mut child = Command::new("node").arg(script).arg(scenario)
         .arg(candidate.root()).arg(plan.evidence().to_string()).current_dir(home)
@@ -129,8 +147,16 @@ fn run(scenario: &str) {
     let ack = Ack { pipe: child.stdin.take().unwrap(), lose, line: Vec::new() };
     let outcome = serve_locked(&guard, Some(&plan), BufReader::new(child.stdout.take().unwrap()), ack);
     let status = child.wait().unwrap();
-    assert_eq!(outcome.is_err(), lose.is_some(), "{outcome:?}");
+    let refused = matches!(scenario, "released-early" | "unmeasured");
+    assert_eq!(outcome.is_err(), refused || lose.is_some(), "{outcome:?}");
     assert!(status.success(), "{scenario}: {status}");
+    if refused {
+        plan.check_paths(&guard, false).unwrap();
+        assert!(!guard.journal.exists());
+        assert!(!home.join("run/native-handover-last.json").exists());
+        assert!(!home.join("run/upgrade-result.json").exists());
+        return;
+    }
     let unknown = scenario.starts_with("lost-");
     let selected = scenario != "lost-first" && scenario != "restored";
     plan.check_paths(&guard, selected).unwrap();
@@ -155,7 +181,7 @@ fn run(scenario: &str) {
         assert_eq!(record["phase"], scenario);
         assert_eq!(record["installation"], *plan.evidence());
         let active = if selected { &next } else { &old };
-        for key in ["assistant","entrySha256","manifestSha256"] {
+        for key in ["assistant","entrySha256","manifestSha256","configSha256","build"] {
             assert_eq!(record["activation"][key], active[key]);
         }
     }
@@ -175,3 +201,78 @@ fn lost_initial_ack_keeps_current_build_and_unresolved_marker() { run("lost-firs
 
 #[test]
 fn lost_swap_ack_leaves_both_new_pointers_without_claim_or_restart() { run("lost-swap"); }
+
+#[test]
+fn supervisor_without_probe_measurement_gets_no_marker_or_swap() { run("unmeasured"); }
+
+#[test]
+fn released_writer_cannot_authorize_the_first_checkpoint() { run("released-early"); }
+
+#[test]
+fn inherited_maintenance_lock_cannot_start_a_handover() {
+    let temp = temporary("maintenance");
+    let guard = UpgradeLock::acquire(&temp.0, false).unwrap();
+    let (stage, _, _) = pair(&guard, false);
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    assert!(!guard.journal.exists());
+}
+
+#[test]
+fn local_preflight_checks_effective_install_and_bound_intent() {
+    let temp = temporary("intent");
+    let guard = UpgradeLock::for_handover(&temp.0).unwrap();
+    let (stage, _, _) = pair(&guard, false);
+    let mut state = channel::load_state(&guard.home);
+    let current = state.current_commit.take();
+    channel::save_state(&guard.home, &state).unwrap();
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    state.current_commit = current;
+    channel::save_state(&guard.home, &state).unwrap();
+    assert!(Installation::preflight(&guard, &stage).is_ok());
+    let repo = stage.root().join("repo");
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "later target"]);
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    assert!(!guard.journal.exists());
+}
+
+#[test]
+fn identical_local_edits_to_both_bootstraps_are_not_the_git_blob() {
+    let temp = temporary("local-edits");
+    let guard = UpgradeLock::for_handover(&temp.0).unwrap();
+    let (stage, _, _) = pair(&guard, false);
+    for copy in ["repo", "ready"] {
+        fs::write(stage.root().join(copy).join("entry.mjs"), "// local development build\n").unwrap();
+    }
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    assert!(!guard.journal.exists());
+}
+
+#[test]
+fn same_pin_does_not_make_a_different_host_build_eligible() {
+    let temp = temporary("host");
+    let guard = UpgradeLock::for_handover(&temp.0).unwrap();
+    let (mut stage, _, _) = pair(&guard, false);
+    let repo = stage.root().join("repo");
+    let host = repo.join("host.mjs");
+    let update = fs::read_to_string(&host).unwrap() + "// rebuilt\n";
+    fs::write(&host, &update).unwrap();
+    git(&repo, &["commit", "-qam", "new host build"]);
+    fs::write(stage.root().join("ready/host.mjs"), update).unwrap();
+    stage.bind_install(None, None).unwrap();
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    assert!(!guard.journal.exists());
+}
+
+#[test]
+fn profile_layer_must_be_preserved_and_stay_fixed_after_preflight() {
+    let temp = temporary("profile");
+    let guard = UpgradeLock::for_handover(&temp.0).unwrap();
+    let (stage, _, _) = pair(&guard, false);
+    let plan = Installation::preflight(&guard, &stage).unwrap();
+    fs::write(stage.root().join("ready/cordis.patch.yml"), "# pending edit\n[]\n").unwrap();
+    assert!(Installation::preflight(&guard, &stage).is_err());
+    fs::write(guard.home.join(PROFILE).join("cordis.patch.yml"), "# pending edit\n[]\n").unwrap();
+    assert!(plan.revalidate(&guard).is_err());
+    assert!(plan.check_paths(&guard, false).is_err());
+    assert!(!guard.journal.exists());
+}

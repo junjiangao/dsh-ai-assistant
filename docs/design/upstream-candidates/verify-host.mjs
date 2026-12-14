@@ -15,7 +15,9 @@ const patches = [
   // Also pin the opt-in Lark source, without registering a resident platform in the default Profile.
   'lark-resident',
 ]
-const expectedTree = '76d51282c39a49e450bcf3a26eca241616003b86'
+const priorTree = '76d51282c39a49e450bcf3a26eca241616003b86'
+const readback = '3c8592f-host-admission-readback.patch'
+const expectedTree = '44011fd65207653c5ffc180c3c8fe26022aeb012'
 const stringOption = { type: 'string' }
 const { values: options } = parseArgs({
   options: { source: stringOption, runtime: stringOption, dev: stringOption, im: stringOption, mime: stringOption,
@@ -38,15 +40,17 @@ try {
   git(dir, 'init', '-q', '--template=', '--object-format=sha1')
   gitEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = objects
   git(dir, 'read-tree', '--reset', '-u', pin)
-  for (const name of patches) {
-    const patch = join(import.meta.dirname, 'bb6cdc3-' + name + '.patch')
+  const files = [...patches.map(name => 'bb6cdc3-' + name + '.patch'), readback]
+  for (const file of files) {
+    if (file === readback) assert.equal(git(dir, 'write-tree'), priorTree, 'Unexpected original ten-patch tree')
+    const patch = join(import.meta.dirname, file)
     git(dir, 'apply', '--check', '--index', patch)
     git(dir, 'apply', '--index', patch)
   }
   git(dir, 'diff', '--cached', '--check', pin)
   const tree = git(dir, 'write-tree')
   assert.equal(tree, expectedTree, 'Unexpected candidate tree; inspect source and patch changes')
-  console.log('DSH', pin, '+', patches.length, 'patches:', tree)
+  console.log('DSH', pin, '+', files.length, 'patches:', tree)
   if (!options['apply-only']) compileAndTest()
 } finally {
   rmSync(dir, { recursive: true, force: true })
@@ -68,7 +72,7 @@ function compileAndTest() {
   check(im, '@deepseek-ai/cordis-plugin-im-core', '5.0.1')
   if (options['profile-start']) {
     assert.equal(process.platform, 'linux', 'Installed Profile smoke targets the Linux defaults')
-    for (const name of ['@deepseek-ai/dsh', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-cua']) {
+    for (const name of ['@deepseek-ai/dsh', '@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-cua']) {
       check(join(runtime, name), name, '0.3.0-rc.2')
     }
   }
@@ -149,6 +153,11 @@ function compileAndTest() {
   if (options['profile-start']) {
     const scratch = join(dir, 'profile-smoke')
     mkdirSync(scratch, { mode: 0o700 })
+    const stock = execFileSync(process.execPath, [join(fixtures, 'profile/stock.mjs'), runtime], {
+      cwd: scratch, env: { HOME: scratch, TMPDIR: scratch }, encoding: 'utf8', timeout: 10_000,
+    })
+    assert.equal(stock.trim(), 'PASS: stock RC2 AgentRegistry cannot claim native host admission')
+    console.log(stock.trim())
     run([join(fixtures, 'profile/prepare.mjs'), dir, dev, im])
     const proof = execFileSync(process.execPath, ['--import', join(dir, 'resolve.mjs'),
       join(fixtures, 'profile/smoke.mjs'), dir], {

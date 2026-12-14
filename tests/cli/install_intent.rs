@@ -131,3 +131,60 @@ fn mismatched_runtime_does_not_commit_the_staged_build() {
     assert_eq!(read_upgrade_result(&f)["effectiveAppCommit"], "known-old");
     assert!(f.0.join("assistant data/repo/old-source").exists());
 }
+
+// Exercise --to over real packager output and the normal installer’s
+// Profile normalization step. Keep service and package management mocked.
+#[test]
+fn release_inputs_follow_the_cli_request_through_checkpoint_and_commit() {
+    let f = Fixture::new("release-profile-evidence");
+    let home = f.0.join("assistant data");
+    f.file("assistant data/profiles/assistant/package.json", r#"{"name":"assistant","private":true}"#);
+    f.file("assistant data/profiles/assistant/cordis.patch.yml", "# unchanged\n[]\n");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files: Vec<String> = serde_json::from_slice(&fs::read(root.join("deploy/release-profile-inputs.json")).unwrap()).unwrap();
+    let source = f.0.join("source");
+    for file in files.iter().map(String::as_str).chain(["package.json","deploy/bin/doctor.sh"]) {
+        let dest = source.join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(root.join(file), dest).unwrap();
+    }
+    f.file("source/deploy/upgrade.sh", r#"
+set -eu
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$repo" "$ASSISTANT_HOME" "$repo/unused" no no 2
+cp "$ASSISTANT_HOME/run/upgrade-transaction/request.json" "$ASSISTANT_HOME/request-copy.json"
+node "$repo/deploy/profile-bundles.mjs" --repo "$repo" --protocol file --bundle full \
+    --manifest "$ASSISTANT_HOME/profiles/assistant/package.json"
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.2
+cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-copy.json"
+"#);
+    let tag = "v0.1.0-inputs";
+    let out = f.0.join("assets");
+    assert_success(std::process::Command::new("node").arg(root.join("deploy/build-release.mjs"))
+        .arg("--repo").arg(source).args(["--version",tag,"--out-dir"]).arg(&out).output().unwrap());
+    let manifest = read(&out.join("release-manifest.json"));
+    let asset = |name: &str| serde_json::json!({"name":name,"browser_download_url":format!("file://{}",out.join(name).display())});
+    let release = serde_json::json!({"tag_name":tag,"assets":[
+        asset("release-manifest.json"),asset(manifest["tarball"]["name"].as_str().unwrap())
+    ]});
+    f.file("release.json",&release.to_string());
+    write_executable(&f,"bin/dsh","#!/bin/sh\necho 0.3.0-rc.2\n");
+    assert_success(f.cli().env("DSH_BIN",f.0.join("bin/dsh"))
+        .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",f.0.join("release.json").display()))
+        .args(["upgrade","--to",tag,"--maintenance","--no-systemd"]).output().unwrap());
+    let intent = &read(&home.join("request-copy.json"))["installIntent"];
+    assert_eq!(read(&home.join("state-copy.json"))["installIntent"],*intent);
+    assert_eq!(intent["profileInputs"],manifest["profileInputs"]);
+    assert_eq!(intent["profileInputs"]["files"].as_object().unwrap().len(),files.len());
+    assert!(intent.get("preparedProfile").is_none());
+    assert_eq!(intent["release"]["sha256"],manifest["tarball"]["sha256"]);
+    assert_eq!(read_upgrade_result(&f)["effectiveAssistant"],
+        format!("release:{tag}@sha256:{}",manifest["tarball"]["sha256"].as_str().unwrap()));
+    let profile = home.join("profiles/assistant");
+    let installed = read(&profile.join("package.json"));
+    assert_eq!(installed["dependencies"]["@deepseek-ai/dsh-im-bundle"],"0.3.0-rc.2");
+    assert_eq!(installed["dependencies"]["@junjiangao/assistant-bundle"],
+        format!("file:{}/packages/assistant-bundle",fs::canonicalize(home.join("repo")).unwrap().display()));
+    assert_eq!(fs::read_to_string(profile.join("cordis.patch.yml")).unwrap(),"# unchanged\n[]\n");
+    assert!(!home.join("run/upgrade-transaction").exists());
+}

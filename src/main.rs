@@ -510,7 +510,7 @@ fn sync_release_with_dsh_gate(
     no_upgrade_dsh: bool,
     expected: Option<&serde_json::Value>,
 ) -> Result<(PathBuf, channel::ReleaseBundle), String> {
-    let bundle = channel::fetch_release_manifest(repo_url, tag)?;
+    let mut bundle = channel::fetch_release_manifest(repo_url, tag)?;
     if let Some(expected) = expected {
         upgrade_target::Target::release(&bundle).verify(expected)?;
     }
@@ -528,7 +528,7 @@ fn sync_release_with_dsh_gate(
             bundle.version, bundle.dsh_baseline, local_dsh
         ));
     }
-    let dir = channel::install_release_tarball(home, &bundle)?;
+    let dir = channel::install_release_tarball(home, &mut bundle)?;
     Ok((dir, bundle))
 }
 
@@ -887,7 +887,7 @@ fn install_from_remote(
 
     if wants_stable {
         match channel::fetch_release_manifest(&url, None) {
-            Ok(bundle) => {
+            Ok(mut bundle) => {
                 let dsh_bin = env::var_os("DSH_BIN")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from);
@@ -904,7 +904,7 @@ fn install_from_remote(
                         bundle.version, bundle.dsh_baseline, local_dsh, bundle.dsh_baseline
                     ));
                 }
-                let dir = channel::install_release_tarball(home, &bundle)?;
+                let dir = channel::install_release_tarball(home, &mut bundle)?;
                 return Ok((dir, Some(bundle)));
             }
             Err(error) if install_channel == Some("stable") => return Err(error),

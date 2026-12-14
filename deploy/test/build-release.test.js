@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { buildRelease, dshDistTag, sha256File } from '../build-release.mjs';
 import { checkDshAlphaChannel, verifyNodeEngines } from '../upgrade-lib.mjs';
@@ -29,7 +29,12 @@ describe('deploy/build-release.mjs', () => {
     const fakeRepo = join(root, 'repo');
     const outDir = join(root, 'dist');
     const fakeCli = join(root, 'dsh-assistant-linux-x86_64');
-    mkdirSync(join(fakeRepo, 'deploy'), { recursive: true });
+    const inputs = JSON.parse(readFileSync(new URL('../release-profile-inputs.json', import.meta.url),'utf8'));
+    for (const name of inputs) {
+      const target = join(fakeRepo, name);
+      mkdirSync(dirname(target), {recursive:true});
+      copyFileSync(join(import.meta.dirname,'../..',name), target);
+    }
     writeFileSync(
       join(fakeRepo, 'package.json'),
       JSON.stringify({
@@ -56,6 +61,9 @@ describe('deploy/build-release.mjs', () => {
     assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
+    assert.equal(result.manifest.profileInputs.schema, 1);
+    assert.deepEqual(result.manifest.profileInputs.files,
+      Object.fromEntries(inputs.map(/** @param {string} name */ name=>[name,sha256File(join(fakeRepo,name))])));
     assert.equal(result.manifest.cliAssets.length, 1);
     assert.equal(result.manifest.cliAssets[0].os, 'linux');
     assert.equal(result.manifest.cliAssets[0].arch, 'x86_64');

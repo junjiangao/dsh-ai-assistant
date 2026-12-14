@@ -210,7 +210,7 @@ function openIngress(options,qq) {
     inflight:operations.size+accepted.size,accounts:accounts.slice(),online:!failed && online.size===accounts.length
   });
   return {
-    snapshot,detach,
+    snapshot,detach,belongsTo:buffer.belongsTo,
     /** @param {Account} account @param {(hooks:Hooks)=>Client} build */
     async start(account,build) {
       const bound=verify(account);

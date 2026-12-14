@@ -35,6 +35,42 @@ function fixture(t) {
   return {directory,lock,marker,workers,create,calls,host:create()};
 }
 
+test('worker compares the whole roster across generations without returning configuration values',async t=>{
+  const f=fixture(t);
+  const module=join(f.directory,'roster.mjs');
+  writeFileSync(module,`
+import {boot as original} from ${JSON.stringify(new URL('./support/native-supervisor-worker.mjs',import.meta.url).href)};
+export async function boot(input) {
+  const host=await original(input);
+  const row=host.ctx.imConnector.list()[0], state=host.ctx.im.status();
+  const reverse=input.generation==='reordered';
+  row.options=reverse?{second:null,first:'local private configuration'}:{first:'local private configuration',second:null};
+  row.access={users:[input.generation==='changed-access'?'new-fixture-user':'fixture-user']};
+  state.sources[0].dispatch.prompt=input.generation==='changed-source'?'updated dispatcher prompt':'local dispatcher prompt';
+  host.ctx.imConnector.list=()=>[row];
+  host.ctx.im.status=()=>state;
+  return host;
+}
+`);
+  const host=f.create([{...old,module}]);
+  const proofs=[];
+  for (const generation of ['original','reordered','changed-access','changed-source']) {
+    await host.claim({...old,generation});
+    const value=await host.owner();
+    assert.match(value.rosterComparison('0'),/^[0-9a-f]{64}$/u);
+    assert.equal(value.rosterComparison('missing'),undefined);
+    assert.deepEqual(value.ctx.imConnector.list(),[{
+      id:'0',satoriId:'telegram:1',platform:'telegram',externalTransport:true,enabled:true,
+    }]);
+    assert.deepEqual(value.ctx.im.status().sources,[{id:'im-connector:0',bot:'telegram:1',dispatch:true}]);
+    proofs.push(value.rosterComparison('0'));
+    assert.equal(await host.release(generation),true);
+  }
+  assert.equal(proofs[0],proofs[1]);
+  assert.notEqual(proofs[0],proofs[2]);
+  assert.notEqual(proofs[0],proofs[3]);
+});
+
 test('real child owns the writer until a settled close, clean exit and lock readback; probe stays separate',async t=>{
   const {directory,host,workers,marker,lock,calls,create}=fixture(t);
   assert.equal(await host.owner(),null);

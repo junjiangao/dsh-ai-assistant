@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -64,6 +64,52 @@ pub struct ReleaseBundle {
     pub tarball_name: String,
     pub tarball_url: String,
     pub tarball_sha256: String,
+    profile_inputs: Option<Value>,
+    extracted: Option<Value>,
+}
+
+impl ReleaseBundle {
+    // A parsed manifest alone is not proof of a checked extraction. Only
+    // install_release_tarball records this binding after the archive check.
+    fn source_binding(&self, dir: &Path) -> Result<Value, String> {
+        let meta = fs::metadata(dir).map_err(|e| e.to_string())?;
+        // Only bytes present in the directory just extracted from the
+        // verified archive can establish this optional image. Neither the
+        // stock CLI entry nor a later copy into the Profile qualifies.
+        let root = dir.canonicalize().map_err(|e| e.to_string())?;
+        let image_file = |name: &str| -> Result<Option<String>, String> {
+            let path = root.join("deploy/resident").join(name);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && path.canonicalize().as_deref().ok() == Some(path.as_path())
+            {
+                return sha256_file(&path).map(Some);
+            }
+            Ok(None)
+        };
+        Ok(json!({"dev":meta.dev(), "ino":meta.ino(), "tag":self.version,
+            "commit":self.commit, "sha256":self.tarball_sha256, "pin":self.dsh_baseline,
+            "entrySha256":image_file("entry.mjs")?, "build":image_file("host.mjs")?}))
+    }
+
+    pub(crate) fn resident_image(&self, dir: &Path) -> Result<(Value, &Value), String> {
+        let missing = "已验证归档缺少常驻引导或宿主镜像";
+        let seal = self.extracted.as_ref().ok_or(missing)?;
+        let inputs = self.verified_inputs(dir)?.ok_or(missing)?;
+        let entry = seal["entrySha256"].as_str().ok_or(missing)?;
+        let build = seal["build"].as_str().ok_or(missing)?;
+        Ok((json!({"schema":1,"entrySha256":entry,"build":build,"dsh":self.dsh_baseline,
+            "assistant":format!("release:{}@sha256:{}",self.version,self.tarball_sha256)}), inputs))
+    }
+
+    pub(crate) fn verified_inputs(&self, dir: &Path) -> Result<Option<&Value>, String> {
+        if let Some(inputs) = &self.profile_inputs {
+            if self.extracted.as_ref() != Some(&self.source_binding(dir)?) {
+                return Err("候选目录不属于已校验的 Release 归档".into());
+            }
+            upgrade_transaction::release_inputs::verify(dir, inputs)?;
+        }
+        Ok(self.profile_inputs.as_ref())
+    }
 }
 
 pub fn state_path(home: &Path) -> PathBuf {
@@ -313,7 +359,7 @@ pub fn fetch_release_manifest(repo_url: &str, tag: Option<&str>) -> Result<Relea
     parse_release_bundle(&release_json)
 }
 
-fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, String> {
+pub(crate) fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, String> {
     let assets = release
         .get("assets")
         .and_then(Value::as_array)
@@ -375,10 +421,13 @@ fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, String> {
         tarball_name,
         tarball_url,
         tarball_sha256,
+        profile_inputs: manifest.get("profileInputs").cloned(),
+        extracted: None,
     })
 }
 
-pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<PathBuf, String> {
+pub fn install_release_tarball(home: &Path, bundle: &mut ReleaseBundle) -> Result<PathBuf, String> {
+    bundle.extracted = None;
     fs::create_dir_all(home)
         .map_err(|error| format!("无法准备数据根 {}：{error}", home.display()))?;
     let pid = std::process::id();
@@ -448,6 +497,14 @@ pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<Pa
         return Err("Release 压缩包内 DSH pin 与 manifest 不一致，未切换仓库".into());
     }
 
+    let checked = if let Some(inputs) = &bundle.profile_inputs {
+        let check = upgrade_transaction::release_inputs::verify(&staging_dir, inputs)
+            .and_then(|_| bundle.source_binding(&staging_dir));
+        Some(check.map_err(|error| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            error
+        })?)
+    } else { None };
     let target = home.join("repo");
     let backup = home.join(format!(".repo-prev-{pid}"));
     let _ = fs::remove_dir_all(&backup);
@@ -468,6 +525,7 @@ pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<Pa
     if had_target {
         let _ = fs::remove_dir_all(&backup);
     }
+    bundle.extracted = checked;
     target
         .canonicalize()
         .map_err(|error| format!("无法读取仓库路径 {}：{error}", target.display()))

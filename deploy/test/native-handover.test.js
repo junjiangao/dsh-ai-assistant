@@ -205,6 +205,20 @@ test('rejects a probe without native Connector hold proof before pausing the old
   assert.equal(existsSync(f.marker),false);
 });
 
+test('a missing or changed worker roster comparison blocks before writing the first checkpoint',async t=>{
+  const f=await fixture(t);
+  let comparison;
+  f.supervisor.owner=async()=>({...f.owner,rosterComparison:()=>comparison});
+  assert.equal((await f.switch()).status,'blocked');
+  assert.deepEqual(f.calls,[]);
+  comparison='a'.repeat(64);
+  f.probe=()=>{comparison='b'.repeat(64);};
+  assert.equal((await f.switch()).status,'blocked');
+  assert.deepEqual(f.calls,['prepare']);
+  assert.equal(f.ingress.snapshot().paused,false);
+  assert.equal(existsSync(f.marker),false);
+});
+
 test('held host with writable Connector roster remains paused and cannot release ownership',async t=>{
   const f=await fixture(t);
   f.unfrozenGeneration='old';
