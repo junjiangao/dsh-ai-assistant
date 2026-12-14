@@ -475,6 +475,11 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const group = await groupDecision?.(event);
     if (group === false) return {kind:'ignored',reason:'not-selected'};
     if (!message.addressed && (message.command || group !== true)) return {kind:'ignored'};
+    // RC2 原生 /permission 带参即写入；已准入且可写的入口可直接切换当前会话权限预设，只读入口仅允许查询。
+    if (message.command?.name==='permission' && message.command.rawInput.trim() &&
+        !admitted(ctx,message)?.writable) {
+      return {kind:'handled',by:OWNER};
+    }
     const handled = (/** @type {string} */ id) => ({kind:'handled',by:OWNER,sessions:[id]});
     if (!message.command) for (const row of sessions.forChat(message.chat.key)) {
       if (row.owner !== OWNER) continue;

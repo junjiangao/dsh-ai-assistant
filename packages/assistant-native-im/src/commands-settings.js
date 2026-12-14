@@ -188,8 +188,13 @@ export function entryCommand(ctx,message,name,raw) {
       else overrides[field] = value;
     } else {
       return input ? '用法：/input [queue|steer|status|reset]。' :
-        ['用法：/display <字段> <值> 或 /display reset [字段]。',...fields.map(item =>
-          item + ' · ' + (item === 'reply' ? supported : choices[item]).join(' / '))].join('\n');
+        ['【/display 用法】',
+          '• 设置：/display <字段> <值>',
+          '• 重置：/display reset [字段]',
+          '',
+          '【可选字段】',
+          ...fields.map(item => '• ' + item + ' · ' + (item === 'reply' ? supported : choices[item]).join(' / '))
+        ].join('\n');
     }
     if (Object.keys(overrides).length) state.entries[key] = overrides;
     else delete state.entries[key];
@@ -197,13 +202,15 @@ export function entryCommand(ctx,message,name,raw) {
   }
   /** @type {Record<string,string>} */
   const values = {...effectiveDisplay(ctx,message),input:overrides.input ?? defaultInput(source)};
-  const rows = fields.map(field => field + ' · ' + values[field] + (external && field==='reply' ? '（当前连接）'
+  const rows = fields.map(field => '• ' + field + ' · ' + values[field] + (external && field==='reply' ? '（当前连接）'
     : Object.hasOwn(overrides,field) ? '（入口覆盖）' : '（默认）'));
-  if (!input && !preview) rows.push('此入口当前不提供临时步骤预览。');
-  if (!input && !supported.includes(values.reply)) rows.push('当前入口不支持所选模式，使用终稿。');
-  if (!input && values.reply === 'stream' && values.replies === 'final') rows.push('正文等待最终回答。');
-  if (!input && values.reply === 'status' && values.progress === 'off') rows.push('已关闭进度，仅发送终稿。');
-  return [(status ? '当前聊天/话题设置' : '已保存，从下一条消息起生效'),...rows].join('\n');
+  const notes = [];
+  if (!input && !preview) notes.push('• 此入口当前不提供临时步骤预览。');
+  if (!input && !supported.includes(values.reply)) notes.push('• 当前入口不支持所选模式，使用终稿。');
+  if (!input && values.reply === 'stream' && values.replies === 'final') notes.push('• 正文等待最终回答。');
+  if (!input && values.reply === 'status' && values.progress === 'off') notes.push('• 已关闭进度，仅发送终稿。');
+  const head = status ? '【当前聊天/话题设置】' : '【已保存，从下一条消息起生效】';
+  return [[head,...rows].join('\n'), ...(notes.length ? [['【提示】',...notes].join('\n')] : [])].join('\n\n');
 }
 
 /** Resolve only an explicit deployment route. A changed/revoked grant, a

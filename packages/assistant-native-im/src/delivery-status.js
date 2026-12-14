@@ -138,14 +138,14 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const r = id === undefined ? items.find(row=>!row.discarded && row.parts.some(part=>!done.has(part.status))) ?? items[0]
       : matching.length === 1 ? matching[0] : undefined;
     if (!r) return reply('当前入口没有匹配的助手终稿回执。任务结果使用 /task status。');
-    const describe = () => r.id.slice(0,12) + '：' + statusText[status(r)] + (r.parts.length<2 ? '' :
-      '\n' + r.parts.map((part,i)=>'第 ' + (i+1) + ' 段：' + statusText[r.discarded && !done.has(part.status) ? 'discarded' : part.status]).join('\n'));
+    const describe = () => '【终稿投递状态】\n• ' + r.id.slice(0,12) + '：' + statusText[status(r)] + (r.parts.length<2 ? '' :
+      '\n' + r.parts.map((part,i)=>'  - 第 ' + (i+1) + ' 段：' + statusText[r.discarded && !done.has(part.status) ? 'discarded' : part.status]).join('\n'));
     if (sub === 'status') {
       const pending=items.filter(row=>!row.discarded && row.parts.some(part=>!done.has(part.status)));
       if (!id && pending.length>1) {
-        const details=pending.slice(0,10).map(row=>row.id.slice(0,12)+'：'+statusText[status(row)]);
-        return reply('当前入口待核对或续发 '+pending.length+' 笔：\n'+details.join('\n')+
-          '\n/delivery status <核对码> 查看分段。');
+        const details=pending.slice(0,10).map(row=>'• '+row.id.slice(0,12)+'：'+statusText[status(row)]);
+        return reply('【当前入口待核对或续发（'+pending.length+' 笔）】\n'+details.join('\n')+
+          '\n\n用法：/delivery status <核对码> 查看分段。');
       }
       return reply(describe());
     }

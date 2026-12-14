@@ -377,6 +377,23 @@ test('固定预设核对宿主实际挂载和投影，拒绝异预设 /new 与 /
   assert.equal(h.sessions.get((await h.send()).sessions[0]).composition.agentPreset,'standard');
 });
 
+test('/permission 查询和已准入可写入口切换交给同话题宿主命令，只读入口不可写且不投递模型',async()=>{
+  const h=host();
+  const calls=[];
+  h.commands.set('permission',{handler:({agent,rawInput})=>{
+    calls.push([agent.id,rawInput.trim()]);
+    return {kind:'success'};
+  }});
+  const entry={name:'permission',thread:'9'};
+  const first=await h.send(entry);
+  await h.send({...entry,args:'read-only'});
+  assert.deepEqual(calls,[[first.sessions[0],''],[first.sessions[0],'read-only']]);
+  h.sources.get('im-connector:a').writable=false;
+  await h.send({...entry,args:'danger-full-access'});
+  assert.equal(calls.length,2);
+  assert.equal(h.deliveries.length,0);
+});
+
 test('带需求的 /plan 仅改写给宿主授权命令的入口名，原输入与话题保持不变',async()=>{
   const h=host();
   const message=h.input({name:'plan',args:'审核',thread:'9'});

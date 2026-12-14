@@ -9,12 +9,26 @@ import { EXPRESSION_SCHEMA } from '../plugin-bundles.mjs';
 import { normalizeProfileBundles } from '../profile-bundles.mjs';
 import { checkNativeBundle } from '../profile-preflight.mjs';
 import { apply } from '../../packages/assistant-native-im/src/provision.js';
+import { commandMenu, menuCommands } from '../../packages/channel-telegram/src/command-menus.js';
 
 const repo = resolve(import.meta.dirname, '../..');
 const catalog = JSON.parse(readFileSync(join(repo, 'deploy/plugin-catalog.json'), 'utf8'));
 const official = '@deepseek-ai/dsh-im-bundle';
 const baseline = readBaseline(join(repo, 'deploy/gen-preset.mjs'));
 const patch = dir => yaml.load(readFileSync(join(repo, 'packages', dir, 'cordis.patch.yml'), 'utf8'), {schema:EXPRESSION_SCHEMA});
+
+test('迁移前 25 个内置命令在原生 IM 和 Telegram 公开菜单中均有入口', () => {
+  // 73c334b 的 channel-core/src/commands.js，独立于生成器，避免两边同步漏项。
+  const original = 'help status whoami new sessions resume model delivery topic think team_mode display input queue steer plan permission preset compact goal stop skip usage retry notify'.split(' ');
+  const core = patch('assistant-core-bundle');
+  const host = core.find(row => row.id === 'im-session-commands').config.passthrough;
+  const telegram = core.flatMap(row => row.insert ?? []).find(row => row.id === 'channel-telegram');
+  const menu = commandMenu(menuCommands(telegram.config.passthrough)).map(row => row.command);
+  const available = new Set(['help','status','new','stop','clear',...host]);
+  assert.deepEqual(original.filter(name => !available.has(name)), []);
+  assert.deepEqual(original.filter(name => !menu.includes(name)), []);
+  assert.deepEqual(menu.filter(name => name.startsWith('assistant-')), []);
+});
 
 test('core/full 只挂一个固定版本的原生 IM 层；全功能通道共用 Connector 与 HTTP 隔离域', () => {
   for (const flavor of ['core', 'full']) {

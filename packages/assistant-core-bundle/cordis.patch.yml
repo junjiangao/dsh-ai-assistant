@@ -160,6 +160,7 @@
       - model
       - think
       - team_mode
+      - permission
       - preset
       - usage
       - whoami
@@ -241,6 +242,7 @@
           - model
           - think
           - team_mode
+          - permission
           - preset
           - usage
           - whoami

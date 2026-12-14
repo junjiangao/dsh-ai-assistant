@@ -6,7 +6,7 @@ import { usageText } from './commands-usage.js';
 export { effectiveDisplay, inputMode, notifyDefault } from './commands-settings.js';
 export { renderTurn, usageFooter } from './commands-usage.js';
 
-// /status, /plan, /goal, /compact and approval handling already belong to DSH.
+// /status, /plan, /goal, /compact, /permission and approval handling already belong to DSH.
 const descriptions = {
   think:'查看推理档，或 /think <档位|reset> 调整当前会话',
   model:'查看模型，或 /model <模型> [档位] 切换当前会话',
@@ -22,6 +22,75 @@ const descriptions = {
   notify:'部署默认通知 [here|off|auto|status]',
   'assistant-plan-input':'在原生 IM 会话中开启 DSH 计划并提交需求与附件'
 };
+
+/** @param {string} title @param {string[]} items */
+function section(title,items) {
+  return items.length ? ['【' + title + '】',...items.map(item => '• ' + item)].join('\n') : '';
+}
+
+/** @param {string[]} blocks */
+function blocks(blocks) {
+  return blocks.filter(Boolean).join('\n\n');
+}
+
+const HELP_GROUPS = [
+  {title:'会话与任务', commands:['status','whoami','new','clear','sessions','resume','topic','stop','compact','plan','goal']},
+  {title:'模型与权限', commands:['model','think','preset','permission','team_mode','usage']},
+  {title:'输入与交互', commands:['queue','steer','retry','answer','skip']},
+  {title:'展示与投递', commands:['display','input','delivery','notify']}
+];
+
+const HELP_FALLBACK_DESC = {
+  answer:'回应原会话中待处理的提问或审批',
+  skip:'跳过或拒绝原入口的待答项',
+  delivery:'查看或核对助手终稿的送达状态',
+  permission:'查看或切换当前会话权限预设'
+};
+
+/** Parse host `/help` lines, hide internal aliases, merge missing interaction
+ * commands, deduplicate and render in readable category sections.
+ * @param {string} original */
+function formatHelp(original) {
+  /** @type {Map<string,string>} */
+  const entries = new Map();
+  for (const rawLine of original.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || /^\s*\/assistant-(new|stop|plan-input)\b/u.test(line)) continue;
+    const match = /^\/([A-Za-z0-9_-]+)(?:\s*(?:[—–\-:]\s*)?(.*))?$/u.exec(line);
+    if (!match) continue;
+    const cmd = match[1];
+    const desc = (match[2] ?? '').trim();
+    if (!entries.has(cmd) || (!entries.get(cmd) && desc)) entries.set(cmd,desc);
+  }
+  for (const cmd of ['answer','skip','delivery']) {
+    if (!entries.has(cmd)) entries.set(cmd,HELP_FALLBACK_DESC[/** @type {keyof typeof HELP_FALLBACK_DESC} */ (cmd)]);
+  }
+  const used = new Set();
+  /** @type {string[]} */
+  const parts = [];
+  for (const group of HELP_GROUPS) {
+    /** @type {string[]} */
+    const rows = [];
+    for (const cmd of group.commands) {
+      if (!entries.has(cmd)) continue;
+      used.add(cmd);
+      const desc = entries.get(cmd) ||
+        (Object.hasOwn(descriptions,cmd) ? descriptions[/** @type {keyof typeof descriptions} */ (cmd)] : '') ||
+        (Object.hasOwn(HELP_FALLBACK_DESC,cmd) ? HELP_FALLBACK_DESC[/** @type {keyof typeof HELP_FALLBACK_DESC} */ (cmd)] : '');
+      rows.push(desc ? '/' + cmd + ' — ' + desc : '/' + cmd);
+    }
+    if (rows.length) parts.push(section(group.title,rows));
+  }
+  /** @type {string[]} */
+  const others = [];
+  for (const [cmd,desc] of entries) {
+    if (used.has(cmd)) continue;
+    others.push(desc ? '/' + cmd + ' — ' + desc : '/' + cmd);
+  }
+  if (others.length) parts.push(section('其他命令',others));
+  parts.push('提示：发送 /help <命令> 查看具体用法（例如 /help display）。');
+  return blocks(parts);
+}
 
 /** @typedef {{provider:string,model:string,reasoningEffort?:string}} Selection */
 /** @param {Selection|undefined} selection */
@@ -78,11 +147,14 @@ async function selectModel(ctx,agent,name,raw,signal) {
     if (!raw) {
       const effective = await llm.resolveCallConfig(before);
       await service.offer?.(agent.session.id,name,levels,expected);
-      return [
-        '当前选择 · ' + label(before),
-        '生效推理档 · ' + (effective.reasoningEffort ?? '无') + (before.reasoningEffort ? '（会话选择或继承值）' : '（模型默认）'),
-        levels.length ? '可选 · ' + levels.join(' / ') + '。用 /think <档位> 或 /think reset。' : '该模型没有推理档。'
-      ].join('\n');
+      return blocks([
+        section('推理档位',[
+          '当前选择 · ' + label(before),
+          '生效推理档 · ' + (effective.reasoningEffort ?? '无') + (before.reasoningEffort ? '（会话选择或继承值）' : '（模型默认）'),
+          levels.length ? '可选档位 · ' + levels.join(' / ') : '可选档位 · 该模型不支持推理档'
+        ]),
+        levels.length ? '用法：/think <档位> 或 /think reset' : ''
+      ]);
     }
     if (raw !== 'reset' && !levels.includes(raw)) return '当前模型支持：' + (levels.join(' / ') || '无推理档') + '。';
     next = {provider:before.provider,model:before.model,...(raw === 'reset' ? {} : {reasoningEffort:raw})};
@@ -96,11 +168,15 @@ async function selectModel(ctx,agent,name,raw,signal) {
       group.models.map((/** @type {any} */ entry) => ({provider:group.id,model:entry.id})));
     if (!target) {
       await service.offer?.(agent.session.id,name,models.map(label),expected);
-      return [
-        '当前会话 · ' + label(before),'部署默认 · ' + label(catalog.default),...fallback(ctx,agent,before),
-        '可用模型 · ' + (models.map(label).join('、') || '无'),
-        '切换：/model <模型> [档位]。单独调档：/think [档位|reset]。'
-      ].join('\n');
+      return blocks([
+        section('模型配置',[
+          '当前会话 · ' + label(before),
+          '部署默认 · ' + label(catalog.default),
+          ...fallback(ctx,agent,before)
+        ]),
+        section('可用模型',models.length ? models.map(label) : ['无']),
+        '用法：/model <模型> [档位] · 单独调档：/think [档位|reset]'
+      ]);
     }
     const exact = models.find(item => item.provider + '/' + item.model === target);
     if (!exact && trigger.command.picker) return '模型目录已变化，请重新发送 /model。';
@@ -138,8 +214,12 @@ async function presetCommand(ctx,agent,record,message,raw) {
   const before = presets.presetForSession(agent.session);
   if (!raw) {
     const rows = await presets.list();
-    return ['当前预设 · ' + (before ?? '未选择') + presetWarning(before),'首轮前切换：/preset <id>',
-      ...rows.map((/** @type {any} */ row) => row.id + (row.isDefault ? '（默认）' : '') + (row.name ? ' · ' + row.name : ''))].join('\n');
+    return blocks([
+      section('会话预设',['当前预设 · ' + (before ?? '未选择')]),
+      presetWarning(before).trim(),
+      section('可用预设',rows.map((/** @type {any} */ row) => row.id + (row.isDefault ? '（默认）' : '') + (row.name ? ' · ' + row.name : ''))),
+      '用法：首轮前发送 /preset <id> 切换'
+    ]);
   }
   if (/\s/u.test(raw)) return '用法：/preset [id]。';
   if (record.adoptedRoot && record.adoptedRoot.id === record.sessionId) return '已接入的 Web 根会话保留原预设，请用 /new 新建其他预设的会话。';
@@ -185,24 +265,36 @@ function identity(ctx,agent,record,message,raw) {
   const memory = ctx.get('assistantMemory')?.scopeLabel(agent.session.id);
   const input = inputMode(ctx,message) ?? ctx.im.sources.get(message.chat.source)?.dispatch?.delivery ?? 'steer';
   const display = effectiveDisplay(ctx,message);
-  const lines = [
+  const idItems = [
     '入口 · ' + [message.chat.bot,message.chat.ref.id,message.thread?.id].filter(Boolean).join(' / '),
     '操作者 · ' + message.sender.id,
-    '角色 · ' + (record.meta?.roleId ?? '未记录'),
-    '会话 · ' + agent.session.id + '（' + agent.status + '）',
-    '预设 · ' + (preset ?? '未记录') + presetWarning(preset),
-    '模型 · ' + label(current(ctx,agent)),...fallback(ctx,agent,current(ctx,agent)),
-    '智能体团队 · ' + (!teams ? '未提供' : teams.isEnabled(agent) ? '开启' : '关闭'),
-    '输入 · ' + (input === 'followup' ? 'queue' : input) + '，回复 · ' + display.reply + ' / ' + display.replies,
-    '待处理 · 下回合 ' + agent.inbox.nextTurn.length + '，下步骤 ' + agent.inbox.nextStep.length
+    '角色 · ' + (record.meta?.roleId ?? '未记录')
   ];
-  if (memory) lines.push('记忆 · ' + memory);
+  const sessionItems = [
+    '会话 · ' + agent.session.id + '（' + agent.status + '）',
+    '预设 · ' + (preset ?? '未记录'),
+    '模型 · ' + label(current(ctx,agent)),
+    ...fallback(ctx,agent,current(ctx,agent)),
+    '智能体团队 · ' + (!teams ? '未提供' : teams.isEnabled(agent) ? '开启' : '关闭')
+  ];
+  const ioItems = [
+    '输入 · ' + (input === 'followup' ? 'queue' : input) + '，回复 · ' + display.reply + ' / ' + display.replies,
+    '待处理 · 下回合 ' + agent.inbox.nextTurn.length + '，下步骤 ' + agent.inbox.nextStep.length,
+    ...(memory ? ['记忆 · ' + memory] : [])
+  ];
+  const envItems = [];
   if (raw === 'full') {
     if (message.chat.ref.type === 'direct' && isImAdmin(ctx,message)) {
-      lines.push('工作区 · ' + record.composition.cwd, '进程运行 · ' + Math.floor(process.uptime()) + ' 秒');
-    } else lines.push('完整路径和进程信息仅在 DSH 管理员私聊显示。');
+      envItems.push('工作区 · ' + record.composition.cwd, '进程运行 · ' + Math.floor(process.uptime()) + ' 秒');
+    } else envItems.push('完整路径和进程信息仅在 DSH 管理员私聊显示。');
   }
-  return lines.join('\n');
+  return blocks([
+    section('当前身份',idItems),
+    section('会话与模型',sessionItems),
+    presetWarning(preset).trim(),
+    section('输入与展示',ioItems),
+    section('运行环境',envItems)
+  ]);
 }
 
 /** DSH formats the original IM element tree (including attachment references)
@@ -321,29 +413,31 @@ function extendStatus(ctx,outgoing) {
     if (['start','help'].includes(message.command?.name)) {
       const key=message.command.rawInput.trim().replace(/^\//u,'');
       const extra={
+        permission:'/permission 查看当前会话权限和可用预设，或 /permission <预设> 切换当前会话权限。',
         answer:'/answer <编号> <答案>：回应原会话中仍待处理的提问或审批。',
         skip:'/skip <编号|all>：只跳过或拒绝原入口的待答项。',
         delivery:'/delivery [status|retry] [核对码]；/delivery resolve <核对码> <段号> received|discard。',
         display:'/display status；/display reply final|stream|status；/display progress on|off；/display usage off|compact|detailed。支持范围随平台而变。',
         start:'/start：查看 Telegram 助手的帮助。'
       };
-      const detail=Object.hasOwn(extra,key) ? extra[/** @type {keyof typeof extra} */ (key)] :
-        Object.hasOwn(descriptions,key) && !key.startsWith('assistant-') ? '/'+key+'：'+descriptions[/** @type {keyof typeof descriptions} */ (key)] : undefined;
-      const visible=outgoing.original.split('\n').filter((/** @type {string} */ line)=>!/^\s*\/assistant-(new|stop|plan-input)\b/u.test(line)).join('\n');
-      outgoing.content=detail ?? visible+'\n/answer · /skip · /delivery\n用 /help <命令> 查看具体用法。';
+      const detail=Object.hasOwn(extra,key) ? '【/' + key + ' 用法】\n' + extra[/** @type {keyof typeof extra} */ (key)] :
+        Object.hasOwn(descriptions,key) && !key.startsWith('assistant-') ? '【/' + key + ' 用法】\n/' + key + '：' + descriptions[/** @type {keyof typeof descriptions} */ (key)] : undefined;
+      outgoing.content=detail ?? formatHelp(outgoing.original);
       return;
     }
     if (message.command?.name !== 'status' || !outgoing.original.includes(id)) continue;
     const agent = ctx.get('agents')?.get(id);
     if (!agent) return;
     const live = agent.model.current();
+    const parts = [outgoing.original.trimEnd()];
     if (live && live.model !== record.composition.model) {
-      outgoing.content += '\n上方模型为初始配置。当前会话模型 · ' + live.model;
+      parts.push('提示：上方模型为初始配置，当前会话模型 · ' + live.model);
     }
     const full=message.command.rawInput.trim()==='full' && message.chat.ref.type==='direct' && isImAdmin(ctx,message);
-    outgoing.content += '\n' + identity(ctx,agent,record,message,full ? 'full' : '');
+    parts.push(identity(ctx,agent,record,message,full ? 'full' : ''));
     const pending=service.pendingDeliveryCount?.(id);
-    if (pending) outgoing.content+='\n未结算终稿 · '+pending+'（/delivery status）';
+    if (pending) parts.push(section('待处理投递',['未结算终稿 · ' + pending + '（发送 /delivery status 查看）']));
+    outgoing.content = blocks(parts);
     return;
   }
 }

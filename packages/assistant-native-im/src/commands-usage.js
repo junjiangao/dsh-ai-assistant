@@ -115,11 +115,13 @@ export async function usageText(agent, scope, model) {
       usage = sessionUsage(events);
     }
   }
-  const lines = [turn !== undefined ? '回合 ' + turn + ' 用量' : usage.calls === undefined ? '当前会话用量（宿主投影）' : '当前会话用量（事件记录）', '当前模型 · ' + model];
-  if (usage.turns !== undefined && usage.steps !== undefined) lines.push('回合 · ' + usage.turns + '，步骤 · ' + usage.steps);
-  if (usage.calls === 0) return lines.concat('未记录模型用量。').join('\n');
-  lines.push('输入 · ' + formatCount(usage.input) + '（缓存读 ' + formatCount(usage.cacheRead) + '，缓存写 ' + formatCount(usage.cacheWrite) + '）',
-    '输出 · ' + formatCount(usage.output) + (usage.reasoning > 0 ? '（含推理 ' + formatCount(usage.reasoning) + '）' : ''),
-    '合计 · ' + formatCount(usage.input + usage.output + usage.cacheRead + usage.cacheWrite) + ' tokens（记录用量，非账单）');
+  const title = turn !== undefined ? '【回合 ' + turn + ' 用量】' :
+    usage.calls === undefined ? '【当前会话用量（宿主投影）】' : '【当前会话用量（事件记录）】';
+  const lines = [title, '• 当前模型 · ' + model];
+  if (usage.turns !== undefined && usage.steps !== undefined) lines.push('• 回合 · ' + usage.turns + '，步骤 · ' + usage.steps);
+  if (usage.calls === 0) return lines.concat('• 未记录模型用量。').join('\n');
+  lines.push('• 输入 · ' + formatCount(usage.input) + '（缓存读 ' + formatCount(usage.cacheRead) + '，缓存写 ' + formatCount(usage.cacheWrite) + '）',
+    '• 输出 · ' + formatCount(usage.output) + (usage.reasoning > 0 ? '（含推理 ' + formatCount(usage.reasoning) + '）' : ''),
+    '• 合计 · ' + formatCount(usage.input + usage.output + usage.cacheRead + usage.cacheWrite) + ' tokens（记录用量，非账单）');
   return lines.join('\n');
 }

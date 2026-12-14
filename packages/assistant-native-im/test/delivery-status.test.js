@@ -55,7 +55,7 @@ test('unknown and partial deliveries are never resent and can only be reconciled
     const home=instance(t),f=fixture(home,[state]);
     assert.equal(await f.publish(input),state);
     await f.command('status');
-    const id=f.replies.at(-1).slice(0,12);
+    const id=f.replies.at(-1).match(/([0-9a-f]{12})/u)[1];
     await f.command('retry');
     await f.command('resolve '+id+' 1 received','other',{...trigger,thread:{id:'10'}});
     assert.match(f.replies.at(-1),/没有匹配/u);
@@ -94,7 +94,7 @@ test('Telegram 中间段未知时不重发；核对收到后只续未尝试段',
   assert.deepEqual(f.sends.map(row=>row.text),segments.slice(0,2));
   const recovered=fixture(home,['confirmed'],{segment:true,anchor:'all'});
   await recovered.command('status');
-  const id=recovered.replies.at(-1).slice(0,12);
+  const id=recovered.replies.at(-1).match(/([0-9a-f]{12})/u)[1];
   await recovered.command('retry','retry-1');
   assert.equal(recovered.sends.length,0);
   await recovered.command('resolve '+id+' 2 received','resolve-1');

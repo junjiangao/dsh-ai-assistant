@@ -111,6 +111,7 @@ export function menuCommands(passthrough) {
     topic:'管理私聊话题',display:'设置当前入口的回复显示',usage:'查看会话用量',delivery:'查看消息送达状态',
     model:'查看或切换模型',think:'设置思考级别',whoami:'查看当前身份与工作区',team_mode:'查看或设置智能团队',
     resume:'接回已有会话',sessions:'查看已有会话',skip:'跳过当前提问',answer:'回答当前提问',
+    permission:'查看或切换当前会话权限预设',
     preset:'查看或选择预设',input:'设置繁忙时的输入方式',queue:'排队到下一回合',steer:'补充当前回合的指示',
     retry:'重试上一条输入',notify:'设置通知位置',plan:'查看计划',goal:'查看目标'
   };

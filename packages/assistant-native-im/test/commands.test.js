@@ -107,7 +107,7 @@ test('think validates actual model, resets explicit effort and only changes this
 
 test('model catalog handles collisions, host rejection, concurrent Web switch and a failed durability confirmation',async t=>{
   const {call,choices,services,agent}=host(t);
-  assert.match(await call('/model'),/alpha\/both.*beta\/both/);
+  assert.match(await call('/model'),/alpha\/both[\s\S]*beta\/both/);
   assert.match(await call('/model both'),/歧义/);
   assert.match(await call('/model two invalid'),/宿主未接受/);
   assert.match(await call('/model beta/both high'),/已切换.*beta\/both/);
@@ -211,7 +211,7 @@ test('entry settings survive a new context but not another topic, bot or source,
   await call('/input reset');
   assert.equal(inputMode(ctx,base),undefined);
   bot.options={streaming:'off',showThinking:false,groupTrigger:'mention'};
-  assert.match(await call('/display'),/reply · final（默认）\nprogress · off（默认）/);
+  assert.match(await call('/display'),/• reply · final（默认）\n• progress · off（默认）/);
   assert.match(await call('/display reply stream'),/reply · stream（入口覆盖）/);
   assert.equal(effectiveDisplay(ctx,{...base,thread:{id:'9'}}).reply,'final');
   assert.match(await call('/display reset reply'),/reply · final（默认）/);
@@ -293,9 +293,9 @@ test('WeCom bot display reflects source defaults and current preview capability,
   Object.assign(bot,{platform:'wecom',satoriId:'wecom:A',options:{mode:'bot',streaming:'status',showThinking:false}});
   Object.assign(base.chat,{bot:bot.satoriId,key:'wecom:A|123'});
   services.assistantWecom={capable:()=>true};
-  assert.match(await call('/display'),/reply · status（默认）\nprogress · off（默认）/);
+  assert.match(await call('/display'),/• reply · status（默认）\n• progress · off（默认）/);
   delete bot.options.mode;
-  assert.match(await call('/display'),/reply · status（默认）\nprogress · off（默认）/);
+  assert.match(await call('/display'),/• reply · status（默认）\n• progress · off（默认）/);
   assert.match(await call('/display progress on'),/progress · on（入口覆盖）/);
   services.assistantWecom.capable=()=>false;
   assert.match(await call('/display reply stream'),/此入口支持：final/);
@@ -358,4 +358,22 @@ test('原生命令收据保留归属，/help display 返回具体用法且不展
   await h.events.get('im/before-send')(outgoing,async()=>{});
   assert.match(outgoing.content,/reply final\|stream\|status/u);
   assert.doesNotMatch(outgoing.content,/assistant-new/u);
+});
+
+test('帮助只补充宿主未列出的交互命令，权限详情说明原生预设',async t=>{
+  const h=host(t);
+  async function help(line) {
+    const message=h.prepare(line);
+    const original='/answer — 回答\n/skip\n/permission — permission preset';
+    const outgoing={chat:message.chat.key,original,content:original,
+      options:{operationId:'session-commands:reply:'+message.key}};
+    await h.events.get('im/before-send')(outgoing,async()=>{});
+    return outgoing.content;
+  }
+  const text=await help('/help');
+  assert.match(text,/【模型与权限】[\s\S]*\/permission/u);
+  assert.match(text,/【输入与交互】[\s\S]*\/answer[\s\S]*\/skip/u);
+  assert.match(text,/【展示与投递】[\s\S]*\/delivery/u);
+  for (const name of ['answer','skip','delivery','permission']) assert.equal(text.split('/'+name).length,2);
+  assert.match(await help('/help permission'),/【\/permission 用法】[\s\S]*\/permission <预设>/u);
 });

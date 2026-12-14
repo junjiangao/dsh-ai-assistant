@@ -8,6 +8,7 @@ import { registerEntrySettings } from './settings-web.js';
 import { observePublications } from './output-publications.js';
 import { collectPresented } from './presented-files.js';
 import { installGoalOrigin } from './goal-origin.js';
+import { installImSessionTitle } from './session-title.js';
 import { createHash } from 'node:crypto';
 import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
 import { h, Status } from '@deepseek-ai/cordis-plugin-im-core';
@@ -23,6 +24,7 @@ const OUTPUT = 'assistant-final';
  * approvals and publication. Web-created dispatchers keep the stock IM tools.
  * @param {any} ctx @param {{sessionIdleTimeoutMs?:number,groupRouting?:unknown}} [config] */
 export function apply(ctx,config = {}) {
+  installImSessionTitle(ctx);
   ctx.on('agent/created', async (/** @type {any} */ {agent}) => {
     const sessionId = agent.session.id;
     const record = ctx.im.sessions.get(sessionId);

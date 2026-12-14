@@ -6,7 +6,7 @@
 
 DSH 的 `access.users` 限发送者，`access.chats` 限聊天。两项同时生效，**空数组表示这一项不限制**。ID 按平台原值写成字符串，不填昵称、用户名、`*` 或自拼的账号前缀。`writable` 决定会话能否向聊天发布，和工具能否写工作区无关。
 
-Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发送者、聊天、话题、角色与工作区。会话隔离不等于操作系统或文件权限隔离；不同信任范围仍应分开配置机器人，需隔离主机文件和凭据时分别部署。工具权限和审批由 DSH 处理，Assistant 只把可归属的提问与审批送回原聊天，不通过聊天提升权限。
+Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发送者、聊天、话题、角色与工作区。会话隔离不等于操作系统或文件权限隔离；不同信任范围仍应分开配置机器人，需隔离主机文件和凭据时分别部署。工具权限和审批由 DSH 处理，Assistant 只把可归属的提问与审批送回原聊天。
 
 - **扫码**：平台支持时，在 DSH 添加机器人时选仅允许扫码者，核对平台报告的账号、可写范围和调度设置。
 - **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
@@ -73,6 +73,8 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 - 原入口用 `/answer <编号> <选项>` 或 `/skip <编号|all>` 回应，Telegram、Discord 可发原生按钮。确认针对原账号、原话题、原发起人和本次请求；送达未知不能当成同意。服务重启后普通审批卡不恢复授权。
 - 不带编号的 `/skip` 及 `/skip all` 仅处理 DSH 在同一聊天中先于该命令记录的请求。旧命令重投或缺少序号时请显式指定编号。此检查只证明 DSH 的入库顺序，不等同于平台在离线期间的发送顺序。提问卡撤回后才到的发送回执不能重新创建答复入口。
 - `/delivery status` 查看 Assistant 自己的终稿；只续发未尝试或 DSH 明确未发出的分段。Telegram 长终稿由宿主逐段发布；`/delivery resolve <核对码> <段号> received|discard` 只结算当前入口的待核对段，不触发发送。任务另用 `/task status`、`/task retry`，已确认的分段不会重复补发。
+- `/permission` 查询当前会话的 DSH 权限预设和可选名称，`/permission <预设>` 切换当前会话权限预设；已准入且可写的入口可直接切换，只读入口仅允许查询，同时遵守宿主 `im-session-commands` 的 `allow` / `admins` / `passthrough` 策略（如需进一步收紧，可在 `im-session-commands` 中配置 `allow: admins` 与 `admins` 列表）。也可在 Web 中管理。
+- 切换立即影响当前会话的沙箱和审批策略。RC2 的 `danger-full-access` 会关闭审批。以原生命令返回的名称为准，不支持旧版 `temp`、`confirm` 和 `fullaccess` 别名。
 - 在「设置 → 个人助手 → 消息展示」可以按当前原生聊天/话题修改展示、使用量和输入方式；此处不修改准入、凭据或模型权限。
 - Telegram 直连机器人默认在普通消息进入 DSH 收件箱后贴 👀，并提示正在输入。完成或取消后撤销表情。机器人选项 `reaction: false` 可关闭表情，当前话题用 `/display typing off` 关闭输入提示。回合中的插话不重复提示。👀 只表示受理，不代表用户已读或任务完成。
 - 企微智能机器人默认只发终稿。用 `/display reply status` 和 `/display progress on` 在当前聊天开启排队、处理和工具进度，或将机器人选项 `streaming` 设为 `status`（状态）或 `stream`（含正文预览）。排队提示与后续回复共用原始被动回复窗口。临时预览不跨重启，终稿由 DSH 原生发布确认。
