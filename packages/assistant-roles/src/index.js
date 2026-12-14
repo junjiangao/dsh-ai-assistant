@@ -94,7 +94,7 @@ export function apply(ctx,rawConfig={}) {
         const id=agent.id,home=dispatcher(id),current=workspaces.get(id);
         const native=ctx.get('assistantNativeIm');
         if(native?.commandTrigger(id))return await native.switchRole(id,rawInput.trim());
-        if(!home && (!current || id.startsWith('im-') || ctx.get('im')?.sessions.of(id)))
+        if(!home && (!current || current.imRoot || id.startsWith('im-') || ctx.get('im')?.sessions.of(id) || ctx.get('im')?.sessions.wasAdopted?.(id)))
           return {kind:'error',text:'请在已绑定的独立 DSH 会话中切换角色。'};
         const args=rawInput.trim();
         if(!args || args==='list')return {kind:'success',text:[...routing.roles.values()]

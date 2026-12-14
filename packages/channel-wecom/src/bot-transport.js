@@ -55,7 +55,7 @@ export function normalizeWecomBotMessage(frame, bot) {
   const recognized = !Array.isArray(mixed) && body?.msgtype === 'voice' && text.trim() && attachments[0]?.kind === 'audio';
   const mentionsSelf = !!prefix && (prefix[1] === bot.id || prefix[1] === bot.name);
   return {
-    id: rawId, sender: { id: userId }, chat: { id: chatId, type: group ? 'group' : 'direct' },
+    id: rawId, ...(!messageId ? {unstableId:true} : {}), sender: { id: userId }, chat: { id: chatId, type: group ? 'group' : 'direct' },
     text: mentionsSelf ? text.slice(prefix[0].length) : text, mentionsSelf,
     ...(group || recognized ? {referrer:{
       ...(group ? {groupRouting:{mentions, ...(typeof messageId === 'string' && messageId ? {messageId} : {})}} : {}),

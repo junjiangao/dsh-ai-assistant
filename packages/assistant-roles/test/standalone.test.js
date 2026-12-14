@@ -4,6 +4,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { apply } from '../src/index.js';
+import { createRoleWorkspaces } from '../src/workspace.js';
+
+test('Web 接入的隐私标记保留默认人格，重启和更新角色快照后不自动解除',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'dsh-role-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const open=()=>createRoleWorkspaces({dshHome:dir,dir,registry:()=>undefined,roles:()=>new Map(),warn:assert.fail});
+  const role={id:'default',persona:'先核对来源'};
+  const initial=open();
+  initial.markImRoot('session-existing',role,dir,'standard');
+  const restored=open();
+  assert.equal(restored.get('session-existing').persona,role.persona);
+  assert.equal(restored.get('session-existing').imRoot,true);
+  await restored.record('session-existing',role,dir,{linked:true,replace:true});
+  await restored.record('session-other',role,dir,{linked:true});
+  const after=open();
+  assert.equal(after.get('session-existing').imRoot,true);
+  assert.equal(after.get('session-other').imRoot,undefined);
+});
 
 test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑定切换',async t=>{
   const dshHome=mkdtempSync(join(tmpdir(),'dsh-role-'));

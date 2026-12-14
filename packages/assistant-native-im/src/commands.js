@@ -142,6 +142,7 @@ async function presetCommand(ctx,agent,record,message,raw) {
       ...rows.map((/** @type {any} */ row) => row.id + (row.isDefault ? '（默认）' : '') + (row.name ? ' · ' + row.name : ''))].join('\n');
   }
   if (/\s/u.test(raw)) return '用法：/preset [id]。';
+  if (record.adoptedRoot && record.adoptedRoot.id === record.sessionId) return '已接入的 Web 根会话保留原预设，请用 /new 新建其他预设的会话。';
   const role = ctx.get('assistantRoles')?.routing.roles.get(record.meta?.roleId);
   if (role?.presetLocked && role.preset !== raw) return '当前角色已固定预设 ' + role.preset + '。';
   if (busy(agent)) return '请先等待会话空闲。';

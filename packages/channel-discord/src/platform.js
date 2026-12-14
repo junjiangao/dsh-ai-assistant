@@ -56,15 +56,16 @@ function splitText(text) {
 
 /**
  * @param {{appId:string,secret:string,emit:(message:any)=>Promise<unknown>,
+ *   canInteract?:(chat:string,message:string)=>boolean,
  *   typing?:ReturnType<typeof import('./typing.js').createTyping>,
  *   status:(state:'online'|'offline')=>void}} config
  * @param {{rest?:ReturnType<typeof createRest>,gateway?:ReturnType<typeof createGateway>,
  *   fetch?:typeof fetch}} [io]
  */
-export function buildDiscord({appId,secret,emit,status,typing}, io = {}) {
+export function buildDiscord({appId,secret,emit,status,typing,canInteract}, io = {}) {
   if (!isId(appId) || !secret) throw refused('Discord 需要 Application ID 和 Bot token');
   const rest = io.rest ?? createRest(secret);
-  const cards = createButtons(appId, rest, emit);
+  const cards = createButtons(appId, rest, emit, canInteract);
   /** @type {(()=>void)|undefined} */
   let disconnect;
   const gateway = io.gateway ?? createGateway({token:secret, applicationId:appId, rest});

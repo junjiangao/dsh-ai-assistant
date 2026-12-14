@@ -12,7 +12,7 @@
 | 常驻协议进程（未实现） | 独占每个平台账号的登录、轮询、回调、长连接及平台凭据。接收期间只做协议校验、受限持久暂存、平台 ACK、按序转交；只为当前获准消费的业务代执行已授权的协议调用，回传原始分段结果或明确的未知状态。不能再开一套消息历史、业务任务、权限或发布账本。 |
 | [Rust 事务](../../src/upgrade_transaction.rs) | 延用同一实例锁、目标计划、候选准备、停启与离线恢复。在线路径另外需要协议版本、全部启用账号和代次核验，以及可恢复的停派、排空、撤权和接管；候选在接管前不读生产凭据、真实会话或执行副作用。 |
 
-[Connector 启动适配器前会读取 secret][connector]，所以不能只把适配器的 `connect()` 改成连本机 socket。需要为分离配置明确授权的本地账号引用、可撤销的凭据托管，以及 Web 改密、停用、删除和版本变更的处理；临时附件引用不能直接改用公开账号 ID 作为密钥。旧网关、旧配置和旧收件库都不是新协议的兼容入口。
+[Connector 启动适配器前会读取 secret][connector]，所以不能只把适配器的 `connect()` 改成连本机 socket。[候选 Connector 补丁](upstream-candidates/README.md#connector-外部协议适配器接口) 提供不读本机平台密钥的显式外部代理挂载，并拒绝退回直连；它不迁移现有账号或 source，也没有随官方 RC 安装。正式启用还需要本地账号引用、可撤销的凭据托管，以及 Web 改密、停用、删除和版本变更处理。临时附件引用不能直接改用公开账号 ID 作为密钥。旧网关、旧配置和旧收件库都不是新协议的兼容入口。
 
 ## 切换前要核实什么
 
@@ -36,3 +36,17 @@
 [send]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/send.ts#L400-L428
 [api]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/api.ts#L708-L741
 [dispose]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/index.ts#L195-L218
+
+## 同基座交接：已实现的离线边界
+
+[协调器](../../deploy/native-handover.mjs)和[常驻协议边界](../notes/native-resident-ingress.md)可以在同一进程测试。**没有生产控制端或在线入口。** 以下是控制端将来必须兑现的调用约束，不是 rc.1 已有的 API。真实升级仍由 Rust 锁、计划、制品校验和结果文件负责。命令返回后才可由独立事务排空，不能让命令处理函数等待自身排空。
+
+1. **隔离准备。** 上一版与候选都要有完整的助手提交或发布包摘要，且 DSH pin 及宿主构建摘要相同。只向 `prepare` 传入候选代次与上述标识。控制端必须在隔离环境核实制品、无平台凭据的连接和启动屏障；不能把声明版本或存在某个方法当成能力证明。没有控制端、候选不就绪或存在未覆盖账号时，不触碰生产代。用 Connector 的启用记录、显式 `externalTransport`、凭据修订、来源规则和运行状态逐项核对，不拉取密钥。即使只改访问规则也要重新预检。需要[候选宿主接口](upstream-candidates/README.md)提供原生事件回读 `ctx.im.getReceivedEvent(bot,eventId)`；普通消息被原生策略忽略时可结清暂存，但不能记为业务已执行。
+2. **停派而不打断。** 平台仍可暂存普通消息。等已派入的帧收到原生入站确认，再由控制端的 `fence` 阻止 Web、调度、恢复等新增工作，但允许旧任务完成。等待原生 [`agent.whenIdle()`][idle]（默认限 30 秒，仅观察，不取消回合），要求 `settle` 证实同一代所有工作、审批、命令、发送和回执已结算，再核对 IM 待处理、各 agent 收件箱和协议在途数。未排空而旧代归属明确时，恢复旧代继续工作，不重放已发请求。
+3. **单写与回退。** 旧代释放独占存储并读回无主后，才允许候选持有同一存储；候选仍不能产生业务副作用。逐个卸下旧适配器不应撤销旧代围栏。新适配器可以处于 `CONNECT`，须在 `resume` 内同步回读全部 `ONLINE`，再打开宿主屏障并核实唯一持有者；这之后才允许取件。候选未获派发且能确认安全撤销时，重新装入旧制品，用全新代次接管，旧句柄不可复用。已交接但激活回执丢失、归属不明或入站未确认时，不自动再次切换或补发。
+4. **故障保留点。** 仅在既有 Rust 事务目录下记录 `native-handover.json`，只含阶段和版本、代次标识。[Rust 恢复](../../src/upgrade_transaction.rs)遇到此文件即保留现场，不能拿停机维护擅自恢复。已核实的接管、保留或回退写到 `run/native-handover-last.json` 后移除活跃标记，仅清理空目录。这不是助手升级成功回执，也不代表业务消息送达。不确定时停止取件并撤销新发送和资源读取，分别报告围栏、检查点能否核实；不能据此断言断电恢复已验收。
+
+[离线测试](../../deploy/test/native-handover.test.js)使用实际 SQLite 暂存、代次控制和 `residentBuild`，替身提供平台、原生入站回读与监督端。rc.1 [启动时自动释放待处理任务][startup]，没有上述跨入口屏障、原子交接与恢复接口。尚缺：真实候选隔离执行及其能力证明、完整宿主屏障、跨进程协议与凭据托管、Rust 安装/激活及中断后的归属对账、在线结果与原聊天真实回执关联。不可把离线测试的替身接到生产 `/upgrade`，也不应把 `activated` 解释为 Rust 的 `committed`。
+
+[idle]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/core/agent/src/runtime-types.ts#L216-L229
+[startup]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/index.ts#L237-L274

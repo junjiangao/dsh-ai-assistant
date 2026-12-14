@@ -11,7 +11,8 @@ export function memoryAudience(ctx,id,{preview=false}={}) {
   if(tasks?.isScheduleSession(id))return {scope:JSON.stringify(['schedule',id]),label:'独立调度',shared:true};
   const record=ctx.get('im')?.sessions.of(id);
   const role=ctx.get('assistantRoles')?.resolveSessionScope(id);
-  if(record || id.startsWith('im-')) {
+  if(record || id.startsWith('im-') || ctx.get('im')?.sessions.wasAdopted?.(id) ||
+      ctx.get('assistantRoles')?.workspaces?.get?.(id)?.imRoot) {
     const native=ctx.get('assistantNativeIm');
     // /whoami can preview its own scope label. Reads, writes, prompt sections
     // and remote tools require a real inbox claim, never a command preview.

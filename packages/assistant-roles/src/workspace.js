@@ -5,7 +5,7 @@ import { ASSISTANT_WORKSPACE_TITLE, canonicalWorkspacePath, defaultWorkspaceTitl
 export { ASSISTANT_WORKSPACE_TITLE, canonicalWorkspacePath, defaultWorkspaceTitle, attachSessionWorkspace, workspaceIdFor, attachFailedSessionId, createSessionInWorkspace, ensureWorkspace };
 
 /** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
-/** @typedef {{roleId:string,title:string,cwd:string,persona?:string,preset?:string,pending:boolean}} RoleSession */
+/** @typedef {{roleId:string,title:string,cwd:string,persona?:string,preset?:string,pending:boolean,imRoot?:true}} RoleSession */
 
 /** @param {{dshHome:string,dir:string,registry:()=>any,roles:()=>ReadonlyMap<string,AgentRole>,warn:(text:string)=>void,workspaceDir?:string}} options */
 export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, workspaceDir = join(dshHome, 'workspace') }) {
@@ -71,6 +71,16 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
 
   return {
     prepare,
+    /** Persist only a privacy boundary, never a route or a grant. A failed native
+     * commit leaves this root private rather than reopening role-wide memory.
+     * @param {string} id @param {AgentRole} role @param {string} cwd @param {string} preset */
+    markImRoot(id,role,cwd,preset) {
+      const current=Object.hasOwn(records,id) ? records[id] : undefined;
+      if (current && (current.roleId!==role.id || current.cwd!==cwd)) throw Error('会话角色已变更。');
+      save(id,{...(current ?? {roleId:role.id,cwd,pending:false,preset,
+        ...(role.persona===undefined ? {} : {persona:role.persona}),
+        title:defaultWorkspaceTitle({role,cwd,defaultWorkspaceDir:workspaceDir})}),imRoot:true});
+    },
     /** @param {string} sessionId */
     get(sessionId) { return Object.hasOwn(records, sessionId) ? records[sessionId] : undefined; },
     /**
@@ -85,7 +95,7 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     async record(sessionId, role, cwd, options = {}) {
       if (options.replace || !Object.hasOwn(records, sessionId)) {
         const preset = options.preset ?? role.preset;
-        save(sessionId, { roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
+        save(sessionId, { ...(records[sessionId]?.imRoot ? {imRoot:true} : {}), roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
           cwd, ...(role.persona === undefined ? {} : { persona: role.persona }),
           ...(preset === undefined ? {} : { preset }), pending: options.linked !== true });
       }

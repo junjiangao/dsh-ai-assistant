@@ -418,3 +418,19 @@ test('status uses the verified commit, never the intended or checked-out one; no
     else assert.doesNotMatch(text,/生效助手/u);
   }
 });
+
+test('an online handover cannot be requested as implicit maintenance or recover through the chat handler',async t=>{
+  const f=fixture(t);
+  assert.match(await f.command('online'),/不支持在线热切换/);
+  assert.equal(f.calls.length,0);
+  f.plan={schema:1,mode:'channel-online',executable:false,reason:'native_im_handover_unsupported'};
+  assert.match(await f.command('check'),/未执行升级/);
+  f.plan={...plan};
+  const journal=f.file('upgrade-transaction');
+  mkdirSync(journal,{recursive:true});
+  writeFileSync(join(journal,'native-handover.json'),JSON.stringify({schema:1,phase:'claiming'}));
+  assert.match(await f.run(),/已有待处理升级/);
+  assert.equal(f.started,undefined);
+  assert.equal(f.calls.some(c=>c.file==='systemd-run'),false);
+  assert.equal(existsSync(f.file('upgrade-notice.json')),false);
+});

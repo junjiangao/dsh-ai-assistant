@@ -556,3 +556,144 @@ test('Telegram 首次 /start 走原生帮助；未结算终稿只挡闲置自动
   pending=false;
   assert.notEqual((await h.send()).sessions[0],id);
 });
+
+// The host patch has its own real ImSessionHost/JSONL tests. Stub only its
+// optional public capability here; keep the Web handler, routing and output.
+async function webRootFixture(t,{stock=false,type='direct'}={}) {
+  const {Readable}=await import('node:stream');
+  const {registerEntrySettings}=await import('../src/settings-web.js');
+  const {memoryAudience}=await import('../../assistant-memory/src/audience.js');
+  const {Status}=await import('@deepseek-ai/cordis-plugin-im-core');
+  const h=host({},true);
+  const {ctx,services,sessions,records,agents}=h;
+  const target='session-existing';
+  const source=h.sources.get('im-connector:a');
+  let route;
+  const markers=new Map();
+  const session={id:target,header:{id:target,cwd:'/work',agentPreset:'standard'}};
+  const projection={asOfSeq:10,values:{agentPreset:'standard',agentPresetSelectable:false,
+    inbox:{'next-step':[],'next-turn':[]},permissions:{currentValue:'workspace-write'}}};
+  const agent={id:target,session,status:'idle',inbox:{nextStep:[],nextTurn:[]}};
+  agents.set(target,agent);
+  ctx.imConnector.state=()=>({kind:'running',status:Status.ONLINE});
+  Object.assign(services,{
+    im:ctx.im, imConnector:ctx.imConnector,
+    assistantTasks:{findChild(){},isScheduleSession:()=>false,hasUnsettledParent:()=>false},
+    workspaceRegistry:{archivedSessionIds:[]},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write',workspaceRoot:'/work'})},
+    sessionProjections:{getProjections:()=>projection},
+    sessionController:{projections:async()=>({kind:'sequenced',...projection})},
+    webServer:ctx.webServer={protocol:'http:',register(spec){route=spec;return ()=>{};}}
+  });
+  sessions.list=({owner})=>[...records.values()].filter(row=>row.owner===owner);
+  sessions.wasAdopted=id=>sessions.get(id)?.adoptedRoot?.id===id;
+  if(!stock) sessions.adoptRoot=async ({previous,key,sessionId,meta,authorize})=>{
+    assert.equal(sessionId,target);
+    if(!authorize(agent))throw Error('stale');
+    const record={...previous,key,sessionId,meta,adoptedRoot:{id:target,createdAt:1}};
+    records.set(key,record);
+    return record;
+  };
+  Object.assign(services.assistantRoles,{
+    resolveSessionScope:id=>markers.get(id),
+    workspaces:{...services.assistantRoles.workspaces,get:id=>markers.get(id),
+      markImRoot(id,role,cwd){markers.set(id,{imRoot:true,roleId:role.id,cwd});}}
+  });
+  registerEntrySettings(ctx);
+  assert.equal(route.auth,'required');
+  const request=async(edit,kind='owner')=>{
+    const req=Readable.from(edit ? [JSON.stringify(edit)] : []);
+    req.method=edit?'POST':'GET';
+    req.headers={host:'localhost:3080',origin:'http://localhost:3080','content-type':'application/json'};
+    const res={setHeader(){},writeHead(status){this.status=status;},end(body){this.body=JSON.parse(body);}};
+    await route.handler(req,res,{principal:{kind}});
+    return res;
+  };
+  const entry={thread:'7',type};
+  const previous=(await h.send(entry)).sessions[0];
+  const other=(await h.send({...entry,user:'other'})).sessions[0];
+  const {body}=await request();
+  const {id,revision}=body.entries[0];
+  const inspect={id,revision};
+  const lanes=stock?[]:(await request(inspect)).body.lanes;
+  const edit={...inspect,lane:lanes.find(row=>row.sender==='owner')?.id,target,confirmed:true};
+  return {...h,request,lanes,target,previous,other,edit,agent,source,projection,markers,entry,inspect,
+    canAdopt:body.canAdopt,audience:()=>memoryAudience(ctx,target)};
+}
+
+test('Web owner 选择精确发送人和话题，实际 /sessions 与下一条消息使用原 ID；Web 自己的消息不外发',async t=>{
+  const f=await webRootFixture(t);
+  const {edit,request,entry,target,services,lanes,agent,other,previous}=f;
+  assert.equal(f.canAdopt,true);
+  assert.deepEqual(lanes.map(lane=>lane.sender),['owner','other']);
+  assert.equal((await request(edit,'guest')).status,403);
+  assert.deepEqual((await request(edit)).body,{sessionId:target});
+  assert.equal((await request(edit)).status,409);
+  const list=await f.run('sessions','',entry);
+  assert.match(list.text,/1\. session-existing（当前）/u);
+  assert.ok(list.text.includes(previous));
+  assert.ok(!list.text.includes(other));
+  const input=f.input(entry);
+  assert.equal((await f.receive(input)).sessions[0],target);
+  assert.equal((await f.send({...entry,user:'other'})).sessions[0],other);
+  assert.notEqual((await f.send({thread:'8'})).sessions[0],target);
+  const web=f.begin(target,1);
+  web.claim({id:'web-only',source:{kind:'user'}});
+  assert.match(services.verify({agent,name:'im_send'}),/IM 回合/u);
+  assert.match(services.verify({agent,name:'im_read'}),/IM 回合/u);
+  assert.equal(f.audience().unavailable,true);
+  await web.end('只在 Web 展示');
+  assert.deepEqual(f.sent,[]);
+  const im=f.begin(target,2);
+  im.im(input);
+  assert.equal(services.verify({agent,name:'im_send'}),undefined);
+  assert.match(services.verify({agent,name:'not-granted'}),/未开放/u);
+  assert.equal(f.audience().admitted,true);
+  await im.end('原话题回复');
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].options.thread,'7');
+  assert.equal(f.sent[0].options.session,target);
+  services.im=undefined;
+  assert.equal(f.audience().unavailable,true);
+});
+
+test('无宿主能力不开放 Web，旧入口、不同工作区/角色/预设、繁忙或归档根均不得误接入',async t=>{
+  const stock=await webRootFixture(t,{stock:true});
+  assert.equal(stock.canAdopt,false);
+  assert.equal((await stock.request(stock.inspect)).status,405);
+  for(const change of [
+    f=>{f.agent.session.header.cwd='/other';},
+    f=>{f.markers.set(f.target,{roleId:'ops',cwd:'/work'});},
+    f=>{f.projection.values.agentPreset='other';},
+    f=>{f.services.sessionProjections.getProjections=()=>({...f.projection,error:'pending'});},
+    f=>{f.services.assistantTasks.hasUnsettledParent=id=>id===f.previous;},
+    f=>{f.projection.values.permissions.currentValue='danger-full-access';},
+    f=>{f.agent.status='running';},
+    f=>{f.services.workspaceRegistry.archivedSessionIds.push(f.target);},
+    f=>{f.source.users=['other'];},
+    f=>{f.services.sessionController.projections=async()=>{f.source.writable=false;return {kind:'sequenced',...f.projection};};},
+    f=>f.run('new','',f.entry)
+  ]) {
+    const f=await webRootFixture(t);
+    await change(f);
+    assert.notEqual((await f.request(f.edit)).status,200);
+    assert.equal(f.sessions.get(f.target),undefined);
+    assert.notEqual(f.markers.get(f.target)?.imRoot,true);
+  }
+});
+
+test('群入口单独确认；提交后异常保留隔离，并能从同一入口回读实际 ID',async t=>{
+  const f=await webRootFixture(t,{type:'group'});
+  assert.equal(f.lanes[0].group,true);
+  assert.equal((await f.request(f.edit)).status,409);
+  assert.equal(f.markers.size,0);
+  const commit=f.sessions.adoptRoot;
+  f.sessions.adoptRoot=async spec=>{await commit(spec);throw Error('response lost');};
+  const result=await f.request({...f.edit,confirmed:'group'});
+  assert.equal(result.status,503);
+  assert.match(result.body.error,/已隔离/u);
+  assert.equal(f.markers.get(f.target).imRoot,true);
+  const refreshed=await f.request(f.inspect);
+  assert.equal(refreshed.body.lanes.find(l=>l.sender==='owner').previous,f.target);
+  assert.equal(f.audience().unavailable,true);
+});

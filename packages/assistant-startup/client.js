@@ -627,6 +627,59 @@ window.__ModuleLoader__.load({
             name+' · '+(id==='pending' ? '待核对' : '话题 ID '+id)))) : null);
     }
 
+    function AdoptRoot({entry}) {
+      const [lanes,setLanes]=useState(null);
+      const [lane,setLane]=useState('');
+      const [target,setTarget]=useState('');
+      const [confirmed,setConfirmed]=useState(false);
+      const [working,setWorking]=useState(false);
+      const [status,setStatus]=useState(null);
+      const selected=lanes?.find(row=>row.id===lane);
+      const address=[entry.bot,entry.chatId,entry.threadId ? '话题 '+entry.threadId : '主聊天'].join(' / ');
+
+      async function submit(save) {
+        setWorking(true);
+        setStatus(null);
+        setConfirmed(false);
+        try {
+          const response=await fetch('/assistant-settings/entries',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({id:entry.id,revision:entry.revision,...(save ? {lane,target:target.trim(),confirmed:selected.group?'group':true} : {})})});
+          const data=await response.json().catch(()=>null);
+          if (!response.ok || (save ? data?.sessionId!==target.trim() : !Array.isArray(data?.lanes)))
+            throw Error(data?.error ?? '未确认接入，请刷新并核对会话。');
+          setLane('');
+          setLanes(save ? null : data.lanes);
+          if (save) {
+            setTarget('');
+            setStatus({text:'已接入原会话 '+data.sessionId+'。下一条消息将在此会话继续。'});
+          }
+        } catch (error) {
+          setLanes(null);
+          setStatus({error:true,text:error.message});
+        } finally { setWorking(false); }
+      }
+      return h('details',{className:'assistant-task-card',onToggle:event=>{
+        if (event.currentTarget.open && !working) void submit(false);
+      }},
+        h('summary',null,'接入已有 Harness 根会话'),
+        h('p',{className:'assistant-policy-note'},'目标入口：'+address+'。选择同一工作区、角色和预设的空闲 Web 会话。原会话的历史、DSH 权限及已记住的审批会继续生效，请先核对。'),
+        status ? h('p',{role:status.error?'alert':'status',className:status.error?'assistant-policy-error':'assistant-policy-success'},status.text) : null,
+        lanes?.length ? field('选择发送者、角色和当前会话',h('select',{value:lane,disabled:working,onChange:event=>{
+          setLane(event.target.value);setTarget('');setConfirmed(false);
+        }},choice('','请选择'),...lanes.map(row=>choice(row.id,[row.sender,row.role,row.previous].join(' / ')))))
+          : lanes ? h('p',{className:'assistant-policy-note'},'暂无可接入的空闲入口。请检查连接和未完成工作。') : null,
+        selected ? field('Web 根会话 ID',h('input',{value:target,disabled:working,maxLength:128,onChange:event=>{
+          setTarget(event.target.value);setConfirmed(false);
+        }})) : null,
+        selected && target.trim() ? h('label',{className:'assistant-task-toggle'},
+          h('input',{type:'checkbox',checked:confirmed,disabled:working,onChange:event=>setConfirmed(event.target.checked)}),
+          '确认让 '+selected.sender+' 在 '+address+' 使用该会话上下文。'+(selected.group ? '回复对群内成员可见。' : '')) : null,
+        h('div',{className:'assistant-policy-actions'},
+          h(Button,{type:'button',size:'sm',variant:'outline',disabled:working,onClick:()=>void submit(false)},'刷新会话入口'),
+          h(Button,{type:'button',size:'sm',disabled:working || !selected || !target.trim() || !confirmed,
+            onClick:()=>void submit(true)},'接入原会话')));
+    }
+
     function EntrySettings() {
       const [data,setData] = useState(null);
       const [selected,setSelected] = useState('');
@@ -684,6 +737,7 @@ window.__ModuleLoader__.load({
             current.controls.some(item=>item.override!==null) ? h(Button,{type:'button',variant:'outline',size:'sm',
               disabled,onClick:()=>void request(null)},'恢复本页默认值') : null))
           : !status ? h('p',{className:'assistant-policy-note',role:'status'},data ? '暂无可用入口。请先在已配置的机器人中发送消息。' : '正在读取入口…') : null,
+        data?.canAdopt && current && !disabled ? h(AdoptRoot,{key:current.id+current.revision,entry:current}) : null,
         h(TelegramTopics));
     }
 

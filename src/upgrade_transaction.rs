@@ -12,6 +12,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TRANSACTION_ENV: &str = "DSH_ASSISTANT_UPGRADE_TRANSACTION";
+const NATIVE_HANDOVER: &str = "native-handover.json";
 const PROFILE: &str = "profiles/assistant";
 /// Linux/macOS/BSD 的 EXDEV：rename 跨文件系统。冷重建遇到它必须报错，不能退化成"删了再装"。
 const EXDEV: i32 = 18;
@@ -63,6 +64,11 @@ impl UpgradeLock {
     pub fn recover_if_pending(&self, repo: Option<&Path>) -> Result<(), String> {
         if !self.journal.exists() {
             return Ok(());
+        }
+        // Native host ownership cannot be inferred from a maintenance phase.
+        // Even a damaged or empty handover record is not permission to restart.
+        if present(&self.journal.join(NATIVE_HANDOVER))? {
+            return Err("存在原生 IM 交接记录，无法从维护事务确定入口和存储归属。未停启服务，已保留恢复点。请先核对实际接管代次".into());
         }
         // 本地事务仍可恢复。不能把未收尾的旧入口交接误报成已恢复。
         if present(&self.journal.join("relay.json"))?
@@ -160,7 +166,10 @@ fn start_permit(journal: &Path) -> Result<PathBuf, String> {
 // Called by the installed systemd ExecCondition, not by normal health checks.
 pub fn admit(home: &Path) -> Result<bool, String> {
     let journal = home.join("run/upgrade-transaction");
-    if present(&journal.join("operator-stop"))? { return Ok(false); }
+    // The maintenance journal and boot permit do not prove native store ownership.
+    if present(&journal.join(NATIVE_HANDOVER))? || present(&journal.join("operator-stop"))? {
+        return Ok(false);
+    }
     let Some(record) = read_journal(&journal)? else { return Ok(true); };
     if record["running"] != true { return Ok(false); }
     Ok(match record["phase"].as_str() {
@@ -184,6 +193,9 @@ fn live_start_permit(journal: &Path) -> Result<bool, String> {
 }
 
 fn authorized_start(journal: &Path) -> Result<(), String> {
+    if present(&journal.join(NATIVE_HANDOVER))? {
+        return Err("原生 IM 交接尚未核实，不允许普通服务启动".into());
+    }
     if present(&journal.join("operator-stop"))? { return Err("升级期间已请求停服，不会自动启动".into()); }
     let permit = start_permit(journal)?;
     let lease = File::create(&permit).map_err(|e| e.to_string())?;

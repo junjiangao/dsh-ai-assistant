@@ -330,6 +330,13 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
     canRetryDelivery,
     get,
     findChild,
+    /** Internal liveness only: list() is scoped by home and cannot answer this.
+     * @param {string} id */
+    hasUnsettledParent(id) {
+      return tasks.some(task=>task.parentId===id && (!TERMINAL.has(task.state) ||
+        task.state==='unknown' || task.delivery==='sending' || task.delivery==='pending' ||
+        active.has(task.id) || deliveries.has(task.id)));
+    },
     recent: () => tasks.slice(-20).reverse(),
     /**
      * 子会话的原生 Job 归 DSH 管理。这里只投影运行数，不消费输出、转交

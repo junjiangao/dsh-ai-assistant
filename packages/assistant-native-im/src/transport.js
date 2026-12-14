@@ -20,8 +20,8 @@ function partsOf(value) {
 }
 
 /** A connector owns provisioning, credentials and admission. Only wire its platform protocol here. */
-/** @param {any} ctx @param {{platform:string,buttons?:boolean,albums?:boolean,options:any,build:(options:any)=>any}} plugin */
-export function registerNativePlatform(ctx, {platform, buttons = false, albums = false, options, build}) {
+/** @param {any} ctx @param {{platform:string,buttons?:boolean,albums?:boolean,options:any,build:(options:any)=>any,externalBuild?:(options:any)=>any}} plugin */
+export function registerNativePlatform(ctx, {platform, buttons = false, albums = false, options, build, externalBuild}) {
   // The three adapters may choose different text limits. Satori lowers rich elements through
   // its shared registry, while each transport remains responsible for platform chunk sizes.
   const elements = /** @type {any} */ (new ElementRegistry());
@@ -120,7 +120,9 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
       // and decryption keys are deliberately not revived here.
       this.stableResources = ['telegram','discord'].includes(platform) &&
         typeof secret==='string' && secret ? resourceReferences(secret,this.id) : undefined;
-      this.transport = build({ctx:context, appId, secret, options,
+      const connect=config.externalTransport===true ? externalBuild : build;
+      if (!connect) throw Error('External native transport unavailable');
+      this.transport = connect({ctx:context, bot:this.id, source:config.source, appId, secret, options,
         emit:(/** @type {any} */ message)=>this.accept(message),
         status:(/** @type {'online'|'offline'} */ state)=>{
           if (!this.isActive || this.status === Status.DISCONNECT) return;
@@ -272,7 +274,21 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
     }
   }
 
+  // Optional Connector candidate only. No production platform supplies an
+  // externalBuild. Never pass a credential to this standalone proxy.
+  const externalTransport=externalBuild && {
+    adapter:NativeTransport,
+    /** @param {any} bot @param {any} options @param {AbortSignal} signal */
+    async configure(bot,options,signal) {
+      signal.throwIfAborted();
+      if (!bot.enabled || bot.externalTransport!==true || !bot.id || bot.satoriId!==platform+':'+bot.appId) {
+        throw Error('External native connector identity unavailable');
+      }
+      return {appId:bot.appId,options,source:'im-connector:'+bot.id,externalTransport:true};
+    }
+  };
   return ctx.effect(() => ctx.imConnector.registerPlatform({id:platform, options,
+    ...(externalTransport ? {externalTransport} : {}),
     adapter:NativeTransport, satoriId:(/** @type {string} */ appId)=>`${platform}:${appId}`,
     adapterConfig:(/** @type {any} */ bot, /** @type {any} */ options, /** @type {string} */ secret)=>({appId:bot.appId,options,secret})
   }),`native-im:${platform}`);

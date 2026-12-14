@@ -7,6 +7,22 @@ import { setup,settled } from './support/dsh.js';
 import { checkArtifact,validateArtifact,taskOutcome } from '../src/outcomes.js';
 import { visibleText } from '@junjiangao/assistant-runtime/turn';
 
+test('接入门禁只查询父会话是否在忙，不向 Web 返回 IM 任务；无 IM 服务也不把已接入会话当作普通 Web 父会话',async t=>{
+  const {tools,tasks,parent,services}=setup(t);
+  tools.assistant_delegate.execute({role:'qa',prompt:'核对'},{agent:parent,callId:'live'});
+  assert.deepEqual(tasks.list({sessionId:parent.id}),[]);
+  assert.equal(tasks.hasUnsettledParent(parent.id),true);
+  assert.equal(tasks.hasUnsettledParent('web-other'),false);
+  await settled();
+  assert.equal(tasks.hasUnsettledParent(parent.id),false);
+  services.im=undefined;
+  services.assistantRoles.workspaces.get=id=>({cwd:parent.session.header.cwd,imRoot:id==='web-adopted'});
+  const delegate=id=>tools.assistant_delegate.execute({role:'qa',prompt:'核对'},{agent:{id},callId:'web-'+id});
+  assert.throws(()=>delegate('web-adopted'),/已绑定/u);
+  assert.ok(delegate('web-other').task);
+  await settled();
+});
+
 test('原生指令启动一次，失败只重发明确未达的消息，不重跑；不同用户和话题不互读',async t=>{
   const {run,statuses,starts,tasks,sent,trigger,commands,parent}=setup(t);
   statuses.push('failed','confirmed');

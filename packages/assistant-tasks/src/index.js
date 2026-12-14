@@ -15,11 +15,17 @@ export function apply(ctx) {
   const runtime=ctx.get('assistantRuntime');
   if(runtime.mode!=='daemon')return;
   const roles=ctx.get('assistantRoles'),dir=join(runtime.dshHome,'assistant');
+  /** @param {string} id */
+  function webParent(id) {
+    const snapshot=roles.workspaces.get(id);
+    const sessions=ctx.get('im')?.sessions;
+    return !!snapshot && !snapshot.imRoot && !id.startsWith('im-') && !sessions?.of(id) && !sessions?.wasAdopted?.(id);
+  }
   const tasks=createTasks({
     ctx,dir,logger:ctx.logger,timeoutMs:()=>roles.settings.read().taskTimeoutMs,
     authorized:task=>roles.routing.enabled && (task.home
       ? task.parentId===task.home.sessionId && allowed(ctx,task.home)
-      : Boolean(roles.workspaces.get(task.parentId)) && !task.parentId.startsWith('im-')),
+      : webParent(task.parentId)),
     prepareWorkspace:(role,id)=>roles.workspaces.prepare(role,ctx.get('im')?.sessions.get(id)?.composition.cwd ??
       roles.workspaces.get(id)?.cwd ?? join(runtime.dshHome,'workspace'))
   });
@@ -59,7 +65,7 @@ export function apply(ctx) {
       if(home && allowed(ctx,home))return {sessionId:id,home};
       return;
     }
-    if(!id.startsWith('im-') && !ctx.get('im')?.sessions.of(id) && roles.workspaces.get(id))return {sessionId:id};
+    if(webParent(id))return {sessionId:id};
   }
   const command=createTaskCommand({tasks,roles,reviewCount:schedules.reviewCount,
     originFor:({agent})=>origin(agent.id,commandInput.getStore())});

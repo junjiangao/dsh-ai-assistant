@@ -6,8 +6,9 @@ import { isId } from './rest.js';
 /** Only the adapter's random opaque id is exposed to Discord. The IM host
  * authorizes the sender and the pending question checks session + origin.
  * @param {string} appId @param {ReturnType<typeof import('./rest.js').createRest>} rest
- * @param {(event:any)=>Promise<unknown>} emit */
-export function createButtons(appId, rest, emit) {
+ * @param {(event:any)=>Promise<unknown>} emit
+ * @param {(chat:string,message:string)=>boolean} [canInteract] */
+export function createButtons(appId, rest, emit, canInteract) {
   /** @type {Map<string,{actions:Map<string,Action>,channel:string,expires:number}>} */
   const cards = new Map();
   /** Gateway Resume can replay one interaction. Deduplicate the event ID,
@@ -53,7 +54,7 @@ export function createButtons(appId, rest, emit) {
       const card = cards.get(messageId);
       const action = card?.actions.get(input.data.custom_id);
       const callback = '/interactions/'+input.id+'/'+encodeURIComponent(input.token)+'/callback';
-      if (!card || card.expires <= Date.now()) {
+      if (!card || card.expires <= Date.now() || canInteract?.(card.channel,messageId)===false) {
         cards.delete(messageId);
         // A stale card cannot be resolved after expiry/restart. Explain that
         // only to the clicker, without publishing anything to the channel.

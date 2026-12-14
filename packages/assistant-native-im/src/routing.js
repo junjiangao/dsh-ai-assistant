@@ -260,7 +260,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       if (!message.chat.bot.startsWith('telegram:') || message.chat.ref.type !== 'direct' || !message.thread?.id || indexed)
         return error('仅支持从 Telegram 私聊话题使用完整会话 ID 接回。');
       target = sessions.get(reference);
-      if (!sameChat(target,message) || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
+      if ((target?.adoptedRoot && !matches(target,message)) || !sameChat(target,message) || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
           target.composition.cwd !== current.composition.cwd || target.meta.sourcePolicy !== current.meta.sourcePolicy)
         return error('只可接回同一私聊本人且角色、工作区一致的会话。');
     } else {
@@ -339,19 +339,33 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   // hosting.ts:84–110 reuses agents already opened by Web without running IM
   // setup. Agent-local definitions are also exempt from inherited masks. Use
   // DSH's own execution guard for these two cases, scoped by the hosted record.
-  ctx.inject?.(['tools'], (/** @type {any} */ child) => child.effect(() =>
-    child.get('tools').guard((/** @type {any} */ call) => {
-      if (!call.agent || !readTools.has(call.name)) return;
+  let guarded = false;
+  ctx.inject?.(['tools'], (/** @type {any} */ child) => child.effect(() => {
+    const remove = child.get('tools').guard((/** @type {any} */ call) => {
+      if (!call.agent) return;
       let row = sessions.of(call.agent.session.id);
       const seen = new Set();
       while (row && !seen.has(row.sessionId)) {
-        if (row.owner === OWNER && threadedPlatform(row.meta.bot) &&
+        if (row.adoptedRoot && row.adoptedRoot.id === row.sessionId) {
+          const mask=row.composition.restrict;
+          if ((mask?.allow && !mask.allow.includes(call.name)) || mask?.deny?.includes(call.name))
+            return '此入口未开放该工具。';
+          if (!call.name.startsWith('im_')) return;
+          const trigger = ctx.get('assistantNativeIm')?.currentTrigger(row.sessionId);
+          if (call.agent.session.id !== row.sessionId || !trigger || !matches(row,trigger) ||
+              receiptScope(trigger) !== row.meta.scopeKey || !admitted(ctx,trigger)?.writable)
+            return '此工具要求当前入口本人实际发起的 IM 回合。';
+        }
+        if (readTools.has(call.name) && row.owner === OWNER && threadedPlatform(row.meta.bot) &&
             row.bindings.some((/** @type {any} */ b) => !b.thread))
           return '未确认当前话题，不能读取其他消息或附件。请使用本次输入中的内容。';
         seen.add(row.sessionId);
         row = row.parent && sessions.get(row.parent);
       }
-    }),'assistant-native-im: unthreaded history'));
+    });
+    guarded = true;
+    return () => { guarded=false; remove?.(); };
+  },'assistant-native-im: scoped history and adopted roots'));
 
   ctx.inject?.(['commands'], (/** @type {any} */ child) => {
     for (const [name,description] of [['sessions','列出当前入口和角色的会话'],['resume','接回当前入口的会话'],
@@ -477,5 +491,19 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       row.meta.sourcePolicy===digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]))?.meta.scopeKey;
   }
 
-  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer};
+  /** Read the currently selected sender lane exactly as select() does, without switching it.
+   * @param {any} message */
+  function adoptionLane(message) {
+    const source=admitted(ctx,message);
+    const row=lane(message)[0];
+    if (!guarded || !row || !source?.writable || !row.bindings[0]?.home || !row.bindings[0].writable ||
+        row.output !== 'assistant-final' || source.dispatch.output !== row.output || row.meta.scopeKey !== receiptScope(message) ||
+        row.meta.scopeKey !== scopeKey(message,row.meta.roleId,row.composition.cwd) ||
+        !isDeepStrictEqual(row.composition.restrict,restrictReaders(message,source.dispatch.restrict)) ||
+        busy(row.sessionId) || hasUnsettled?.(row.sessionId)) return;
+    const role=roles().routing.roles.get(row.meta.roleId);
+    if (role && (!role.presetLocked || role.preset === row.composition.agentPreset)) return row;
+  }
+  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer,adoptionLane,
+    adoptionGuard:()=>guarded,adoptionBusy:(/** @type {string} */ id)=>busy(id) || !!hasUnsettled?.(id)};
 }

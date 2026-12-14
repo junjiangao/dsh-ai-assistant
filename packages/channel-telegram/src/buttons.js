@@ -39,9 +39,10 @@ export function createButtons(appId) {
       const id = telegramMessageId(row.chatId,row.messageId);
       const referrer = {chat:chat.id, message:id, thread:row.thread};
       const {action} = row;
-      await emit({eventId:'callback:'+query.id,button:{
+      const accepted=await emit({eventId:'callback:'+query.id,button:{
         id:action.id,data:action.data,chat,user:{id:String(query.from.id)},message:{id,chat},referrer,time:Date.now()
       }});
+      if (accepted===false) return false;
       // Satori intake precedes IM user/owner checks. A group member who
       // is ignored upstream must not consume the actual requester's control.
       if (chat.type==='direct') entries.delete(query.data);
