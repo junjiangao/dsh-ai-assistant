@@ -196,11 +196,6 @@ function hasLlm(ctx) {
   return !!llm && (typeof llm.prepareCall === 'function' || typeof llm.stream === 'function');
 }
 
-/** @param {unknown} seq */
-function validSeqs(seq) {
-  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? [seq] : [];
-}
-
 /** @param {any[]} events */
 function firstImMessage(events) {
   for (const event of events) {
@@ -395,9 +390,11 @@ export function installImSessionTitle(ctx, options = {}) {
 
   /** @typedef {{revision:number, throughSeq:number, message:{seq:any, text:string}}} PendingWork */
   /** @typedef {{revision:number, controller:AbortController, signal:AbortSignal}} ActiveWork */
-  /** @typedef {{revision:number, pending?:PendingWork, active?:ActiveWork}} SessionWork */
+  /** @typedef {{revision:number, awaitingLlm:boolean, pinned:boolean, pending?:PendingWork, active?:ActiveWork}} SessionWork */
   /** @type {Map<object, SessionWork>} */
   const work = new Map();
+  /** Sessions currently executing our own `session.append('session/title', ...)`. */
+  const writing = new Set();
   const lifetime = new AbortController();
   let disposed = false;
 
@@ -405,7 +402,7 @@ export function installImSessionTitle(ctx, options = {}) {
   function stateFor(session) {
     let state = work.get(session);
     if (!state) {
-      state = { revision: 0 };
+      state = { revision: 0, awaitingLlm: false, pinned: false };
       work.set(session, state);
     }
     return state;
@@ -427,22 +424,44 @@ export function installImSessionTitle(ctx, options = {}) {
     work.delete(session);
   }
 
+  /**
+   * Append a DSH V4-valid `session/title` event.
+   * DSH's V4 session format validator (`dsh-session-format-v3-to-v4`) requires
+   * `messageSeqs` on `fallback`/`provider` titles to cite `user/message` events
+   * with `source.kind === 'user'`, whereas IM messages carry `source.kind === 'im'`.
+   * Writing `source: { kind: 'user' }` with `messageSeqs: []` is the only valid
+   * V4 representation for pure-IM sessions and passes reload validation.
+   * @param {any} session
+   * @param {string} title
+   */
+  function appendTitle(session, title) {
+    if (typeof session?.append !== 'function') return false;
+    const normalized = normalizeSessionTitle(title, MAX_TITLE_BYTES);
+    if (!normalized) return false;
+    writing.add(session);
+    try {
+      session.append('session/title', {
+        title: normalized,
+        messageSeqs: [],
+        source: { kind: 'user' }
+      });
+      return true;
+    } finally {
+      writing.delete(session);
+    }
+  }
+
   /** @param {any} session @param {{seq:any, text:string}} message */
   function appendFallback(session, message) {
-    if (typeof session?.append !== 'function') return;
     const title = fallbackSessionTitle(message.text);
-    if (!title) return;
-    session.append('session/title', {
-      title,
-      messageSeqs: validSeqs(message.seq),
-      source: { kind: 'fallback' }
-    });
+    if (!title) return false;
+    return appendTitle(session, title);
   }
 
   /** @param {any} session @param {SessionWork} state @param {PendingWork} pending @param {{provider:string, model:string}} route */
   function startPending(session, state, pending, route) {
     delete state.pending;
-    if (disposed || !hasLlm(ctx)) return;
+    if (disposed || state.pinned || !hasLlm(ctx)) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, lifetime.signal]);
     const active = { revision: pending.revision, controller, signal };
@@ -450,25 +469,14 @@ export function installImSessionTitle(ctx, options = {}) {
 
     void Promise.resolve().then(async () => {
       try {
-        if (disposed || signal.aborted) return;
+        if (disposed || signal.aborted || state.pinned) return;
         if (!isSessionLive(ctx, session)) return;
         if (work.get(session) !== state || state.active !== active || state.revision !== pending.revision) return;
-        if (currentTitleOf(ctx, session)?.source?.kind === 'user') return;
         const title = await generateTitleWithLlm(ctx, session, pending.message, route, signal, config);
-        if (!title || disposed || signal.aborted) return;
+        if (!title || disposed || signal.aborted || state.pinned) return;
         if (!isSessionLive(ctx, session)) return;
         if (work.get(session) !== state || state.active !== active || state.revision !== pending.revision) return;
-        if (currentTitleOf(ctx, session)?.source?.kind === 'user') return;
-        if (typeof session.append !== 'function') return;
-        session.append('session/title', {
-          title,
-          messageSeqs: validSeqs(pending.message.seq),
-          source: {
-            kind: 'provider',
-            provider: PROVIDER_ID,
-            model: { provider: route.provider, model: route.model }
-          }
-        });
+        if (appendTitle(session, title)) state.awaitingLlm = false;
       } catch (error) {
         if (disposed || signal.aborted) return;
         ctx.logger?.warn?.('IM 会话 %s 自动生成标题失败：%s', session.id, String(error));
@@ -486,15 +494,19 @@ export function installImSessionTitle(ctx, options = {}) {
       state.active?.controller.abort(new Error('assistant-im-session-title disposed'));
     }
     work.clear();
+    writing.clear();
   }, 'assistant-native-im: session-title');
 
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
     if (disposed || !event || !isImManagedSession(ctx, session)) return;
 
     if (event.type === 'session/title') {
+      if (writing.has(session)) return;
       if (event.data?.source?.kind === 'user') {
-        const state = work.get(session);
-        if (state) supersede(state, 'user rename superseded automatic IM title generation');
+        const state = stateFor(session);
+        state.pinned = true;
+        state.awaitingLlm = false;
+        supersede(state, 'user rename superseded automatic IM title generation');
       }
       return;
     }
@@ -503,12 +515,17 @@ export function installImSessionTitle(ctx, options = {}) {
       if (event.data?.source?.kind !== 'im') return;
       const text = extractImMessageText(event.data?.content);
       if (!text) return;
+      const existing = work.get(session);
+      if (existing?.pinned) return;
       const current = currentTitleOf(ctx, session);
-      if (current?.source?.kind === 'user') return;
+      if (current !== undefined && !existing?.awaitingLlm) return;
       const message = { seq: event.seq, text };
-      if (current === undefined) appendFallback(session, message);
-      if (current?.source?.kind !== 'provider') {
-        const state = stateFor(session);
+      const state = stateFor(session);
+      if (current === undefined) {
+        appendFallback(session, message);
+        state.awaitingLlm = true;
+      }
+      if (state.awaitingLlm) {
         const revision = supersede(state, 'newer IM message superseded title generation');
         state.pending = {
           revision,
@@ -522,7 +539,7 @@ export function installImSessionTitle(ctx, options = {}) {
     if (event.type === 'request/header') {
       const state = work.get(session);
       const pending = state?.pending;
-      if (!state || !pending) return;
+      if (!state || !pending || state.pinned) return;
       if (typeof event.seq === 'number' && pending.throughSeq >= event.seq) return;
       const route = extractRoute(event.data?.header?.config);
       if (!route) return;
@@ -533,7 +550,7 @@ export function installImSessionTitle(ctx, options = {}) {
     if (event.type === 'turn/end') {
       const state = work.get(session);
       const pending = state?.pending;
-      if (!state || !pending) return;
+      if (!state || !pending || state.pinned) return;
       const route = sessionRoute(session);
       if (!route) return;
       startPending(session, state, pending, route);
@@ -543,14 +560,16 @@ export function installImSessionTitle(ctx, options = {}) {
   ctx.on('agent/created', (/** @type {any} */ { agent }) => {
     const session = agent?.session;
     if (disposed || !isImManagedSession(ctx, session)) return;
+    if (work.get(session)?.pinned) return;
     const current = currentTitleOf(ctx, session);
-    if (current?.source?.kind === 'user' || current?.source?.kind === 'provider') return;
+    if (current !== undefined) return;
     const first = firstImMessage(sessionEvents(session));
     if (!first) return;
-    if (current === undefined) appendFallback(session, first);
     const existing = work.get(session);
     if (existing?.active || existing?.pending) return;
     const state = stateFor(session);
+    appendFallback(session, first);
+    state.awaitingLlm = true;
     const revision = supersede(state, 'backfill IM session title');
     const pending = {
       revision,

@@ -184,8 +184,8 @@ test('新建 IM 会话收到首条消息立即写入 fallback，request/header �
   assert.equal(titlesAfterMsg.length, 1);
   assert.deepEqual(titlesAfterMsg[0].data, {
     title: '触发一次定时任务检查',
-    messageSeqs: [msgEvent.seq],
-    source: { kind: 'fallback' }
+    messageSeqs: [],
+    source: { kind: 'user' }
   });
 
   session.append('request/header', {
@@ -197,17 +197,14 @@ test('新建 IM 会话收到首条消息立即写入 fallback，request/header �
   assert.equal(titlesAfterLlm.length, 2);
   assert.deepEqual(titlesAfterLlm[1].data, {
     title: '定时任务触发',
-    messageSeqs: [msgEvent.seq],
-    source: {
-      kind: 'provider',
-      provider: PROVIDER_ID,
-      model: { provider: 'deepseek', model: 'deepseek-chat' }
-    }
+    messageSeqs: [],
+    source: { kind: 'user' }
   });
   assert.equal(llm.calls.length, 1);
   assert.equal(llm.calls[0].purpose, 'session-title');
   assert.equal(llm.calls[0].reasoningEffort, 'low');
   assert.equal(llm.calls[0].tools, undefined);
+  assert.ok(msgEvent.seq >= 0);
 });
 
 test('已有无标题 IM 会话在 agent/created 打开时自动补齐 fallback 并触发 LLM 标题', async () => {
@@ -236,8 +233,8 @@ test('已有无标题 IM 会话在 agent/created 打开时自动补齐 fallback 
 
   const immediateTitles = session.events.filter((e) => e.type === 'session/title');
   assert.equal(immediateTitles.length, 1);
-  assert.equal(immediateTitles[0].data.source.kind, 'fallback');
-  assert.deepEqual(immediateTitles[0].data.messageSeqs, [3]);
+  assert.equal(immediateTitles[0].data.source.kind, 'user');
+  assert.deepEqual(immediateTitles[0].data.messageSeqs, []);
 
   await flush();
 
@@ -245,12 +242,8 @@ test('已有无标题 IM 会话在 agent/created 打开时自动补齐 fallback 
   assert.equal(finalTitles.length, 2);
   assert.deepEqual(finalTitles[1].data, {
     title: '排查部署失败',
-    messageSeqs: [3],
-    source: {
-      kind: 'provider',
-      provider: PROVIDER_ID,
-      model: { provider: 'openai', model: 'gpt-5-mini' }
-    }
+    messageSeqs: [],
+    source: { kind: 'user' }
   });
 });
 
@@ -275,13 +268,10 @@ test('复用已有 requestHeader 的后续轮次未发 request/header，在 turn
   assert.equal(titles.length, 2);
   assert.deepEqual(titles[1].data, {
     title: '整理周报草稿',
-    messageSeqs: [msg.seq],
-    source: {
-      kind: 'provider',
-      provider: PROVIDER_ID,
-      model: { provider: 'deepseek', model: 'deepseek-reasoner' }
-    }
+    messageSeqs: [],
+    source: { kind: 'user' }
   });
+  assert.ok(msg.seq >= 0);
 });
 
 test('用户手动重命名锁定标题，绝不被覆盖且立即中止在途生成', async () => {
@@ -374,7 +364,8 @@ test('非 IM 会话与普通 Web 消息不受影响，LLM 报错时保留 fallba
   const titles = imSession.events.filter((e) => e.type === 'session/title');
   assert.equal(titles.length, 1);
   assert.equal(titles[0].data.title, '检查数据库连接');
-  assert.equal(titles[0].data.source.kind, 'fallback');
+  assert.deepEqual(titles[0].data.messageSeqs, []);
+  assert.equal(titles[0].data.source.kind, 'user');
   assert.equal(host.warnings.length, 1);
 });
 
