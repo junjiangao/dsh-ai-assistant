@@ -242,6 +242,33 @@ describe('HTTP 传输（stub fetch）', () => {
     const transport = createHttpTransport({ token: '123:abc', fetchImpl: async () => { throw new TypeError('fetch failed'); } });
     await assert.rejects(async () => await transport.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
       assert.equal(/** @type {any} */ (error).published, 'unknown');
+      assert.equal(/** @type {any} */ (error).kind, undefined);
+      return true;
+    });
+  });
+
+  it('明确带有 beforeRequestWrite 标记的握手前断连归类为 published=no + kind=retryable，且脱敏凭据', async () => {
+    const proxy = 'http://proxyUser:s3cr3tPass@127.0.0.1:7890';
+    const token = '123456:SuperSecretBotToken';
+    const transport = createHttpTransport({
+      token,
+      proxy,
+      fetchImpl: async () => {
+        const err = Object.assign(new Error(`connect ${proxy} for https://api.telegram.org/bot${token}/sendMessage failed`), {
+          code: 'ECONNRESET'
+        });
+        Object.defineProperty(err, 'beforeRequestWrite', { value: true, enumerable: true, writable: false });
+        throw err;
+      }
+    });
+    await assert.rejects(async () => await transport.sendMessage({ chatId: 42, text: 'hi' }), (error) => {
+      assert.equal(/** @type {any} */ (error).published, 'no');
+      assert.equal(/** @type {any} */ (error).kind, 'retryable');
+      assert.match(/** @type {any} */ (error).message, /ECONNRESET/u);
+      assert.ok(!/** @type {any} */ (error).message.includes(token));
+      assert.ok(!/** @type {any} */ (error).message.includes('SuperSecretBotToken'));
+      assert.ok(!/** @type {any} */ (error).message.includes('s3cr3tPass'));
+      assert.ok(!/** @type {any} */ (error).message.includes('proxyUser:s3cr3tPass'));
       return true;
     });
   });

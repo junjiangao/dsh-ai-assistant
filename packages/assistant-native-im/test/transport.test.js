@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {Context,Satori,PartialSendError,h} from '@deepseek-ai/cordis-plugin-im-core';
+import {Context,Satori,PartialSendError,PlatformError,h} from '@deepseek-ai/cordis-plugin-im-core';
 import {registerNativePlatform,z} from '../src/transport.js';
 
 /** @param {any} [send] */
@@ -127,4 +127,46 @@ test('stopping one custom Connector drains its accepted work and fences new tran
     await stop;
     assert.equal(stopped,true);
   } finally { finish.resolve();await bot.dispose(); }
+});
+
+test('NativeTransport maps pre-write retryable no-send to retryable published=no and preserves unknown/partial safety', async () => {
+  let mode = 'retryable-no';
+  const {bot} = await fixture(async () => {
+    if (mode === 'retryable-no') {
+      throw Object.assign(new Error('CONNECT reset'), { published: 'no', kind: 'retryable' });
+    }
+    if (mode === 'partial-retryable') {
+      throw Object.assign(new Error('second chunk reset'), {
+        published: 'no',
+        kind: 'retryable',
+        parts: [{ id: 'part-1' }]
+      });
+    }
+    throw Object.assign(new Error('post-write timeout'), { published: 'unknown' });
+  });
+  const target = { chat: { id: 'a', type: 'direct' } };
+  try {
+    mode = 'retryable-no';
+    await assert.rejects(
+      bot.send(target, 'first'),
+      error => PlatformError.is(error) && error.kind === 'retryable' && error.published === 'no'
+    );
+
+    mode = 'partial-retryable';
+    await assert.rejects(
+      bot.send(target, 'second'),
+      error => error instanceof PartialSendError
+        && error.handle.parts[0]?.id === 'part-1'
+        && PlatformError.is(error.cause)
+        && error.cause.published === 'unknown'
+    );
+
+    mode = 'unknown';
+    await assert.rejects(
+      bot.send(target, 'third'),
+      error => PlatformError.is(error) && error.kind === 'fatal' && error.published === 'unknown'
+    );
+  } finally {
+    await bot.dispose();
+  }
 });

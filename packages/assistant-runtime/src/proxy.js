@@ -1,5 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 
 /**
@@ -60,6 +61,36 @@ function defaultPortFor(url) {
 }
 
 /**
+ * 给发生在“任何 HTTP 请求字节写入之前”的错误打上只读标记 `beforeRequestWrite: true`。
+ * 一旦进入发送 HTTP 请求阶段，绝不调用此函数。
+ *
+ * @param {unknown} err
+ * @returns {Error}
+ */
+function markBeforeRequestWrite(err) {
+  const base = err instanceof Error ? err : new Error(String(err));
+  const target = Object.isExtensible(base) ? base : new Error(base.message, { cause: base });
+  if (!Object.prototype.hasOwnProperty.call(target, 'beforeRequestWrite')) {
+    Object.defineProperty(target, 'beforeRequestWrite', {
+      value: true,
+      enumerable: true,
+      writable: false,
+      configurable: false
+    });
+  }
+  return target;
+}
+
+/**
+ * 判断错误是否明确发生在任何 HTTP 请求字节写入之前。
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isBeforeRequestWrite(error) {
+  return typeof error === 'object' && error !== null && /** @type {any} */ (error).beforeRequestWrite === true;
+}
+
+/**
  * 通过 HTTP/HTTPS 代理向目标 `host:port` 建立 CONNECT 隧道。
  * @param {URL} proxy
  * @param {string} authority
@@ -69,7 +100,7 @@ function defaultPortFor(url) {
 function openConnectTunnel(proxy, authority, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+      reject(markBeforeRequestWrite(signal.reason instanceof Error ? signal.reason : new Error('aborted')));
       return;
     }
     const requester = proxy.protocol === 'https:' ? httpsRequest : httpRequest;
@@ -85,11 +116,17 @@ function openConnectTunnel(proxy, authority, signal) {
       }
     });
     let settled = false;
-    const onAbort = () => {
+    const fail = (/** @type {unknown} */ err) => {
       if (settled) return;
       settled = true;
-      req.destroy(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
-      reject(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+      signal?.removeEventListener('abort', onAbort);
+      reject(markBeforeRequestWrite(err));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      const reason = signal?.reason instanceof Error ? signal.reason : new Error('aborted');
+      req.destroy(reason);
+      fail(reason);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     req.once('connect', (response, socket, head) => {
@@ -98,22 +135,78 @@ function openConnectTunnel(proxy, authority, signal) {
         socket.destroy();
         return;
       }
-      settled = true;
       if (response.statusCode !== 200) {
         socket.destroy();
-        reject(new Error(`代理 CONNECT 失败：HTTP ${String(response.statusCode)}`));
+        fail(new Error(`代理 CONNECT 失败：HTTP ${String(response.statusCode)}`));
         return;
       }
+      settled = true;
       if (head.length > 0) socket.unshift(head);
       resolve(socket);
     });
-    req.once('error', (error) => {
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) return;
-      settled = true;
-      reject(error);
+    req.once('error', fail);
+    req.once('close', () => {
+      fail(new Error('代理 CONNECT 隧道在建立前已关闭'));
     });
     req.end();
+  });
+}
+
+/**
+ * 在已建立的 CONNECT 隧道上完成 TLS 握手；握手完成前尚未写入任何目标 HTTP 请求字节。
+ * @param {import('node:net').Socket} tunnel
+ * @param {string} hostname
+ * @param {AbortSignal} [signal]
+ * @param {import('node:tls').ConnectionOptions} [tlsOptions]
+ * @returns {Promise<import('node:tls').TLSSocket>}
+ */
+function openTlsOverTunnel(tunnel, hostname, signal, tlsOptions) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      tunnel.destroy();
+      reject(markBeforeRequestWrite(signal.reason instanceof Error ? signal.reason : new Error('aborted')));
+      return;
+    }
+    /** @type {import('node:tls').TLSSocket} */
+    let tlsSocket;
+    try {
+      tlsSocket = tlsConnect({
+        ...tlsOptions,
+        socket: tunnel,
+        ...(isIP(hostname) ? {} : { servername: hostname })
+      });
+    } catch (err) {
+      tunnel.destroy();
+      reject(markBeforeRequestWrite(err));
+      return;
+    }
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+      tlsSocket.removeListener('secureConnect', onSecureConnect);
+      tlsSocket.removeListener('error', onError);
+      tlsSocket.removeListener('close', onClose);
+    };
+    const fail = (/** @type {unknown} */ err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      tlsSocket.destroy();
+      reject(markBeforeRequestWrite(err));
+    };
+    const onAbort = () => fail(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+    const onError = (/** @type {Error} */ err) => fail(err);
+    const onClose = () => fail(new Error('TLS 握手完成前连接已关闭'));
+    const onSecureConnect = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(tlsSocket);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    tlsSocket.once('secureConnect', onSecureConnect);
+    tlsSocket.once('error', onError);
+    tlsSocket.once('close', onClose);
   });
 }
 
@@ -170,10 +263,10 @@ function toFetchHeaders(rawHeaders) {
  * 构造走指定 HTTP/HTTPS 代理的 `fetch` 实现；未配置代理时直接返回 `fallbackFetch`。
  *
  * @param {string | undefined} proxyUrl
- * @param {{ fallbackFetch?: typeof fetch }} [options]
+ * @param {{ fallbackFetch?: typeof fetch, tlsOptions?: import('node:tls').ConnectionOptions }} [options]
  * @returns {typeof fetch}
  */
-export function createProxyFetch(proxyUrl, { fallbackFetch = fetch } = {}) {
+export function createProxyFetch(proxyUrl, { fallbackFetch = fetch, tlsOptions } = {}) {
   const normalized = parseProxyUrl(proxyUrl);
   if (normalized === undefined) return fallbackFetch;
   const proxy = new URL(normalized);
@@ -236,10 +329,11 @@ export function createProxyFetch(proxyUrl, { fallbackFetch = fetch } = {}) {
     }
     const authority = `${url.hostname}:${String(defaultPortFor(url))}`;
     const tunnel = await openConnectTunnel(proxy, authority, signal ?? undefined);
-    const tlsSocket = tlsConnect({
-      socket: tunnel,
-      servername: url.hostname
-    });
+    const tlsSocket = await openTlsOverTunnel(tunnel, url.hostname, signal ?? undefined, tlsOptions);
+    if (signal?.aborted) {
+      tlsSocket.destroy();
+      throw markBeforeRequestWrite(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+    }
 
     return await new Promise((resolve, reject) => {
       let settled = false;
@@ -271,6 +365,7 @@ export function createProxyFetch(proxyUrl, { fallbackFetch = fetch } = {}) {
         res.on('end', () => {
           if (settled) return;
           settled = true;
+          tlsSocket.destroy();
           resolve(new Response(Buffer.concat(chunks), {
             status,
             statusText: res.statusMessage ?? '',

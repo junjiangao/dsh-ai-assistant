@@ -4,7 +4,67 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { readFile, rm, stat } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
-import { createProxyFetch } from '@junjiangao/assistant-runtime/proxy';
+import { createProxyFetch, isBeforeRequestWrite } from '@junjiangao/assistant-runtime/proxy';
+
+/**
+ * 提取错误的可读诊断文本（保留错误码与底层 cause，如 ECONNRESET）。
+ * @param {unknown} error
+ * @returns {string}
+ */
+export function describeError(error) {
+  if (!(error instanceof Error)) return String(error);
+  const code = typeof (/** @type {any} */ (error)).code === 'string' ? (/** @type {any} */ (error)).code : undefined;
+  const cause = error.cause instanceof Error ? error.cause : undefined;
+  const causeCode = cause && typeof (/** @type {any} */ (cause)).code === 'string' ? (/** @type {any} */ (cause)).code : undefined;
+  const parts = [error.message || error.name];
+  if (code && !parts[0].includes(code)) parts.push(`(${code})`);
+  if (cause) {
+    const causeMsg = cause.message || cause.name;
+    if (causeMsg && !parts[0].includes(causeMsg)) {
+      parts.push(`: ${causeMsg}${causeCode && !causeMsg.includes(causeCode) ? ` (${causeCode})` : ''}`);
+    }
+  }
+  return parts.join(' ').replace(/\s+:/u, ':');
+}
+
+/**
+ * 脱敏诊断文本中的 bot token、代理 URL 凭据与 Basic 认证头。
+ * @param {string} value
+ * @param {{ token?: string, proxy?: string }} [secrets]
+ * @returns {string}
+ */
+export function redactSecrets(value, { token, proxy } = {}) {
+  let out = value;
+  if (token) {
+    out = out.replaceAll(token, '[REDACTED]');
+    const colon = token.indexOf(':');
+    if (colon > 0 && token.length - colon - 1 >= 6) {
+      out = out.replaceAll(token.slice(colon + 1), '[REDACTED]');
+    }
+  }
+  if (proxy) {
+    try {
+      const parsed = new URL(proxy);
+      if (parsed.username !== '' || parsed.password !== '') {
+        const rawCreds = `${parsed.username}:${parsed.password}`;
+        const decodedCreds = `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`;
+        const basic = Buffer.from(decodedCreds).toString('base64');
+        if (rawCreds !== ':') out = out.replaceAll(rawCreds, '[REDACTED]');
+        if (decodedCreds !== ':') out = out.replaceAll(decodedCreds, '[REDACTED]');
+        if (basic) out = out.replaceAll(basic, '[REDACTED]');
+        if (parsed.password.length >= 4) out = out.replaceAll(parsed.password, '[REDACTED]');
+        const decodedPass = decodeURIComponent(parsed.password);
+        if (decodedPass.length >= 4) out = out.replaceAll(decodedPass, '[REDACTED]');
+      }
+    } catch {
+      // ignore invalid proxy URL during redaction
+    }
+  }
+  return out
+    .replace(/\bbot\d+:[A-Za-z0-9_-]{6,}/gu, 'bot[REDACTED]')
+    .replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/giu, '$1[REDACTED]@')
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]{4,}/giu, 'Basic [REDACTED]');
+}
 
 /**
  * 真实 Bot API 传输；默认使用官方地址，可由部署配置指定可信服务器或独立代理。
@@ -18,9 +78,7 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
   /**
    * @param {string} value
    */
-  const cleanErrorText = (value) => value
-    .replaceAll(token, '[REDACTED]')
-    .replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/giu, '$1[REDACTED]@');
+  const cleanErrorText = (value) => redactSecrets(value, { token, proxy });
 
   /**
    * @param {string} url
@@ -30,9 +88,17 @@ export function createHttpTransport({ token, apiBase = 'https://api.telegram.org
     try {
       return await resolvedFetch(url, { ...init, signal:AbortSignal.any([lifetime.signal,...(init.signal ? [init.signal]:[])]),redirect: 'error' });
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = cleanErrorText(describeError(error));
+      if (isBeforeRequestWrite(error)) {
+        // 仅当底层明确证明尚未写入任何请求字节（代理 CONNECT / TLS 握手前断连）时，
+        // 才按"未发出、可重试"归类；发包后的所有网络中断/超时仍严格保持 published: 'unknown'。
+        throw Object.assign(new Error(detail), {
+          published: /** @type {const} */ ('no'),
+          kind: /** @type {const} */ ('retryable')
+        });
+      }
       // 网络中断/超时：请求可能已经到达平台，按"结果未确认"处理。
-      throw Object.assign(new Error(cleanErrorText(detail)), { published: /** @type {const} */ ('unknown') });
+      throw Object.assign(new Error(detail), { published: /** @type {const} */ ('unknown') });
     }
   }
 

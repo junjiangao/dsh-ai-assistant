@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { albumIntake, settleAlbums } from './albums.js';
 import { telegramMessageId, threadForSend } from './normalize.js';
 import { splitMarkdown } from './markdown.js';
-import { createHttpTransport } from './transport.js';
+import { createHttpTransport, describeError, redactSecrets } from './transport.js';
 import { createTelegramBudget } from './budget.js';
 import { createButtons } from './buttons.js';
 import { publishText } from './publication.js';
@@ -22,18 +22,21 @@ function receipt(chatId, sent) {
  * DSH is the only intake journal. Calling getUpdates with the NEXT offset is
  * Telegram's ACK; never advance it until IM Host has persisted the message.
  * @param {{appId:string,secret:string,options?:import('./preview.js').TelegramOptions,
+ *   ctx?:{logger?:{warn?:(...args:any[])=>void}},logger?:{warn?:(...args:any[])=>void},
  *   known?:(id:string)=>boolean,display?:(chat:string,thread?:string)=>{trigger?:string,anchor?:string},
  *   previews?:ReturnType<typeof import('./preview.js').createPreviews>,
  *   observeTopic?:(api:ReturnType<typeof createHttpTransport>,message:any)=>void,
  *   connected?:(api:ReturnType<typeof createHttpTransport>)=>()=>void,
  *   emit:(message:any)=>Promise<unknown>,status:(state:'online'|'offline')=>void}} config
- * @param {{transport?:ReturnType<typeof createHttpTransport>,sleep?:(ms:number, signal:AbortSignal)=>Promise<unknown>}} [io]
+ * @param {{transport?:ReturnType<typeof createHttpTransport>,sleep?:(ms:number, signal:AbortSignal)=>Promise<unknown>,startRetries?:number,startBackoffMs?:number}} [io]
  */
-export function buildTelegram({ appId, secret, options = {}, previews, connected, observeTopic, known = ()=>false, display, emit, status }, io = {}) {
+export function buildTelegram({ appId, secret, options = {}, ctx, logger, previews, connected, observeTopic, known = ()=>false, display, emit, status }, io = {}) {
   const token = secret.includes(':') ? secret : appId + ':' + secret;
   if (!/^[1-9]\d*$/u.test(appId) || !secret || !token.startsWith(appId + ':')) {
     throw refused('Telegram App ID 需与 BotFather 令牌的数字前缀一致');
   }
+  const log = logger ?? ctx?.logger;
+  const redact = (/** @type {unknown} */ error) => redactSecrets(describeError(error), { token, proxy: options.proxy });
   const createApi = () => io.transport ?? createHttpTransport({token, proxy:options.proxy});
   let api = createApi();
   const actions = createButtons(appId);
@@ -203,9 +206,38 @@ export function buildTelegram({ appId, secret, options = {}, previews, connected
         api = createApi();
       }
       const {signal} = controller;
-      const me = await api.getMe({signal});
+      const maxAttempts = Math.max(1, (io.startRetries ?? 4) + 1);
+      let backoff = Math.max(0, io.startBackoffMs ?? 1000);
+      let me;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (signal.aborted) return;
+        try {
+          me = await api.getMe({signal});
+          break;
+        } catch (error) {
+          if (signal.aborted) return;
+          const failure = /** @type {any} */ (error);
+          const nonRetryable = [400, 401, 403, 404, 409].includes(failure?.telegramCode);
+          if (nonRetryable || attempt >= maxAttempts) {
+            log?.warn?.('Telegram(%s) 启动 getMe 失败（第 %d/%d 次，已中止）：%s', appId, attempt, maxAttempts, redact(error));
+            throw error;
+          }
+          const waitMs = Math.max(backoff, Number.isFinite(failure?.retryAfterMs) ? failure.retryAfterMs : 0);
+          log?.warn?.('Telegram(%s) 启动 getMe 失败（第 %d/%d 次，%dms 后重试）：%s', appId, attempt, maxAttempts, waitMs, redact(error));
+          try {
+            await sleep(waitMs, signal);
+          } catch (sleepError) {
+            if (signal.aborted) return;
+            throw sleepError;
+          }
+          backoff = Math.min(30000, backoff > 0 ? backoff * 2 : 0);
+        }
+      }
       if (signal.aborted) return;
-      if (String(me?.id) !== appId || !me.is_bot) throw refused('Telegram 机器人身份不符');
+      if (String(me?.id) !== appId || !me.is_bot) {
+        log?.warn?.('Telegram(%s) 启动校验失败：机器人身份不符', appId);
+        throw refused('Telegram 机器人身份不符');
+      }
       status('online');
       disconnect = connected?.(api);
       detach = previews?.attach(appId,api,options,budget);
@@ -236,9 +268,17 @@ export function buildTelegram({ appId, secret, options = {}, previews, connected
     },
     /** @param {Parameters<typeof deliver>[0]} target @param {Parameters<typeof deliver>[1]} input */
     async send(target,input) {
-      const parts = await budget.run(target.chat.id,'send',()=>deliver(target,input));
-      if (!parts) throw refused('Telegram 消息未发送');
-      return parts;
+      try {
+        const parts = await budget.run(target.chat.id,'send',()=>deliver(target,input));
+        if (!parts) throw refused('Telegram 消息未发送');
+        return parts;
+      } catch (error) {
+        const failure = /** @type {any} */ (error);
+        const kind = failure?.retryAfterMs ? 'rate-limit' : failure?.kind === 'retryable' ? 'retryable' : 'fatal';
+        log?.warn?.('Telegram(%s) 发送失败（chat=%s, published=%s, kind=%s）：%s',
+          appId, String(target?.chat?.id ?? ''), String(failure?.published ?? 'unknown'), kind, redact(error));
+        throw error;
+      }
     }
   };
 }
