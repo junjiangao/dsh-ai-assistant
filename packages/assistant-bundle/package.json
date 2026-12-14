@@ -2,7 +2,7 @@
   "name": "@junjiangao/assistant-bundle",
   "version": "0.1.0",
   "private": true,
-  "description": "个人 AI 助理的 bundle patch 层：loopback Web 控制台、身份注入、长期记忆、preset 快照",
+  "description": "助理完整组合：扩展 DSH IM 平台、角色任务与语音能力",
   "type": "module",
   "license": "MIT",
   "dsh": {
@@ -21,8 +21,6 @@
     "@junjiangao/assistant-core-bundle": "file:../assistant-core-bundle",
     "@junjiangao/assistant-tasks": "file:../assistant-tasks",
     "@junjiangao/assistant-stt": "file:../assistant-stt",
-    "@junjiangao/assistant-ops-bridge": "file:../assistant-ops-bridge",
-    "@junjiangao/channel-core": "file:../channel-core",
     "@junjiangao/channel-telegram": "file:../channel-telegram",
     "@junjiangao/channel-wecom": "file:../channel-wecom",
     "@junjiangao/channel-discord": "file:../channel-discord"

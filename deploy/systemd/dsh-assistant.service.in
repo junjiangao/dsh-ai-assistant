@@ -23,7 +23,7 @@
 #   ssh -N -L 18080:127.0.0.1:18080 <本机>   →   http://127.0.0.1:18080/
 #
 # 存活自证分两层，都由本单元承担，**不再有独立的 health service/timer**：
-#  - DSH_ASSISTANT_WATCHDOG=1：channel-core 在**进程内**起一个 Worker 探针。主线程被同步阻塞
+#  - DSH_ASSISTANT_WATCHDOG=1：assistant-runtime 在**进程内**起一个 Worker 探针。主线程被同步阻塞
 #    （工具调用/流解析卡死）时 Worker 仍在计时，连续 3 次无回包就向本进程发 SIGKILL；
 #  - Restart=on-failure：被 SIGKILL / 异常退出后自动拉起。显式 `systemctl --user stop` 是干净退出
 #    （daemon 没有"以退出码 0 请求重启"的路径），因此停就是停，不会被拉回来。
@@ -31,6 +31,7 @@
 # 通路；进程内 Worker 看门狗覆盖"主线程事件循环停摆"，Restart=on-failure 覆盖"进程直接消失"。
 [Unit]
 Description=Personal AI Assistant
+@UNGUARDED_WRITER_LIMITS@
 # 重启限流：5 分钟内最多 5 次。看门狗强杀 + 反复崩溃时不要无限重拉，留出排障窗口。
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -58,7 +59,7 @@ WorkingDirectory=@ASSISTANT_HOME@/workspace
 # 只有"非 0 退出/被信号杀死"才重启：显式 stop 后保持停止。
 Restart=on-failure
 RestartSec=5
-# 比 DSH 的清理上限宽一点：给 adapter.stop()/账本 settle 留时间。
+# 比 DSH 的清理上限宽一点：给原生 IM 和连接器关闭留时间。
 TimeoutStopSec=45
 
 [Install]

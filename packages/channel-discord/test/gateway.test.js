@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createGateway} from '../src/gateway.js';
-import {eventually} from '../../channel-core/test/support/wait.js';
+import {setImmediate as tick} from 'node:timers/promises';
+async function eventually(check) {
+  for (let i = 0; i < 20 && !check(); i++) await tick();
+  assert.ok(check());
+}
 
 function harness(){
   const peers=[], dispatch=[],reports=[],discovery=[];const ctrl=new AbortController();
@@ -37,4 +41,30 @@ test('Bot 身份不符不接受 READY，不无限 Identify，更不会把下一�
   h.peers[0].event({op:10,d:{heartbeat_interval:45000}});
   h.peers[0].event({op:0,t:'READY',s:1,d:{user:{id:'102'}}});
   await h.done;assert.equal(h.peers.length,1);assert.deepEqual(h.dispatch,[]);assert.equal(h.reports.at(-1)[0],false);
+});
+
+test('Gateway resumes before an unacknowledged IM Host delivery',async()=>{
+  const peers = [], controller = new AbortController();
+  const gateway = createGateway({token:'fixture',applicationId:'101',
+    rest:async()=>({url:'wss://gateway.discord.gg'}),sleep:async()=>{},random:()=>0.8,
+    socket:()=>{
+      const peer={sent:[],readyState:1,close(){this.readyState=3;},send(data){this.sent.push(JSON.parse(data));},
+        incoming(frame){this.onmessage({data:JSON.stringify(frame)});}};
+      peers.push(peer);
+      return peer;
+    }});
+  const done = gateway(controller.signal,async type=>{
+    if (type==='MESSAGE_CREATE') throw Error('IM Host unavailable');
+  },()=>{});
+  try {
+    await eventually(()=>peers.length===1);
+    const hello={op:10,d:{heartbeat_interval:45000}};
+    peers[0].incoming(hello);
+    peers[0].incoming({op:0,s:11,t:'READY',d:{user:{id:'101'},session_id:'session',resume_gateway_url:'wss://gateway.discord.gg'}});
+    peers[0].incoming({op:0,s:12,t:'MESSAGE_CREATE',d:{id:'32'}});
+    await eventually(()=>peers.length===2);
+    peers[1].incoming(hello);
+    assert.equal(peers[1].sent[0].op,6);
+    assert.equal(peers[1].sent[0].d.seq,11);
+  } finally { controller.abort();await done; }
 });

@@ -1,7 +1,6 @@
+import { attachIm } from './support/im.js';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -19,27 +18,18 @@ async function service(t) {
   const calls = [];
   const documents = new Map();
   let fail = false;
-  const server = createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    const path = req.url.match(/^\/v1\/default\/banks\/(dsh-[a-f0-9]{48})\/memories(\/recall)?$/);
-    if (req.method !== 'POST' || !path || req.headers.authorization !== 'Bearer test-only') { res.writeHead(400).end(); return; }
-    const [, bank, recall] = path;
-    calls.push({ bank, recall: !!recall, body });
-    res.setHeader('content-type','application/json');
-    if (fail) { res.writeHead(503).end('test-only error body'); return; }
-    if (recall) {
-      res.end(JSON.stringify({ results: (documents.get(bank) ?? []).map(text => ({ text, metadata: { notForPrompt: 'IGNORE-METADATA' } })) }));
-    } else {
-      documents.set(bank, [...new Set([...(documents.get(bank) ?? []), body.items[0].content])]);
-      res.end(JSON.stringify({ success: true, async: false, bank_id: bank, items_count: body.items.length }));
-    }
+  t.mock.method(globalThis,'fetch',async (url,request)=>{
+    const body=JSON.parse(request.body);
+    const [,bank,recall]=new URL(url).pathname.match(/^\/v1\/default\/banks\/(dsh-[a-f0-9]{48})\/memories(\/recall)?$/);
+    assert.equal(request.method,'POST');
+    assert.equal(request.headers.authorization,'Bearer test-only');
+    calls.push({bank,recall:!!recall,body});
+    if(fail)return new Response('test-only error body',{status:503});
+    if(recall)return Response.json({results:(documents.get(bank) ?? []).map(text=>({text,metadata:{notForPrompt:'IGNORE-METADATA'}}))});
+    documents.set(bank,[...new Set([...(documents.get(bank) ?? []),body.items[0].content])]);
+    return Response.json({success:true,async:false,bank_id:bank,items_count:body.items.length});
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  setEnv(t, { DSH_HINDSIGHT_URL: 'http://127.0.0.1:' + server.address().port, DSH_HINDSIGHT_NAMESPACE: 'test-instance',
+  setEnv(t, { DSH_HINDSIGHT_URL: 'https://memory.example', DSH_HINDSIGHT_NAMESPACE: 'test-instance',
     DSH_HINDSIGHT_API_KEY: 'test-only', DSH_HINDSIGHT_AUTO_RECALL: '1' });
   return { calls, down: () => { fail = true; } };
 }
@@ -106,13 +96,17 @@ test('selected fact is retained; clean session after restart recalls the same ba
 
 test('IM uses a separate bank per bound conversation even without role routing; scoped errors never use the local default bank', async t => {
   const remote = await service(t), home = mkdtempSync(join(tmpdir(), 'dsh-hindsight-im-'));
-  const dir = join(home, 'channels', 'telegram'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'routes.json'), JSON.stringify({ version: 1, routes: {
-    'telegram:bot-a:chat-one:': { sessionId: 'new', userId: 'owner', chatType: 'private' },
-    'telegram:bot-a:chat-two:': { sessionId: 'other', userId: 'owner', chatType: 'private' }
-  }, history: { 'telegram:bot-a:chat-one:': ['old'] } }));
-  const host = boot(home);
-  for (const id of ['old', 'new', 'other', 'web']) await host.step(agent(id), [message('hi')]);
+  const host=boot(home);
+  const {bind}=attachIm(host);
+  for (const id of ['old','new','other']) {
+    const a=agent(id);
+    const {relay}=bind(id,{chat:id==='other'?'two':'one',type:'group'});
+    await host.step(a,[relay]);
+    await host.tool('hindsight_recall').execute({query:'hi'},{agent:a});
+    host.end(a);
+    await assert.rejects(host.tool('hindsight_recall').execute({query:'hi'},{agent:a}),/作用域/);
+  }
+  await host.step(agent('web'),[message('hi')]);
   const banks = remote.calls.map(r => r.bank);
   assert.equal(banks[0], banks[1]); assert.equal(new Set(banks).size, 3);
   host.services.set('assistantRoles', { resolveSessionScope: id => ({ memoryScope: id === 'qa' ? 'role:qa' : 'role:dev' }) });
@@ -149,18 +143,45 @@ test('only explicit tools run by default; failures fall back without publishing 
   assert.equal(remote.calls.length, count);
 });
 
-test('群聊和未分类入口不自动发往 Hindsight，显式查询只读各自的入口 bank', async t => {
-  const remote = await service(t), home = mkdtempSync(join(tmpdir(), 'dsh-hindsight-group-'));
-  const dir = join(home, 'channels', 'wecom'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'routes.json'), JSON.stringify({ version: 1, routes: {
-    'wecom:bot:one:': { sessionId: 'group', userId: 'owner', chatType: 'group' },
-    'wecom:bot:two:': { sessionId: 'legacy', userId: 'owner' }
-  } }));
-  const host = boot(home);
-  const group = agent('group'), legacy = agent('legacy');
-  for (const a of [group, legacy]) await host.step(a, [message('留在群聊')]);
-  assert.equal(remote.calls.length, 0);
-  for (const a of [group, legacy]) await host.tool('hindsight_recall').execute({ query: '方案' }, { agent: a });
-  assert.equal(remote.calls.length, 2);
-  assert.notEqual(remote.calls[0].bank, remote.calls[1].bank);
+test('无有效 IM 认领时不触发自动召回，也不能回退至个人 bank', async t=>{
+  const remote=await service(t),host=boot(mkdtempSync(join(tmpdir(),'dsh-hindsight-group-')));
+  host.services.set('im',{sessions:{of:id=>({sessionId:id,bindings:[]})}});
+  const group=agent('im-group');
+  await host.step(group,[message('留在群聊',{kind:'im'})]);
+  await assert.rejects(host.tool('hindsight_recall').execute({query:'方案'},{agent:group}),/作用域/);
+  assert.equal(remote.calls.length,0);
+});
+
+
+test('显式开启自动召回后只使用当前私聊原文，群、混合输入及换人不可继承',async t=>{
+  const remote=await service(t),host=boot(mkdtempSync(join(tmpdir(),'dsh-private-')));
+  t.after(()=>host.disposeAll());
+  const {bind,routes}=attachIm(host);
+  const a=agent('im-a');
+  const {relay}=bind(a.id,{text:'用哪个构建系统？'});
+  await host.step(a,[relay]);
+  assert.deepEqual(remote.calls.map(c=>c.body.query),['用哪个构建系统？']);
+  await host.tool('hindsight_retain').execute({fact:'使用 Ninja。'},{agent:a});
+  host.end(a);
+  const b=agent('im-b');
+  await host.step(b,[bind(b.id).relay]);
+  assert.equal(remote.calls[0].bank,remote.calls[2].bank);
+  assert.match(host.context(b),/Ninja/u);
+  const next=bind(b.id,{sender:'u2'});
+  assert.equal(host.context(b),'');
+  await assert.rejects(host.tool('hindsight_recall').execute({query:'构建'},{agent:b}),/作用域/u);
+  await host.step(b,[next.relay]);
+  assert.notEqual(remote.calls[0].bank,remote.calls[3].bank);
+  assert.equal(host.context(b),'');
+  const count=remote.calls.length;
+  await host.step(b,[next.relay,message('计划',{kind:'schedule'})]);
+  await host.step(b,[next.relay,message('Web 任务')]);
+  await host.step(b,[bind(b.id,{type:'group'}).relay]);
+  await host.step(b,[bind(b.id,{text:''}).relay]);
+  const retry=bind(b.id,{text:'/retry'});
+  retry.message.command={name:'retry'};
+  await host.step(b,[retry.relay]);
+  routes.delete(b.id);
+  await host.step(b,[next.relay]);
+  assert.equal(remote.calls.length,count);
 });

@@ -1,41 +1,11 @@
-# 升级可用性与消息通道演进
+# 维护升级与消息连续性
 
-## 目标与验收顺序
+原生 DSH IM 随 `assistant` 进程启动和停止。进程看门狗处理运行异常，独立的事务恢复单元处理升级中断；二者都不持有平台连接。
 
-| 阶段 | 交付 | 验收 |
-| --- | --- | --- |
-| 1. 维护升级事务 | Rust 管理升级锁、目标确认、回滚点、停启与提交。下载助手候选时旧服务继续运行；停服后才激活候选。切换复用同一数据根和机器人身份。 | 分别模拟准备失败、停机失败、安装失败、启动失败、doctor 失败和升级进程被中断。验证旧实例可恢复，回滚失败时保留现场和可重试入口。 |
-| 2. 全通道共享入口及业务交接 | Telegram、企业微信（回调与智能机器人）和 Discord 接入同一个入口生命周期、持久收件与代次约束。停派和恢复不按平台分别实现。 | 同时启用多个平台及同平台多个账号，分别验证独占平台连接、入站持久化、停派、回退及原路回报。某个入口不就绪即不切换。 |
-| 3. 部署验证 | 在隔离环境先验证同基座升级、跨基座拒绝和失败恢复；经授权后，再用真实 Linux 用户服务和测试账号做正常联调。 | 记录连接重连、升级期间持久接收数、恢复投递数与等待时间。不给未验收的平台作不断连承诺。 |
+[本机维护升级](../install.md#升级与恢复)先核对候选版本与工具链，停稳服务后保护助手代码、Profile 和用户单元，再更新和检查。DSH 仅在目标 pin 与本地版本不同时更新，助手回滚不降级 DSH。恢复规则与结果字段见[运维 CLI](rust-operations-cli.md)。
 
-## 升级事务
+同基座维护可以由[DSH IM 管理员](rust-operations-cli.md#im-与升级的边界)在原会话发起。`/upgrade check` 只读预检；`/upgrade run <确认码>` 明确授权短暂停机，启动独立的用户服务单元，切换后向原会话回报。停机期间能否收到新消息取决于平台，不承诺无损。
 
-参考 Hermes，维护升级先准备候选，再进入停机窗口。稳定版以 GitHub Release tag 和发布包摘要标识；源码版用提交短 hash 展示，用完整 SHA 核验。DSH 是宿主机上由 npm / pnpm 管理的单一安装，不在助手版本目录中备份或自动降级。只在停机维护中、目标 pin 不同时才原位更新 DSH；pin 一致时跳过 DSH 包操作。
+**在线交接不是维护重连。** [RC.2 Connector](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/im-connector/src/index.ts#L471-L511) 的适配器随当前进程的插件启动和销毁；[原生 IM 的限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/im/README.zh.md#known-limitations-and-deferred-work)包括收件、会话与回执存储由单进程独占。当前没有独立常驻的持久接收端、跨代排空和互斥交接协议，不能让新旧进程并用同一存储；即使基座相同，在线请求也不会自动降为停机维护。未完成的旧在线事务必须先用原版本处理。
 
-切换前保留原助手代码、Profile 和本项目生成的用户单元配置。失败时恢复旧助手文件。只有当前宿主 DSH 仍满足旧助手所需版本，且原本运行的服务重新通过就绪检查时，才报告恢复成功。否则保留恢复现场，使用宿主原包管理器恢复兼容版本后再执行 `dsh-assistant upgrade --recover`。会话、凭据、收件箱和投递账本不回滚。
-
-默认单进程部署的 `/upgrade` 仍是**维护升级**，会短暂断开 WebSocket 和轮询。独立升级进程不等于独立消息入口，不能仅凭 systemd 重启或插件重载声称不断连。
-
-## 全通道在线策略
-
-一个实例内，常驻消息入口持有所有平台注册与凭据，业务进程不另开 Telegram poll、企微监听/长连或 Discord Gateway。经 Unix socket 连接，升级器操作同一份助手事务；通道适配器只处理平台协议。入口与业务进程之间继续使用带平台、账号、会话和话题标识的事件；成功入队与工作进程执行完成是两个不同的确认点。平台入口在本地持久化之后才推进其游标或应答已受理，业务结果沿用收据和投递账本，不按平台重新做一套去重。
-
-候选准备时不得收到生产凭据、读取真实对话或持有副作用写权。业务交接时先停止向旧代派新单，入口继续收件；等已开始的请求和发送结算，释放旧代的唯一消费权后才允许新代领取。若不能证明排空或入口有缺席，先保留现用业务版本，不把不确定动作重新执行。跨代只接受同一宿主 DSH pin；要换基座，仍走本地维护。这条约束对所有平台同时生效。一次升级的状态及失败或回退通知继续对应原账号／会话／话题。
-
-平台相关差异仍只在适配器：Telegram 保持唯一轮询和菜单发布；企业微信保留原 HTTP ACK 及 WebSocket 请求句柄，回复仍受平台时间窗口限制；Discord 继续保留 Gateway 会话，入站接收不能只靠内存里的 Resume。入口进程本身或它的协议配置需要更新时，安排单独维护窗口。Web 控制台、尚未升级的外部自定义适配器不属于三条内置消息通道的在线交接验收。
-
-## 消息语义
-
-- 企业微信文件在白名单和收据检查之后下载，校验下载域名及大小，用消息携带的密钥解密。使用短期素材 ID 发送文件，上传完成确认前不发送聊天消息。群聊回复仍受平台被动回复窗口约束。
-- 新发 Telegram Markdown 终稿优先使用 `sendRichMessage`，包括表格。接口不支持时回退到 `sendMessage` + 实体；改写已有群聊草稿用 `editMessageText` + 实体。实体路径将表格降级为列表。私聊原生草稿 ID 与持久终稿 ID 独立。Telegram 默认 `auto`：私聊优先用原生草稿 `sendMessageDraft`，群聊用 `editMessageText` 编辑同一条消息，原生草稿不可用时自动退化；显式 `edit` 一律编辑，`off` 只发终稿（`off` 且入口显式要流式时仍会尝试一次原生草稿）。回合开始时读取提示开关，思考/工具阶段只用于临时状态预览，不与回答拼接，不降级为普通聊天消息；持久终稿取非工具调用步骤的公开文本；`typing`（正在输入）与提示开关解耦，用户回合开始时打一次并在回合中按 `typingIntervalMs` 续期。
-- Telegram 停止时取消尚未返回的长轮询和退避等待，当前正在处理的入站仍走收据提交；其余入站由下次轮询从已提交游标继续。
-- 默认 Profile 仅在配置真实 token 时启动 Telegram。企业微信单实例由 `DSH_WECOM_MODE` 启用。显式实例名单中的每个适配器使用实例级模式、路由、收件箱和白名单。[多实例配置](../install.md#42-企业微信多实例)
-- 「设置 → 个人助手 → 消息通道」向宿主所有者展示已连接通道的状态、Bot 展示默认值和各聊天或 Topic 的有效配置。配置更新校验所有者、同源与修订值。入口设置及绑定权限见[消息通道命令与设置](im-command-and-settings-plan.md)。
-- Telegram 话题规则使用现有 `chatId` 与 `threadId` 配置，可新增 `role` 指向当前 Profile 的 Agent 角色。用户在当前话题显式选择的角色优先，原有 `preset` 与 `cwd` 配置继续可用。
-
-## 参考
-
-- [Hermes 更新命令](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/getting-started/updating.md)
-- [Hermes Telegram 通道](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/telegram.md)
-- [Telegram Bot API](https://core.telegram.org/bots/api)
-- [企业微信智能机器人官方 Node SDK](https://github.com/WecomTeam/aibot-node-sdk/tree/80615b987ef69c6028ad764924609247c0725955)
+[原生消息](../notes/native-im.md)的调度、命令与发送回执由 DSH 管理。收到工作、完成执行和成功投递是不同状态。若出现部分送达或回执未知，先核对原聊天，不自动重新提交模型任务或重发。

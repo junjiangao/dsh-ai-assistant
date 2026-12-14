@@ -11,30 +11,21 @@ import { identityProblems, loadIdentity } from './identity.js';
  */
 
 /**
- * 一条通道探活。`probe` 缺失表示该通道未启用：只报告状态，不误报 fail（reviewer #5）。
- * @typedef {object} ChannelProbe
- * @property {string} id 通道标识（telegram / wecom …）
- * @property {() => Promise<{ ok: boolean, detail?: string }>} [probe]
- * @property {string} [detail] 未启用时的说明
- */
-
-/**
  * 一页诊断（设计文档 §9.3）。
  *
  * 只读：不取 pid 锁、不启动通道、不写任何状态。因此在助理正在运行时也可以安全地跑。
- * 判定口径是"能不能用"，不是"配置是否齐全"：占位符传输缺 token 记 warn，真正的运行障碍才记 fail。
+ * 不读取机器人凭据或调起平台 API；真实连接状态由 DSH IM 管理。
  *
  * @param {object} deps
  * @param {any} deps.ctx
- * @param {{ dshHome: string, probeTimeoutMs: number }} deps.config
+ * @param {{ dshHome: string }} deps.config
  * @param {NodeJS.ProcessEnv} [deps.env]
  * @param {number} [deps.now]
- * @param {ChannelProbe[]} [deps.channels] 通道探活清单（只含实际启用的通道 + 未启用说明）
  * @param {import('@junjiangao/assistant-runtime').DoctorReport[]} [deps.diagnostics] 已收敛的探针报告
  * @param {number} [deps.heartbeatStaleMs] 心跳超过这个年龄记 warn（默认 90s）
  * @returns {Promise<{ checks: Check[], ok: boolean, text: string }>}
  */
-export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), channels = [], diagnostics = [], heartbeatStaleMs = 90000 }) {
+export async function runDoctor({ ctx, config, env = process.env, now = Date.now(), diagnostics = [], heartbeatStaleMs = 90000 }) {
   /** @type {Check[]} */
   const checks = [];
   /** @param {string} name @param {'ok'|'warn'|'fail'} status @param {string} detail */
@@ -56,13 +47,37 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   const identity = loadIdentity({ dshHome: config.dshHome });
   const missing = identity.files.filter((file) => !file.exists).map((file) => file.label);
   const problems = identityProblems(identity);
-  const present = identity.files.filter((file) => file.exists);
+  const present = identity.files.filter((file) => file.exists && file.label !== 'AGENTS');
   if (missing.includes('SOUL') && missing.includes('SYSTEM')) {
     add('身份', 'warn', `SOUL/SYSTEM 都不存在（${config.dshHome}/identity/）；助理会以默认人格运行`);
   } else {
     add('身份', problems.length > 0 ? 'warn' : 'ok', problems.length > 0
       ? `${present.map((file) => `${file.label} ${file.bytes}B`).join('、')}；${problems.join('；')}`
       : present.map((file) => `${file.label} ${file.bytes}B`).join('、'));
+  }
+
+  add('工作区指令', 'ok', 'AGENTS.md 由 DSH 预设加载；全局文件' + (missing.includes('AGENTS') ? '未设置' : '存在'));
+
+  // No calls or dummy prompts: the policy belongs to the primary provider;
+  // fallback routes are a separate, explicitly configured stream extension.
+  try {
+    const selection = ctx.get?.('agentDefaultModel')?.currentSelection?.();
+    if (selection) {
+      const entries = ctx.get?.('loader')?.entries?.();
+      const active = entries && [...entries].some(row =>
+        row.options?.name === '@deepseek-ai/dsh-llm-retry' && row.fiber?.uid != null);
+      const policy = ctx.get?.('llm')?.providerRetryPolicy?.(selection.provider);
+      const backups = ctx.get?.('assistantModelFallback')?.providers?.() ?? [];
+      const count = backups.filter((/** @type {{provider:string,model:string}} */ route) =>
+        selection.provider !== route.provider || selection.model !== route.model).length;
+      const unlimited = active && policy?.mode === 'always';
+      const retry = !entries ? '未确认重试插件' : !active ? '重试插件未启用' :
+        !policy ? '未取得重试策略' : unlimited ? '持续重试直到取消或成功' : '最多重试 ' + policy.maxRetries + ' 次';
+      add('模型恢复', unlimited ? 'warn' : 'ok', 'DSH 默认模型：' + retry + '；' +
+        (count ? count + ' 条备用路由，同一步仅尝试一轮' : '无额外备用路由'));
+    }
+  } catch {
+    add('模型恢复', 'warn', '无法读取默认提供方的重试策略');
   }
 
   // 3. 心跳
@@ -81,25 +96,9 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   else if (isAlive(holder.pid)) add('单实例', 'ok', `pid ${holder.pid} 存活并持锁`);
   else add('单实例', 'warn', `pid ${holder.pid} 的锁是陈旧的（进程已不存在），下次启动会自动接管`);
 
-  // 5. 通道连通性：按实际启用的通道分条报告。
-  if (channels.length === 0 && diagnostics.length === 0) {
-    add('通道', 'warn', '没有可用的探活实现');
-  } else {
-    for (const channel of channels) {
-      const name = `通道 ${channel.id}`;
-      if (typeof channel.probe !== 'function') {
-        // 未启用不是问题：记 ok，避免纯 Telegram 部署天天看到一条"通道不可用"的告警。
-        add(name, 'ok', channel.detail ?? '未启用');
-        continue;
-      }
-      try {
-        const probe = await channel.probe();
-        add(name, probe.ok ? 'ok' : 'fail', probe.detail ?? (probe.ok ? '连通' : '不可用'));
-      } catch (error) {
-        add(name, 'fail', `探活失败：${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
+  // 离线诊断不启动 IM，也不把没有平台探针误判为连接失败。
+  add('消息通道', 'ok', '未探测平台连通性；请在 DSH Web 的 IM 连接器中查看各机器人状态');
+  add('升级方式', 'ok', '本机维护升级；已配置的 DSH IM 管理员也可确认同基座停机维护，不支持在线热切换');
 
   for (const check of diagnostics) {
     const status = check.skipped || check.ok ? 'ok' : (check.severity ?? 'error') === 'error' ? 'fail' : 'warn';
@@ -159,12 +158,18 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     } else {
       const diffPath = join(historyDir, latest, 'DIFF.txt');
       const diff = existsSync(diffPath) ? readFileSync(diffPath, 'utf8').trim() : '';
-      add('留痕', 'ok', `最近快照 ${latest}${diff === '' ? '（与上一版无差异）' : '（有变更，已在下次启动时推送）'}`);
+      add('留痕', 'ok', `最近快照 ${latest}${diff === '' ? '（与上一版无差异）' : '（与上一版有差异）'}`);
     }
   }
 
   // 11. 长期记忆（assistant-memory 提供状态；组合里没有它时只报告目录）
   const memoryService = /** @type {any} */ (ctx.get?.('assistantMemory'));
+  if (memoryService?.historySearch) {
+    const search = ctx.get?.('sessionQuery');
+    const status = !search?.searchEvents ? '未装配 DSH 查询服务' : search.config?.openAt === 'never'
+      ? 'DSH 已禁用内容索引' : memoryService.historySearch() ? '已注册仅限当前私有会话的 DSH 搜索' : '历史搜索工具未注册';
+    add('历史搜索', 'ok', status + '；未读取历史');
+  }
   if (memoryService?.status !== undefined) {
     try {
       const status = memoryService.status();
@@ -206,7 +211,7 @@ function icon(status) {
 /** 诊断可被复制到聊天或问题报告，凭据不应进入展示字段。 @param {string} text @param {NodeJS.ProcessEnv} env */
 function redactDetail(text, env) {
   let result = text;
-  for (const key of ['TELEGRAM_BOT_TOKEN', 'DEEPSEEK_API_KEY', env.ASSISTANT_MODEL_KEY_ENV]) {
+  for (const key of ['DEEPSEEK_API_KEY', env.ASSISTANT_MODEL_KEY_ENV]) {
     const value = key === undefined ? undefined : env[key];
     if (value && value !== 'placeholder') {
       result = result.replaceAll(value, '[已隐藏]').replaceAll(encodeURIComponent(value), '[已隐藏]');

@@ -1,0 +1,442 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createMaintenance, maintenancePlan, registerUpgradeCommand } from '../src/upgrade.js';
+
+const baseline = '0.3.0-rc.2';
+const plan = {
+  schema:1,target:{kind:'release',tag:'v2026.12.07.1',sha256:'b'.repeat(64)},
+  dshPin:baseline,currentDsh:baseline,activeAssistant:'commit:'+'a'.repeat(40),
+  mode:'maintenance',executable:true,reason:null,source:'npm',unitRunning:true
+};
+const line = value => 'upgrade: target-plan '+JSON.stringify(value)+'\n';
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(),'maintenance '));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file = name => join(dir,'run',name);
+  const history = new Map(), calls = [], sent = [];
+  const env = {PATH:'/tools:/usr/bin',PNPM_HOME:'/pnpm',DSH_BIN:'/tools/dsh',OTHER:'not needed'};
+  const policy = {allow:'admins',admins:['bot|operator','second'],passthrough:['upgrade']};
+  const f = {dir,file,calls,sent,policy,history,env,session:'lane',sender:'operator',thread:'topic',
+    enabled:true,online:true,receipt:'confirmed',units:'',clock:12345678,plan:{...plan}};
+  const services = {
+    loader:{entries:()=>[{options:{name:'@deepseek-ai/dsh-im-session-commands'},fiber:{state:2,effectiveConfig:policy}}]},
+    assistantNativeIm:{commandTrigger:id=>id===f.session ? f.message : undefined, canNotify:()=>f.enabled && !f.readOnly,actionCard:(text,buttons)=>({text,buttons})},
+    imConnector:{list:()=>[{id:'entry',satoriId:'bot',enabled:f.enabled,platform:f.platform}],state:()=>({kind:'running',status:f.online?1:0})},
+    im:{history,sessions:{forChat:()=>[{sessionId:'lane'},{sessionId:'other'}]},
+      async send(chat,text,options){
+        sent.push({chat,text,options});
+        f.onSend?.();
+        if (!text.buttons) return {status:f.receipt};
+        const message={key:'bot|card-'+sent.length,chat:f.message.chat,thread:f.message.thread,via:'self',sender:{self:true}};
+        history.set(message.key,message);
+        f.click=index=>({id:text.buttons[index].id,session:options.session,bot:{id:'bot'},chat:message.chat,
+          user:{id:'operator'},message});
+        return {status:f.receipt,message:f.noStoredCard ? undefined : message};
+      }}
+  };
+  const ctx = {get:name=>services[name],logger:{warn(){}}};
+  const runner = async (file,args)=>{
+    calls.push({file,args});
+    if (file==='dsh-assistant') return {ok:true,stdout:'upgrade: service internals\n'+line(f.plan)};
+    if (file==='systemctl' && args.includes('list-units')) return {ok:!f.noManager,stdout:f.units};
+    if (file==='systemctl' && args.includes('is-active')) return {ok:true,stdout:'active'};
+    if (file==='systemd-run' && args.includes('--version')) return {ok:true,stdout:''};
+    if (file==='systemd-run' && args.includes('--collect')) {
+      f.started = {notice:readFileSync(f.file('upgrade-notice.json'),'utf8'),warnings:sent.length,args};
+      return {ok:!f.noSpawn,stdout:''};
+    }
+    throw new Error('unexpected program');
+  };
+  f.start = ()=>{f.manager?.dispose();f.manager=createMaintenance(ctx,dir,{env,runner,now:()=>f.clock});};
+  f.start();
+  f.command = async input=>{
+    const rawInput = input ? ' '+input : '';
+    const message = {key:'bot|'+history.size,chat:{key:'bot|chat',ref:{id:'chat'},source:'im-connector:entry',bot:'bot'},
+      sender:{id:f.sender},thread:f.thread ? {id:f.thread} : undefined,addressed:true,command:{name:'upgrade',rawInput}};
+    f.message=message;
+    history.set(message.key,message);
+    const result=await f.manager.handler({agent:{id:f.session},rawInput,signal:new AbortController().signal});
+    return result.text;
+  };
+  f.check = async ()=>{
+    const text = await f.command('check');
+    assert.match(text,/短暂断开.*5 分钟/u);
+    assert.doesNotMatch(text,/internals/u);
+    return text.match(/\/upgrade run ([a-f0-9]{24})/u)[1];
+  };
+  f.run = async ()=>f.command('run '+await f.check());
+  f.complete = (status,logPath)=>{
+    const {id} = JSON.parse(f.started.notice);
+    writeFileSync(file('upgrade-result.json'),JSON.stringify({
+      status,summary:'local details',logPath:logPath ?? join(dir,'logs','upgrade-'+id+'.log')
+    }));
+  };
+  return f;
+}
+
+test('only a unique, executable Rust maintenance plan is accepted',()=>{
+  assert.deepEqual(maintenancePlan(line(plan)),plan);
+  const git = {...plan,target:{kind:'git',commit:'a'.repeat(40)},activeAssistant:null};
+  assert.deepEqual(maintenancePlan(line(git)),git);
+  assert.equal(maintenancePlan(line(plan)+line(git)),undefined);
+  for (const value of [{...plan,mode:'channel-online'},{...plan,executable:false},{...plan,schema:2},
+    {...plan,target:{kind:'release',tag:'v1'}},{...plan,activeAssistant:undefined}]) {
+    assert.equal(maintenancePlan(line(value)),undefined);
+  }
+});
+
+test('registry handler requires a current DSH IM command, not a Web command or ambient user',async t=>{
+  const f=fixture(t);
+  let command,dispose;
+  registerUpgradeCommand({get:()=>undefined,logger:{warn(){}},on(){},inject:(_,cb)=>cb({commands:{register:c=>{command=c;}}}),
+    effect:factory=>{dispose=factory();}},f.dir);
+  assert.equal(command.name,'upgrade');
+  assert.equal(command.recordInput,false);
+  assert.equal((await command.handler({rawInput:' check'})).kind,'error');
+  dispose();
+  f.policy.allow='all';
+  assert.match(await f.command('check'),/仅限/u);
+  assert.equal(f.calls.length,0);
+});
+
+test('preflight is read-only, different DSH pin and offline service do not issue a code',async t=>{
+  const f=fixture(t);
+  f.plan.dshPin='0.3.1';
+  assert.match(await f.command(''),/须本机维护/u);
+  assert.deepEqual(f.calls,[{file:'dsh-assistant',args:['upgrade','--dry-run','--check-target','--home',f.dir]}]);
+  f.plan.dshPin=baseline;
+  f.plan.currentDsh='0.3.0-rc.1';
+  const migration=await f.command('check');
+  assert.match(migration,/须本机维护/u);
+  assert.doesNotMatch(migration,/upgrade run/u);
+  f.plan.currentDsh=baseline;
+  f.plan.unitRunning=false;
+  assert.doesNotMatch(await f.command('check'),/upgrade run/u);
+  assert.equal(f.started,undefined);
+  assert.equal(existsSync(f.file('upgrade-notice.json')),false);
+});
+
+test('confirmation binds sender, original session and topic; replacement, expiry and cancellation invalidate it',async t=>{
+  const f=fixture(t);
+  const code=await f.check();
+  f.sender='second';
+  assert.match(await f.command('run '+code),/无效/u);
+  f.sender='operator'; f.thread='another';
+  assert.match(await f.command('run '+code),/无效/u);
+  f.thread='topic'; f.session='other';
+  assert.match(await f.command('run '+code),/无效/u);
+  f.session='lane';
+  const replacement=await f.check();
+  assert.match(await f.command('run '+code),/无效/u);
+  f.clock+=300_000;
+  assert.match(await f.command('run '+replacement),/过期/u);
+  const pending=await f.check();
+  assert.match(await f.command('cancel'),/已取消/u);
+  assert.match(await f.command('run '+pending),/无效/u);
+  assert.equal(f.started,undefined);
+  assert.equal(f.sent.length,0);
+});
+
+test('do not launch if transient service, recovery, explicit warning or admin recheck is unresolved',async t=>{
+  const f=fixture(t);
+  f.noManager=true;
+  assert.match(await f.run(),/无法核实/u);
+  f.noManager=false; f.units='dsh-assistant-upgrade-test.service';
+  assert.match(await f.run(),/已有/u);
+  f.units='';
+  mkdirSync(f.file('upgrade-transaction'),{recursive:true});
+  assert.match(await f.run(),/已有/u);
+  rmSync(f.file('upgrade-transaction'),{recursive:true});
+  f.receipt='uncertain';
+  assert.match(await f.run(),/未确认/u);
+  f.receipt='confirmed'; f.onSend=()=>{f.policy.admins=[];};
+  assert.match(await f.run(),/授权已变化/u);
+  assert.equal(f.started,undefined);
+  assert.equal(existsSync(f.file('upgrade-notice.json')),false);
+});
+
+test('same-baseline maintenance uses one fixed CLI plan, confirms warning before launch and resumes exact result upon restart',async t=>{
+  const f=fixture(t);
+  const code=await f.check();
+  assert.match(await f.command('run '+code),/已提交/u);
+  const {notice,warnings,args}=f.started, {id,origin}=JSON.parse(notice);
+  assert.equal(warnings,1);
+  assert.match(f.sent[0].text,/短暂断开/u);
+  assert.equal(origin.trigger.key,f.message.key);
+  assert.doesNotMatch(notice,new RegExp(code+'|not needed','u'));
+  assert.equal(args[1],'--unit=dsh-assistant-upgrade-'+id);
+  assert.ok(args.includes('--setenv=DSH_ASSISTANT_UPGRADE_LOG='+join(f.dir,'logs','upgrade-'+id+'.log')));
+  assert.ok(args.includes('--setenv=PNPM_HOME=/pnpm'));
+  assert.ok(!args.some(arg=>arg.includes('not needed')));
+  assert.deepEqual(args.slice(args.indexOf('upgrade'),args.indexOf('--expect-target')+1),
+    ['upgrade','--maintenance','--sync','--no-upgrade-dsh','--expect-target']);
+  assert.deepEqual(JSON.parse(args[args.indexOf('--expect-target')+1]),plan);
+  assert.deepEqual(args.slice(-2),['--home',f.dir]);
+  assert.match(await f.command('run '+code),/无效/u);
+  f.units='dsh-assistant-upgrade-'+id+'.service';
+  assert.match(await f.command('status'),/正在运行/u);
+  f.start();
+  await f.manager.report();
+  f.units=''; f.complete('committed'); f.online=false;
+  await f.manager.report();
+  f.online=true; f.enabled=false;
+  await f.manager.report();
+  f.enabled=true; f.policy.allow='all';
+  await f.manager.report();
+  assert.equal(f.sent.length,1);
+  f.policy.allow='admins'; f.thread='elsewhere';
+  assert.match(await f.command('status'),/没有关联/u);
+  await f.manager.report();
+  assert.equal(f.sent.length,2);
+  assert.deepEqual(f.sent[1],{chat:'bot|chat',text:'维护升级已提交。',options:{session:'lane',
+    thread:'topic',quote:origin.trigger.key,operationId:'assistant-upgrade:'+id+':final'}});
+  f.start();
+  await f.manager.report();
+  assert.equal(f.sent.length,2);
+});
+
+test('unfinished journal takes precedence; one pending notification then an actual rollback, never a guessed success',async t=>{
+  const f=fixture(t);
+  await f.run();
+  f.complete('committed','old');
+  mkdirSync(f.file('upgrade-transaction'));
+  f.start();
+  await f.manager.report();
+  await f.manager.report();
+  assert.equal(f.sent.length,2);
+  assert.match(f.sent[1].text,/待恢复/u);
+  rmSync(f.file('upgrade-transaction'),{recursive:true});
+  f.complete('rolled_back');
+  f.start();
+  await f.manager.report();
+  assert.equal(f.sent.length,3);
+  assert.match(f.sent[2].text,/已回滚/u);
+  assert.doesNotMatch(f.sent[2].text,/local details|logs/u);
+  assert.notEqual(f.sent[1].options.operationId,f.sent[2].options.operationId);
+});
+
+test('unknown launch or mismatched result never falls back to earlier success or retries an uncertain send',async t=>{
+  const f=fixture(t);
+  f.noSpawn=true;
+  assert.match(await f.run(),/未确认/u);
+  f.complete('committed','previous');
+  f.receipt='uncertain';
+  await f.manager.report();
+  assert.match(f.sent[1].text,/无法确认版本/u);
+  f.start(); await f.manager.report();
+  assert.equal(f.sent.length,2);
+  assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
+});
+
+test('terminal skipped and failed reports without restart remain distinct; never quote a newer trigger',async t=>{
+  for (const [status,pattern] of [['skipped',/已跳过/u],['failed',/维护失败/u]]) {
+    const f=fixture(t);
+    await f.run(); f.complete(status);
+    const message=f.message;
+    f.history.delete(message.key);
+    await f.manager.report();
+    assert.equal(f.sent.length,1);
+    f.history.set(message.key,message);
+    await f.manager.report();
+    assert.match(f.sent[1].text,pattern);
+    assert.doesNotMatch(f.sent[1].text,/已回滚|local details/u);
+  }
+});
+
+test('native Telegram card uses the checked plan, own message and original session, shares one-use state with text',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  const code=await f.check();
+  const card=f.sent[0];
+  assert.equal(card.options.session,'lane');
+  assert.equal(card.options.quote,f.message.key);
+  assert.equal(card.options.thread,'topic');
+  assert.equal(card.options.operationId,'assistant-upgrade:controls:'+f.message.key);
+  assert.match(card.text.text,/目标 v2026.12.07.1.*\n.*停机维护/u);
+  assert.deepEqual(card.text.buttons.map(b=>b.label),['确认停机升级','取消']);
+  assert.ok(!JSON.stringify(card.text).includes(code));
+  const click=f.click(0);
+  await f.manager.button(click);
+  await f.manager.button(click);
+  assert.match(await f.command('run '+code),/无效/u);
+  assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
+  assert.equal(JSON.parse(f.started.notice).origin.trigger.key,card.options.quote);
+  const launch=f.started.args;
+  assert.deepEqual(JSON.parse(launch[launch.indexOf('--expect-target')+1]),plan);
+});
+
+test('a Telegram confirmation card cannot settle after authority, attribution, session or destination changes',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  await f.check();
+  const click=f.click(0);
+  for (const change of [
+    {session:undefined},{session:'other'},{user:{id:'second'}},
+    {message:{...click.message,key:'other-card'}},{message:{...click.message,thread:{id:'other'}}},
+    {chat:{...click.chat,source:'im-connector:other'}},{bot:{id:'other'}}
+  ]) await f.manager.button({...click,...change});
+  f.policy.passthrough=[];
+  await f.manager.button(click);
+  f.policy.passthrough=['upgrade'];
+  f.readOnly=true;
+  await f.manager.button(click);
+  f.readOnly=false;
+  f.policy.allow='all';
+  await f.manager.button(click);
+  f.policy.allow='admins';
+  f.history.set(click.message.key,{...click.message,key:'another-canonical-key'});
+  await f.manager.button(click);
+  f.history.delete(click.message.key);
+  await f.manager.button(click);
+  assert.equal(f.started,undefined);
+  assert.equal(f.calls.length,1);
+});
+
+test('a partial or unattributed card leaves the original text confirmation available',async t=>{
+  for (const settings of [{noStoredCard:true},{receipt:'partial'}]) {
+    const f=fixture(t);
+    Object.assign(f,{platform:'telegram'},settings);
+    const code=await f.check();
+    const click=f.click(0);
+    await f.manager.button(click);
+    assert.equal(f.started,undefined);
+    f.receipt='confirmed';
+    assert.match(await f.command('run '+code),/已提交/u);
+    await f.manager.button(click);
+    assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
+  }
+});
+
+test('Telegram cancel, replaced plans and expired buttons cannot start maintenance',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  f.readOnly=true;
+  await f.command('check');
+  assert.equal(f.sent.length,0);
+  f.readOnly=false;
+  f.plan.dshPin='0.3.2';
+  await f.command('check');
+  assert.equal(f.sent.length,0);
+  f.plan.dshPin=baseline;
+  await f.check();
+  const old=f.click(0);
+  const code=await f.check();
+  await f.manager.button(old);
+  await f.manager.button(f.click(1));
+  assert.match(f.sent.at(-1).text,/已取消/u);
+  assert.match(await f.command('run '+code),/无效/u);
+  await f.check();
+  f.clock+=300_000;
+  await f.manager.button(f.click(0));
+  assert.match(f.sent.at(-1).text,/过期/u);
+  assert.equal(f.started,undefined);
+});
+
+test('a missing result is an advisory, not the final receipt; a later exact result still reaches the original chat',async t=>{
+  const f=fixture(t);
+  await f.run();
+  const {id,origin}=JSON.parse(f.started.notice);
+  f.complete('committed','previous');
+  f.receipt='uncertain';
+  await f.manager.report();
+  assert.equal(f.sent.at(-1).options.operationId,'assistant-upgrade:'+id+':missing');
+  f.start();
+  await f.manager.report();
+  assert.equal(f.sent.length,2);
+  assert.match(await f.run(),/已有待处理/u);
+  f.clock+=600_000;
+  f.complete('rolled_back');
+  assert.match(await f.run(),/已有待处理/u);
+  f.receipt='confirmed';
+  f.thread='alternate';
+  await f.manager.report();
+  const final=f.sent.at(-1);
+  assert.equal(final.options.quote,origin.trigger.key);
+  assert.equal(final.options.thread,'topic');
+  assert.equal(final.options.operationId,'assistant-upgrade:'+id+':final');
+  assert.match(final.text,/已回滚/u);
+  f.start(); await f.manager.report();
+  assert.equal(f.sent.length,3);
+  assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
+});
+
+test('a replacement after the grace period still needs a new confirmation and cannot race a late result',async t=>{
+  const f=fixture(t);
+  await f.run(); await f.manager.report();
+  f.clock+=600_000;
+  f.onSend=()=>f.complete('skipped');
+  assert.match(await f.run(),/未执行升级/u);
+  assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
+  f.onSend=undefined;
+  await f.manager.report();
+  assert.match(f.sent.at(-1).text,/跳过/u);
+
+  const g=fixture(t);
+  await g.run(); await g.manager.report();
+  g.clock+=600_000;
+  g.start();
+  await g.manager.report();
+  assert.equal(g.calls.filter(c=>c.args.includes('--collect')).length,1);
+  assert.match(await g.run(),/已提交/u);
+  assert.equal(g.calls.filter(c=>c.args.includes('--collect')).length,2);
+});
+
+test('the original chat can read the effective version after another local result has replaced the global file',async t=>{
+  const f=fixture(t);
+  await f.run();
+  const {id}=JSON.parse(f.started.notice);
+  const logPath=join(f.dir,'logs','upgrade-'+id+'.log');
+  const facts={status:'rolled_back',logPath,toDshVersion:baseline,
+    effectiveAssistant:'release:v2026.12.01.1@sha256:'+'f'.repeat(64),
+    toAppCommit:'1'.repeat(40),summary:'local details',effectiveDshBin:'/local/cli'};
+  writeFileSync(f.file('upgrade-result.json'),JSON.stringify(facts));
+  await f.manager.report();
+  const text=f.sent.at(-1).text;
+  assert.match(text,/已回滚.*v2026\.12\.01\.1 SHA-256 f{12}。/u);
+  assert.ok(text.includes('本次记录的 DSH：'+baseline+'。'));
+  assert.doesNotMatch(text,/local|1{12}|2026\.12\.07/u);
+  assert.doesNotMatch(readFileSync(f.file('upgrade-notice.json'),'utf8'),/local|1{12}|2026\.12\.07/u);
+  f.complete('committed','other-request');
+  f.start();
+  assert.ok((await f.command('status')).includes(text));
+  f.thread='alternate';
+  assert.match(await f.command('status'),/没有关联/u);
+  assert.equal(f.sent.length,2);
+});
+
+test('status uses the verified commit, never the intended or checked-out one; no rollback guess on failed activation',async t=>{
+  for (const status of ['committed','failed']) {
+    const f=fixture(t);
+    await f.run();
+    const {id}=JSON.parse(f.started.notice);
+    writeFileSync(f.file('upgrade-result.json'),JSON.stringify({status,
+      logPath:join(f.dir,'logs','upgrade-'+id+'.log'),
+      effectiveAppCommit:status==='committed' ? 'e'.repeat(40) : null,
+      fromAppCommit:'a'.repeat(40),toAppCommit:'b'.repeat(40)}));
+    await f.manager.report();
+    const text=f.sent.at(-1).text;
+    assert.doesNotMatch(text,/a{12}|b{12}|已回滚/u);
+    if (status==='committed') assert.match(text,/生效助手：e{12}。/u);
+    else assert.doesNotMatch(text,/生效助手/u);
+  }
+});
+
+test('an online handover cannot be requested as implicit maintenance or recover through the chat handler',async t=>{
+  const f=fixture(t);
+  assert.match(await f.command('online'),/不支持在线热切换/);
+  assert.equal(f.calls.length,0);
+  f.plan={schema:1,mode:'channel-online',executable:false,reason:'native_im_handover_unsupported'};
+  assert.match(await f.command('check'),/未执行升级/);
+  f.plan={...plan};
+  const journal=f.file('upgrade-transaction');
+  mkdirSync(journal,{recursive:true});
+  writeFileSync(join(journal,'native-handover.json'),JSON.stringify({schema:1,phase:'claiming'}));
+  assert.match(await f.run(),/已有待处理升级/);
+  assert.equal(f.started,undefined);
+  assert.equal(f.calls.some(c=>c.file==='systemd-run'),false);
+  assert.equal(existsSync(f.file('upgrade-notice.json')),false);
+});

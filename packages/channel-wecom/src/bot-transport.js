@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher } from '@junjiangao/channel-core';
-import { createBotReply } from './bot-reply.js';
+import { bindUpgradeHandler, createProxyFetch, createProxyUpgradeDispatcher } from '@junjiangao/assistant-runtime/proxy';
 import { botAttachment, downloadBotFile, uploadBotFile } from './bot-media.js';
 
 const CALLBACKS = new Set(['aibot_msg_callback', 'aibot_callback']);
@@ -34,14 +33,9 @@ const botDispatcher = {
   }
 };
 
-/**
- * @param {any} frame
- * @param {string} account
- * @param {string} [channel] 适配器 id（即实例名）。core 按它索引 stores 与 owners，
- *   多实例下必须区分，否则所有实例会共用 `wecom` 这一个命名空间。
- * @returns {import('@junjiangao/channel-core').InboundEvent | undefined}
- */
-export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
+/** @param {any} frame @param {import('./config.js').WecomConfig['bot']} bot
+ * @returns {import('./normalize.js').WecomMessage | undefined} */
+export function normalizeWecomBotMessage(frame, bot) {
   const body = frame?.body;
   const userId = typeof body?.from?.userid === 'string' ? body.from.userid : '';
   const messageId = body?.msgid;
@@ -55,14 +49,20 @@ export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
     : typeof plain === 'string' ? plain : '';
   const attachments = (Array.isArray(mixed) ? mixed.slice(0, 16) : [body]).map(botAttachment).filter((item) => item !== undefined);
   if (!userId || !chatId || typeof rawId !== 'string' || !rawId || (!text.trim() && attachments.length === 0)) return undefined;
-  const prefix = group ? /^(?:@[^\s@]+\s+){1,16}/u.exec(text)?.[0] : undefined;
-  const groupMentions = prefix?.trim().split(/\s+/u).map((name) => name.slice(1));
-  const receivedAt = Date.now();
-  return { channel, account, rawId, userId, chatId, chatType: group ? 'group' : 'private',
-    kind: 'message', text: prefix === undefined ? text : text.slice(prefix.length), nextCursor: receivedAt, receivedAt,
-    ...(groupMentions === undefined ? {} : { groupMentions }),
-    ...(group && typeof messageId === 'string' ? { groupMessageId: messageId } : {}),
-    ...(attachments.length === 0 ? {} : { attachments }) };
+  const prefix = group ? /^@([^\s@]+)\s+/u.exec(text) : undefined;
+  const aliases = group ? /^(?:@[^\s@]+\s+){1,16}/u.exec(text)?.[0] : undefined;
+  const mentions = aliases?.trim().split(/\s+/u).map(alias => alias.slice(1)) ?? [];
+  const recognized = !Array.isArray(mixed) && body?.msgtype === 'voice' && text.trim() && attachments[0]?.kind === 'audio';
+  const mentionsSelf = !!prefix && (prefix[1] === bot.id || prefix[1] === bot.name);
+  return {
+    id: rawId, ...(!messageId ? {unstableId:true} : {}), sender: { id: userId }, chat: { id: chatId, type: group ? 'group' : 'direct' },
+    text: mentionsSelf ? text.slice(prefix[0].length) : text, mentionsSelf,
+    ...(group || recognized ? {referrer:{
+      ...(group ? {groupRouting:{mentions, ...(typeof messageId === 'string' && messageId ? {messageId} : {})}} : {}),
+      ...(recognized ? {transcribedAudio:[1]} : {})
+    }} : {}),
+    time: Date.now(), ...(attachments.length ? { attachments } : {})
+  };
 }
 
 /**
@@ -72,13 +72,9 @@ export function normalizeWecomBotMessage(frame, account, channel = 'wecom') {
  * @param {typeof WebSocket} [options.WebSocketImpl]
  * @param {number} [options.heartbeatMs]
  * @param {typeof fetch} [options.fetchImpl]
- * @param {()=>import('@junjiangao/channel-core').NativeReply['mode']} [options.replyMode]
- * @param {()=>boolean} [options.showThinking]
- * @param {import('./bot-reply.js').Timing} [options.replyTiming]
  */
 export function createWecomBotTransport({
-  config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl,
-  replyMode = () => config.streaming ?? 'off', showThinking = () => config.showThinking ?? true, replyTiming
+  config, WebSocketImpl = WebSocket, heartbeatMs = 30000, fetchImpl
 }) {
   // 长连接走 CONNECT 隧道（dispatcher），媒体下载走 HTTP 代理（fetch）；
   // 未配置代理时两者都退回原实现，行为与改造前一致。
@@ -95,25 +91,18 @@ export function createWecomBotTransport({
   let heartbeat;
   /** @type {NodeJS.Timeout | undefined} */
   let deadline;
-  /** @type {(event: import('@junjiangao/channel-core').InboundEvent) => Promise<unknown>} */
+  /** @type {(event: import('./normalize.js').WecomMessage) => Promise<unknown>} */
   let accept;
   /** @type {(health: {ok: boolean, detail: string}) => void} */
   let report;
-  /** @type {Map<string, { resolve: (value: {id:string,body?:any}) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }>} */
+  /** @type {Map<string, { resolve: (value: {messageId?:string,body?:any}) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }>} */
   const awaiting = new Map();
-  /** @type {Map<string, string>} */
-  const groupReplies = new Map();
-  /** @type {Map<string,{ws:WebSocket,reqId:string,event:import('@junjiangao/channel-core').InboundEvent}>} */
-  const requests = new Map();
-  /** @type {Map<string,Promise<string>>} */
-  const responses = new Map();
-  // 同一 req_id 的超时回执可能迟到，禁止把旧回执分配给下一帧。
+  // Ephemeral, per connection. A new inbound message must never redirect a
+  // running turn to the most recent callback of its chat.
+  /** @type {Map<string,{reqId:string,chat:string,user:string,receivedAt:number}>} */
+  const callbacks = new Map();
   /** @type {Set<string>} */
   const uncertain = new Set();
-  /** @type {Map<string, Promise<unknown>>} */
-  const sends = new Map();
-  const allowed = new Set(config.allowedUsers);
-
   /** @param {string} detail */
   function disconnect(detail) {
     clearTimeout(deadline);
@@ -121,15 +110,13 @@ export function createWecomBotTransport({
     const old = socket;
     socket = undefined;
     subscribed = false;
-    groupReplies.clear();
-    requests.clear();
-    responses.clear();
-    uncertain.clear();
     for (const item of awaiting.values()) {
       clearTimeout(item.timer);
       item.reject(unknownAck('channel-wecom: ' + detail));
     }
     awaiting.clear();
+    callbacks.clear();
+    uncertain.clear();
     old?.close();
     report?.({ ok: false, detail });
     if (!running || reconnect !== undefined) return;
@@ -141,7 +128,7 @@ export function createWecomBotTransport({
     backoff = Math.min(backoff * 2, 30000);
   }
 
-  /** @param {WebSocket} ws @param {string} cmd @param {object} body @param {string} [id] @param {number} [timeout] @returns {Promise<{id:string,body?:any}>} */
+  /** @param {WebSocket} ws @param {string} cmd @param {object} body @param {string} [id] @param {number} [timeout] @returns {Promise<{messageId?:string,body?:any}>} */
   function request(ws, cmd, body, id = randomUUID(), timeout = config.timeoutMs) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -168,20 +155,20 @@ export function createWecomBotTransport({
     const cmd = frame?.cmd;
     const id = frame?.headers?.req_id;
     if (CALLBACKS.has(cmd)) {
-      const event = subscribed ? normalizeWecomBotMessage(frame, config.account, config.instance) : undefined;
-      if (event === undefined || !allowed.has(event.userId)) return;
-      if (socket !== undefined && typeof id === 'string' && id !== '' && !requests.has(event.rawId)) {
-        requests.set(event.rawId, { ws: socket, reqId: id, event });
-        const oldest = requests.keys().next().value;
-        if (requests.size > 2048 && oldest !== undefined) requests.delete(oldest);
+      const event = subscribed ? normalizeWecomBotMessage(frame, config.bot) : undefined;
+      if (!event) return;
+      const ws = socket;
+      if (typeof id === 'string' && id) {
+        callbacks.set('wecom:' + config.bot.id + '|' + event.id, {
+          reqId:id, chat:event.chat.id, user:event.sender.id, receivedAt:event.time
+        });
+        if (callbacks.size > 4096) callbacks.delete(callbacks.keys().next().value ?? '');
       }
-      if (event.chatType === 'group' && typeof id === 'string') {
-        groupReplies.delete(event.chatId);
-        groupReplies.set(event.chatId, id);
-        const oldest = groupReplies.keys().next().value;
-        if (groupReplies.size > 512 && oldest !== undefined) groupReplies.delete(oldest);
-      }
-      void accept(event).catch(() => report({ ok: false, detail: '智能机器人消息写入收件箱失败' }));
+      // WS callbacks carry no HTTP-style ACK. A rejected native intake must
+      // not be reported as success or reused as another chat's reply address.
+      void accept(event).catch(() => {
+        if (socket === ws) disconnect('原生 IM 未接收入站消息');
+      });
       return;
     }
     if (cmd === 'aibot_event_callback') {
@@ -195,11 +182,17 @@ export function createWecomBotTransport({
     if (item === undefined || typeof frame?.errcode !== 'number') return;
     awaiting.delete(id);
     clearTimeout(item.timer);
-    if (frame.errcode === 0) item.resolve({ id, body: frame.body });
-    else {
+    if (frame.errcode === 0) {
+      // WecomTeam/aibot-node-sdk@80615b9 resolves the ACK frame by req_id.
+      // It does not guarantee a message ID: the same req_id may identify an
+      // entire stream and is not a receipt for any physical message.
+      const value = frame.body?.msgid;
+      const messageId = typeof value === 'string' && value.trim() && value !== id ? value : undefined;
+      item.resolve({messageId,body:frame.body});
+    } else {
       const error = new Error('channel-wecom: 智能机器人接口错误 ' + String(frame.errcode));
-      // 平台用错误码明确回了"没做成"：这条消息没有发出去，core 可以安全重发。
-      // 限流（846607）另带 retryAfterMs，交给限速器重排队。
+      // 平台用错误码明确回了"没做成"：这条消息没有发出去。
+      // 限流（846607）另带 retryAfterMs。
       Object.assign(error, { published: /** @type {const} */ ('no') });
       if (frame.errcode === 846607) Object.assign(error, { code: 'WECOM_RATE_LIMITED', retryAfterMs: 2000 });
       item.reject(error);
@@ -233,65 +226,54 @@ export function createWecomBotTransport({
     });
   }
 
-  /** @param {WebSocket} ws @param {string} reqId @param {object} body @param {number} [limit] */
-  async function respond(ws, reqId, body, limit) {
-    const end = limit === undefined ? undefined : Date.now() + limit;
-    const current = (responses.get(reqId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
-      if (socket !== ws || !subscribed) throw new Error('企微原始连接已关闭');
-      if (uncertain.has(reqId)) throw unknownAck('企微原始请求仍有待核对回执');
-      const remaining = end === undefined ? config.timeoutMs : end - Date.now();
-      if (remaining <= 0) throw new Error('企微首帧窗口已到期');
-      try { return (await request(ws, 'aibot_respond_msg', body, reqId, Math.min(remaining, config.timeoutMs))).id; }
-      catch (error) {
-        if (socket === ws && /** @type {any} */ (error)?.code === 'WECOM_ACK_UNKNOWN') {
-          uncertain.add(reqId);
-          if (uncertain.size > 4096) disconnect('过多企微回复回执待核对');
-        }
-        throw error;
-      }
-    });
-    responses.set(reqId, current);
-    try { return await current; }
-    finally { if (responses.get(reqId) === current) responses.delete(reqId); }
-  }
-
-  /** @param {string} chatId @param {(ws:WebSocket)=>Promise<object>} build @param {boolean} [proactive] @param {boolean} [group] */
-  async function send(chatId, build, proactive = false, group = groupReplies.has(chatId)) {
-    const previous = sends.get(chatId);
-    const operation = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (socket === undefined || !subscribed) throw new Error('channel-wecom: 智能机器人长连接未就绪');
-      const reply = proactive ? undefined : groupReplies.get(chatId);
-      const ws = socket;
-      const body = await build(ws);
-      if (socket !== ws || !subscribed) throw new Error('channel-wecom: 智能机器人连接已更换');
-      const message_id = reply === undefined
-        ? (await request(ws, 'aibot_send_msg', { chatid: chatId, ...(group ? { chat_type: 2 } : {}), ...body })).id
-        : await respond(ws, reply, body);
-      return { message_id };
-    });
-    sends.set(chatId, operation);
-    try { return await operation; }
-    finally { if (sends.get(chatId) === operation) sends.delete(chatId); }
+  /** DSH supplies the explicit target, never reply through the last callback
+   * in that chat. Only a matching platform ACK settles a write.
+   * @param {string} chatId @param {boolean} group @param {(ws:WebSocket)=>Promise<object>} build */
+  async function send(chatId, group, build) {
+    const ws = socket;
+    if (!ws || !subscribed) throw Object.assign(new Error('智能机器人长连接未就绪'), { published: 'no' });
+    const body = await build(ws);
+    if (socket !== ws || !subscribed) throw Object.assign(new Error('智能机器人连接已更换'), { published: 'no' });
+    const ack = await request(ws, 'aibot_send_msg', { chatid: chatId, ...(group ? { chat_type: 2 } : {}), ...body });
+    return { message_id: ack.messageId };
   }
 
   return {
-    id: 'bot',
-     /** @param {import('@junjiangao/channel-core').InboundEvent} event @param {boolean} queued
-     * @param {Parameters<NonNullable<import('@junjiangao/channel-core').ChannelAdapter['openReply']>>[2]} [presentation] */
-    openReply(event, queued, presentation) {
-      const original = requests.get(event.rawId);
-      if (original === undefined || original.event.chatId !== event.chatId || original.event.userId !== event.userId ||
-          original.event.account !== event.account || original.event.channel !== event.channel) return undefined;
-      requests.delete(event.rawId);
-      return createBotReply({
-        mode: presentation === undefined ? replyMode() : presentation.effectiveReply === 'final' ? 'off' : presentation.effectiveReply,
-        showThinking: presentation === undefined ? showThinking() : presentation.policy.progress === 'on',
-        receivedAt: original.event.receivedAt, maxBytes: config.maxTextBytes, queued, timing: replyTiming,
-        active: () => socket === original.ws && subscribed,
-        respond: (body, limit) => respond(original.ws, original.reqId, body, limit),
-        proactive: async (text) => (await send(event.chatId, async () =>
-          ({ msgtype: 'markdown', markdown: { content: text } }), true, event.chatType === 'group')).message_id
-      });
+    /** One original callback only; a passive reply cannot outlive its socket.
+     * @param {{key:string, chat:{ref:{id:string}}, sender:{id:string}}} trigger */
+    claim(trigger) {
+      const ws = socket, original = callbacks.get(trigger.key);
+      if (!ws || !subscribed || !original || original.chat !== trigger.chat.ref.id || original.user !== trigger.sender.id) return;
+      callbacks.delete(trigger.key);
+      const {reqId, receivedAt} = original;
+      const id = randomUUID();
+      let deadline = receivedAt + 5000;
+      let started = false;
+      const current = () => ws === socket && subscribed && !uncertain.has(reqId);
+      const active = () => current() && Date.now() < deadline;
+      return {
+        active,current,
+        /** @param {string} content @param {boolean} finish */
+        async frame(content, finish) {
+          if (!active() || awaiting.has(reqId)) throw Object.assign(Error('企微被动回复窗口不可用'), {published:'no'});
+          const remaining = Math.max(1, deadline - Date.now());
+          // With progress hidden, a quick final can use the original 5 s
+          // callback as plain Markdown. Only a real first frame opens a stream.
+          const body = !started && finish ? {msgtype:'markdown',markdown:{content}}
+            : {msgtype:'stream',stream:{id,content,finish}};
+          if (!started && !finish) { started = true; deadline = Date.now() + 360000; }
+          try {
+            const ack = await request(ws, 'aibot_respond_msg', body, reqId, Math.min(remaining, config.timeoutMs));
+            return {message_id:ack.messageId};
+          } catch (error) {
+            if (socket === ws && /** @type {any} */ (error)?.published !== 'no') {
+              uncertain.add(reqId);
+              if (uncertain.size > 4096) disconnect('企微回执待核对');
+            }
+            throw error;
+          }
+        }
+      };
     },
     /** @param {typeof accept} onInbound @param {typeof report} onHealth */
     start(onInbound, onHealth) {
@@ -307,30 +289,29 @@ export function createWecomBotTransport({
       reconnect = undefined;
       disconnect('智能机器人长连接已停止');
     },
-    /** @param {{chatId:string,text:string,proactive?:boolean}} input */
-    sendMessage({ chatId, text, proactive }) {
-      return send(chatId, async () => ({ msgtype: 'markdown', markdown: { content: text } }), proactive);
+    /** @param {{chatId:string,text:string,group:boolean}} input */
+    sendMessage({ chatId, text, group }) {
+      return send(chatId, group, async () => ({ msgtype: 'markdown', markdown: { content: text } }));
     },
-    /** @param {{chatId:string,path:string,proactive?:boolean,sha256?:string}} input */
-    sendDocument({ chatId, path, proactive, sha256 }) {
-      return send(chatId, async (ws) => {
+    /** @param {{chatId:string,path:string,group:boolean,name?:string}} input */
+    sendDocument({ chatId, path, group, name }) {
+      return send(chatId, group, async (ws) => {
         const mediaId = await uploadBotFile(path, (cmd, body) => {
           if (socket !== ws || !subscribed) throw new Error('channel-wecom: 上传期间智能机器人连接已更换');
           return request(ws, cmd, body);
-        }, sha256);
+        }, undefined, name);
         return { msgtype: 'file', file: { media_id: mediaId } };
-      }, proactive);
+      });
     },
     /** @param {{fileId:string}} input */
     async downloadFile({ fileId }) {
       // 上传走控制通道（aibot_upload_media_*），不经过 fetch，因此代理只在下载侧生效。
       return await downloadBotFile(fileId, config.timeoutMs, doFetch);
     },
-    async probe() { return { ok: subscribed, detail: subscribed ? '智能机器人长连接已订阅' : '智能机器人长连接未订阅' }; }
   };
 }
 
 /** @param {string} message */
 function unknownAck(message) {
-  return Object.assign(new Error(message), { code: 'WECOM_ACK_UNKNOWN' });
+  return Object.assign(new Error(message), { code: 'WECOM_ACK_UNKNOWN', published: 'unknown' });
 }

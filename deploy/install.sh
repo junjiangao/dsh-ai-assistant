@@ -30,7 +30,7 @@
 #   1. 建数据根与目录骨架；
 #   2. 从模板落地 SOUL/SYSTEM/AGENTS、长期记忆 MEMORY/USER 与 ~/.config/dsh-assistant/env（仅当缺失）；
 #   3. 生成 preset 快照（会核对 bundle 引用的 row id 与 preset 结构是否随 DSH 升级失效）；
-#   4. 建/更新 profile assistant：bundles = [dsh-base, dsh-web-app, assistant-bundle]；
+#   4. 建/更新 profile assistant：按基线安装 dsh-im-bundle，与 Web 和助手共用一个宿主；
 #   5. 渲染并安装唯一的 systemd 用户单元（单主服务 + 进程内看门狗）；
 #   6. 跑一次 identity-snapshot。
 set -euo pipefail
@@ -122,9 +122,35 @@ run() {
   fi
 }
 
+# A local/source install must not rewrite the Profile or units underneath a
+# resident writer. A previously released SQLite lease file is not itself busy;
+# require the native-aware CLI to check its kernel lock before any sync.
+if [ "$DRY_RUN" -eq 0 ]; then
+  for name in native-writer.json native-writer.sqlite upgrade-transaction/native-handover.json; do
+    path="$ASSISTANT_HOME/run/$name"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if ! "${DSH_ASSISTANT_UPGRADE_PROBE:-dsh-assistant}" __native-writer-admit --home "$ASSISTANT_HOME" >/dev/null 2>&1; then
+        echo "install: 无法确认原生 IM 写入者已释放，请先核对交接状态及 CLI 版本" >&2
+        exit 1
+      fi
+      break
+    fi
+  done
+fi
+
 # ── 0. 代码来源：默认同步 GitHub 到数据根内的本地缓存 ───────────────────────────
 # 缓存放在数据根里（$DSH_HOME/repo），这样单元里的 ExecStartPre 与后续升级都不依赖
 # 当初在哪份 checkout 里跑的安装；--local/--link 才用调用者自己的那一份。
+if [ -e "$UNIT_DIR/dsh-assistant-im-gateway.service" ]; then
+  echo "install: 请先停用并移走旧 dsh-assistant-im-gateway.service，避免两个入口同时消费同一账号" >&2
+  exit 1
+fi
+require_native_source() {
+  if [ ! -f "$REPO_ROOT/packages/assistant-native-im/src/transport.js" ] || [ -f "$REPO_ROOT/packages/channel-core/package.json" ]; then
+    echo "install: 目标源码不是统一 DSH IM 版本，请更新安装来源" >&2
+    exit 1
+  fi
+}
 REPO_CACHE="$ASSISTANT_HOME/repo"
 sync_repository() {
   if [ "$LOCAL" -eq 1 ] || [ "$BUNDLE_PROTOCOL" = "link" ]; then
@@ -181,11 +207,13 @@ sync_repository() {
   fi
   # 缓存已同步到最新代码：立即重载新版 install.sh，避免内存中的旧版脚本渲染新版模板或漏掉新逻辑。
   if [ "$DRY_RUN" -eq 0 ] && [ "${DSH_ASSISTANT_REEXECED:-0}" != "1" ]; then
+    require_native_source
     say "install: 切换到同步后的新版安装脚本继续执行"
     DSH_ASSISTANT_SKIP_REPO_SYNC=1 DSH_ASSISTANT_REEXECED=1 exec bash "$REPO_ROOT/deploy/install.sh" "${ORIG_ARGS[@]}"
   fi
 }
 sync_repository
+require_native_source
 say "install: 代码来源 $REPO_ROOT"
 
 # ── 0. 前置检查 ────────────────────────────────────────────────────────────────
@@ -292,7 +320,8 @@ if [ -n "${PNPM_HOME:-}" ]; then
 fi
 
 # gen-preset.mjs 依赖 js-yaml；首次从 GitHub 克隆的缓存没有 node_modules，按需补齐。
-if [ "$DRY_RUN" -eq 0 ] && [ ! -d "$REPO_ROOT/node_modules/js-yaml" ]; then
+if [ "$DRY_RUN" -eq 0 ] && { [ ! -d "$REPO_ROOT/node_modules/js-yaml" ] ||
+    { [ "$BUNDLE_PROTOCOL" = link ] && [ ! -d "$REPO_ROOT/packages/assistant-native-im/node_modules/@deepseek-ai/cordis-plugin-im-core" ]; }; }; then
   say "install: 准备 $REPO_ROOT 的部署脚本依赖"
   if [ "$OFFLINE" -eq 1 ]; then
     run "$PNPM_BIN" --dir "$REPO_ROOT" install --frozen-lockfile --offline
@@ -482,6 +511,7 @@ else
   node "$REPO_ROOT/deploy/profile-bundles.mjs" --manifest "$PROFILE_DIR/package.json" --repo "$REPO_ROOT" --protocol "$BUNDLE_PROTOCOL" --bundle "$BUNDLE_FLAVOR"
 fi
 run "$DSH_BIN" plugin --profile assistant install
+run "$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" --native-installed "$PROFILE_DIR" "$BASELINE_VERSION"
 
 # ── 5. systemd ────────────────────────────────────────────────────────────────
 render() {
@@ -494,7 +524,7 @@ render() {
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
   if ! node -e '
 const fs = require("node:fs");
-const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli] = process.argv.slice(1);
+const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli, guarded] = process.argv.slice(1);
 let content = fs.readFileSync(templatePath, "utf8");
 const recoveryHome = require("node:path").resolve(assistantHome).replaceAll("%", "%%");
 const execArg = value => JSON.stringify(value.replaceAll("$", () => "$$"));
@@ -508,6 +538,11 @@ const replacements = [
   ["@PNPM_BIN_DIR@", pnpmBinDir],
   ["@SERVICE_PATH_ENV@", servicePathEnv],
   ["@RECOVERY_HOME@", recoveryHome],
+  // Source-only units have no installed gate. Without a capable CLI they
+  // cannot prove even a leftover lease file is vacant.
+  ["@UNGUARDED_WRITER_LIMITS@", guarded === "1" ? "" :
+    ["native-writer.json", "native-writer.sqlite", "upgrade-transaction/native-handover.json"]
+      .map(name => "ConditionPathExists=!" + recoveryHome + "/run/" + name).join("\n")],
   ["@RECOVERY_HOME_ARG@", execArg(recoveryHome)],
   ["@RECOVERY_CLI_ARG@", execArg(recoveryCli.replaceAll("%", "%%"))],
   ["@RECOVERY_HOME_ENV@", JSON.stringify("ASSISTANT_HOME=" + recoveryHome)],
@@ -517,7 +552,7 @@ for (const [token, value] of replacements) {
   content = content.replaceAll(token, () => value);
 }
 fs.writeFileSync(outPath, content, "utf8");
-' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" \
+' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" "$guarded" \
       || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1
@@ -582,7 +617,7 @@ cat <<EOF
 
 安装完成。下一步：
   1. 在 DSH 中配置模型供应商，或在 $CONFIG_DIR/env 中设置 DEEPSEEK_API_KEY。
-     接入 Telegram 时填写 TELEGRAM_BOT_TOKEN 和 TELEGRAM_OWNER_ID。纯 Web 部署可保留 Telegram 占位值。
+     Web 手动新建 IM 机器人默认不限制用户或聊天；私用请先按安装文档设置 $DSH_HOME/im-provision.json。
      可选：直接编辑 $DSH_HOME/memory/{MEMORY,USER}.md 预置长期记忆（助理也会用 memory_update 自己维护）
   2. 诊断：$REPO_ROOT/deploy/bin/doctor.sh
   3. 一次性自检：DSH_HOME=$DSH_HOME $DSH_BIN --profile assistant --once "报一下今天的日期"

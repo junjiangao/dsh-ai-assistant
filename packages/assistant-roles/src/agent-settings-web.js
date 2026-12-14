@@ -1,6 +1,6 @@
+import { configuredRoleBindings } from './role-bindings.js';
 import { configuredRoles } from './agent-routing.js';
 import { validateTaskTimeout } from '@junjiangao/assistant-runtime/util';
-import { configuredRoleBindings } from './role-bindings.js';
 
 const PATH = '/assistant-settings/agent';
 const MAX_BODY_BYTES = 131072;
@@ -69,7 +69,9 @@ async function loadPresets(agentPresets) {
   const registry = agentPresets();
   if (typeof registry?.list !== 'function') throw new Error('预设目录不可用');
   const rows = await registry.list();
-  return rows.map((/** @type {Choice} */ row) => ({ id: row.id, name: row.name ?? row.id }));
+  // RC1 的 list() 也列出装配失败的定义；沿用旧绑定，但不再提供给新选择。
+  return rows.filter((/** @type {{broken?:string}} */ row) => row.broken === undefined)
+    .map((/** @type {Choice} */ row) => ({ id: row.id, name: row.name ?? row.id }));
 }
 
 /**
@@ -149,7 +151,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
         ]);
         for (const role of changed.presets) {
           if (!presets.some(({ id }) => id === role.preset)) {
-            return send(response, 400, { error: '角色 ' + role.id + ' 的预设已不在目录中' });
+            return send(response, 400, { error: '角色 ' + role.id + ' 的预设不存在或未成功加载' });
           }
         }
         for (const role of changed.models) {

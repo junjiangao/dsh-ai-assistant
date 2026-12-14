@@ -97,6 +97,7 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
     // 现有 DSH 插件也以独占创建 host.pid 为准。归档期间占用同一锁，阻止该实例启动。
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| path_error(&run_dir, error))?;
+    let _offline = crate::upgrade_transaction::UpgradeLock::for_offline_data(&home)?;
     let lock_path = run_dir.join("host.pid");
     let mut lock = match CreatedFile::new(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -127,9 +128,9 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         "--hard-dereference",
         "--anchored",
         "--exclude=./run",
-        // Trust anchors, pairing state and revocations belong to this instance.
+        // 只归档当前助手与 DSH 的数据，不迁移旧的设备授权。
         "--exclude=./devices",
-        "--exclude=./channels/device-inbox",
+        "--exclude=./channels",
         "--exclude=./backups",
         "--exclude=./dsh-releases",
         // 助手版本与代码缓存由升级事务维护，不属于业务数据归档。

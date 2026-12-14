@@ -5,7 +5,7 @@ import { ASSISTANT_WORKSPACE_TITLE, canonicalWorkspacePath, defaultWorkspaceTitl
 export { ASSISTANT_WORKSPACE_TITLE, canonicalWorkspacePath, defaultWorkspaceTitle, attachSessionWorkspace, workspaceIdFor, attachFailedSessionId, createSessionInWorkspace, ensureWorkspace };
 
 /** @typedef {import('./agent-routing.js').AgentRole} AgentRole */
-/** @typedef {{roleId:string,title:string,cwd:string,persona?:string,preset?:string,pending:boolean}} RoleSession */
+/** @typedef {{roleId:string,title:string,cwd:string,persona?:string,preset?:string,pending:boolean,imRoot?:true}} RoleSession */
 
 /** @param {{dshHome:string,dir:string,registry:()=>any,roles:()=>ReadonlyMap<string,AgentRole>,warn:(text:string)=>void,workspaceDir?:string}} options */
 export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, workspaceDir = join(dshHome, 'workspace') }) {
@@ -56,8 +56,10 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
     if (snapshot?.pending !== true || !currentRegistry || attaching.has(sessionId)) return;
     attaching.add(sessionId);
     try {
-      await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
-      if (await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
+      const { workspace } = await ensureWorkspace({ registry: currentRegistry, workspaceDir: snapshot.cwd, title: snapshot.title });
+      // RC1 已按持久化页头过滤 sessionIds，宿主完成归组时只清除本地待挂标记。
+      if (workspace?.sessionIds?.includes(sessionId) ||
+          await attachSessionWorkspace({ registry: currentRegistry, sessionId, cwd: snapshot.cwd, warn })) {
         save(sessionId, { ...records[sessionId], pending: false });
       }
     } catch (error) {
@@ -69,27 +71,31 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
 
   return {
     prepare,
+    /** Persist only a privacy boundary, never a route or a grant. A failed native
+     * commit leaves this root private rather than reopening role-wide memory.
+     * @param {string} id @param {AgentRole} role @param {string} cwd @param {string} preset */
+    markImRoot(id,role,cwd,preset) {
+      const current=Object.hasOwn(records,id) ? records[id] : undefined;
+      if (current && (current.roleId!==role.id || current.cwd!==cwd)) throw Error('会话角色已变更。');
+      save(id,{...(current ?? {roleId:role.id,cwd,pending:false,preset,
+        ...(role.persona===undefined ? {} : {persona:role.persona}),
+        title:defaultWorkspaceTitle({role,cwd,defaultWorkspaceDir:workspaceDir})}),imRoot:true});
+    },
     /** @param {string} sessionId */
     get(sessionId) { return Object.hasOwn(records, sessionId) ? records[sessionId] : undefined; },
-    /** 仅更新归档用的预设投影，保留创建时的人格与目录快照。
-     * @param {string} sessionId @param {string} preset */
-    updatePreset(sessionId, preset) {
-      const saved = records[sessionId];
-      if (saved && saved.preset !== preset) save(sessionId, { ...saved, preset });
-    },
     /**
      * 幂等登记会话所属角色与目录。
      *
      * `linked: true` 表示宿主已按 `workspaceId` 建会话并完成挂接（挂接失败时**不是** linked），
      * 此时不再重复调 `attachSessionWorkspace`。
      * @param {string} sessionId @param {AgentRole} role @param {string} cwd
-     * @param {{ linked?: boolean, preset?: string }} [options] `preset` 记会话实际使用的 agent preset
+     * @param {{ linked?: boolean, preset?: string, replace?: boolean }} [options] `preset` 记会话实际使用的 agent preset
      *   （归档迁移要继承它，不能回退到角色配置里的默认值）
      */
     async record(sessionId, role, cwd, options = {}) {
-      if (!Object.hasOwn(records, sessionId)) {
+      if (options.replace || !Object.hasOwn(records, sessionId)) {
         const preset = options.preset ?? role.preset;
-        save(sessionId, { roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
+        save(sessionId, { ...(records[sessionId]?.imRoot ? {imRoot:true} : {}), roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
           cwd, ...(role.persona === undefined ? {} : { persona: role.persona }),
           ...(preset === undefined ? {} : { preset }), pending: options.linked !== true });
       }

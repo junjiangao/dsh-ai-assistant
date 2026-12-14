@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
     } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const endpoint = '/assistant-settings/model-fallback';
     const agentEndpoint = '/assistant-settings/agent';
-    const allTabs = ['Agent 角色', '后台任务', '备用模型', '消息通道'];
+    const allTabs = ['Agent 角色', '后台任务', '备用模型', '入口绑定', '消息展示'];
     const durationUnits = [['分钟', 60000], ['秒', 1000], ['毫秒', 1]];
 
     function routeId({ provider, model }) {
@@ -388,7 +388,8 @@ window.__ModuleLoader__.load({
             const detailId = prefix + '-role-' + index;
             const workspace = initial.workspaces?.[role.id];
             const linkStatus = initial.workspaceStatus?.[role.id];
-            const linked = (initial.bindings ?? []).filter((row) => row.roleId === role.id);
+            const linked = initial.capabilities?.channels === false ? null
+              : (initial.bindings ?? []).filter(row => row.roleId === role.id);
             return h('article', { key: role.key, className: 'assistant-role-card' },
               h('div', { className: 'assistant-role-summary' },
                 h('div', { className: 'assistant-role-title' },
@@ -409,15 +410,16 @@ window.__ModuleLoader__.load({
                     setInvalid(null);
                     editor.change(draft.map((item) => item.key === role.key ? { ...item, ...update } : item));
                   } }),
-                workspace ? h('dl', { key: 'workspace', className: 'assistant-task-card assistant-channel-details' },
+                workspace ? h('dl', { key: 'workspace', className: 'assistant-task-card assistant-task-details' },
                   h('dt', null, '生效工作区'), h('dd', null, workspace),
                   h('dt', null, '目录来源'), h('dd', null, saved.roles.find((item) => item.id === role.id)?.cwd
                     ? '角色设置' : '共享默认工作区'),
                   h('dt', null, '会话关联'), h('dd', null, linkStatus?.linked || linkStatus?.pending
                     ? '已关联 ' + linkStatus.linked + ' · 待关联 ' + linkStatus.pending : '暂无已登记会话'),
-                  h('dt', null, '入口绑定'), h('dd', null, linked.length
-                    ? linked.map(({ channel, account, chatId, threadId }) => [channel, account, chatId, threadId].filter(Boolean).join(' / ')).join('，')
-                    : '暂无统一绑定')) : null,
+                  linked ? h('dt', null, '入口绑定') : null,
+                  linked ? h('dd', null, linked.length ? linked.map(({channel,account,chatId,threadId,mode}) =>
+                    [channel,account,chatId && '聊天 '+chatId,threadId && '话题 '+threadId,mode==='fixed' ? '固定角色' : '默认角色']
+                      .filter(Boolean).join(' / ')).join('，') : '暂无绑定') : null) : null,
                 role.key !== 'default' ? h(Button, { key: 'remove', type: 'button', variant: 'ghost', size: 'sm',
                   className: 'assistant-role-remove', onClick: () => editor.change(draft.filter((item) => item.key !== role.key)),
                   icon: h(IconTrashOutlineRegular, { size: 14 }) }, '移除角色') : null
@@ -471,8 +473,8 @@ window.__ModuleLoader__.load({
           h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working || dirty, onClick: editor.reload }, '刷新状态')),
         (initial.taskRuns ?? []).length ? h('div', { className: 'assistant-role-list' },
           initial.taskRuns.map((task) => h('article', { className: 'assistant-task-card', key: task.id },
-            h('h4', { className: 'assistant-channel-heading' }, task.role, ' · ', h('code', null, task.id)),
-            h('dl', { className: 'assistant-channel-details' },
+            h('h4', { className: 'assistant-task-heading' }, task.role, ' · ', h('code', null, task.id)),
+            h('dl', { className: 'assistant-task-details' },
               h('dt', null, '发起入口'), h('dd', null, task.route),
               h('dt', null, '工作区'), h('dd', null, task.cwd ?? '沿用父会话目录'),
               h('dt', null, '执行'), h('dd', null, task.outcome?.execution ?? taskStates[task.state] ?? task.state),
@@ -488,389 +490,10 @@ window.__ModuleLoader__.load({
       completed: '正常结束', failed: '失败', cancelled: '已取消', 'timed-out': '超时', unknown: '待核对' };
     const taskDelivery = { readback: '原会话可回读', pending: '待投递', sending: '投递中', sent: '已投递', unknown: '待核对' };
 
-    // 通道卡片只在真的配置了对应变量时出现：404 表示后端根本没有注册这个接口
-    // （Telegram 缺 TELEGRAM_BOT_TOKEN、企业微信一个实例都没启用），此时整张卡片隐藏。
-    function TelegramSettingsOverview({ onAbsent }) {
-      const [data, setData] = useState(null);
-      const [error, setError] = useState(null);
-      const [absent, setAbsent] = useState(false);
-      const [attempt, setAttempt] = useState(0);
-      const [saving, setSaving] = useState(false);
-      const [topicChat, setTopicChat] = useState('');
-      const [topicName, setTopicName] = useState('');
-      const topicRequest = useRef(crypto.randomUUID());
-      const [feedback, setFeedback] = useState(null);
-      const report = useRef(onAbsent);
-      report.current = onAbsent;
-      useEffect(() => {
-        const controller = new AbortController();
-        (async () => {
-          const response = await fetch('/assistant-settings/telegram', { signal: controller.signal });
-          if (response.status === 404) {
-            if (!controller.signal.aborted) { setAbsent(true); report.current?.(true); }
-            return;
-          }
-          if (!response.ok) throw new Error('暂时无法读取 Telegram 配置。');
-          const overview = await response.json();
-          if (!controller.signal.aborted) { setAbsent(false); report.current?.(false); setData(overview); }
-        })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
-        return () => controller.abort();
-      }, [attempt]);
-      if (absent) return null;
-
-      /** @param {boolean|null} showThinking */
-      async function changeThinking(showThinking) {
-        setSaving(true);
-        setFeedback(null);
-        try {
-          const response = await fetch('/assistant-settings/telegram', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ revision: data.replyDisplay.revision, showThinking })
-          });
-          const updated = await response.json();
-          if (!response.ok) {
-            if (response.status === 409) setAttempt((value) => value + 1);
-            throw new Error(updated.error ?? '无法保存回复展示');
-          }
-          setData(updated);
-          setFeedback({ text: '已保存，从下一回合起生效。', error: false });
-        } catch (failure) {
-          setFeedback({ text: failure.message, error: true });
-        } finally {
-          setSaving(false);
-        }
-      }
-
-      async function createTopic() {
-        setSaving(true);
-        setFeedback(null);
-        try {
-          const response = await fetch('/assistant-settings/telegram', { method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chatId: topicChat.trim(), name: topicName.trim(), requestId: topicRequest.current }) });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.error ?? '话题创建失败');
-          const confirmed = result.message.startsWith('已创建话题');
-          setFeedback({ text: result.message, error: !confirmed });
-          if (confirmed) topicRequest.current = crypto.randomUUID();
-          setAttempt((value) => value + 1);
-        } catch (failure) { setFeedback({ text: failure.message, error: true }); }
-        finally { setSaving(false); }
-      }
-
-      const streaming = { auto: '私聊原生草稿，群聊编辑消息', edit: '编辑消息', off: '关闭，仅发送终稿' };
-      return h('div', { className: 'assistant-policy' },
-        h('div', { className: 'assistant-policy-heading' },
-          h('div', null, h('h3', null, 'Telegram'),
-            h('p', { className: 'assistant-policy-note' }, '查看流式模式和话题路由，调整回复提示。'))),
-        !data ? error
-          ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
-            h('p', null, error),
-            h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
-          : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取通道配置…')
-          : h('div', { className: 'assistant-policy' },
-            h('dl', { className: 'assistant-task-card assistant-channel-details' },
-              h('dt', null, '传输'), h('dd', null, data.transport === 'http' ? 'Telegram Bot API' : '本地模拟'),
-              h('dt', null, '流式输出'), h('dd', null, streaming[data.streaming])),
-            h('div', { className: 'assistant-task-card' },
-              h('div', { className: 'assistant-policy-actions' },
-                h('label', { className: 'assistant-task-toggle' },
-                  h('input', { type: 'checkbox', checked: data.replyDisplay.showThinking, disabled: saving,
-                    onChange: (event) => void changeThinking(event.target.checked) }),
-                  h('span', null, '显示思考与进度提示')),
-                data.replyDisplay.override ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving,
-                  onClick: () => void changeThinking(null) }, '恢复部署默认') : null),
-              h('p', { className: 'assistant-policy-note' }, '关闭后只隐藏思考与工具进度提示，「正在输入」仍会显示。正文按上方的流式模式发送。'),
-              feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
-                className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success' }, feedback.text) : null),
-            data.topicManager ? h('details', { className: 'assistant-task-card' },
-              h('summary', null, '私聊角色话题'),
-              h('p', { className: 'assistant-policy-note' }, data.topicManager.hasTopics ? '已启用私聊话题。创建后可在下方的角色入口绑定中选择角色。' : '请在 BotFather 的 Threads Settings 启用私聊话题。'),
-              field('已授权的私聊用户 ID', h('input', { value: topicChat, onChange: (event) => { setTopicChat(event.target.value); topicRequest.current = crypto.randomUUID(); } })),
-              field('话题名称', h('input', { value: topicName, maxLength: 80, onChange: (event) => { setTopicName(event.target.value); topicRequest.current = crypto.randomUUID(); } })),
-              h(Button, { disabled: saving || !data.topicManager.hasTopics || !topicChat.trim() || !topicName.trim(), onClick: () => void createTopic() }, '创建话题'),
-              ...data.topicManager.created.map((topic) => h('p', { key: topic.chatId + '/' + topic.id, className: 'assistant-policy-note' }, topic.name + ' · ' + topic.chatId + ' / ' + topic.id))) : null,
-            h('h4', { className: 'assistant-channel-heading' }, '话题路由'),
-            data.topics.length === 0
-              ? h('p', { className: 'assistant-policy-note' }, '未配置话题路由。')
-              : h('ul', { className: 'assistant-role-list assistant-channel-topics' }, data.topics.map((topic) =>
-                h('li', { key: topic.chatId + '/' + (topic.threadId ?? '1'), className: 'assistant-role-card' },
-                  h('div', { className: 'assistant-role-summary' },
-                    h('div', { className: 'assistant-role-title' },
-                      h('h4', null, topic.name ?? (topic.threadId && topic.threadId !== '1' ? '话题 ' + topic.threadId : 'General')),
-                      h('code', null, topic.chatId + ' / ' + (topic.threadId ?? '1')),
-                      h('p', { className: 'assistant-policy-note' },
-                        topic.role ? '角色 ' + topic.role : topic.preset ? '预设 ' + topic.preset : '使用默认角色')))))),
-            h('p', { className: 'assistant-policy-note' }, '修改 DSH_TELEGRAM_STREAMING 或 Telegram settings.json 后重启服务。'))
-      );
-    }
-
-    function WecomSettingsOverview({ onAbsent }) {
-      const [data, setData] = useState(null);
-      const [error, setError] = useState(null);
-      const [absent, setAbsent] = useState(false);
-      const [attempt, setAttempt] = useState(0);
-      const [saving, setSaving] = useState('');
-      const [feedback, setFeedback] = useState(null);
-      const report = useRef(onAbsent);
-      report.current = onAbsent;
-      useEffect(() => {
-        const controller = new AbortController();
-        (async () => {
-          const response = await fetch('/assistant-settings/wecom', { signal: controller.signal });
-          if (response.status === 404) {
-            // 一个企业微信实例都没启用：后端不注册路由，卡片整体隐藏。
-            if (!controller.signal.aborted) { setAbsent(true); report.current?.(true); }
-            return;
-          }
-          if (!response.ok) throw new Error('暂时无法读取企业微信状态。');
-          const overview = await response.json();
-          if (!controller.signal.aborted) { setAbsent(false); report.current?.(false); setData(overview); }
-        })().catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
-        return () => controller.abort();
-      }, [attempt]);
-      if (absent) return null;
-
-      async function changeReply(entry, change) {
-        setSaving(entry.instance);
-        setFeedback(null);
-        try {
-          const response = await fetch('/assistant-settings/wecom', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ instance: entry.instance, revision: entry.streaming.revision, ...change })
-          });
-          const updated = await response.json();
-          if (!response.ok) {
-            if (response.status === 409) setAttempt((value) => value + 1);
-            throw new Error(updated.error ?? '无法保存回复展示');
-          }
-          setData(updated);
-          setFeedback({ text: '已保存，从下一条消息起生效。', error: false });
-        } catch (failure) {
-          setFeedback({ text: failure.message, error: true });
-        } finally {
-          setSaving('');
-        }
-      }
-
-      async function changeFormat(entry, msgFormat) {
-        setSaving(entry.instance);
-        setFeedback(null);
-        try {
-          const response = await fetch('/assistant-settings/wecom', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ instance: entry.instance, revision: entry.msgFormat.revision, msgFormat })
-          });
-          const updated = await response.json();
-          if (!response.ok) {
-            if (response.status === 409) setAttempt((value) => value + 1);
-            throw new Error(updated.error ?? '无法保存消息格式');
-          }
-          setData(updated);
-          setFeedback({ text: '已保存，从下一条消息起生效。', error: false });
-        } catch (failure) {
-          setFeedback({ text: failure.message, error: true });
-        } finally {
-          setSaving('');
-        }
-      }
-
-      const replyModes = { off: '仅终稿', status: '显示进度', stream: '流式正文' };
-      const formatLabels = { text: '纯文本', markdown: 'Markdown 子集' };
-      const modes = { simulated: '本地模拟', wecom: '企业微信应用回调', bot: '智能机器人长连接', bridge: '桥接进程' };
-      const states = {
-        starting: '正在启动', connected: '长连接已连接', disconnected: '长连接已断开',
-        listening: '入站回调监听中', ready: '已就绪', error: '配置或启动失败', disabled: '已停用'
-      };
-      // 同进程可能有多个实例（wecom 回调 + bot-chat 长连接）：一次全列出来，
-      // 只显示默认实例会让另一个实例的断线/失败在控制台里完全隐形。
-      const list = Array.isArray(data?.instances) && data.instances.length > 0 ? data.instances : data ? [data] : [];
-      const stateOf = (/** @type {any} */ entry) => {
-        const health = entry?.health ?? {};
-        return {
-          ok: health.ok === true,
-          label: (health.state === 'disabled' ? '' : health.ok ? '正常 · ' : '异常 · ') + (states[health.state] ?? health.state ?? '未知'),
-          detail: typeof health.detail === 'string' ? health.detail : ''
-        };
-      };
-      return h('div', { className: 'assistant-policy' },
-        h('div', { className: 'assistant-policy-heading' },
-          h('div', null, h('h3', null, '企业微信'),
-            h('p', { className: 'assistant-policy-note' }, '查看各实例的连接，调整智能机器人的回复展示与自建应用的消息格式。')),
-          data ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
-            onClick: () => setAttempt((value) => value + 1) }, '刷新状态') : null),
-        feedback ? h('p', { role: feedback.error ? 'alert' : 'status',
-          className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-note' }, feedback.text) : null,
-        !data ? error
-          ? h('div', { className: 'assistant-policy-placeholder', role: 'alert' },
-            h('p', null, error),
-            h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick() { setError(null); setAttempt(attempt + 1); } }, '重新载入'))
-          : h('p', { className: 'assistant-policy-placeholder', role: 'status' }, '正在读取通道状态…')
-          : h('div', { className: 'assistant-policy' },
-            ...list.map((/** @type {any} */ entry) => {
-              const status = stateOf(entry);
-              return h('div', { key: entry.instance, className: 'assistant-policy' },
-                h('h4', { className: 'assistant-channel-heading' }, '实例 ' + entry.instance),
-                h('dl', { className: 'assistant-task-card assistant-channel-details' },
-                  h('dt', null, '模式'), h('dd', null, modes[entry.mode] ?? '未启用'),
-                  entry.modeSource ? h('dt', null, '模式来源') : null,
-                  entry.modeSource ? h('dd', null, h('code', null, entry.modeSource)) : null,
-                  h('dt', null, '账号'), h('dd', null, entry.account),
-                  h('dt', null, '白名单成员'), h('dd', null, String(entry.allowedUserCount) + ' 人'),
-                  h('dt', null, '连接状态'), h('dd', null, status.label),
-                  h('dt', null, '回复展示'), h('dd', null, replyModes[entry.streaming?.mode] ?? '仅终稿'),
-                  entry.streaming?.source ? h('dt', null, '展示来源') : null,
-                  entry.streaming?.source ? h('dd', null, entry.streaming.source) : null,
-                  entry.msgFormat ? h('dt', null, '消息格式') : null,
-                  entry.msgFormat ? h('dd', null, (formatLabels[entry.msgFormat.value] ?? entry.msgFormat.value)
-                    + (entry.msgFormat.source ? ' · ' + entry.msgFormat.source : '')) : null),
-                status.detail ? h('p', { className: 'assistant-policy-note' }, status.detail) : null,
-                ...((entry.notes ?? []).map((note) => h('p', { key: note, className: 'assistant-policy-note' }, note))),
-                entry.streaming?.supported ? h('div', { className: 'assistant-task-card' },
-                  h('div', { className: 'assistant-policy-actions' },
-                    field('调整回复展示 · ' + entry.instance, h('select', {
-                      value: entry.streaming.mode, disabled: saving !== '',
-                      onChange: (event) => void changeReply(entry, { mode: event.target.value })
-                    }, ...Object.entries(replyModes).map(([key, label]) => h('option', { key, value: key }, label)))),
-                    entry.streaming.override || entry.streaming.thinkingOverride
-                      ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
-                        onClick: () => void changeReply(entry, { mode: null, showThinking: null }) }, '恢复部署默认') : null),
-                  h('label', { className: 'assistant-task-toggle' },
-                    h('input', { type: 'checkbox', checked: entry.streaming.showThinking, disabled: saving !== '',
-                      onChange: (event) => void changeReply(entry, { showThinking: event.target.checked }) }),
-                    h('span', null, '显示思考与进度提示')),
-                  h('p', { className: 'assistant-policy-note' }, '关闭后等待正文。模型推理强度在 DeepSeek Harness 中设置。')) : null,
-                entry.msgFormat?.supported ? h('div', { className: 'assistant-task-card' },
-                  h('div', { className: 'assistant-policy-actions' },
-                    field('出站消息格式 · ' + entry.instance, h('select', {
-                      value: entry.msgFormat.value, disabled: saving !== '',
-                      onChange: (event) => void changeFormat(entry, event.target.value)
-                    }, ...Object.entries(formatLabels).map(([key, label]) => h('option', { key, value: key }, label)))),
-                    entry.msgFormat.override
-                      ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving !== '',
-                        onClick: () => void changeFormat(entry, null) }, '恢复部署默认') : null),
-                  h('p', { className: 'assistant-policy-note' },
-                    'markdown 只支持企业微信的子集语法（标题、加粗、链接、列表），微信插件里看不到；默认 text 兼容插件。')) : null);
-            }),
-            h('p', { className: 'assistant-policy-note' }, '连接模式、凭据和端口通过部署配置重启生效。'))
-      );
-    }
-
-    const entryFieldNames = { anchor: '引用原输入', typing: '正在输入', trigger: '群聊触发', reply: '正文回复', progress: '思考与进度提示', steps: '工作步骤详略',
-      replies: '保留哪些回复', usage: '回合用量', input: '繁忙时发送' };
-    const entryValueNames = { final: '仅最终', stream: '流式正文', status: '进度与终稿',
-      first: '仅首段', legacy: '兼容原有触发', mention: '点名或回复机器人', on: '开启', off: '关闭', compact: '简洁', standard: '标准', detailed: '详细',
-      all: '全部阶段回复', queue: '排队', steer: '插话' };
-
-    function EntrySettings() {
-      const [data, setData] = useState(null);
-      const [selected, setSelected] = useState('');
-      const [bindingKey, setBindingKey] = useState('');
-      const [sessionId, setSessionId] = useState('');
-      const [saving, setSaving] = useState(false);
-      const [feedback, setFeedback] = useState(null);
-      const path = '/assistant-settings/entries';
-      useEffect(() => {
-        const controller = new AbortController();
-        fetch(path, { signal: controller.signal }).then(async (response) => {
-          if (!response.ok) throw new Error('暂时无法读取入口设置。');
-          const next = await response.json();
-          if (!controller.signal.aborted) setData(next);
-        }).catch((error) => {
-          if (!controller.signal.aborted) setFeedback({ error: true, text: error.message });
-        });
-        return () => controller.abort();
-      }, []);
-      const current = data?.entries.find((entry) => entry.key === selected) ?? data?.entries[0];
-
-      const binding = current?.bindings.find((item) => item.key === bindingKey) ?? current?.bindings[0];
-
-      async function save(changes, attach = false) {
-        setSaving(true);
-        setFeedback(null);
-        try {
-          const body = attach ? { key: binding.key, previous: binding.sessionId, sessionId: sessionId.trim() } :
-            { revision: current.revision, changes };
-          const response = await fetch(path, { method: attach ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ route: current.route, ...body }) });
-          const next = await response.json();
-          if (response.status === 409) {
-            const fresh = await fetch(path);
-            if (fresh.ok) setData(await fresh.json());
-          }
-          if (!response.ok) throw new Error(next.error ?? '保存入口设置失败。');
-          setData(next);
-          if (attach) setSessionId('');
-          setFeedback({ error: false, text: attach ? '已接入该会话。' : '已保存，从下一条消息起生效。' });
-        } catch (error) {
-          setFeedback({ error: true, text: error.message });
-        } finally {
-          setSaving(false);
-        }
-      }
-
-      return h('section', { className: 'assistant-policy' },
-        h('div', { className: 'assistant-policy-heading' }, h('h3', null, '聊天与话题设置')),
-        feedback ? h('p', { className: feedback.error ? 'assistant-policy-error' : 'assistant-policy-success',
-          role: feedback.error ? 'alert' : 'status' }, feedback.text) : null,
-        current === undefined ? h('p', { className: 'assistant-policy-note' }, data ? '暂无会话入口。' : '正在读取会话入口…') :
-          h('div', { className: 'assistant-task-card' },
-            field('当前入口', h('select', { value: current.key, disabled: saving, onChange: (event) => {
-              setSelected(event.target.value);
-              setBindingKey('');
-              setSessionId('');
-              setFeedback(null);
-            } }, ...data.entries.map(({ key, route }) => h('option', { value: key, key },
-              [route.channel, route.account, route.chatId, route.threadId && 'Topic ' + route.threadId].filter(Boolean).join(' / '))))),
-            h('div', { className: 'assistant-role-fields' }, ...Object.entries(data.fields).filter(([name]) => current.route.channel === 'telegram' || !['typing', 'trigger', 'anchor'].includes(name)).map(([name, choices]) =>
-              field(entryFieldNames[name] + ' · ' + current.source[name], h('select', {
-                value: current.source[name] === '入口覆盖' ? current.policy[name] : '',
-                disabled: saving || !data.writable, onChange: (event) => void save({ [name]: event.target.value || null })
-              }, h('option', { value: '' }, '使用默认（' + (entryValueNames[current.policy[name]] ?? current.policy[name]) + '）'),
-              ...(name === 'reply' ? current.supported : choices).map((value) =>
-                h('option', { key: value, value }, name === 'trigger' && value === 'all' ? '授权成员直接对话' : name === 'anchor' && value === 'all' ? '每段引用' : entryValueNames[value] ?? value)))))),
-            h('div', { className: 'assistant-policy-actions' },
-              h('p', { className: 'assistant-policy-note' }, '实际正文模式 · ' + entryValueNames[current.effectiveReply]),
-              Object.values(current.source).includes('入口覆盖') ? h(Button, { type: 'button', variant: 'outline', size: 'sm',
-                disabled: saving || !data.writable, onClick: () => void save(null) }, '清除入口覆盖') : null),
-            binding === undefined ? null : h('details', { className: 'assistant-role-card' },
-              h('summary', { className: 'assistant-role-summary' }, '接入已有 Harness 会话'),
-              h('div', { className: 'assistant-role-detail' },
-                field('当前会话绑定', h('select', { value: binding.key, disabled: saving,
-                  onChange: (event) => setBindingKey(event.target.value) },
-                ...current.bindings.map((item) => h('option', { key: item.key, value: item.key },
-                  [item.userId, item.sessionId].filter(Boolean).join(' / '))))),
-                binding.memoryLabel ? h('p', { className: 'assistant-policy-note assistant-field-wide' }, '当前记忆范围 · ' + binding.memoryLabel) : null,
-                field('目标会话 ID', h('input', { value: sessionId, disabled: saving,
-                  onChange: (event) => setSessionId(event.target.value) })),
-                h('p', { className: 'assistant-policy-note' }, '接入同一工作区内尚未绑定的空闲根会话。'),
-                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: saving || !sessionId.trim(),
-                  onClick: () => void save(null, true) }, '接入会话')))));
-
-    }
-
-    // 消息通道页签：按"有没有配置"决定显示哪几张卡片，都不存在时给一句说明而不是留白。
-    function ChannelSettingsPanel({ data, onSaved, placeholder }) {
-      const [present, setPresent] = useState({ telegram: true, wecom: true });
-      const mark = (/** @type {'telegram'|'wecom'} */ key) => (/** @type {boolean} */ absent) => {
-        setPresent((current) => (current[key] === !absent ? current : { ...current, [key]: !absent }));
-      };
-      const anyPresent = present.telegram || present.wecom;
-      return h('div', { className: 'assistant-policy' },
-        h(TelegramSettingsOverview, { onAbsent: mark('telegram') }),
-        h(WecomSettingsOverview, { onAbsent: mark('wecom') }),
-        anyPresent ? h(EntrySettings) : null,
-        data ? h(RoleBindingSettings, { initial: data, onSaved }) : placeholder,
-        anyPresent
-          ? null
-          : h('p', { className: 'assistant-policy-note' },
-            '尚未配置任何消息通道。在实例环境文件里设置 TELEGRAM_BOT_TOKEN 或 DSH_WECOM_MODE 后重启服务。'));
-    }
-
     const bindingDraft = (data) => (data.bindings ?? []).map((row, index) => ({ ...row, key: String(index) }));
     const normalizeBindings = (rows) => rows.map(({ channel, account, chatId, threadId, roleId, mode }) => ({
       channel: channel.trim(), account: account.trim(), ...(chatId?.trim() ? { chatId: chatId.trim() } : {}),
-      ...(channel.trim() === 'telegram' && threadId?.trim() ? { threadId: threadId.trim() } : {}), roleId, mode
+      ...(threadId?.trim() ? { threadId: threadId.trim() } : {}), roleId, mode
     }));
 
     function RoleBindingSettings({ initial, onSaved }) {
@@ -893,16 +516,15 @@ window.__ModuleLoader__.load({
             saved.bindingOverrides ? h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working || dirty || editor.status?.stale,
               onClick: () => save(null) }, '恢复 Profile 配置') : null,
             h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: working, onClick: () =>
-              editor.change([...draft, { key: 'new:' + ++sequence.current, channel: 'telegram', account: 'default', roleId: 'default', mode: 'fixed' }])
+              editor.change([...draft, { key: 'new:' + ++sequence.current, channel: 'telegram', account: '', roleId: 'default', mode: 'fixed' }])
             }, '新增绑定'))),
         h('fieldset', { className: 'assistant-role-list', disabled: working, 'aria-label': '角色入口绑定' },
-          draft.length === 0 ? h('p', { className: 'assistant-policy-note' }, '暂无统一绑定，使用通道原有规则。') : null,
+          draft.length === 0 ? h('p', { className: 'assistant-policy-note' }, '暂无绑定，使用默认角色。') : null,
           draft.map((row) => {
             const update = (key, value) => editor.change(draft.map((item) => item.key === row.key ? { ...item, [key]: value } : item));
             const input = (key, placeholder, required = false) => h('input', { value: row[key] ?? '', placeholder, required,
               onChange: (event) => update(key, event.target.value) });
             const select = (key, choices) => h('select', { value: row[key], onChange: (event) => update(key, event.target.value) }, choices);
-            const telegram = row.channel.trim() === 'telegram';
             const missing = !roles.some((role) => role.id === row.roleId);
             return h('article', { className: 'assistant-role-card', key: row.key },
               h('div', { className: 'assistant-role-summary' },
@@ -911,10 +533,10 @@ window.__ModuleLoader__.load({
                   'aria-label': '移除入口 ' + row.channel + ' ' + (row.chatId ?? '实例'),
                   onClick: () => editor.change(draft.filter((item) => item.key !== row.key)) }, '移除')),
               h('div', { className: 'assistant-role-detail' }, h('div', { className: 'assistant-role-fields' },
-                field('通道实例', input('channel', 'telegram 或企微实例名', true)),
-                field('账号', input('account', 'default', true)),
-                field('聊天 ID', input('chatId', telegram ? '-1001234567890' : '留空时匹配整个实例', telegram)),
-                telegram ? field('Topic ID', input('threadId', 'General 为 1', true)) : null,
+                field('连接器平台', input('channel', 'telegram、wecom 等', true)),
+                field('机器人 App ID', input('account', 'DSH IM 连接器的 App ID', true)),
+                field('聊天 ID', input('chatId', '留空时匹配整个机器人')),
+                field('话题 / 线程 ID', input('threadId', '留空时匹配整个聊天')),
                 field('角色', select('roleId', [
                   missing ? choice(row.roleId, row.roleId + '（角色不存在）') : null,
                   ...roles.map((role) => choice(role.id, role.name ?? role.id))
@@ -922,6 +544,201 @@ window.__ModuleLoader__.load({
                 field('模式', select('mode', [choice('fixed', '固定角色'), choice('default', '默认角色，允许切换')])))));
           })),
         h(PolicyActions, { editor, dirty }));
+    }
+
+    const entryNames = {reply:'正文回复',progress:'进度提示',typing:'正在输入',anchor:'引用原输入',
+      steps:'步骤详略',replies:'保留的回复',usage:'本轮用量',input:'繁忙时发送'};
+    const entryValues = {final:'仅终稿',status:'进度与终稿',stream:'流式正文',on:'开启',off:'关闭',
+      first:'仅首段',compact:'简洁',standard:'标准',detailed:'详细',queue:'排队',steer:'插话',inject:'仅注入'};
+    const entryLabel = (field,value) => value === 'all' ? (field === 'anchor' ? '每段引用' : '全部阶段回复')
+      : entryValues[value] ?? value;
+
+    function TelegramTopics() {
+      const [entries,setEntries] = useState(null);
+      const [selected,setSelected] = useState('');
+      const [name,setName] = useState('');
+      const [working,setWorking] = useState(false);
+      const [status,setStatus] = useState(null);
+      const requestId = useRef(null);
+      const current = entries?.find(row=>row.id===selected);
+      const endpoint = '/assistant-settings/telegram-topics';
+
+      async function load() {
+        setWorking(true);
+        setStatus(null);
+        try {
+          const response = await fetch(endpoint);
+          const data = await response.json().catch(()=>null);
+          if (!response.ok || !Array.isArray(data?.entries)) {
+            throw Error(data?.error ?? (response.status===404 ? '尚未加载 Telegram 连接器。' : '暂时无法读取话题。'));
+          }
+          setEntries(data.entries);
+          if (!data.entries.some(row=>row.id===selected)) setSelected('');
+        } catch (error) {
+          setEntries(null);
+          setStatus({error:true,text:error.message});
+        } finally { setWorking(false); }
+      }
+
+      async function create() {
+        setWorking(true);
+        setStatus(null);
+        try {
+          requestId.current ??= crypto.randomUUID();
+          const response = await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({id:selected,name:name.trim(),requestId:requestId.current})});
+          const data = await response.json().catch(()=>null);
+          if (!response.ok || !Array.isArray(data?.topics)) {
+            setEntries(null);
+            setStatus({error:true,text:data?.error ?? '结果未确认，请先检查 Telegram 话题列表。'});
+            return;
+          }
+          setEntries(entries.map(row=>row.id===selected ? {...row,topics:data.topics} : row));
+          setStatus({error:!data.confirmed,text:data.message});
+          if (data.confirmed) { requestId.current=null; setName(''); }
+        } catch {
+          setEntries(null);
+          setStatus({error:true,text:'结果未确认，请核对 Telegram 话题列表并刷新。'});
+        } finally { setWorking(false); }
+      }
+
+      return h('details',{className:'assistant-task-card',onToggle:event=>{
+        if (event.currentTarget.open && !entries && !working) void load();
+      }},
+        h('summary',null,'Telegram 私聊话题'),
+        h('div',{className:'assistant-policy-actions'},
+          h('p',{className:'assistant-policy-note'},'仅列出当前可写的机器人私聊和本助手记录过的话题。'),
+          h(Button,{type:'button',size:'sm',variant:'outline',disabled:working,onClick:()=>void load()},'刷新话题')),
+        status ? h('p',{role:status.error?'alert':'status',className:status.error?'assistant-policy-error':'assistant-policy-success'},status.text) : null,
+        entries?.length ? field('选择机器人和私聊',h('select',{value:selected,disabled:working,onChange:event=>{
+          setSelected(event.target.value);setStatus(null);setName('');requestId.current=null;
+        }},choice('','请选择私聊'),...entries.map(row=>choice(row.id,row.bot+' / '+row.chatId))))
+          : entries ? h('p',{className:'assistant-policy-note'},'暂无入口。请先在已启用的 Telegram 机器人私聊中发送消息。') : null,
+        current ? h('div',{className:'assistant-policy'},
+          h('p',{className:'assistant-policy-note'},current.hasTopics===null ? '暂时无法确认话题能力，请刷新。'
+            : current.hasTopics ? '已启用。创建后可在「入口绑定」中按机器人 App ID、聊天 ID 和话题 ID 指定角色。'
+              : '请在 BotFather 的 Threads Settings 启用私聊话题后刷新。'),
+          field('话题名称',h('input',{value:name,maxLength:80,disabled:working || !current.hasTopics,onChange:event=>{
+            setName(event.target.value);setStatus(null);requestId.current=null;
+          }})),
+          h(Button,{type:'button',size:'sm',disabled:working || !current.hasTopics || !name.trim(),
+            onClick:()=>void create()},'创建话题'),
+          ...current.topics.map(({id,name},i)=>h('p',{className:'assistant-policy-note',key:i},
+            name+' · '+(id==='pending' ? '待核对' : '话题 ID '+id)))) : null);
+    }
+
+    function AdoptRoot({entry}) {
+      const [lanes,setLanes]=useState(null);
+      const [lane,setLane]=useState('');
+      const [target,setTarget]=useState('');
+      const [confirmed,setConfirmed]=useState(false);
+      const [working,setWorking]=useState(false);
+      const [status,setStatus]=useState(null);
+      const selected=lanes?.find(row=>row.id===lane);
+      const address=[entry.bot,entry.chatId,entry.threadId ? '话题 '+entry.threadId : '主聊天'].join(' / ');
+
+      async function submit(save) {
+        setWorking(true);
+        setStatus(null);
+        setConfirmed(false);
+        try {
+          const response=await fetch('/assistant-settings/entries',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({id:entry.id,revision:entry.revision,...(save ? {lane,target:target.trim(),confirmed:selected.group?'group':true} : {})})});
+          const data=await response.json().catch(()=>null);
+          if (!response.ok || (save ? data?.sessionId!==target.trim() : !Array.isArray(data?.lanes)))
+            throw Error(data?.error ?? '未确认接入，请刷新并核对会话。');
+          setLane('');
+          setLanes(save ? null : data.lanes);
+          if (save) {
+            setTarget('');
+            setStatus({text:'已接入原会话 '+data.sessionId+'。下一条消息将在此会话继续。'});
+          }
+        } catch (error) {
+          setLanes(null);
+          setStatus({error:true,text:error.message});
+        } finally { setWorking(false); }
+      }
+      return h('details',{className:'assistant-task-card',onToggle:event=>{
+        if (event.currentTarget.open && !working) void submit(false);
+      }},
+        h('summary',null,'接入已有 Harness 根会话'),
+        h('p',{className:'assistant-policy-note'},'目标入口：'+address+'。选择同一工作区、角色和预设的空闲 Web 会话。原会话的历史、DSH 权限及已记住的审批会继续生效，请先核对。'),
+        status ? h('p',{role:status.error?'alert':'status',className:status.error?'assistant-policy-error':'assistant-policy-success'},status.text) : null,
+        lanes?.length ? field('选择发送者、角色和当前会话',h('select',{value:lane,disabled:working,onChange:event=>{
+          setLane(event.target.value);setTarget('');setConfirmed(false);
+        }},choice('','请选择'),...lanes.map(row=>choice(row.id,[row.sender,row.role,row.previous].join(' / ')))))
+          : lanes ? h('p',{className:'assistant-policy-note'},'暂无可接入的空闲入口。请检查连接和未完成工作。') : null,
+        selected ? field('Web 根会话 ID',h('input',{value:target,disabled:working,maxLength:128,onChange:event=>{
+          setTarget(event.target.value);setConfirmed(false);
+        }})) : null,
+        selected && target.trim() ? h('label',{className:'assistant-task-toggle'},
+          h('input',{type:'checkbox',checked:confirmed,disabled:working,onChange:event=>setConfirmed(event.target.checked)}),
+          '确认让 '+selected.sender+' 在 '+address+' 使用该会话上下文。'+(selected.group ? '回复对群内成员可见。' : '')) : null,
+        h('div',{className:'assistant-policy-actions'},
+          h(Button,{type:'button',size:'sm',variant:'outline',disabled:working,onClick:()=>void submit(false)},'刷新会话入口'),
+          h(Button,{type:'button',size:'sm',disabled:working || !selected || !target.trim() || !confirmed,
+            onClick:()=>void submit(true)},'接入原会话')));
+    }
+
+    function EntrySettings() {
+      const [data,setData] = useState(null);
+      const [selected,setSelected] = useState('');
+      const [working,setWorking] = useState(false);
+      const [status,setStatus] = useState(null);
+      const current = data?.entries.find(entry => entry.id === selected) ?? data?.entries[0];
+
+      async function request(changes,signal) {
+        setWorking(true);
+        setStatus(null);
+        try {
+          const response = await fetch('/assistant-settings/entries', changes === undefined ? {signal} : {
+            method:'PUT', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({id:current.id,revision:current.revision,changes})
+          });
+          const result = await response.json().catch(() => null);
+          if (!response.ok || !Array.isArray(result?.entries)) throw new Error(result?.error ?? '暂时无法确认消息展示设置。');
+          if (signal?.aborted) return;
+          setData(result);
+          if (changes !== undefined) setStatus({text:'已保存，从下一条消息起生效。'});
+        } catch (error) {
+          if (!signal?.aborted) setStatus({error:true,text:error.message});
+        } finally {
+          if (!signal?.aborted) setWorking(false);
+        }
+      }
+
+      useEffect(() => {
+        const controller = new AbortController();
+        void request(undefined,controller.signal);
+        return () => controller.abort();
+      }, []);
+
+      const disabled = working || !!status?.error;
+      return h('section',{className:'assistant-policy'},
+        h('div',{className:'assistant-policy-heading'},
+          h('h3',null,'聊天与话题设置'),
+          h(Button,{type:'button',size:'sm',variant:'outline',disabled:working,onClick:()=>void request()},'重新载入')),
+        h('p',{className:'assistant-policy-note'},'修改后立即保存，与 /display 和 /input 共用。设置作用于此机器人、聊天和话题内的所有角色与成员。'),
+        status ? h('p',{className:status.error ? 'assistant-policy-error' : 'assistant-policy-success',
+          role:status.error ? 'alert' : 'status'},status.text) : null,
+        current ? h('div',{className:'assistant-task-card'},
+          field('选择消息入口',h('select',{value:current.id,disabled,onChange:event=>{
+            setSelected(event.target.value);setStatus(null);
+          }},...data.entries.map(row=>choice(row.id,[row.bot,row.chatId,row.threadId ? '话题 '+row.threadId : '主聊天'].join(' / '))))),
+          h('div',{className:'assistant-role-fields'},...current.controls.map(({field:name,values,fallback,override})=>
+            h(SettingsField,{key:name,label:entryNames[name],control:h('select',{value:override ?? '',disabled,
+              onChange:event=>void request({[name]:event.target.value || null})},
+              choice('','使用默认（'+entryLabel(name,fallback)+'）'),
+              override && !values.includes(override) ? h('option',{disabled:true,value:override},'当前不可用：'+entryLabel(name,override)) : null,
+              ...values.map(value=>choice(value,entryLabel(name,value))))}))),
+          h('div',{className:'assistant-policy-actions'},
+            h('p',{className:'assistant-policy-note'},current.controls.length===1 ? '此入口未启用可写的助手终稿，仅可设置输入方式。'
+              : current.preview ? '进度和流式正文取决于平台及本次回复能力。仅保留终稿时，正文等待回合完成。' : '此入口不支持流式正文或步骤预览。'),
+            current.controls.some(item=>item.override!==null) ? h(Button,{type:'button',variant:'outline',size:'sm',
+              disabled,onClick:()=>void request(null)},'恢复本页默认值') : null))
+          : !status ? h('p',{className:'assistant-policy-note',role:'status'},data ? '暂无可用入口。请先在已配置的机器人中发送消息。' : '正在读取入口…') : null,
+        data?.canAdopt && current && !disabled ? h(AdoptRoot,{key:current.id+current.revision,entry:current}) : null,
+        h(TelegramTopics));
     }
 
     function PersonalAssistantSettings() {
@@ -961,17 +778,18 @@ window.__ModuleLoader__.load({
         data ? h(AgentRoleSettings, { initial: data, onSaved: setData }) : placeholder,
         data ? h(AgentTaskSettings, { initial: data, onSaved: setData }) : placeholder,
         h(ModelFallbackSettings),
-        h(ChannelSettingsPanel, { data, onSaved: setData, placeholder })
+        data ? h(RoleBindingSettings, { initial: data, onSaved: setData }) : placeholder,
+        data ? h(EntrySettings) : placeholder
       ];
 
       const visible=panels.map((content,index)=>({content,label:allTabs[index],index})).filter(({index})=>
-        (index!==1 || data?.capabilities?.tasks!==false) && (index!==3 || data?.capabilities?.channels!==false));
+        (index !== 1 || data?.capabilities?.tasks !== false) && (index < 3 || data?.capabilities?.channels !== false));
       const tabs=visible.map(({label})=>label);
       const selected=Math.min(active,tabs.length-1);
       return h('section', { className: 'assistant-settings', 'aria-labelledby': prefix + '-title' },
         h('header', { className: 'assistant-settings-heading' },
           h('h2', { id: prefix + '-title' }, '个人助手'),
-          h('p', { className: 'assistant-policy-note' }, '管理当前 DSH Profile 的角色、任务、模型和通道。')
+          h('p', { className: 'assistant-policy-note' }, '管理角色、任务、模型与消息入口。机器人账号和准入规则请在 DSH 的 IM 连接器中设置。')
         ),
         h('div', { className: 'assistant-settings-tabs', role: 'tablist', 'aria-label': '个人助手设置' },
           tabs.map((label, index) => h('button', { key: label, type: 'button', role: 'tab',
@@ -1001,7 +819,7 @@ window.__ModuleLoader__.load({
     .assistant-settings-heading { display: grid; gap: 5px; }
     .assistant-settings-heading h2 { margin: 0; font-size: 24px; line-height: 32px; font-weight: 650; letter-spacing: -.025em; }
     .assistant-policy-note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
-    .assistant-settings-tabs { display: flex; align-items: stretch; gap: 4px; padding: 4px; width: fit-content; max-width: 100%;
+    .assistant-settings-tabs { display: flex; flex-wrap: wrap; align-items: stretch; gap: 4px; padding: 4px; width: fit-content; max-width: 100%;
       border: 1px solid var(--dsw-alias-settings-card-stroke); border-radius: 12px; background: var(--dsw-alias-bg-module-platform); }
     .assistant-settings-tabs button { padding: 0 15px; min-height: 36px; flex: 1 0 auto; border: 1px solid transparent;
       border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;
@@ -1040,11 +858,10 @@ window.__ModuleLoader__.load({
     .assistant-field input[aria-invalid=true] { border-color: var(--dsw-alias-state-error-primary); }
     .assistant-settings .assistant-role-remove { justify-self: start; color: var(--dsw-alias-state-error-primary); }
     .assistant-task-card { padding: 14px; gap: 14px; }
-    .assistant-channel-details { grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
-    .assistant-channel-details dt { color: var(--dsw-alias-label-secondary); }
-    .assistant-channel-details dd, .assistant-channel-heading { margin: 0; overflow-wrap: anywhere; }
-    .assistant-channel-heading { font-size: 14px; font-weight: 600; }
-    .assistant-channel-topics { list-style: none; }
+    .assistant-task-details { grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
+    .assistant-task-details dt { color: var(--dsw-alias-label-secondary); }
+    .assistant-task-details dd, .assistant-task-heading { margin: 0; overflow-wrap: anywhere; }
+    .assistant-task-heading { font-size: 14px; font-weight: 600; }
     .assistant-task-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; width: fit-content; }
     .assistant-task-toggle input { margin: 0; inline-size: 16px; block-size: 16px; accent-color: var(--dsw-alias-brand-primary); }
     .assistant-task-duration { display: grid; grid-template-columns: minmax(70px, 120px) minmax(90px, 120px); gap: 10px; }

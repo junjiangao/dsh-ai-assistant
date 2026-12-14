@@ -1,5 +1,7 @@
 # 插件化架构演进设计与实施计划
 
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](upstream-alignment.md)和[安装指南](../install.md)为准。
+
 > 状态：**M1a–M4b 全部完成；阶段 PR #7–#13 已于 2026-12-03 依次合入 main**｜设计基线：`e23407d`｜实施起点：`5e70e4f`｜宿主基线：DSH `0.2.3-alpha.3`
 
 本文档基于 DeepSeek Harness（DSH，`@deepseek-ai/cordis` + `dsh-base` + `dsh-web-app`）的插件组合机制，重新审视 `dsh-ai-assistant` 现有代码结构，给出从「单体通道核心 + 硬编码组合补丁」向「细粒度单包即插件 + 显式扩展点 + 双组合（纯 Web / 全功能）自由拼装 + 通道热卸载/热重载」演进的目标架构与分阶段实施计划（M1a → M4b）。
@@ -312,7 +314,7 @@ M1a 为解除真实模块依赖，提前迁移了中性工作区函数、代理�
 
 ### M1b：开放 `channel-core` 扩展点与不可绕过的安全契约
 
-**状态：已完成。** 接口、权限口径与生命周期边界见 [消息通道扩展契约](../notes/channel-extension-contract.md)。
+**状态：已完成。** 接口、权限口径与生命周期边界见 消息通道扩展契约。
 - **范围**：
   1. 在 `channel-core` 新增 `registerCommand`、`registerCallback`、`registerInboundTransform`、`registerOutboundRouteResolver`，均返回带所有权 token 的幂等注销函数。
   2. `registerAdapter` 保留返回 `ChannelHost` 兼容层，补充 `host.unregister()`；支持适配器声明 `owners`（严格区分键缺失与显式 `[]`，不做并集扩权）。

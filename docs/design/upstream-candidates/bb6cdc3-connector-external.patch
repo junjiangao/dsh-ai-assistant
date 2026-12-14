@@ -1,0 +1,274 @@
+diff --git a/packages/experimental/im-connector/src/index.ts b/packages/experimental/im-connector/src/index.ts
+index d3cb7973..2914e897 100644
+--- a/packages/experimental/im-connector/src/index.ts
++++ b/packages/experimental/im-connector/src/index.ts
+@@ -6,7 +6,8 @@
+  * Contract:
+  * - **Records and secrets.** A bot record lives in the `im_connector` storage domain; its secret is the credential
+  *   record `im-connector/<bot id>` (`{ kind: 'grant', payload: { secret } }`). Creation writes the secret first and
+- *   removes it again when the record cannot be written; removal deletes the record first.
++ *   removes it again when the record cannot be written; removal deletes the record first. External records are
++ *   created separately with no local secret and never use the direct adapter.
+  * - **Admission.** Every enabled bot provides one rule (`id: im-connector:<bot id>`, `bot: <satori id>`) from its
+  *   `access`, whether or not its platform is registered, so messages it admitted before a restart find their rule.
+  * - **Running.** A bot runs while it is enabled and its platform is registered. Its adapter instance belongs to the
+@@ -214,16 +215,30 @@ export class ImConnector extends Service {
+    *   `conflict` when a bot of the same Satori id exists. Nothing is stored when it throws.
+    */
+   create(input: ImBotInput): Promise<ImBot> {
+-    return this.store(input)
++    return this.store(input, { external: false, secret: input.secret })
++  }
++
++  /**
++   * Register an independently managed platform connection without storing a credential in this host.
++   * Intended for owner-operated local configuration, not the ordinary create/provision RPC.
++   * Never converts an existing record or its credential. Withdrawal from the connector stops only its proxy.
++   */
++  createExternal(input: Omit<ImBotInput, 'secret'>): Promise<ImBot> {
++    return this.store(input, { external: true })
+   }
+
+   /** Store and start one bot; a `signal` aborted before the bot is stored withdraws it. */
+-  private store(input: ImBotInput, signal?: AbortSignal): Promise<ImBot> {
++  private store(input: Omit<ImBotInput, 'secret'>,
++    transport: { external: false; secret: string } | { external: true },
++    signal?: AbortSignal): Promise<ImBot> {
+     return this.enqueue(async () => {
+       signal?.throwIfAborted()
+       const registration = this.registrationOf(input.platform)
+-      if (!input.label.trim() || !input.appId.trim() || !input.secret) {
+-        throw new ImConnectorError('configuration', 'An IM connector bot requires a label, an application id and a secret.')
++      if (!input.label.trim() || !input.appId.trim() || (!transport.external && !transport.secret)) {
++        throw new ImConnectorError('configuration', 'An IM connector bot requires a label, an application id and a local secret for direct transport.')
++      }
++      if (transport.external && registration.platform.externalTransport === undefined) {
++        throw new ImConnectorError('unavailable', `IM connector platform ${input.platform} cannot attach to an external transport.`)
+       }
+       const options = input.options ?? {}
+       resolveOptions(registration.platform, options)
+@@ -237,16 +252,17 @@ export class ImConnector extends Service {
+       this.checkAccess(id, satoriId, input.access)
+       const bot: ImBot = {
+         id, platform: input.platform, label: input.label, appId: input.appId, satoriId, options,
++        ...transport.external ? { externalTransport: true } : {},
+         ...input.owner === undefined ? {} : { owner: input.owner },
+         enabled: input.enabled ?? true, access: input.access, createdAt: now, updatedAt: now,
+       }
+-      await this.writeSecret(id, input.secret)
++      if (!transport.external) await this.writeSecret(id, transport.secret)
+       try {
+         // The secret write may outlast the caller; a withdrawn run leaves no bot and removes the secret below.
+         signal?.throwIfAborted()
+         await domain.table('bots').put(id, bot)
+       } catch (error) {
+-        await this.deleteSecret(id)
++        if (!transport.external) await this.deleteSecret(id)
+         throw error
+       }
+       const entry: Entry = { bot, state: { kind: 'stopped' }, revision: 0 }
+@@ -301,10 +317,10 @@ export class ImConnector extends Service {
+     }
+     const admitted = request.admitOwner === true && owner !== undefined && !request.access.users.includes(owner)
+     return await this.store({
+-      platform: request.platform, label: request.label, appId: provisioned.appId, secret: provisioned.secret,
++      platform: request.platform, label: request.label, appId: provisioned.appId,
+       options: { ...requested, ...provisioned.options }, owner: provisioned.owner, enabled: request.enabled,
+       access: admitted ? { ...request.access, users: [...request.access.users, owner] } : request.access,
+-    }, signal)
++    }, { external: false, secret: provisioned.secret }, signal)
+   }
+
+   /**
+@@ -330,12 +346,17 @@ export class ImConnector extends Service {
+   async check(id: ImBotId, signal?: AbortSignal): Promise<ImBotReadiness> {
+     const { bot } = this.require(id)
+     const { platform, controller } = this.registrationOf(bot.platform)
++    const checked = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
++    if (bot.externalTransport === true) {
++      const external = platform.externalTransport
++      if (external?.check === undefined) return { kind: 'unknown', error: 'The external transport does not report readiness.' }
++      return await external.check(bot, resolveOptions(platform, bot.options), checked)
++    }
+     if (platform.check === undefined) {
+       return { kind: 'unknown', error: `IM connector platform ${platform.id} does not inspect applications.` }
+     }
+     const options = resolveOptions(platform, bot.options)
+     const secret = await this.readSecret(id)
+-    const checked = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
+     return await platform.check(bot, options, secret, checked)
+   }
+
+@@ -364,7 +385,7 @@ export class ImConnector extends Service {
+       if (patch.access !== undefined) this.checkAccess(id, next.satoriId, next.access)
+       await this.domainOf().table('bots').put(id, next)
+       entry.bot = next
+-      if (patch.options !== undefined) entry.revision += 1
++      if (patch.options !== undefined || (next.externalTransport === true && patch.access !== undefined)) entry.revision += 1
+       if (patch.access !== undefined || patch.enabled !== undefined) this.provideSource(entry)
+       await this.reconcile(entry)
+       return next
+@@ -380,6 +401,9 @@ export class ImConnector extends Service {
+   setSecret(id: ImBotId, secret: string): Promise<void> {
+     return this.enqueue(async () => {
+       const entry = this.require(id)
++      if (entry.bot.externalTransport === true) {
++        throw new ImConnectorError('configuration', 'Rotate this bot’s credential at its external transport.')
++      }
+       if (!secret) throw new ImConnectorError('configuration', 'An IM connector bot requires a secret.')
+       await this.writeSecret(id, secret)
+       entry.revision += 1
+@@ -400,7 +424,7 @@ export class ImConnector extends Service {
+       await domain.table('bots').delete(id)
+       this.entries.delete(id)
+       entry.withdraw?.()
+-      await this.deleteSecret(id)
++      if (entry.bot.externalTransport !== true) await this.deleteSecret(id)
+     })
+   }
+
+@@ -485,22 +509,35 @@ export class ImConnector extends Service {
+       entry.state = { kind: 'conflict' }
+       return
+     }
++    const { platform, controller } = registration
++    const external = bot.externalTransport === true ? platform.externalTransport : undefined
++    if (bot.externalTransport === true && external === undefined) {
++      entry.state = { kind: 'unavailable' }
++      return
++    }
+     let config: unknown
+     try {
+-      const secret = await this.readSecret(bot.id)
+-      config = registration.platform.adapterConfig(bot, resolveOptions(registration.platform, bot.options), secret)
++      const options = resolveOptions(platform, bot.options)
++      config = external === undefined
++        ? platform.adapterConfig(bot, options, await this.readSecret(bot.id))
++        : await external.configure(bot, options, controller.signal)
++      controller.signal.throwIfAborted()
+     } catch (error) {
+       entry.state = { kind: 'failed', error: messageOf(error) }
+       return
+     }
+     entry.state = { kind: 'starting' }
+     this.changed()
+-    const fiber = registration.ctx.plugin(registration.platform.adapter, config)
++    const fiber = registration.ctx.plugin(external?.adapter ?? platform.adapter, config)
+     entry.run = { fiber, revision: entry.revision, registration }
+     try {
+       await fiber.await()
++      if (external !== undefined && !this.home.bots.some(candidate => candidate.id === bot.satoriId)) {
++        throw new ImConnectorError('configuration', `External transport proxy did not mount ${bot.satoriId}.`)
++      }
+       entry.state = { kind: 'running', status: undefined }
+     } catch (error) {
++      if (external !== undefined) await this.stop(entry)
+       entry.state = { kind: 'failed', error: messageOf(error) }
+     }
+   }
+diff --git a/packages/experimental/im-connector/src/state.ts b/packages/experimental/im-connector/src/state.ts
+index 3a806461..b2075ed9 100644
+--- a/packages/experimental/im-connector/src/state.ts
++++ b/packages/experimental/im-connector/src/state.ts
+@@ -19,6 +19,7 @@ const dispatchSchema = z.object({
+ const botSchema = z.object({
+   id: storedBotId,
+   platform: z.string(),
++  externalTransport: z.exactOptional(z.literal(true)),
+   label: z.string(),
+   appId: z.string(),
+   satoriId: z.string(),
+@@ -35,7 +36,9 @@ const botSchema = z.object({
+
+ /** The `im_connector` storage domain. */
+ export const connectorDomain = defineDomain({
+-  name: 'im_connector', version: 1,
++  // A v1 reader would ignore the external-transport flag. Read old records, but do not let a
++  // stock host interpret a record written by this variant as a direct credential-backed bot.
++  name: 'im_connector', version: 2, compatibleVersions: [1],
+   tables: {
+     bots: domainTable<ImBotId, ImBot>(botSchema),
+   },
+diff --git a/packages/experimental/im-connector/src/types.ts b/packages/experimental/im-connector/src/types.ts
+index e43f64ac..75a0f1ff 100644
+--- a/packages/experimental/im-connector/src/types.ts
++++ b/packages/experimental/im-connector/src/types.ts
+@@ -32,6 +32,8 @@ export interface ImBot {
+   id: ImBotId
+   /** Id of the platform registration that runs it, e.g. `lark` or `qq`. */
+   platform: string
++  /** Passed through the registered external transport rather than opening a local protocol connection. */
++  externalTransport?: true | undefined
+   /** Name the user gave the bot. */
+   label: string
+   /** Platform application id. */
+@@ -115,6 +117,16 @@ export interface ImConnectorPlatform<O = unknown> {
+    * @returns the configuration passed to `adapter`.
+    */
+   adapterConfig(bot: ImBot, options: O, secret: string): unknown
++  /**
++   * Optional adapter for explicitly external bots. The registration must resolve the exact bot against the
++   * independently managed transport. It receives no platform credentials and must never open a direct connection.
++   * Failure leaves the bot unavailable, never falls back to `adapter`. The factory must not re-enter the connector.
++   */
++  externalTransport?: {
++    adapter: Plugin
++    configure(bot: ImBot, options: O, signal: AbortSignal): Promise<unknown>
++    check?(bot: ImBot, options: O, signal: AbortSignal): Promise<ImBotReadiness>
++  } | undefined
+   /**
+    * Create a platform application through a conversation with the human, e.g. a QR code the human scans to create
+    * the application on the platform. Absent, bots of the platform are created only from credentials the human
+diff --git a/packages/experimental/im-connector/tests/connector.spec.ts b/packages/experimental/im-connector/tests/connector.spec.ts
+index 538415e0..71274754 100644
+--- a/packages/experimental/im-connector/tests/connector.spec.ts
++++ b/packages/experimental/im-connector/tests/connector.spec.ts
+@@ -161,6 +161,48 @@ describe('bots', () => {
+     expect(harness.ctx.im.sessions.get(sourceDispatcherKey(botSourceId(bot.id)))?.owner).toBe('dispatcher')
+   })
+
++  it('restarts an external proxy without reading a direct platform secret or falling back', async () => {
++    const harness = await mount()
++    const direct: unknown[] = []
++    const external: unknown[] = []
++    const platform = fakePlatform(direct)
++    const platformFiber = await harness.register({
++      ...platform,
++      externalTransport: {
++        adapter: FakeAdapter,
++        async configure(bot, options, signal) {
++          signal.throwIfAborted()
++          external.push({ id: bot.id, selfId: options.selfId })
++          return { id: bot.satoriId, selfId: options.selfId, modes: { text: createTextMode() } }
++        },
++        async check() { return { kind: 'ready' } },
++      },
++    })
++    const { secret: _discard, ...config } = input()
++    const bot = await harness.connector.createExternal(config)
++    expect(bot.externalTransport).toBe(true)
++    expect(external).toEqual([{ id: bot.id, selfId: 'bot-user' }])
++    expect(fakeBot(harness, bot.satoriId)).toBeDefined()
++    expect(await harness.ctx.credentials.readRecord(botCredentialKey(bot.id))).toBeUndefined()
++    expect(await harness.connector.check(bot.id)).toEqual({ kind: 'ready' })
++    await expect(harness.connector.setSecret(bot.id, 'new')).rejects.toMatchObject({ code: 'configuration' })
++    await harness.connector.update(bot.id, { enabled: false })
++    expect(fakeBot(harness, bot.satoriId)).toBeUndefined()
++    await harness.connector.update(bot.id, { enabled: true })
++    expect(fakeBot(harness, bot.satoriId)).toBeDefined()
++    expect(external).toHaveLength(2)
++    await harness.connector.update(bot.id, { access: { ...ACCESS, chats: ['another-chat'] } })
++    expect(external).toHaveLength(3)
++    await platformFiber.dispose()
++    await harness.register(platform)
++    await settled(harness)
++    expect(harness.connector.state(bot.id)).toEqual({ kind: 'unavailable' })
++    expect(fakeBot(harness, bot.satoriId)).toBeUndefined()
++    expect(direct).toEqual([])
++    await harness.connector.remove(bot.id)
++    expect(await harness.ctx.credentials.listRecords()).toEqual([])
++  })
++
+   it('runs several bots of one platform and refuses a second bot of the same application', async () => {
+     const harness = await mount()
+     await harness.register(fakePlatform())

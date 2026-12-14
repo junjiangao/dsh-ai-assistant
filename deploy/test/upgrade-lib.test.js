@@ -141,16 +141,14 @@ describe('verifyInstallTree：同树校验', () => {
     }
   });
 
-  it('显式 --web-app 允许版本不一致（沿用旧行为），但同树仍然必须成立', () => {
+  it('底层同树检查可独立于版本使用；生成器、安装与升级不放宽版本', () => {
     const root = tempDir();
     try {
       const scope = join(root, 'node_modules', '@deepseek-ai');
       writeJson(join(scope, 'dsh-web-app', 'package.json'), { name: '@deepseek-ai/dsh-web-app', version: '1.0.0' });
       writeJson(join(scope, 'dsh-base', 'package.json'), { name: '@deepseek-ai/dsh-base', version: '1.0.0' });
       const result = verifyInstallTree({
-        webAppDir: join(scope, 'dsh-web-app'),
-        expectedVersion: '9.9.9',
-        allowVersionMismatch: true
+        webAppDir: join(scope, 'dsh-web-app')
       });
       assert.equal(result.webAppVersion, '1.0.0');
     } finally {

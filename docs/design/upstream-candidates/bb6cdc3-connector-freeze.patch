@@ -1,0 +1,290 @@
+diff --git a/packages/experimental/im-connector/src/index.ts b/packages/experimental/im-connector/src/index.ts
+index 2914e897..197cd18a 100644
+--- a/packages/experimental/im-connector/src/index.ts
++++ b/packages/experimental/im-connector/src/index.ts
+@@ -18,6 +18,8 @@
+  *   the human; the connector then stores the bot as `create` does. Withdrawing the registration aborts its runs.
+  * - **Ordering.** Mutations and adapter starts and stops run one at a time, in call order; a provisioning run waits
+  *   for the human outside that order and enters it only to store its bot.
++ * - **Handover.** An idle configuration hold rejects new writes before queueing (including provisioning before
++ *   the platform hook); it does not suspend reads, mount of existing bots or adapter teardown.
+  * - **Observation.** `observe` listeners run after each settled operation, when a bot starts loading, and when the
+  *   Satori login of a stored bot is added, updated or removed; they reread the state themselves.
+  */
+@@ -28,6 +30,7 @@ import type {} from '@deepseek-ai/dsh-credentials'
+ import type { ImSourceInput } from '@deepseek-ai/dsh-im'
+ import type {} from '@deepseek-ai/dsh-storage-domain'
+ import { brandString } from '@deepseek-ai/dsh-brand'
++import z from '@deepseek-ai/schemastery'
+ import { ImConnectorError } from './error.ts'
+ import { botCredentialKey, botSourceId } from './keys.ts'
+ import { connectorDomain, type ConnectorDomain } from './state.ts'
+@@ -85,6 +88,7 @@ function isSecretPayload(value: unknown): value is SecretPayload {
+ /** Run-time IM bots. */
+ export class ImConnector extends Service {
+   static inject = ['im', 'satori', 'storageDomain', 'credentials']
++  static Config = z.object({ startHeldForHandover: z.boolean().default(false) })
+
+   /** The service's own context; `this.ctx` inside a method is the caller's. */
+   private readonly home: Context
+@@ -94,8 +98,12 @@ export class ImConnector extends Service {
+   private queue: Promise<unknown> = Promise.resolve()
+   private readonly listeners = new Set<() => void>()
+
+-  constructor(ctx: Context) {
++  private configurationHold: 'startup' | symbol | undefined
++  private configurationWork = 0
++
++  constructor(ctx: Context, config: { startHeldForHandover?: boolean } = {}) {
+     super(ctx, 'imConnector')
++    if (config.startHeldForHandover) this.configurationHold = 'startup'
+     this.home = ctx
+     // A stored bot's adapter reports its connection status and its own user through its Satori login.
+     for (const event of ['login-added', 'login-updated', 'login-removed'] as const) {
+@@ -121,6 +129,7 @@ export class ImConnector extends Service {
+     }
+     yield async () => {
+       this.domain = undefined
++      this.configurationHold = undefined
+       await this.queue
+       // A platform registered from a context that does not depend on this service outlives it.
+       for (const entry of this.entries.values()) {
+@@ -145,13 +154,13 @@ export class ImConnector extends Service {
+     }
+     const registration: Registration = { platform, ctx: this.ctx, controller: new AbortController() }
+     this.registrations.set(platform.id, registration)
+-    void this.enqueue(() => this.reconcilePlatform(platform.id))
++    void this.serialize(() => this.reconcilePlatform(platform.id))
+     let withdrawn: Promise<void> | undefined
+     return () => {
+       if (withdrawn === undefined) {
+         this.registrations.delete(platform.id)
+         registration.controller.abort(new ImConnectorError('unavailable', `IM connector platform ${platform.id} was withdrawn.`))
+-        withdrawn = this.enqueue(() => this.reconcilePlatform(platform.id))
++        withdrawn = this.serialize(() => this.reconcilePlatform(platform.id))
+       }
+       return withdrawn
+     }
+@@ -284,7 +293,12 @@ export class ImConnector extends Service {
+    *   error of {@link ImConnector.create}; the platform's own failure, a declined prompt or the aborted signal's
+    *   reason otherwise.
+    */
+-  async provision(request: ImProvisionRequest): Promise<ImBot> {
++  provision(request: ImProvisionRequest): Promise<ImBot> {
++    // Count the platform conversation as work without blocking other writes behind human input.
++    return this.admitConfiguration(() => this.provisionApplication(request))
++  }
++
++  private async provisionApplication(request: ImProvisionRequest): Promise<ImBot> {
+     const registration = this.registrationOf(request.platform)
+     const { platform, controller } = registration
+     if (platform.provision === undefined) {
+@@ -428,8 +442,45 @@ export class ImConnector extends Service {
+     })
+   }
+
+-  /** Run one operation after every earlier one settled. */
++  /** Claim the initial hold or acquire one at an idle point. Never interrupt admitted work. */
++  tryHoldConfiguration(): symbol | undefined {
++    if (this.domain === undefined || this.configurationWork !== 0 || typeof this.configurationHold === 'symbol') return undefined
++    return this.configurationHold = Symbol('IM connector configuration hold')
++  }
++
++  /** With no argument, includes unclaimed startup holds. With a token, checks exact ownership. */
++  isConfigurationHeld(token?: symbol): boolean {
++    return arguments.length === 0 ? this.configurationHold !== undefined
++      : typeof token === 'symbol' && this.configurationHold === token
++  }
++
++  /** Only the holder can admit new writes. Rejected operations were not queued. */
++  releaseConfiguration(token: symbol): boolean {
++    if (!this.isConfigurationHeld(token)) return false
++    this.configurationHold = undefined
++    return true
++  }
++
++  private async admitConfiguration<T>(operation: () => Promise<T>): Promise<T> {
++    if (this.configurationHold !== undefined) {
++      throw new ImConnectorError('unavailable', 'IM connector configuration is held for handover.')
++    }
++    this.domainOf()
++    this.configurationWork += 1
++    try {
++      return await operation()
++    } finally {
++      this.configurationWork -= 1
++    }
++  }
++
++  /** Reserve synchronously, including time queued behind an earlier operation, through reconciliation. */
+   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
++    return this.admitConfiguration(() => this.serialize(operation))
++  }
++
++  /** Only platform mount/withdraw may join this queue without configuration admission. */
++  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+     const next = this.queue.then(operation).finally(() => { this.changed() })
+     this.queue = next.catch(() => {})
+     return next
+diff --git a/packages/experimental/im-connector/tests/configuration-handover.test.mjs b/packages/experimental/im-connector/tests/configuration-handover.test.mjs
+new file mode 100644
+index 00000000..f4dd0d6a
+--- /dev/null
++++ b/packages/experimental/im-connector/tests/configuration-handover.test.mjs
+@@ -0,0 +1,156 @@
++import assert from 'node:assert/strict'
++import { afterEach, test } from 'node:test'
++import z from '@deepseek-ai/schemastery'
++import { Satori } from '@deepseek-ai/cordis-plugin-im-core'
++import { FakeAdapter, createTextMode } from '@deepseek-ai/cordis-plugin-im-core/testing'
++import { MemoryCredentials } from '../../../credentials/credentials/tests/memory.ts'
++import { boot, cleanRoots } from '../../im/tests/support/sessions-harness.ts'
++import { ImService } from '../../im/src/index.ts'
++import { Config } from '../../im/src/config.ts'
++import { ImConnector } from '../src/index.ts'
++import { botSourceId } from '../src/keys.ts'
++
++afterEach(cleanRoots)
++const input = { platform: 'fake', appId: 'fixture', label: 'Fixture', access: { chats: [], users: ['one'], writable: true } }
++const held = { name: 'ImConnectorError', code: 'unavailable', message: 'IM connector configuration is held for handover.' }
++
++async function mount(t, { pool, startHeldForHandover = false, configure, provision } = {}) {
++  const host = await boot({ withoutStart: true, pool })
++  const { ctx } = host
++  let closed
++  const close = () => closed ??= host.close()
++  t.after(close)
++  await ctx.plugin(Satori)
++  await ctx.plugin(MemoryCredentials)
++  ctx.provide('attachments', { saveImages: async () => [] })
++  await ctx.plugin(ImService, Config({ startHeldForHandover: true, retryIntervalMs: 60_000 }))
++  const events = []
++  ctx.on('credentials/record-updated', () => events.push('credential'))
++  if (startHeldForHandover) await ctx.plugin(ImConnector, { startHeldForHandover })
++  else await ctx.plugin(ImConnector)
++  const connector = ctx.imConnector
++  function adapter(bot) {
++    events.push('adapter')
++    return { id: bot.satoriId, selfId: 'bot', modes: { text: createTextMode() } }
++  }
++  const withdraw = connector.registerPlatform({
++    id: 'fake', options: z.object({}), satoriId: id => 'fake:' + id, adapter: FakeAdapter,
++    adapterConfig: adapter, async check() { return { kind: 'ready' } },
++    async provision() {
++      events.push('provision')
++      await provision?.()
++      return { appId: 'provisioned', secret: 'fixture' }
++    },
++    externalTransport: {
++      adapter: FakeAdapter,
++      async configure(bot) { await configure?.(); return adapter(bot) },
++      async check() { return { kind: 'ready' } },
++    },
++  })
++  ctx.effect(() => withdraw)
++  return { host, connector, events, withdraw, close }
++}
++
++test('cold hold precedes claim, allows source/adapter mount and withdrawal, and expires on close', async t => {
++  const seed = await mount(t)
++  const bot = await seed.connector.createExternal(input)
++  await seed.close()
++  const { host, connector, events, withdraw, close } = await mount(t, {
++    pool: seed.host.pool, startHeldForHandover: true,
++  })
++  assert.equal(connector.isConfigurationHeld(), true)
++  assert.equal(connector.releaseConfiguration(), false)
++  await assert.rejects(connector.update(bot.id, { enabled: false }), held)
++  await t.waitFor(() => assert.equal(connector.state(bot.id).kind, 'running'))
++  assert.equal(host.ctx.im.sources.get(botSourceId(bot.id)).bot, bot.satoriId)
++  assert.equal((await connector.check(bot.id)).kind, 'ready')
++  const token = connector.tryHoldConfiguration()
++  assert.equal(typeof token, 'symbol')
++  assert.equal(connector.isConfigurationHeld(token), true)
++  assert.equal(connector.tryHoldConfiguration(), undefined)
++  assert.deepEqual(events, ['adapter'])
++  await withdraw()
++  assert.equal(connector.state(bot.id).kind, 'unavailable')
++  assert.equal(host.ctx.bots.length, 0)
++  assert.equal(connector.isConfigurationHeld(token), true)
++  await close()
++  assert.equal(connector.isConfigurationHeld(), false)
++  assert.equal(connector.releaseConfiguration(token), false)
++  assert.equal(connector.tryHoldConfiguration(), undefined)
++})
++
++test('held writes reject before side effects across plugin callers, even if released in the same tick', async t => {
++  const { host, connector, events } = await mount(t)
++  const { ctx, pool } = host
++  const direct = await connector.create({ ...input, secret: 'fixture' })
++  const external = await connector.createExternal({ ...input, appId: 'external', enabled: false })
++  assert.equal(connector.isConfigurationHeld(), false)
++  const token = connector.tryHoldConfiguration()
++  assert.equal(typeof token, 'symbol')
++  assert.equal(connector.releaseConfiguration(Symbol()), false)
++  assert.equal(connector.isConfigurationHeld(undefined), false)
++  assert.equal((await connector.check(direct.id)).kind, 'ready')
++  assert.equal(connector.get(direct.id), direct)
++  assert.equal(connector.state(direct.id).kind, 'running')
++  assert.deepEqual(connector.platforms(), ['fake'])
++  const before = [...events]
++  let other
++  await ctx.plugin({ name: 'other', inject: ['imConnector'], apply(child) { other = child.imConnector } })
++  assert.equal(other.isConfigurationHeld(token), true)
++  const changed = []
++  const stop = other.observe(() => changed.push('changed'))
++  pool.failNextWrites = 1
++  const denied = [
++    other.create({ ...input, appId: 'second', secret: 'fixture' }),
++    other.createExternal({ ...input, appId: 'third' }),
++    other.provision({ ...input, interaction: {} }),
++    other.update(direct.id, { label: 'renamed', access: { ...input.access, users: ['two'] } }),
++    other.update(direct.id, { enabled: false }),
++    other.update(external.id, { enabled: true }),
++    other.update(direct.id, { options: {} }),
++    other.setSecret(direct.id, 'replacement'),
++    other.remove(direct.id),
++  ].map(result => assert.rejects(result, held))
++  assert.equal(connector.releaseConfiguration(token), true)
++  await Promise.all(denied)
++  assert.deepEqual(other.list(), [direct, external])
++  assert.deepEqual(events, before)
++  assert.deepEqual(changed, [])
++  assert.equal(pool.failNextWrites, 1)
++  pool.failNextWrites = 0
++  stop()
++  const next = other.tryHoldConfiguration()
++  assert.equal(typeof next, 'symbol')
++  assert.equal(connector.isConfigurationHeld(token), false)
++  assert.equal(connector.releaseConfiguration(token), false)
++  assert.equal(connector.releaseConfiguration(next), true)
++  await other.update(external.id, { enabled: true })
++  assert.equal(other.state(external.id).kind, 'running')
++  await other.setSecret(direct.id, 'replacement')
++  await other.remove(direct.id)
++  assert.equal((await ctx.credentials.listRecords()).length, 0)
++  assert.equal(host.model.requests.length, 0)
++})
++
++test('hold refuses queued work, reconciliation and provisioning outside the queue; failures release admission', async t => {
++  const entered = Promise.withResolvers(), ready = Promise.withResolvers(), answer = Promise.withResolvers()
++  const { host, connector } = await mount(t, {
++    async configure() { entered.resolve(); await ready.promise },
++    provision: () => answer.promise,
++  })
++  const pending = connector.createExternal(input)
++  assert.equal(connector.tryHoldConfiguration(), undefined)
++  await entered.promise
++  assert.equal(connector.tryHoldConfiguration(), undefined)
++  ready.resolve()
++  const bot = await pending
++  const creating = connector.provision({ ...input, interaction: {} })
++  assert.equal((await connector.update(bot.id, { label: 'ok' })).label, 'ok')
++  assert.equal(connector.tryHoldConfiguration(), undefined)
++  answer.resolve()
++  await creating
++  host.pool.failNextWrites = 1
++  await assert.rejects(connector.create({ ...input, appId: 'extra', secret: 'fixture' }), /injected write failure/)
++  assert.equal((await host.ctx.credentials.listRecords()).length, 1)
++  assert.equal(typeof connector.tryHoldConfiguration(), 'symbol')
++})

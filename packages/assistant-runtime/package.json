@@ -13,6 +13,7 @@
     "./workspace": "./src/workspace.js",
     "./state-files": "./src/state-files.js",
     "./audit": "./src/audit.js",
+    "./im-admin": "./src/im-admin.js",
     "./heartbeat": "./src/heartbeat.js",
     "./lock": "./src/lock.js",
     "./json-store": "./src/json-store.js",
@@ -22,13 +23,11 @@
     "./watchdog-trip": "./src/watchdog-trip.js",
     "./watchdog-worker": "./src/watchdog-worker.js",
     "./supervisor": "./src/supervisor.js",
-    "./legacy-config": "./src/legacy-config.js",
     "./role-types": "./src/role-types.js",
     "./session-model": "./src/session-model.js",
     "./session-metadata": "./src/session-metadata.js",
     "./turn": "./src/turn.js",
     "./schedule-source": "./src/schedule-source.js",
-    "./channel-lifecycle": "./src/channel-lifecycle.js",
     "./operation-scope": "./src/operation-scope.js"
   },
   "files": [

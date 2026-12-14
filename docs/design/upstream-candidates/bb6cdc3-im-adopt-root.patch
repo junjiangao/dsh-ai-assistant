@@ -1,0 +1,449 @@
+diff --git a/packages/experimental/im/src/api.ts b/packages/experimental/im/src/api.ts
+index 0f552bd..39b2552 100644
+--- a/packages/experimental/im/src/api.ts
++++ b/packages/experimental/im/src/api.ts
+@@ -510,8 +510,10 @@ export interface ImSessionSpec {
+
+ /** A stored session: its spec plus the session id and generation that a reset advances to dispose and replace the agent. */
+ export interface ImSessionRecord extends ImSessionSpec {
+-  /** `im-${sha256(key + '#' + generation)[0..32]}`. */
++  /** The native id of this generation; adoption preserves an original id for generation zero. */
+   sessionId: SessionId
++  /** Identity of an explicitly adopted generation-zero root. Retained across reset for receipt lookup. */
++  adoptedRoot?: { id: SessionId; createdAt: number }
+   generation: number
+   createdAt: number
+   lastActiveAt: number
+@@ -566,6 +568,18 @@ export interface ImResetOptions {
+  * deliveries and the reset/stop lifecycle. Plugins own their keys and interpret the records they created.
+  */
+ export interface ImSessions {
++  /** True for an adopted root or any retired IM id, even after restart. */
++  wasAdopted?(sessionId: SessionId): boolean
++  /** Adopt an existing durable, idle root, inheriting the exact current IM entrance.
++   * The owner plugin must recheck authorization synchronously in authorize;
++   * the host controls identity, persistence, tool confinement and atomic publication. */
++  adoptRoot?(request: {
++    previous: ImSessionRecord
++    key: string
++    sessionId: SessionId
++    meta: Record<string, unknown>
++    authorize: (agent: Agent) => boolean
++  }): Promise<ImSessionRecord>
+   /** Create-or-get by key (updates composition/bindings/output/meta of the live record). */
+   ensure(spec: ImSessionSpec): Promise<ImSessionRecord>
+   get(keyOrId: string | SessionId): ImSessionRecord | undefined
+diff --git a/packages/experimental/im/src/hosting.ts b/packages/experimental/im/src/hosting.ts
+index 67f7624..3f25040 100644
+--- a/packages/experimental/im/src/hosting.ts
++++ b/packages/experimental/im/src/hosting.ts
+@@ -25,6 +25,28 @@ export function sessionIdOf(key: string, generation: number): SessionId {
+
+ /** Opens, shares and disposes the live agents of hosted IM sessions, one agent per session id and serialized per id. */
+ export class ImAgentHost {
++  private readonly constrained = new WeakSet<Agent>()
++
++  /** Enforce the inherited-tool intersection when Web, not IM, opened the agent.
++   * @returns a rollback for a not-yet-committed adoption. */
++  constrainRoot(record: ImSessionRecord, agent: Agent): () => void {
++    const root = record.adoptedRoot
++    if (!root || record.generation !== 0) return () => {}
++    const { header } = agent.session
++    const presets = this.ctx.get('agentPresets')
++    const committed = presets?.presetForSession ? presets.presetForSession(agent.session) : header.agentPreset
++    const mounted = presets?.composedPreset ? presets.composedPreset(agent.ctx) : header.agentPreset
++    if (header.id !== root.id || header.createdAt !== root.createdAt || header.parentSession !== undefined ||
++        header.origin !== undefined || header.cwd !== record.composition.cwd ||
++        committed !== record.composition.agentPreset || mounted !== record.composition.agentPreset) {
++      throw new ImError('ownership', 'The original root or its composition changed.')
++    }
++    if (this.constrained.has(agent)) return () => {}
++    const release = record.composition.restrict && agent.ctx.tools.restrict(record.composition.restrict)
++    this.constrained.add(agent)
++    return () => { this.constrained.delete(agent); release?.() }
++  }
++
+   /** Live agents this host opened (or adopted), by session id. */
+   private readonly handles = new Map<SessionId, AgentHandle>()
+   /** Per-session open/dispose serialization. */
+@@ -41,8 +63,8 @@ export class ImAgentHost {
+    * @param record - the session record to host.
+    * @returns the live agent of that session id (an agent another client already opened is shared, never replaced).
+    */
+-  open(record: ImSessionRecord): Promise<Agent> {
+-    return this.serial(record.sessionId, () => this.ctx.agents.withoutInitiator(() => this.openNow(record)))
++  open(record: ImSessionRecord, adopting = false): Promise<Agent> {
++    return this.serial(record.sessionId, () => this.ctx.agents.withoutInitiator(() => this.openNow(record, adopting)))
+   }
+
+   /**
+@@ -77,12 +99,24 @@ export class ImAgentHost {
+     return runKeyed(this.chains, sessionId, operation)
+   }
+
+-  private async openNow(record: ImSessionRecord): Promise<Agent> {
++  private async openNow(record: ImSessionRecord, adopting: boolean): Promise<Agent> {
+     const id = record.sessionId
++    const root = record.generation === 0 ? record.adoptedRoot : undefined
++    if (root) {
++      const stored = await this.ctx.sessionPersistence.stat(id)
++      if (!stored || stored.header.id !== root.id || stored.header.createdAt !== root.createdAt) {
++        throw new ImError('ownership', 'The adopted root is unavailable; refusing to recreate it.')
++      }
++    }
+     const current = this.live(id)
+-    if (current) return current
++    if (current) {
++      this.constrainRoot(record, current)
++      return current
++    }
+     const live = this.ctx.agents.get(id)
+     if (live) {
++      if (adopting) return live
++      this.constrainRoot(record, live)
+       // Already live under another client (e.g. the Web GUI restored it): share it, never dispose it.
+       this.handles.set(id, { agent: live, dispose: () => Promise.resolve() })
+       this.ctx.logger.warn('IM session %s was already live under another client; the IM host shares that agent.', id)
+@@ -91,14 +125,18 @@ export class ImAgentHost {
+     const { composition } = record
+     const options = {
+       agentOptions: { provider: composition.provider, model: composition.model },
+-      setup: async (agentCtx: Context) => {
++      setup: async (agentCtx: Context, agent: Agent) => {
+         const presets = this.ctx.get('agentPresets')
+         if (!presets) throw new ImError('configuration', `IM session ${id} requires the agent preset registry.`)
+         await presets.mount(agentCtx, composition.agentPreset)
+-        if (composition.restrict) agentCtx.tools.restrict(composition.restrict)
++        if (adopting && (agent.inbox.nextStep.length || agent.inbox.nextTurn.length)) {
++          throw new ImError('conflict', 'The root has queued input.')
++        }
++        if (root) this.constrainRoot(record, agent)
++        else if (composition.restrict) agentCtx.tools.restrict(composition.restrict)
+       },
+     }
+-    const handle = await this.ctx.sessionPersistence.stat(id)
++    const handle = root || await this.ctx.sessionPersistence.stat(id)
+       ? await this.ctx.agents.resume({ ...options, resumeSessionId: id })
+       : await this.ctx.agents.create({
+         ...options, sessionId: id, meta: { cwd: composition.cwd, agentPreset: composition.agentPreset },
+diff --git a/packages/experimental/im/src/sessions.ts b/packages/experimental/im/src/sessions.ts
+index ab5d0ab..d3e9f7d 100644
+--- a/packages/experimental/im/src/sessions.ts
++++ b/packages/experimental/im/src/sessions.ts
+@@ -9,6 +9,7 @@
+  * check keeps the inbox free of duplicates.
+  */
+ import { createHash } from 'node:crypto'
++import { isDeepStrictEqual } from 'node:util'
+ import { z } from 'zod'
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+@@ -88,6 +89,7 @@ function isStoredDelivery(value: unknown): value is ImDelivery {
+
+ const sessionSchema = z.looseObject({
+   key: z.string(), owner: z.string(), sessionId: storedSessionId, generation: z.number().int().nonnegative(),
++  adoptedRoot: z.exactOptional(z.object({ id: storedSessionId, createdAt: z.number() })),
+   composition: compositionSchema, bindings: z.array(bindingSchema),
+   output: z.exactOptional(z.string()), parent: z.exactOptional(storedSessionId),
+   ephemeral: z.exactOptional(z.boolean()), meta: z.exactOptional(z.record(z.string(), z.unknown())),
+@@ -107,7 +109,7 @@ const resetSchema = z.object({
+
+ /** The `im_sessions` storage domain: records by key, delivery intents, and idempotent reset receipts. */
+ export const imSessionsDomain = defineDomain({
+-  name: 'im_sessions', version: 1,
++  name: 'im_sessions', version: 2, compatibleVersions: [1],
+   tables: {
+     sessions: domainTable<string, ImSessionRecord>(sessionSchema),
+     deliveries: domainTable<string, StoredDelivery>(deliverySchema),
+@@ -127,6 +129,23 @@ export function deliveryMessageId(sessionId: SessionId, deliveryId: string): Mes
+   return MessageId(`im-${createHash('sha256').update(`${sessionId}|${deliveryId}`).digest('hex').slice(0, 32)}`)
+ }
+
++/** Only generation zero can carry a pre-existing non-derived id. */
++function generationId(record: ImSessionRecord, generation: number): SessionId {
++  if (generation === 0 && record.adoptedRoot) return record.adoptedRoot.id
++  return sessionIdOf(record.key, generation)
++}
++
++function sameEntrance(record: ImSessionRecord, bindings: ImBinding[]): boolean {
++  const [before] = record.bindings
++  const [after] = bindings
++  return bindings.length === 1 && !!before && !!after && before.chat === after.chat
++    && before.thread === after.thread && before.writable === after.writable
++}
++
++function isIdle(agent: Agent | undefined): boolean {
++  return !agent || (agent.status === 'idle' && !agent.inbox.nextStep.length && !agent.inbox.nextTurn.length)
++}
++
+ function isMessages(content: ImDelivery['content']): content is readonly ImMessage[] {
+   const [first] = content
+   return first !== undefined && !('type' in first)
+@@ -154,7 +173,13 @@ export class ImSessionHost implements ImSessions {
+   private held = false
+   private disposed = false
+
+-  constructor(readonly ctx: Context, readonly config: ImConfig, readonly deps: ImSessionHostDeps) {}
++  constructor(readonly ctx: Context, readonly config: ImConfig, readonly deps: ImSessionHostDeps) {
++    ctx.on('agent/created', ({ agent }) => {
++      const record = this.hosted(agent.session.id)
++      if (record?.adoptedRoot) this.deps.agents.constrainRoot(record, agent)
++      return undefined
++    }, { global: true, prepend: true })
++  }
+
+   /** Open the domain, load records, start recovery of pending deliveries unless held. */
+   async start(): Promise<void> {
+@@ -162,8 +187,16 @@ export class ImSessionHost implements ImSessions {
+     const domain = await this.ctx.storageDomain.open(imSessionsDomain)
+     this.domain = domain
+     for (const [, record] of domain.table('sessions').entries()) {
++      if (record.adoptedRoot && (record.sessionId !== generationId(record, record.generation)
++          || this.ids.has(record.adoptedRoot.id) || this.retired.has(record.adoptedRoot.id))) {
++        throw new ImError('ownership', 'Invalid adopted session identity.')
++      }
+       this.index(record)
+-      for (let g = 0; g < record.generation; g += 1) this.retired.add(sessionIdOf(record.key, g))
++      if (record.adoptedRoot && record.generation === 0) {
++        const agent = this.ctx.agents.get(record.sessionId)
++        if (agent) this.deps.agents.constrainRoot(record, agent)
++      }
++      for (let g = 0; g < record.generation; g += 1) this.retired.add(generationId(record, g))
+     }
+     for (const [id, stored] of domain.table('deliveries').entries()) this.deliveries.set(id, stored)
+     for (const [id, stored] of domain.table('resets').entries()) this.resets.set(id, stored)
+@@ -239,16 +272,72 @@ export class ImSessionHost implements ImSessions {
+     return count
+   }
+
++  wasAdopted(sessionId: SessionId): boolean {
++    return this.hosted(sessionId)?.adoptedRoot?.id === sessionId || this.retired.has(sessionId)
++  }
++
++  async adoptRoot(request: Parameters<NonNullable<ImSessions['adoptRoot']>>[0]): Promise<ImSessionRecord> {
++    const { previous, sessionId, key, meta, authorize } = request
++    const check = () => {
++      if (!key.trim() || sessionId === key || this.get(sessionId) || this.get(key) || this.retired.has(sessionId) ||
++          this.records.get(previous.key) !== previous || previous.parent || previous.ephemeral ||
++          previous.bindings.length !== 1 || !previous.bindings[0]?.home || !previous.bindings[0].writable ||
++          this.hasPendingReset(previous.sessionId) || !isIdle(this.ctx.agents.get(previous.sessionId)) ||
++          !isIdle(this.ctx.agents.get(sessionId)) || [...this.deliveries.values()].some(d =>
++            !d.admitted && d.session === previous.sessionId)) {
++        throw new ImError('conflict', 'IM entrance, ownership or idle state changed.')
++      }
++    }
++    check()
++    const snapshot = await this.ctx.sessionPersistence.stat(sessionId)
++    if (!snapshot || snapshot.header.id !== sessionId || snapshot.header.parentSession !== undefined ||
++        snapshot.header.origin !== undefined || snapshot.header.isSeeded || snapshot.header.cwd !== previous.composition.cwd) {
++      throw new ImError('ownership', 'A persistent root in the same workspace is required.')
++    }
++    check()
++    const now = Date.now()
++    const record: ImSessionRecord = {
++      ...previous, key, sessionId, generation: 0, meta, createdAt: now, lastActiveAt: now,
++      adoptedRoot: { id: sessionId, createdAt: snapshot.header.createdAt },
++    }
++    const target = await this.deps.agents.open(record, true)
++    try {
++      await target.runMaintenance(async signal => {
++        await this.write(async () => {
++          check()
++          signal.throwIfAborted()
++          if (this.ctx.agents.get(sessionId) !== target || authorize(target) !== true) {
++            throw new ImError('access', 'Root adoption is no longer authorized.')
++          }
++          const rollback = this.deps.agents.constrainRoot(record, target)
++          try { await this.save(record) } catch (error) { rollback(); throw error }
++        })
++      })
++    } catch (error) {
++      if (!this.hosted(sessionId)) await this.deps.agents.dispose(sessionId)
++      throw error
++    }
++    this.ctx.emit('im/session/created', record)
++    return record
++  }
++
+   async ensure(spec: ImSessionSpec): Promise<ImSessionRecord> {
+     if (!spec.key.trim() || !spec.owner.trim()) throw new ImError('configuration', 'IM sessions require a nonempty key and owner.')
+     const { record, created } = await this.write(async () => {
+       const known = this.records.get(spec.key)
++      if ('adoptedRoot' in spec && !isDeepStrictEqual(spec.adoptedRoot, known?.adoptedRoot)) {
++        throw new ImError('ownership', 'Only adoptRoot can register an external root.')
++      }
+       if (known) {
++        if (known.adoptedRoot && known.generation === 0 && (!sameEntrance(known, spec.bindings) ||
++            !isDeepStrictEqual(known.composition, spec.composition) || spec.output !== known.output || spec.parent || spec.ephemeral)) {
++          throw new ImError('ownership', 'Cannot retarget an adopted root.')
++        }
+         if (known.owner !== spec.owner) {
+           throw new ImError('ownership', `IM session ${spec.key} belongs to ${known.owner}, not ${spec.owner}.`)
+         }
+         const updated: ImSessionRecord = {
+-          ...spec, sessionId: known.sessionId, generation: known.generation, createdAt: known.createdAt,
++          ...spec, ...(known.adoptedRoot ? { adoptedRoot: known.adoptedRoot } : {}), sessionId: known.sessionId, generation: known.generation, createdAt: known.createdAt,
+           lastActiveAt: known.lastActiveAt,
+         }
+         await this.save(updated)
+@@ -289,7 +378,7 @@ export class ImSessionHost implements ImSessions {
+     const current = this.records.get(key)
+     if (!current) return undefined
+     for (let generation = current.generation; generation >= 0; generation -= 1) {
+-      const sessionId = sessionIdOf(key, generation)
++      const sessionId = generationId(current, generation)
+       if (this.deliveries.get(`${sessionId}|${deliveryId}`)?.admitted) return sessionId
+     }
+     return undefined
+@@ -388,6 +477,9 @@ export class ImSessionHost implements ImSessions {
+     await this.write(async () => {
+       // Resolved inside the write: a concurrent reset replaces the record under the same key.
+       const current = this.resolve(target)
++      if (current.adoptedRoot && current.generation === 0 && !sameEntrance(current, bindings)) {
++        throw new ImError('ownership', 'Cannot retarget an adopted root.')
++      }
+       await this.save({ ...current, bindings })
+     })
+   }
+@@ -450,6 +542,7 @@ export class ImSessionHost implements ImSessions {
+     }
+     const generation = latest.generation + 1
+     const sessionId = sessionIdOf(latest.key, generation)
++    if (latest.adoptedRoot) await this.reserve(sessionId)
+     const next: ImSessionRecord = { ...latest, sessionId, generation, createdAt: now, lastActiveAt: now }
+     await this.save(next)
+     this.ids.delete(latest.sessionId)
+@@ -594,7 +687,8 @@ export class ImSessionHost implements ImSessions {
+
+   /** Refuse a new session id that already exists outside the IM store. */
+   private async reserve(sessionId: SessionId): Promise<void> {
+-    if (this.ctx.agents.get(sessionId) || await this.ctx.sessionPersistence.stat(sessionId)) {
++    if (this.hosted(sessionId) || this.retired.has(sessionId) || this.ctx.agents.get(sessionId) ||
++        await this.ctx.sessionPersistence.stat(sessionId)) {
+       throw new ImError('ownership', `Session ${sessionId} already exists outside the IM store.`)
+     }
+   }
+diff --git a/packages/experimental/im/tests/adopt-root.test.mjs b/packages/experimental/im/tests/adopt-root.test.mjs
+new file mode 100644
+index 0000000..0a9065d
+--- /dev/null
++++ b/packages/experimental/im/tests/adopt-root.test.mjs
+@@ -0,0 +1,118 @@
++/** Run from a compiled rc.1 workspace: node --experimental-transform-types --test packages/experimental/im/tests/adopt-root.test.mjs */
++import { test, after } from 'node:test'
++import assert from 'node:assert/strict'
++import { boot, cleanRoots, COMPOSITION, delivery, recovered } from './support/sessions-harness.ts'
++import { sessionIdOf } from '../src/hosting.ts'
++
++after(cleanRoots)
++const bind = { home: true, writable: true, chat: 'fake:bot|42', thread: '7' }
++const spec = { key: 'old', owner: 'fixture', composition: { ...COMPOSITION, restrict: { allow: [] } }, bindings: [bind] }
++
++async function web(h, id, cwd = COMPOSITION.cwd) {
++  const handle = await h.ctx.agents.create({
++    sessionId: id, meta: { cwd, agentPreset: 'im' }, agentOptions: { provider: 'mock', model: 'mock' },
++  })
++  const agent = handle.agent
++  agent.followup({ role: 'user', id: 'original', source: { kind: 'user' }, content: [{ type: 'text', text: 'original-history' }] })
++  await agent.whenIdle()
++  assert.equal(await h.ctx.sessions.flush(agent.session), true)
++  return handle
++}
++
++test('adopt original live Web id, preserve history and durable receipts through restart and reset', async () => {
++  let h = await boot()
++  const { root, pool } = h
++  try {
++    const previous = await h.host.ensure(spec)
++    const handle = await web(h, 'session-existing')
++    const id = handle.agent.id
++    const request = { previous, key: 'adopted', sessionId: id, meta: { focus: 2 }, authorize: () => true }
++    const record = await h.host.adoptRoot(request)
++    assert.equal(record.sessionId, id)
++    assert.equal(h.host.of(id), record)
++    assert.equal(await h.host.agent(id), handle.agent)
++    await assert.rejects(h.host.adoptRoot({ ...request, key: 'another' }), { code: 'conflict' })
++    await assert.rejects(h.host.bind(id, [{ ...bind, thread: 'other' }]), { code: 'ownership' })
++    await h.host.deliver(id, delivery('followup', 'IM-first'))
++    await handle.agent.whenIdle()
++    assert.match(h.model.promptText(1), /original-history/)
++    assert.equal(h.host.deliveredTo(record.key, 'IM-first'), id)
++    await handle.dispose()
++    await h.close()
++    h = await boot({ root, pool })
++    await recovered(h)
++    assert.equal(h.host.get(id).key, record.key)
++    assert.equal(h.host.deliveredTo(record.key, 'IM-first'), id)
++    await h.host.deliver(id, delivery('followup', 'IM-second'))
++    await (await h.host.agent(id)).whenIdle()
++    assert.match(h.model.promptText(0), /original-history/)
++    assert.match(h.model.promptText(0), /IM-first/)
++    assert.equal(await h.host.reset(record.key, 'test'), id)
++    assert.equal(h.host.get(record.key).sessionId, sessionIdOf(record.key, 1))
++    await h.close()
++    h = await boot({ root, pool })
++    await recovered(h)
++    assert.equal(h.host.get(id), undefined)
++    assert.equal(h.host.wasAdopted(id), true)
++    assert.equal(h.host.deliveredTo(record.key, 'IM-second'), id)
++    await assert.rejects(h.host.adoptRoot({ ...request, previous: h.host.get('old'), key: 'next' }), { code: 'conflict' })
++  } finally { await h.close() }
++})
++
++test('cold root uses resume; a missing root or different workspace is never created or attached', async () => {
++  const h = await boot()
++  try {
++    const previous = await h.host.ensure(spec)
++    const request = { previous, key: 'adopted', sessionId: 'session-cold', meta: {}, authorize: () => true }
++    await assert.rejects(h.host.adoptRoot(request), { code: 'ownership' })
++    await (await web(h, 'session-wrong', h.root)).dispose()
++    await assert.rejects(h.host.adoptRoot({ ...request, sessionId: 'session-wrong' }), { code: 'ownership' })
++    await (await web(h, request.sessionId)).dispose()
++    await assert.rejects(h.host.adoptRoot({ ...request, authorize: () => false }), { code: 'access' })
++    assert.equal(h.host.get(request.sessionId), undefined)
++    const record = await h.host.adoptRoot(request)
++    assert.equal(record.sessionId, request.sessionId)
++    await h.host.deliver(record.key, delivery('followup', 'continue'))
++    await (await h.host.agent(record.key)).whenIdle()
++    assert.match(h.model.promptText(h.model.requests.length - 1), /original-history/)
++  } finally { await h.close() }
++})
++
++test('a live Web agent and Web-first reopen both intersect the inherited tool set', async () => {
++  const register = h => h.ctx.tools.register({
++    name: 'example_tool', description: 'example', parameters: { type: 'object', properties: {} },
++    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok',
++  })
++  let h = await boot()
++  const { root, pool } = h
++  try {
++    register(h)
++    const previous = await h.host.ensure(spec)
++    const first = await web(h, 'session-first')
++    const id = first.agent.id
++    assert.ok(h.ctx.tools.get('example_tool', first.agent))
++    await h.host.adoptRoot({ previous, key: 'adopted', sessionId: id, meta: {}, authorize: () => true })
++    assert.equal(h.ctx.tools.get('example_tool', first.agent), undefined)
++    await first.dispose()
++    await h.close()
++    h = await boot({ pool, root })
++    register(h)
++    const reopened = await h.ctx.agents.resume({ resumeSessionId: id, agentOptions: { provider: 'mock', model: 'mock' } })
++    assert.equal(h.ctx.tools.get('example_tool', reopened.agent), undefined)
++    await reopened.dispose()
++  } finally { await h.close() }
++})
++
++test('Web-first recovery with a changed preset fails agent publication', async () => {
++  const h = await boot()
++  try {
++    const previous = await h.host.ensure(spec)
++    const first = await web(h, 'session-unavailable')
++    const id = first.agent.id
++    await h.host.adoptRoot({ previous, key: 'adopted', sessionId: id, meta: {}, authorize: () => true })
++    await first.dispose()
++    h.ctx.agentPresets.composedPreset = () => 'other'
++    await assert.rejects(h.ctx.agents.resume({ resumeSessionId: id, agentOptions: { provider: 'mock', model: 'mock' } }))
++    assert.equal(h.ctx.agents.get(id), undefined)
++  } finally { await h.close() }
++})

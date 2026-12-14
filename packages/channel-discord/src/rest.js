@@ -11,9 +11,10 @@ export function createRest(token, request = fetch) {
     const deadline = AbortSignal.timeout(10000);
     let res;
     try {
+      const multipart = body instanceof FormData;
       res = await request(API + path, { method, redirect:'error',
-        headers:{ ...(auth ? {Authorization:'Bot '+token} : {}), ...(body === undefined ? {} : {'Content-Type':'application/json'}) },
-        ...(body === undefined ? {} : {body:JSON.stringify(body)}), signal: signal ? AbortSignal.any([signal,deadline]) : deadline });
+        headers:{ ...(auth ? {Authorization:'Bot '+token} : {}), ...(body === undefined || multipart ? {} : {'Content-Type':'application/json'}) },
+        ...(body === undefined ? {} : {body:multipart ? body : JSON.stringify(body)}), signal: signal ? AbortSignal.any([signal,deadline]) : deadline });
     } catch { throw Object.assign(new Error('Discord HTTP 连接失败或超时'), {published:'unknown'}); }
     if (res.status === 204) return;
     /** @type {any} Discord responses are narrowed by each route. */

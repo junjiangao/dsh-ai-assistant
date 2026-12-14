@@ -1,4 +1,8 @@
-import { validPart } from '@junjiangao/assistant-runtime/util';
+/** Satori app and chat identifiers can contain colons; they are not joined with a delimiter here.
+ * @param {unknown} value @returns {value is string} */
+function validPart(value) {
+  return typeof value === 'string' && value.length <= 256 && /^[^\s\p{Cc}|]+$/u.test(value);
+}
 /** @typedef {{channel:string,account:string,chatId?:string,threadId?:string,roleId:string,mode:'fixed'|'default'}} RoleBinding */
 
 /** @param {unknown} input @returns {RoleBinding[]} */
@@ -14,8 +18,7 @@ export function configuredRoleBindings(input) {
     const { channel, account, chatId, threadId, roleId, mode } = row;
     if (!validPart(channel) || !validPart(account) || !validPart(roleId) ||
         (chatId !== undefined && !validPart(chatId)) ||
-        (channel === 'telegram' ? !/^-\d+$/u.test(chatId ?? '') || !/^[1-9]\d*$/u.test(threadId ?? '') ||
-          typeof chatId !== 'string' || typeof threadId !== 'string' : threadId !== undefined) ||
+        (threadId !== undefined && (chatId === undefined || !validPart(threadId))) ||
         (mode !== 'fixed' && mode !== 'default')) throw new Error('角色绑定的入口、角色或模式无效');
     const key = JSON.stringify([channel, account, chatId, threadId]);
     if (seen.has(key)) throw new Error('同一入口只能配置一条角色绑定');
@@ -25,16 +28,16 @@ export function configuredRoleBindings(input) {
   });
 }
 
-export { validPart };
-
-/** @param {import('@junjiangao/assistant-runtime/role-types').RoleRouteEvent} event @param {RoleBinding[]} bindings */
+/** Match the most specific native connector entry. Never infer an account from the sender.
+ * @param {{channel:string,account:string,chatId:string,threadId?:string}} event @param {RoleBinding[]} bindings */
 export function matchRoleBinding(event, bindings) {
-  let instance;
+  let instance, chat;
   for (const row of bindings) {
     if (row.channel !== event.channel || row.account !== event.account) continue;
     if (row.chatId === undefined) { instance = row; continue; }
-    const thread = event.threadId ?? (event.isForum === true ? '1' : undefined);
-    if (row.chatId === (event.policyChatId ?? event.chatId) && row.threadId === thread) return row;
+    if (row.chatId !== event.chatId) continue;
+    if (row.threadId === undefined) chat = row;
+    else if (row.threadId === event.threadId) return row;
   }
-  return instance;
+  return chat ?? instance;
 }

@@ -1,7 +1,7 @@
 # AGENTS —— 在哪个工作区做事
 
-工作目录：`$DSH_HOME/workspace`。附件落在 `workspace/inbox/<date>/`。
+以当前会话工作区为准；默认工作目录是 `$DSH_HOME/workspace`。
 
-- 临时文件放 `workspace/tmp/`，不要散落在数据根里。
-- 交付物放 `workspace/deliverables/`，并用 `present` 工具发到聊天。
+- 临时文件放工作区的 `tmp/`，不要散落在数据根里。
+- 交付物放工作区的 `deliverables/`；经授权向当前 IM 聊天交付文件时使用 DSH 的 `im_send_file`。
 - 会话与投影在 `$DSH_HOME/sessions`、`$DSH_HOME/storages`：只读，不要手工改写。

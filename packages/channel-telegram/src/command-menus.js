@@ -1,5 +1,4 @@
 import { assertOperationActive } from '@junjiangao/assistant-runtime/operation-scope';
-import { commandMenu } from './render.js';
 
 const MANAGED = ['default', 'all_private_chats', 'all_group_chats'];
 const GLOBAL = [...MANAGED, 'all_chat_administrators'];
@@ -76,4 +75,45 @@ export function createCommandMenuPublisher(transport, cleanup) {
     if (errors.length) throw new Error('channel-telegram: 旧命令菜单清理失败：' + errors.join('；'));
     return menu.length;
   };
+}
+
+/**
+ * 把通道的命令注册表翻成 Bot API 的 `setMyCommands` 形状。
+ *
+ * 命令名与描述是**对外可见**的（客户端 `/` 菜单），所以非法值直接抛错，
+ * 让启动时的注册失败可见，而不是被 Telegram 静默拒绝。
+ * @param {Array<{ name: string, description: string }>} commands
+ * @returns {Array<{ command: string, description: string }>}
+ */
+export function commandMenu(commands) {
+  /** @type {Set<string>} */
+  const seen = new Set();
+  return commands.map(({ name, description }) => {
+    const command = name.toLowerCase();
+    if (!/^[a-z0-9_]{1,32}$/u.test(command)) throw new TypeError(`Telegram 命令名不合法：${JSON.stringify(name)}`);
+    if (typeof description !== 'string' || description.trim().length < 3 || description.length > 256) {
+      throw new TypeError(`Telegram 命令描述必须是 3–256 字符：${JSON.stringify(name)}`);
+    }
+    if (seen.has(command)) throw new TypeError(`Telegram 命令重复：${command}`);
+    seen.add(command);
+    return { command, description: description.trim() };
+  });
+}
+
+/** The menu is public. Advertise only IM's built-ins and recognized public
+ * passthrough names from the generated profile, not session data or Web tools.
+ * @param {string[]} passthrough */
+export function menuCommands(passthrough) {
+  /** @type {Record<string,string>} */
+  const descriptions = {
+    help:'查看当前会话可用命令',status:'查看会话状态',stop:'停止当前任务',new:'开启新会话',clear:'清理当前会话',
+    compact:'压缩上下文',agent:'查看或选择角色',task:'管理角色任务',upgrade:'查看升级状态',
+    topic:'管理私聊话题',display:'设置当前入口的回复显示',usage:'查看会话用量',delivery:'查看消息送达状态',
+    model:'查看或切换模型',think:'设置思考级别',whoami:'查看当前身份与工作区',team_mode:'查看或设置智能团队',
+    resume:'接回已有会话',sessions:'查看已有会话',skip:'跳过当前提问',answer:'回答当前提问',
+    preset:'查看或选择预设',input:'设置繁忙时的输入方式',queue:'排队到下一回合',steer:'补充当前回合的指示',
+    retry:'重试上一条输入',notify:'设置通知位置',plan:'查看计划',goal:'查看目标'
+  };
+  return [...new Set(['help','status','stop','new','clear',...passthrough])]
+    .filter(name=>Object.hasOwn(descriptions,name)).map(name=>({name,description:descriptions[name]}));
 }

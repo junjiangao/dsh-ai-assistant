@@ -191,17 +191,17 @@ export function findGitRoot(dir) {
  * <tree>/node_modules/.pnpm/...；源码树里则是 <tree>/web-app 与 <tree>/base 并列。
  * 两种布局都落在同一个 treeRoot 之下，跨树链接（指向别的安装/别的 worktree）则一定在外。
  *
- * @param {{ webAppDir: string, expectedVersion?: string, allowVersionMismatch?: boolean }} input
+ * @param {{ webAppDir: string, expectedVersion?: string }} input
  * @returns {{ webAppDir: string, webAppReal: string, webAppVersion: string, baseDir: string, baseReal: string,
  *   baseVersion: string, treeRoot: string }}
  */
-export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMismatch = false }) {
+export function verifyInstallTree({ webAppDir, expectedVersion }) {
   const webApp = realpathOrUndefined(webAppDir) ?? fail('dsh-web-app 目录不存在：' + webAppDir);
   const webAppManifest = readJson(join(webApp, 'package.json')) ?? fail('读不到 ' + webApp + '/package.json');
   if (webAppManifest.name !== WEB_APP_NAME) {
     fail(webApp + ' 不是 ' + WEB_APP_NAME + '（实际 ' + String(webAppManifest.name) + '）');
   }
-  if (expectedVersion !== undefined && webAppManifest.version !== expectedVersion && !allowVersionMismatch) {
+  if (expectedVersion !== undefined && webAppManifest.version !== expectedVersion) {
     fail(WEB_APP_NAME + ' 版本是 ' + String(webAppManifest.version) + '，期望 ' + expectedVersion + '：' + webApp);
   }
 
@@ -226,7 +226,7 @@ export function verifyInstallTree({ webAppDir, expectedVersion, allowVersionMism
     ].join('\n'));
   }
   const baseReal = realpathOrUndefined(base.dir) ?? fail('无法解析 ' + base.dir);
-  if (expectedVersion !== undefined && base.version !== expectedVersion && !allowVersionMismatch) {
+  if (expectedVersion !== undefined && base.version !== expectedVersion) {
     fail(BASE_NAME + ' 版本是 ' + String(base.version) + '，期望 ' + expectedVersion + '：' + base.dir);
   }
   // 同树判定覆盖实际解析作用域及两种 pnpm 虚拟 store。
@@ -1108,7 +1108,7 @@ function requireSourceManifest(name, source) {
  *
  * 只查"同名文件在不在"不够：pnpm 的 file: 快照会把包文件硬链接进 profile，
  * 于是"内容被改过但没重新 add"、"源包删了文件而快照还留着"、以及 **同级的本地 workspace 依赖**
- * （channel-core / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
+ * （assistant-native-im / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
  * 所以这里逐文件比内容哈希，并同时比对 bundle 声明为本地依赖的那些同级包。
  *
  * 结论分三类，供 upgrade.sh 决定能不能动 node_modules：

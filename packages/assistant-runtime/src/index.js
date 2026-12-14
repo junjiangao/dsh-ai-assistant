@@ -1,10 +1,8 @@
-import { createChannelLifecycles } from './channel-lifecycle.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from './mode.js';
 import { createDoctorRegistry } from './diagnostics.js';
 import { createSupervisor } from './supervisor.js';
-import { legacyPluginConfig } from './legacy-config.js';
 
 /** @typedef {import('./diagnostics.js').DoctorReport} DoctorReport */
 /** @typedef {import('./diagnostics.js').DoctorCheckSpec} DoctorCheckSpec */
@@ -24,7 +22,6 @@ export function createAssistantRuntime({ args = [], env = process.env, home } = 
     mode: selection.mode,
     selection: Object.freeze(selection),
     dshHome,
-    channels:createChannelLifecycles(),
     runDir: join(dshHome, 'run'),
     auditDir: join(dshHome, 'audit'),
     get daemon(){return daemon;},
@@ -39,14 +36,12 @@ export function createAssistantRuntime({ args = [], env = process.env, home } = 
 
 /** @param {any} ctx @param {Record<string,any>} [config] */
 export function apply(ctx, config = {}) {
-  const legacy=legacyPluginConfig(ctx,'channel-core','@junjiangao/channel-core');
-  const combined={...legacy,...config};
-  if (combined.home !== undefined && (typeof combined.home !== 'string' || !combined.home.trim())) throw new Error('assistant-runtime: home 必须为非空路径');
-  const runtime=createAssistantRuntime({args:ctx.get('cmdlineArgs')?.get?.() ?? [],home:combined.home});
+  if (config.home !== undefined && (typeof config.home !== 'string' || !config.home.trim())) throw new Error('assistant-runtime: home 必须为非空路径');
+  const runtime=createAssistantRuntime({args:ctx.get('cmdlineArgs')?.get?.() ?? [],home:config.home});
   ctx.provide('assistantRuntime',runtime);
   if(runtime.mode==='daemon' && !runtime.selection.errors.length) {
     try {
-      runtime.ensureDaemon({config:combined,logger:ctx.logger,own:dispose=>{ctx.effect(()=>dispose,'assistant-runtime: supervisor');}});
+      runtime.ensureDaemon({config,logger:ctx.logger,own:dispose=>{ctx.effect(()=>dispose,'assistant-runtime: supervisor');}});
     } catch(error) {ctx.get('appExit')?.(1);throw error;}
   }
 }

@@ -3,7 +3,7 @@
 #
 # 为什么在 systemd 的 ExecStartPre 里做：身份只读是**约定**，助理技术上能改；
 # 唯一可靠的对账点是"每次启动、进程还没起来之前"。
-# 插件启动时会把非空 DIFF 推给 owner 的 Telegram（channel-core 负责投递）。
+# 变更保留在本地，不向 IM 自动转发。
 set -euo pipefail
 
 # 固定助理数据根：从 dsh 进程里跑这些脚本时环境常带 DSH_HOME=~/.dsh（桌面 Web 的数据根），

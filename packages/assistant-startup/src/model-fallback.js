@@ -63,7 +63,10 @@ function withoutReplay(messages) {
  */
 export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, logger, observe }) {
   const attempts = new WeakSet();
-  /** @type {WeakMap<AbortSignal, Map<string, Candidate>>} */
+  // DSH retries the step with the same turn signal. null means an error was
+  // returned to agent/request-error: only DSH may retry the primary until a
+  // successful finish starts a new step. No provider retry policy is overridden.
+  /** @type {WeakMap<AbortSignal, Map<string, Candidate|null>>} */
   const turns = new WeakMap();
   /** @type {Map<string, number>} */
   const cooldowns = new Map();
@@ -83,16 +86,18 @@ export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, lo
     let turn = turnKey !== undefined && signal ? turns.get(signal) : undefined;
     if (turnKey !== undefined && signal && !turn) { turn = new Map(); turns.set(signal, turn); }
     const preferred = turnKey === undefined ? undefined : turn?.get(turnKey);
-    const ordered = preferred === undefined ? [primary, ...backups] : [preferred, primary, ...backups.filter((route) => route !== preferred)];
+    const ordered = preferred === null ? [primary] : preferred === undefined ? [primary, ...backups]
+      : [preferred, primary, ...backups.filter((route) => route !== preferred)];
     /** @type {AbortSignal | undefined} */
     let budget;
     let failed = errorFinish('RATE_LIMIT', '模型路由正在冷却');
+    let primaryFailure;
 
     for (const route of ordered) {
       if (signal?.aborted) { yield { type: 'finish', reason: { kind: 'aborted' } }; return; }
       const key = keyOf(route);
       const isPrimary = key === primaryKey;
-      if ((cooldowns.get(key) ?? 0) > Date.now()) continue;
+      if (preferred !== null && (cooldowns.get(key) ?? 0) > Date.now()) continue;
       cooldowns.delete(key);
       let emitted = false;
       let code = 'STREAM_CLOSED';
@@ -163,11 +168,16 @@ export function createFallbackMiddleware({ llm, routes, timeoutMs, attemptMs, lo
         clearTimeout(timer);
       }
       if (code === 'STREAM_CLOSED') failed = errorFinish(code, '模型未返回终止帧');
-      if (emitted || !RETRYABLE.has(code)) { yield failed; return; }
+      if (isPrimary) primaryFailure = failed;
+      if (emitted) { primaryFailure = undefined; break; }
+      if (!RETRYABLE.has(code)) break;
       if (code === 'RATE_LIMIT' || code === 'QUOTA') cooldowns.set(key, Date.now() + (code === 'QUOTA' ? 300000 : 30000));
       logger.warn('模型 ' + route.provider + '/' + route.model + ' 请求失败，原因 ' + code);
     }
-    yield failed;
+    // The host recorded the original preparedCall provider. Its retry decision
+    // must see that provider's failure, including Retry-After, not a backup's.
+    if (turnKey !== undefined) turn?.set(turnKey, null);
+    yield primaryFailure ?? failed;
   };
 }
 

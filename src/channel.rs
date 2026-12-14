@@ -438,6 +438,10 @@ pub fn install_release_tarball(home: &Path, bundle: &ReleaseBundle) -> Result<Pa
         ));
     }
 
+    if let Err(error) = crate::require_native_checkout(&staging_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(error);
+    }
     let generator = fs::read_to_string(staging_dir.join("deploy/gen-preset.mjs")).ok();
     if generator.as_deref().and_then(extract_baseline).as_deref() != Some(&bundle.dsh_baseline) {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -561,7 +565,7 @@ fn curl_bytes(url: &str, github_api: bool) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let output = Command::new("sha256sum")
         .arg(path)
         .output()

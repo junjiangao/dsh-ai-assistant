@@ -16,7 +16,7 @@ const installTest = stableFixtureBase ? it : it.skip;
 
 /**
  * 构建最小可执行沙箱，运行真实 deploy/install.sh --local 并读取渲染出的 systemd 单元。
- * @param {{ userPath: string[], withFnmDefault?: boolean, pnpmShim?: boolean, pnpmVersion?: string, pnpmHome?: string, oldCli?: boolean, oldController?: boolean }} options
+ * @param {{ userPath: string[], withFnmDefault?: boolean, pnpmShim?: boolean, pnpmVersion?: string, pnpmHome?: string, oldCli?: boolean, oldController?: boolean, nativeEvidence?: string }} options
  */
 function runInstallInSandbox(options) {
   const root = mkdtempSync(join(stableFixtureBase, '.install-path-test-'));
@@ -32,6 +32,8 @@ function runInstallInSandbox(options) {
     mkdirSync(join(repo, 'deploy', 'bin'), { recursive: true });
     mkdirSync(join(repo, 'node_modules', 'js-yaml'), { recursive: true });
     mkdirSync(join(repo, 'packages', 'assistant-bundle'), { recursive: true });
+    mkdirSync(join(repo, 'packages/assistant-native-im/src'), {recursive:true});
+    writeFileSync(join(repo, 'packages/assistant-native-im/src/transport.js'), 'export {};');
     mkdirSync(fakeHome, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
@@ -102,6 +104,11 @@ function runInstallInSandbox(options) {
       symlinkSync(binDir, terminalBin, 'dir');
     }
     const pathValue = [terminalBin, NODE_BIN_DIR, ...options.userPath, '/usr/bin', '/bin'].join(':');
+    if (options.nativeEvidence) {
+      const file=join(assistantHome,'run',options.nativeEvidence);
+      mkdirSync(dirname(file),{recursive:true});
+      writeFileSync(file,'');
+    }
     const result = spawnSync('bash', [join(repo, 'deploy', 'install.sh'), '--local', '--home', assistantHome], {
       env: {
         HOME: fakeHome,
@@ -119,9 +126,14 @@ function runInstallInSandbox(options) {
 
     const unitPath = join(xdgConfig, 'systemd', 'user', 'dsh-assistant.service');
     const unitText = existsSync(unitPath) ? readFileSync(unitPath, 'utf8') : '';
-    if (!options.pnpmVersion) {
+    if (!options.pnpmVersion && !options.nativeEvidence) {
       assert.equal(result.status, 0, result.stderr);
       const unitDir = dirname(unitPath);
+      assert.ok(!unitText.includes('@UNGUARDED_WRITER_LIMITS@'));
+      for (const marker of ['native-writer.json','native-writer.sqlite','upgrade-transaction/native-handover.json']) {
+        assert.equal(unitText.includes('ConditionPathExists=!' + assistantHome + '/run/' + marker),
+          Boolean(options.oldCli || options.oldController));
+      }
       if (options.oldCli || options.oldController) {
         assert.ok(!existsSync(join(unitDir, 'dsh-assistant-reconcile.service')));
         assert.ok(!existsSync(join(unitDir, 'dsh-assistant.service.d/50-upgrade-gate.conf')));
@@ -131,7 +143,8 @@ function runInstallInSandbox(options) {
         assert.ok(recover.includes('ExecStart=/usr/bin/env ' + JSON.stringify(cli) + ' upgrade --recover'));
         assert.ok(recover.includes('Environment="ASSISTANT_HOME=' + assistantHome + '"'));
         assert.ok(readFileSync(join(unitDir, 'dsh-assistant-reconcile-boot.service'), 'utf8').includes('After=dsh-assistant.service'));
-        assert.ok(readFileSync(join(unitDir, 'dsh-assistant.service.d/50-upgrade-gate.conf'),'utf8').includes('__upgrade-admit'));
+        const gate = readFileSync(join(unitDir,'dsh-assistant.service.d/50-upgrade-gate.conf'),'utf8');
+        assert.ok(gate.includes('__upgrade-admit') && gate.includes('__native-writer-admit'));
       }
     }
     const envLine = unitText.split('\n').find((line) => line.startsWith('Environment=PATH=') || line.startsWith('Environment="PATH='));
@@ -155,6 +168,15 @@ function runInstallInSandbox(options) {
 }
 
 describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
+  installTest('旧协议 CLI 不能在原生写入归属未知时安装或替换 Profile', () => {
+    for (const nativeEvidence of ['native-writer.json','native-writer.sqlite','upgrade-transaction/native-handover.json']) {
+      const result = runInstallInSandbox({userPath: [],nativeEvidence});
+      assert.notEqual(result.status,0);
+      assert.match(result.stderr,/原生 IM 写入者/u);
+      assert.equal(result.hasProfile,false);
+      assert.equal(result.unitText,'');
+    }
+  });
   installTest('旧 CLI 仍可以装主单元，不安装无法执行的门控', () => {
     assert.equal(runInstallInSandbox({userPath: [], oldCli: true}).status, 0);
   });
@@ -237,6 +259,8 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
       const marker = join(root, 'reexec.log');
 
       mkdirSync(join(origin, 'deploy'), { recursive: true });
+      mkdirSync(join(origin, 'packages/assistant-native-im/src'), { recursive:true });
+      writeFileSync(join(origin, 'packages/assistant-native-im/src/transport.js'), 'export {};');
       mkdirSync(join(launcher, 'deploy'), { recursive: true });
       copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(launcher, 'deploy', 'install.sh'));
       chmodSync(join(launcher, 'deploy', 'install.sh'), 0o755);
@@ -254,7 +278,7 @@ describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
       execFileSync('git', ['init', '-b', 'main', origin], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-      execFileSync('git', ['-C', origin, 'add', 'deploy/install.sh'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', origin, 'add', 'deploy/install.sh', 'packages/assistant-native-im/src/transport.js'], { stdio: 'ignore' });
       execFileSync('git', ['-C', origin, 'commit', '-m', 'init'], { stdio: 'ignore' });
 
       const out = execFileSync(

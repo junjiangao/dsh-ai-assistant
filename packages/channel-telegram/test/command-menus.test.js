@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTelegramAdapter } from '../src/adapter.js';
-import { resolveTelegramConfig } from '../src/config.js';
+import { createCommandMenuPublisher, menuCleanupTargets } from '../src/command-menus.js';
 import { createHttpTransport } from '../src/transport.js';
 
 const command = name => ({name, description:'测试命令 '+name});
@@ -9,10 +8,10 @@ const menu = ['help','topic'].map(command);
 const key = (scope, lang) => JSON.stringify([scope,lang ?? '']);
 const globalScope = type => ({type});
 
-// In-process fetch only: keep the actual adapter, config and Bot API serialization.
+// In-process fetch only: keep the real menu publisher, config parser and Bot API serialization.
 function menus(cleanup = [], failOnce) {
   const tables = new Map(), calls = [];
-  const cfg = resolveTelegramConfig({}, {DSH_TELEGRAM_COMMAND_MENU_CLEANUP: JSON.stringify(cleanup)});
+  const targets = menuCleanupTargets(JSON.stringify(cleanup));
   const transport = createHttpTransport({token:'offline-fixture', apiBase:'https://fixture.invalid', fetchImpl:async (url, init) => {
     const method = url.split('/').at(-1);
     const {scope, language_code, commands} = JSON.parse(init.body);
@@ -24,7 +23,7 @@ function menus(cleanup = [], failOnce) {
     else assert.fail('unexpected method '+method);
     return Response.json({ok:true, result:true});
   }});
-  const adapter = createTelegramAdapter({transport, commandMenuCleanup: cfg.commandMenuCleanup});
+  const adapter = {setCommandMenu:createCommandMenuPublisher(transport, targets)};
   return {adapter,tables,calls};
 }
 
@@ -79,6 +78,6 @@ test('a failed fallback publication does not remove an existing, still-usable ad
 
 test('unsafe or underspecified cleanup never broadens to the default language or a global scope', () => {
   for (const config of [[{type:'chat_member',chat_id:-42}], [{type:'all_group_chats', language:'zh'}], [{type:'default'}], [{type:'chat',chat_id:4,language_code:'zh-cn'}]]) {
-    assert.throws(()=>resolveTelegramConfig({commandMenuCleanup:config},{}),/commandMenuCleanup/u);
+    assert.throws(()=>menuCleanupTargets(config),/commandMenuCleanup/u);
   }
 });

@@ -22,7 +22,7 @@ function readOverrides(path) {
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'));
     if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error();
-    return value;
+    return { agents:value.agents, taskTimeoutMs:value.taskTimeoutMs, roleBindings:value.roleBindings };
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return {};
     throw new Error('无法读取个人助手设置文件 ' + path, { cause: error });

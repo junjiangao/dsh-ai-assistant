@@ -3,6 +3,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "cli/native_handover.rs"]
+mod native_handover;
+#[path = "cli/install_intent.rs"]
+mod install_intent;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -54,6 +59,8 @@ fn backup_round_trip_and_no_overwrite() {
             "session",
         ),
         ("storages/schedule/tasks.json", "schedule"),
+        ("storages/im/records", "native receipts"),
+        ("assistant/tasks.json", "tasks"),
         ("memory/MEMORY.md", "memory"),
         ("profiles/assistant/node_modules/pkg.js", "cached"),
         ("sessions/workspace/session/session.lock", "transient"),
@@ -103,6 +110,8 @@ fn backup_round_trip_and_no_overwrite() {
             "session",
         ),
         ("data/storages/schedule/tasks.json", "schedule"),
+        ("data/storages/im/records", "native receipts"),
+        ("data/assistant/tasks.json", "tasks"),
         ("data/memory/MEMORY.md", "memory"),
         ("config/env", "TEST_VALUE=example"),
     ] {
@@ -115,7 +124,7 @@ fn backup_round_trip_and_no_overwrite() {
         "data/im-gateway",
         "data/repo",
         "data/devices",
-        "data/channels/device-inbox",
+        "data/channels",
         "data/profiles/assistant/node_modules",
         "data/sessions/workspace/session/session.lock",
     ] {
@@ -657,8 +666,7 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     let stable_plan = plan_from(&stdout);
     assert_eq!(stable_plan["target"]["tag"], "v1");
     assert_eq!(stable_plan["target"]["sha256"], "0".repeat(64));
-    // 旧 stable 无 .git 且拒绝新参数。仅此用法错误可走 CLI 内置预检；
-    // 同路径的普通预检失败仍须原样返回。两者都不写缓存、不调用包管理器。
+    // 不执行老版本内置脚本兜底，部署预检失败原样返回。
     let script = cache.join("deploy/upgrade.sh");
     let original = fs::read(&script).unwrap();
     fs::rename(cache.join(".git"), f.0.join("saved-git")).unwrap();
@@ -670,14 +678,9 @@ fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
     let legacy = "echo 'upgrade: 未知参数 --check-target-baseline' >&2; exit 2\n";
     fs::write(&script, legacy).unwrap();
     let hop = legacy_check();
-    let first_plan = String::from_utf8_lossy(&hop.stdout).into_owned();
-    assert_success(hop);
-    assert_eq!(plan_from(&first_plan), stable_plan);
-    assert_eq!(fs::read_to_string(&script).unwrap(), legacy);
-    fs::write(&script, "echo 'upgrade: 未知参数 --report-probe-v1' >&2; exit 2\n").unwrap();
-    let interim = legacy_check();
-    assert_eq!(plan_from(&String::from_utf8_lossy(&interim.stdout)), stable_plan);
-    assert_success(interim);
+    assert!(!hop.status.success());
+    assert!(String::from_utf8_lossy(&hop.stderr).contains("未知参数"));
+    assert!(!String::from_utf8_lossy(&hop.stdout).contains("target-plan"));
     fs::write(&script, String::from_utf8_lossy(&original).replace("当前版本", "installed version")).unwrap();
     let localized = legacy_check();
     assert_eq!(plan_from(&String::from_utf8_lossy(&localized.stdout)), stable_plan);
@@ -1070,6 +1073,7 @@ fn health_aggregates_service_heartbeat_listeners_and_unit_path() {
 fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
     let fixture = Fixture::new("upgrade-sync");
     // 创建“远端”仓库
+    fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
     fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
     fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
     fixture.file(
@@ -1337,30 +1341,11 @@ exit 1
 }
 
 #[test]
-fn strict_device_marker_prevents_legacy_upgrade_install_and_restore() {
-    let f = app_commit_fixture("device-guard", r#"touch "$ASSISTANT_HOME/unexpected""#);
-    f.file("deploy/install.sh", r#"touch "$ASSISTANT_HOME/unexpected""#);
-    f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
-    assert_success(f.cli().args(["backup","-o","snapshot.tar.gz"]).output().unwrap());
-    for args in [
-        &["upgrade", "--maintenance", "--no-systemd"][..],
-        &["install", "--local", "--no-systemd"],
-        &["restore", "--input", "snapshot.tar.gz", "--home", "restored", "--no-systemd"],
-    ] {
-        let out = f.cli().env_remove("DSH_IM_DEVICE_MODE").args(args).output().unwrap();
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("设备配对"));
-    }
-    assert_eq!(read_upgrade_result(&f)["status"], "failed");
-    assert!(!f.0.join("assistant data/unexpected").exists());
-    assert!(!f.0.join("restored").exists());
-    assert!(f.0.join("assistant data/channels/device-required.json").exists());
-    f.file("packages/channel-core/src/device-mode.js", "export const DEVICE_GATE_VERSION = 1;\n");
-    assert_success(f.cli().args(["install","--local","--no-systemd"]).output().unwrap());
-    assert!(f.0.join("assistant data/unexpected").exists());
-
-    // An older backup can contain a registry. Never import it, including to
-    // a brand-new home. Keep the strict flag so the latter must re-pair.
+fn native_restore_preserves_dsh_storage_without_importing_retired_credentials() {
+    let f = app_commit_fixture("restore-native", "exit 0");
+    f.file("deploy/install.sh", "exit 0");
+    f.file("data/storages/im/records", "dsh-native");
+    f.file("data/im-gateway/deploy/im-gateway.mjs", "retired");
     f.file("data/channels/device-required.json", r#"{"version":1}"#);
     f.file("data/devices/pairing.json", "previously approved");
     f.file("data/devices/instance-id", "previous identity");
@@ -1372,7 +1357,9 @@ fn strict_device_marker_prevents_legacy_upgrade_install_and_restore() {
         assert_success(f.cli().args(["restore","--input","old.tar.gz","--home",name,"--no-systemd"])
             .output().unwrap());
         let target = f.0.join(name);
-        assert!(target.join("channels/device-required.json").exists());
+        assert_eq!(fs::read_to_string(target.join("storages/im/records")).unwrap(), "dsh-native");
+        assert!(!target.join("im-gateway").exists());
+        assert!(!target.join("channels/device-required.json").exists());
         assert!(!target.join("devices/instance-id").exists());
         assert!(!target.join("channels/device-inbox/held.json").exists());
     }
@@ -2556,7 +2543,7 @@ touch "$ASSISTANT_HOME/upgrade-ran"
         "锁定版本时不得执行升级脚本"
     );
     let plan = serde_json::json!({
-        "schema": 1,
+        "schema": 1, "mode": "maintenance", "executable": true, "reason": null,
         "target": {"kind": "git", "commit": "a".repeat(40)},
         "activeAssistant": null,
         "currentDsh": "0.2.3-alpha.4",
@@ -2564,7 +2551,7 @@ touch "$ASSISTANT_HOME/upgrade-ran"
     });
     let confirmed = fixture.cli()
         .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
-        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh", "--channel-online", "--expect-target"])
+        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh", "--expect-target"])
         .arg(plan.to_string())
         .output().unwrap();
     assert!(!confirmed.status.success(), "版本锁在预检后出现，已确认的计划必须拒绝");
@@ -2826,6 +2813,7 @@ fn managed_sync_failure_keeps_old_cache_and_only_recovers_with_compatible_dsh() 
         write_upgrade_result_stub(&fixture, &old_commit);
         fixture.file("assistant data/profiles/assistant/package.json", "old-profile");
         fixture.file("assistant data/sessions/conversation", "existing data");
+        fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
         fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
         fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
         fixture.file("remote/deploy/upgrade-lib.mjs", "console.log('state\\tgone');\n");
@@ -2866,14 +2854,6 @@ exit 17
             assert_eq!(read_upgrade_result(&fixture)["status"], "failed");
             assert!(journal.is_dir());
             assert_eq!(fs::read_to_string(fixture.0.join("dsh-version")).unwrap(), "0.2.3-alpha.5");
-            // Strict mode was adopted while the old transaction was pending.
-            fixture.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
-            let incompatible = run(&["upgrade", "--recover"]).output().unwrap();
-            assert!(!incompatible.status.success());
-            assert!(String::from_utf8_lossy(&incompatible.stderr).contains("设备配对"));
-            assert!(journal.is_dir());
-            fixture.file("assistant data/repo/packages/channel-core/src/device-mode.js",
-                "export const DEVICE_GATE_VERSION = 1;\n");
             // Only an operator can put the compatible global DSH back.
             fixture.file("dsh-version", "0.2.3-alpha.4");
             assert_success(run(&["upgrade", "--recover"]).output().unwrap());
@@ -2984,167 +2964,149 @@ esac
     }
 }
 
-/// Start at the actual check/confirm entry points against local Git and a private
-/// relay. The only fakes are systemd, DSH and the platform-neutral gateway.
 #[test]
-fn channel_online_upgrade_keeps_ingress_and_requires_all_accounts() {
-    for scenario in ["commit", "rollback", "recover", "recover-active", "old-restarted"] {
-        let f=Fixture::new(&format!("relay-{}-{scenario}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let repo=f.0.join("source"); let home=f.0.join("assistant data"); let cache=home.join("repo");
-        let capability = "export const DEVICE_GATE_VERSION = 1;\n";
-        if scenario == "rollback" {
-            f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
-            f.file("source/packages/channel-core/src/device-mode.js", capability);
-            f.file("strict-owner", "active");
-        }
-        f.file("source/deploy/install.sh", "");f.file("source/deploy/bin/doctor.sh", "");
-        f.file("source/deploy/gen-preset.mjs","const BASELINE_VERSION = '1.0.0';\n");
-        f.file("source/deploy/plugin-catalog.json",r#"{"slots":[{"name":"@junjiangao/channel-core"}]}"#);
-        f.file("source/packages/channel-core/package.json",r#"{"name":"@junjiangao/channel-core","exports":{".":"./entry.js"},"dshAssistant":{"gatewayWorkerProtocol":1,"gatewayWorkerEntry":"./worker.js"}}"#);
-        f.file("source/packages/channel-core/entry.js","export { createGatewayWorker } from './worker.js'; throw Error('smoke must never execute the candidate');");
-        f.file("source/packages/channel-core/worker.js","export function createGatewayWorker() {}");
-        f.file("source/deploy/upgrade.sh",r#"
-set -eu
-case " $* " in *' --dry-run '*)
-  version=1.0.0
-  if [ -f "$FIXTURE/mismatched" ]; then version=0.9.0; fi
-  printf 'upgrade: probe-v1\t%s\t1.0.0\tnpm\t1\n' "$version"; exit 0;; esac
-repo=$(cd "$(dirname "$0")/.." && pwd -P)
-export DSH_ASSISTANT_UPGRADE_FROM_BIN="$DSH_BIN" DSH_ASSISTANT_UPGRADE_FROM_VERSION=1.0.0
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$repo" "$ASSISTANT_HOME" "$FIXTURE/unit" yes yes 2
-printf 'candidate' > "$ASSISTANT_HOME/profiles/assistant/state"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$DSH_BIN" --target-dsh-version 1.0.0
-"#);
-        f.file("source/deploy/upgrade-lib.mjs",r#"
-import {readFileSync} from 'node:fs';
-const pid=Number(readFileSync(process.env.FIXTURE+'/service','utf8'));
-switch(process.argv[2]){
-case 'unit-state': console.log('activeState\t'+(pid?'active':'inactive')+'\nmainPid\t'+pid+'\ncontrolPid\t0\nsafe\t'+(pid?'no':'yes'));break;
-case 'unit-binding':console.log('exists\tyes');break;
-case 'heartbeat':console.log('state\tok');break;
-case 'pid':console.log('state\tgone');break;
-}
-"#);
-        f.file("unit","old-unit");f.file("service","111");f.file("events","");
-        f.file("assistant data/profiles/assistant/state","original");
-        write_executable(&f, "bin/dsh", "#!/bin/sh\necho 1.0.0\n");
-        write_executable(&f,"bin/systemctl",r#"#!/bin/sh
-case "$2" in
-stop) echo 0 > "$FIXTURE/service"; echo stop >> "$FIXTURE/events";;
-start)
-if [ "$(cat "$ASSISTANT_HOME/profiles/assistant/state")" = candidate ]; then n=222; else n=333; fi
-echo "$n" > "$FIXTURE/service"; echo "start $n" >> "$FIXTURE/events";;
-esac
-"#);
-        init_git(&repo);
-        run_git(&f.0,&["clone","--quiet",repo.to_str().unwrap(),cache.to_str().unwrap()]);
-        let original=git_stdout(&cache,&["rev-parse","HEAD"]);
-        let real_node=Command::new("node").args(["-p","process.execPath"]).output().unwrap();
-        let node=String::from_utf8_lossy(&real_node.stdout);
-        let fake=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/upgrade-relay.mjs");
-        // Only inject the synthetic RPC for the transition client; the candidate
-        // is checked with the real Node permission model and no preload.
-        write_executable(&f,"bin/node",&format!("#!/bin/sh\ncase \"$1\" in --input-type=module) exec '{}' --import '{}' \"$@\";; esac\nexec '{}' \"$@\"\n",node.trim(),fake.display(),node.trim()));
-        let socket=f.0.join("control.sock");
-        let mut paths=vec![f.0.join("bin")]; paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let call=|args:&[&str]|f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-            .env("DSH_BIN",f.0.join("bin/dsh")).env("FIXTURE",&f.0)
-            .env("DSH_ASSISTANT_CHANNEL_GATEWAY_SOCKET",&socket)
-            .args(["upgrade","--channel-online","--channel","dev","--repo-url",repo.to_str().unwrap(),"--ref","HEAD"])
-            .args(args).output().unwrap();
-        let plan=||{
-            let output=call(&["--dry-run","--check-target"]);
-            let text=String::from_utf8_lossy(&output.stdout).to_string();assert_success(output);
-            assert!(text.contains("upgrade: channel-online-ready 1"),"{text}");
-            text.lines().find_map(|line|line.strip_prefix("upgrade: target-plan ")).unwrap().to_string()
-        };
-        let apply=|p:&str|call(&["--maintenance","--sync","--no-upgrade-dsh","--expect-target",p]);
-        let p=plan();
-        let accepted: serde_json::Value = serde_json::from_str(&p).unwrap();
-        assert_eq!(accepted["mode"], "channel-online");
-        assert_eq!(accepted["executable"], true);
-        let rejected = |reason: &str| {
-            let output = call(&["--dry-run","--check-target"]);
-            assert!(!output.status.success());
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(!text.contains("channel-online-ready") && !text.contains("control.sock"));
-            let json = text.lines().find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap();
-            let denied: serde_json::Value = serde_json::from_str(json).unwrap();
-            assert_eq!(denied["executable"], false);
-            assert_eq!(denied["reason"], reason);
-            assert!(!apply(json).status.success());
-        };
-        if scenario == "rollback" {
-            f.file("mismatched","old pin");
-            rejected("dsh_pin_mismatch");
-            fs::remove_file(f.0.join("mismatched")).unwrap();
-            f.file("standby","worker not active");
-            rejected("worker_inactive");
-            fs::remove_file(f.0.join("standby")).unwrap();
-        }
-        f.file("missing","worker b unavailable");
-        rejected("accounts_not_ready");
-        assert!(!apply(&p).status.success());
-        assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
-        fs::remove_file(f.0.join("missing")).unwrap();
-        if scenario == "commit" {
-            f.file("assistant data/channels/device-required.json", r#"{"version":1}"#);
-            rejected("gateway_device_required");
-            let legacy = apply(&p);
-            assert!(!legacy.status.success());
-            assert!(String::from_utf8_lossy(&legacy.stderr).contains("共享入口未启用设备配对"));
-            assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
-            f.file("strict-owner", "active");
-            let old = apply(&p);
-            assert!(!old.status.success());
-            assert!(String::from_utf8_lossy(&old.stderr).contains("设备配对"));
-            assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
-            f.file("source/packages/channel-core/src/device-mode.js", capability);
-            f.file("assistant data/repo/packages/channel-core/src/device-mode.js", capability);
-        }
-        // Reject an incompatible older release before any fence/stop.
-        let pkg="source/packages/channel-core/package.json";let worker_pkg=fs::read_to_string(f.0.join(pkg)).unwrap();
-        f.file(pkg,r#"{"name":"@junjiangao/channel-core","exports":{".":"./entry.js"}}"#);
-        commit_all(&repo,"old worker");
-        let unsupported=apply(&plan());
-        assert!(!unsupported.status.success() && String::from_utf8_lossy(&unsupported.stderr).contains("共享网关 worker"));
-        assert!(fs::read_to_string(f.0.join("events")).unwrap().is_empty());
-        f.file(pkg,&worker_pkg); f.file("source/new.txt","candidate");commit_all(&repo,"new worker");
-        if scenario=="rollback" {f.file("candidate-not-ready","1");}
-        if scenario=="recover" {f.file("temporarily-unavailable","relay resume unreachable");}
-        if scenario=="recover-active" {f.file("recovering-ledger","1");}
-        if scenario=="old-restarted" {f.file("old-worker-restarted","1");}
-        let mut output=apply(&plan());
-        if scenario=="old-restarted" {
-            assert!(!output.status.success());
-            assert_eq!(read_upgrade_result(&f)["status"],"failed");
-            assert_eq!(fs::read_to_string(f.0.join("events")).unwrap(),"fence worker-111\nresume worker-444\n");
-            assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),original);
-            assert!(!home.join("run/upgrade-transaction").exists());
-            continue;
-        }
-        if scenario.starts_with("recover") {
-            assert!(!output.status.success());
-            assert_eq!(serde_json::from_str::<serde_json::Value>(
-                &fs::read_to_string(home.join("run/upgrade-transaction/state.json")).unwrap()).unwrap()["phase"], "committed");
-            let blocked=if scenario=="recover" {"temporarily-unavailable"} else {"recovering-ledger"};
-            fs::remove_file(f.0.join(blocked)).unwrap();
-            // No original IM environment. Recover the exact relay from journal;
-            // do not stop/start a healthy candidate again.
-            output=f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-                .env("DSH_BIN",f.0.join("bin/dsh")).env("FIXTURE",&f.0)
-                .args(["upgrade","--recover"]).output().unwrap();
-        }
-        let events=fs::read_to_string(f.0.join("events")).unwrap();
-        assert!(events.starts_with("fence worker-111\nstop\nstart 222\n"),"{events}: {}",String::from_utf8_lossy(&output.stderr));
-        let result=read_upgrade_result(&f);
-        if scenario!="rollback" {assert_success(output);assert_eq!(result["status"],"committed");
-            assert!(events.ends_with("resume worker-222\n"),"{events}");
-            if scenario=="recover-active" {assert_eq!(events.matches("resume worker-222").count(),1);}}
-        else {assert!(!output.status.success());assert_eq!(result["status"],"rolled_back","{result}: {}",String::from_utf8_lossy(&output.stderr));
-            assert!(events.ends_with("stop\nstart 333\nresume worker-333\n"),"{events}");
-            assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),original);}
-        assert!(!home.join("run/upgrade-transaction").exists());
+fn native_im_rejects_online_preflight_and_execution_before_any_mutation() {
+    let fixture = Fixture::new("native-im-upgrade");
+    let plan = serde_json::json!({
+        "schema": 1, "mode": "channel-online", "executable": true, "reason": null,
+        "target": {"kind": "git", "commit": "a".repeat(40)},
+        "activeAssistant": null, "currentDsh": "1", "dshPin": "1"
+    }).to_string();
+    for args in [
+        &["upgrade", "--dry-run", "--channel-online", "--check-target"][..],
+        &["upgrade", "--channel-online", "--maintenance", "--sync", "--expect-target", &plan],
+        &["upgrade", "--maintenance", "--sync", "--expect-target", &plan],
+    ] {
+        let out = fixture.cli().args(args).output().unwrap();
+        assert!(!out.status.success());
+        let text = std::str::from_utf8(&out.stdout).unwrap().trim();
+        let refusal: serde_json::Value = serde_json::from_str(
+            text.strip_prefix("upgrade: target-plan ").unwrap()
+        ).unwrap();
+        assert_eq!(refusal["executable"], false);
+        assert_eq!(refusal["reason"], "native_im_handover_unsupported");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("未停服"));
+        assert!(!fixture.0.join("assistant data").exists());
     }
+}
+
+#[test]
+fn retired_intake_cannot_run_as_a_maintenance_install_or_resume_as_local() {
+    let f = app_commit_fixture("native-only", "exit 0");
+    f.file("deploy/install.sh", "exit 0");
+    f.file("deploy/im-gateway.mjs", "// retired");
+    for args in [
+        &["install", "--local", "--no-systemd"][..],
+        &["upgrade", "--maintenance", "--no-systemd"],
+    ] {
+        let out = f.cli().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("旧消息栈"));
+    }
+    let journal = "assistant data/run/upgrade-transaction/relay.json";
+    f.file(journal, "{}");
+    let out = f.cli().args(["upgrade", "--recover"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("保留恢复点"));
+    assert!(f.0.join(journal).exists());
+}
+
+#[test]
+fn native_im_handover_never_recovers_as_maintenance() {
+    let f = Fixture::new("native-handover-recovery");
+    let marker = "assistant data/run/upgrade-transaction/native-handover.json";
+    for checkpoint in [
+        "",
+        r#"{"schema":1,"phase":"claiming"}"#,
+        r#"{"schema":1,"phase":"reconciliation-required"}"#,
+    ] {
+        f.file(marker, checkpoint);
+        for action in ["--recover", "--maintenance"] {
+            let out = f.cli().args(["upgrade", action]).output().unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("原生 IM 交接记录"));
+            assert_eq!(fs::read_to_string(f.0.join(marker)).unwrap(), checkpoint);
+            assert!(!f.0.join("assistant data/run/upgrade-result.json").exists());
+        }
+    }
+}
+
+#[test]
+fn native_im_completed_transport_audit_is_not_an_upgrade_or_recovery_request() {
+    let f = Fixture::new("native-handover-audit");
+    let audit = "assistant data/run/native-handover-last.json";
+    let completed = r#"{"schema":1,"phase":"activated"}"#;
+    f.file(audit, completed);
+    assert_success(f.cli().args(["upgrade", "--recover"]).output().unwrap());
+    assert_eq!(fs::read_to_string(f.0.join(audit)).unwrap(), completed);
+    assert!(!f.0.join("assistant data/run/upgrade-result.json").exists());
+}
+
+#[test]
+fn native_im_start_gate_blocks_only_unresolved_handover() {
+    let f = Fixture::new("native-handover-admit");
+    let home = f.0.join("assistant data");
+    let admission = || {
+        f.cli()
+            .args(["__upgrade-admit", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+
+    f.file("assistant data/run/native-handover-last.json", r#"{"schema":1,"phase":"activated"}"#);
+    assert_eq!(admission(), Some(0));
+    let marker = "assistant data/run/upgrade-transaction/native-handover.json";
+    f.file(marker, r#"{"schema":1,"phase":"reconciliation-required"}"#);
+    assert_eq!(admission(), Some(1));
+    f.file("assistant data/run/upgrade-transaction/state.json", r#"{"phase":"committed","running":true}"#);
+    assert_eq!(admission(), Some(1));
+    fs::remove_file(f.0.join(marker)).unwrap();
+    assert_eq!(admission(), Some(0));
+}
+
+#[test]
+fn upgrade_rc1_to_rc2_requires_local_maintenance_and_an_exact_target() {
+    let f = Fixture::new("upgrade-rc2");
+    prepare_upgrade_checkout(&f);
+    let remote = f.0.join("repo");
+    let home = f.0.join("assistant data");
+    let cache = home.join("repo");
+    f.file("assistant data/profiles/assistant/package.json",
+        r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
+    f.file("repo/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.1';\n");
+    commit_all(&remote, "active RC1");
+    run_git(&f.0, &["clone", "--quiet", remote.to_str().unwrap(), cache.to_str().unwrap()]);
+    let previous = git_stdout(&cache, &["rev-parse", "HEAD"]);
+    f.file("repo/deploy/gen-preset.mjs", include_str!("../deploy/gen-preset.mjs"));
+    commit_all(&remote, "target RC2");
+    let package = "npm/lib/node_modules/@deepseek-ai/dsh";
+    write_dsh(&f, package);
+    f.file(&format!("{package}/package.json"),
+        r#"{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.1","bin":{"dsh":"lib/bin.js"}}"#);
+    fs::create_dir(f.0.join("npm/bin")).unwrap();
+    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js", f.0.join("npm/bin/dsh")).unwrap();
+    let check = |extra: &[&str]| {
+        f.cli().env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
+            .env("UNEXPECTED_CALL", f.0.join("unexpected"))
+            .args(["upgrade", "--dry-run", "--check-target", "--no-systemd", "--channel", "dev", "--ref", "master", "--repo-url"])
+            .arg(&remote).args(extra).output().unwrap()
+    };
+    let out = check(&[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_success(out);
+    let plan: serde_json::Value = serde_json::from_str(stdout.lines()
+        .find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap();
+    assert_eq!(plan["currentDsh"], "0.3.0-rc.1");
+    assert_eq!(plan["dshPin"], "0.3.0-rc.2");
+    assert_eq!(plan["mode"], "maintenance");
+    assert_eq!(plan["target"]["commit"], git_stdout(&remote, &["rev-parse", "HEAD"]));
+    let blocked = check(&["--no-upgrade-dsh"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("--no-upgrade-dsh"));
+    assert_eq!(previous, git_stdout(&cache, &["rev-parse", "HEAD"]));
+    assert!(!home.join("run/upgrade-transaction").exists());
+    assert!(!f.0.join("unexpected").exists());
 }

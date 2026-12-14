@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Telegram 通道适配器（占位符传输 + 真实 Bot API 传输）",
+  "description": "DSH IM Connector 平台：Telegram Bot API",
   "type": "module",
-  "main": "./src/index.js",
+  "main": "./src/native.js",
   "exports": {
-    ".": "./src/index.js",
-    "./doctor": "./src/doctor.js"
+    ".": "./src/native.js",
+    "./native": "./src/native.js"
   },
   "files": [
     "src/",
@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
-    "@junjiangao/channel-core": "file:../channel-core"
+    "@junjiangao/assistant-native-im": "file:../assistant-native-im"
   },
   "dsh": {
     "bundle": {

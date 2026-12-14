@@ -4,6 +4,7 @@ import { runDoctor } from './doctor.js';
 import { identityProblems, loadIdentity, registerIdentitySections } from './identity.js';
 import { runOnce } from './once.js';
 import { registerFallbackSettings } from './fallback-settings.js';
+import { registerUpgradeCommand } from './upgrade.js';
 
 /** 稳定插件名。 */
 export const name = 'assistant-startup';
@@ -30,7 +31,7 @@ export const internals = {
  * 启动器（设计文档 §9.6）。
  *
  * 模式由 assistant-runtime 唯一解析；patch 层仅按 argv/env 做静态门控：
- * - `daemon`（默认）：什么都不做，把常驻交给 channel-core 与启动器；
+ * - `daemon`（默认）：由 DSH 的 IM、会话和调度服务处理工作；
  * - `--once <任务>`：跑一个回合打印结果退出（不挂通道、不挂调度、**不取 pid 锁**）；
  * - `--doctor`：打印一页诊断退出。
  *
@@ -102,7 +103,7 @@ export function apply(ctx, rawConfig = {}) {
         config,
         env: internals.env,
         now: internals.now(),
-        diagnostics: await runtime.runDoctorChecks(rawConfig.probeTimeoutMs === undefined ? {} : { timeouts: { 'channel.telegram': config.probeTimeoutMs } })
+        diagnostics: await runtime.runDoctorChecks({ offlineOnly: true })
       });
     })();
     runDoctored
@@ -117,6 +118,7 @@ export function apply(ctx, rawConfig = {}) {
     return;
   }
 
+  registerUpgradeCommand(ctx, config.dshHome);
   registerFallbackSettings(ctx);
   ctx.logger.info(`assistant-startup: daemon 模式（DSH_HOME=${config.dshHome}）`);
 }

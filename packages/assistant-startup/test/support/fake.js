@@ -61,6 +61,10 @@ export function createStartupHost({ dshHome } = {}) {
   const ctx = {
     /** @param {string} name */
     get: (name) => services.get(name),
+    /** @param {string[]} keys @param {Function} callback */
+    inject(keys, callback) {
+      if (keys.every(key => services.has(key))) callback(Object.fromEntries(services));
+    },
     /** @param {string} name @param {any} value */
     provide(name, value) {
       services.set(name, value);

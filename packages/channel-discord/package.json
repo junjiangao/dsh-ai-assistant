@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Discord Bot：Gateway v10 入站、REST 回复及交互按钮",
+  "description": "DSH IM Connector 平台：Discord Gateway/REST",
   "type": "module",
-  "main": "./src/index.js",
+  "main": "./src/native.js",
   "exports": {
-    ".": "./src/index.js",
-    "./doctor": "./src/doctor.js"
+    ".": "./src/native.js",
+    "./native": "./src/native.js"
   },
   "files": [
     "src/",
@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@junjiangao/assistant-runtime": "file:../assistant-runtime",
-    "@junjiangao/channel-core": "file:../channel-core"
+    "@junjiangao/assistant-native-im": "file:../assistant-native-im"
   },
   "dsh": {
     "bundle": {

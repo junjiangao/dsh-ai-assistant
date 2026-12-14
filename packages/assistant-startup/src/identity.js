@@ -41,7 +41,7 @@ export function loadIdentity({ dshHome }) {
   /** @type {IdentityFile[]} */
   const files = [];
 
-  /** @param {'SOUL'|'SYSTEM'|'AGENTS'} label @param {string} path */
+  /** @param {'SOUL'|'SYSTEM'} label @param {string} path */
   const read = (label, path) => {
     if (!existsSync(path)) {
       warnings.push(`${label} 不存在：${path}（身份层留空，助理仍可运行）`);
@@ -62,8 +62,17 @@ export function loadIdentity({ dshHome }) {
 
   const soul = read('SOUL', join(dshHome, 'identity', 'SOUL.md'));
   const system = read('SYSTEM', join(dshHome, 'identity', 'SYSTEM.md'));
-  // AGENTS.md 走 DSH 内建的 agent-instructions 链，这里只做存在性与体积对账。
-  read('AGENTS', join(dshHome, 'AGENTS.md'));
+  // DSH agent-instructions owns AGENTS.md lookup, deduplication and refresh.
+  // A missing optional global file says nothing about workspace instructions.
+  const path = join(dshHome, 'AGENTS.md');
+  let agents;
+  try {
+    agents = statSync(path, { throwIfNoEntry: false });
+    if (!agents?.isFile()) warnings.push('全局 AGENTS.md 未设置，工作区指令由 DSH 预设决定');
+  } catch {
+    warnings.push('无法检查全局 AGENTS.md，工作区指令由 DSH 预设决定');
+  }
+  files.push({ label: 'AGENTS', path, exists: !!agents?.isFile(), bytes: agents?.size ?? 0, braceReferences: 0 });
 
   return {
     files,
@@ -109,18 +118,22 @@ export function registerIdentitySections(ctx, identity) {
     return { names, disposers };
   };
 
+  /** @param {any} owner @param {any} prompt */
+  function mount(owner, prompt) {
+    const { names, disposers } = register(prompt);
+    if (disposers.length) owner.effect?.(() => () => {
+      for (const dispose of disposers) dispose();
+    }, 'assistant-startup: identity sections');
+    return names;
+  }
+
   const ready = ctx.get?.('systemPrompt');
-  if (ready !== undefined) return { registered: register(ready).names };
+  if (ready !== undefined) return { registered: mount(ctx, ready) };
 
   // 服务尚未就绪：等 Cordis 把它注入进来再注册。effect 负责在卸载时清掉 section。
   if (typeof ctx.inject === 'function') {
     ctx.inject(['systemPrompt'], (/** @type {any} */ child) => {
-      child.effect(() => {
-        const { disposers } = register(child.systemPrompt);
-        return () => {
-          for (const dispose of disposers) dispose();
-        };
-      }, 'assistant-startup: identity sections');
+      mount(child, child.systemPrompt);
     });
   }
   return { registered: [] };
