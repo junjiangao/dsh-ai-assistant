@@ -56,8 +56,8 @@ export function createPreviews(settings = (_, defaults) => defaults) {
     return state.busy;
   }
 
-  /** @param {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly any[]},canPublish:()=>boolean}} input */
-  function preview({sessionId, turn, trigger, activity, canPublish}) {
+  /** @param {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly any[]},change?:string,canPublish:()=>boolean}} input */
+  function preview({sessionId, turn, trigger, activity, change, canPublish}) {
     const connection = bots.get(trigger.chat.bot);
     if (!connection || !canPublish()) return;
     const key = keyOf(trigger, turn, sessionId);
@@ -75,7 +75,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
     if (state.muted || state.sealing || !state.reply.active()) return;
     const last = activity.segments.at(-1);
     const {reply,replies,progress,steps} = state.policy;
-    let text = '正在处理…';
+    let text = change === 'queued' ? '排队中…' : '正在处理…';
     if (reply === 'stream' && replies !== 'final' && last?.kind === 'text' && last.text.trim()) text = last.text;
     else if (progress === 'off') text = state.previous ? '…' : '';
     else if (last?.kind === 'tool' && steps !== 'compact') {

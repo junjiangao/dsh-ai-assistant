@@ -28,7 +28,7 @@ function fixture(overrides={},options={},display={}) {
     ...overrides
   };
   const previews=createPreviews((_,defaults)=>({...defaults,...display}));
-  const detach=previews.attach(config.appId,api,options);
+  const detach=previews.attach(config.appId,api,{reaction:false,...options});
   const transport=buildTelegram({...config,previews,options},{transport:api});
   const preview=(message,segments,canPublish=()=>true)=>previews.preview({sessionId:'s1',turn:2,trigger:message,
     change:'delta',canPublish,activity:{segments}});
@@ -38,6 +38,20 @@ function fixture(overrides={},options={},display={}) {
     {text,quote:message.referrer.message});
   return {api,previews,detach,calls,transport,preview,finish,cancel,send};
 }
+
+test('入站立即显示 typing 和默认回执，执行沿用同一回执，显式关闭时不贴表情',async()=>{
+  for (const reaction of [undefined,false]) {
+    const {previews,calls,preview,cancel,detach}=fixture({},{reaction});
+    const message=trigger();
+    await previews.preview({sessionId:'s1',turn:2,trigger:message,change:'inbox',activity:{segments:[]},canPublish:()=>true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls.map(([name])=>name).sort(),reaction===false ? ['typing'] : ['reaction','typing']);
+    await preview(message,[{kind:'text',text:'正文'}]);
+    await cancel(message);
+    await detach();
+    assert.deepEqual(calls.filter(([name])=>name==='reaction').map(([,v])=>v.emoji),reaction===false ? [] : ['👀',null]);
+  }
+});
 
 test('private auto streams ephemeral drafts on the original thread and sends one physical final',async t=>{
   t.mock.timers.enable({apis:['Date'],now:2000});

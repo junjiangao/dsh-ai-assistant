@@ -211,6 +211,55 @@ test('超出展示缓存预算的已提交长终稿保留完整文字，不回�
   assert.equal(h.sent[0].text,text);
 });
 
+test('入队只为准确匹配的本地来源开启提示，认领沿用预览，撤销时清理',async()=>{
+  for (const [platform,service] of [['telegram','assistantTelegram'],['wecom','assistantWecom']]) {
+    const h=host(),bot=h.connect(platform),row=h.ctx.imConnector.list()[0];
+    const {trigger,record}=bot, session={id:record.sessionId};
+    row.satoriId=trigger.chat.bot=h.sources.get(trigger.chat.source).bot=platform+':app';
+    const calls=[];
+    h.services[service]={
+      preview({turn,change,canPublish}) {calls.push([change,turn,canPublish()]);},
+      finish(_,turn) {calls.push(['finish',turn]);},
+      cancel(_,turn) {calls.push(['cancel',turn]);}
+    };
+    const message={source:{kind:'im',form:'relay'},id:h.services.assistantNativeIm.inboxId(session.id,trigger.key)};
+    const insert=(target='next-turn',input=message)=>h.handlers.get('session/event')(session,
+      {type:'agent/inbox/spliced',data:{target,start:0,inserted:[input]}});
+    row.externalTransport=true;
+    insert();
+    row.externalTransport=false;
+    insert('next-turn',{...message,id:'other'});
+    assert.deepEqual(calls,[]);
+    insert('next-step');
+    assert.deepEqual(calls,[['inbox',-1,true]]);
+    const first=bot.begin();
+    first.claim();
+    first.preview();
+    trigger.key+='-next';
+    message.id=h.services.assistantNativeIm.inboxId(session.id,trigger.key);
+    insert('next-step');
+    insert();
+    insert();
+    await first.end();
+    const next=bot.begin(1);
+    next.claim();
+    await next.end();
+    assert.deepEqual(calls.slice(1),[['segment',-1,true],['queued',-2,true],['finish',-1],['claimed',-2,true],['finish',-2]]);
+    insert();
+    h.handlers.get('agent/inbox/discarded')({agent:{session},message});
+    assert.deepEqual(calls.at(-1),['cancel',-3]);
+    insert();
+    h.handlers.get('agent/disposed')({agent:{session}});
+    assert.deepEqual(calls.at(-1),['cancel',-4]);
+    insert();
+    const changed=bot.begin(2);
+    changed.claim();
+    row.externalTransport=true;
+    await changed.end();
+    assert.deepEqual(calls.at(-1),['cancel',-5]);
+  }
+});
+
 test('external transport never borrows a direct preview client; direct delivery is unchanged',async()=>{
   for (const [platform,service] of [['telegram','assistantTelegram'],['wecom','assistantWecom'],['discord','assistantDiscord']]) {
     const h=host(), bot=h.connect(platform), row=h.ctx.imConnector.list()[0];

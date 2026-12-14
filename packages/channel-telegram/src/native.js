@@ -31,7 +31,7 @@ export function apply(ctx, {passthrough=[]} = {}) {
       streaming:z.union(['auto','edit','off']).default('auto'),
       showThinking:z.boolean().default(true),
       groupTrigger:z.union(['mention','all','off','legacy']).default('mention'),
-      reaction:z.boolean().default(false),commandMenuCleanup:z.string().default('')
+      reaction:z.boolean().default(true),commandMenuCleanup:z.string().default('')
     }),
     build:config=>buildTelegram({...config,previews,
       known:id=>!!ctx.get('im')?.history.get('telegram:'+config.appId+'|'+id),

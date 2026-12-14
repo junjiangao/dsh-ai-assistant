@@ -140,12 +140,69 @@ function sameOrigin(first,next) {
  * @param {(input:Parameters<ReturnType<typeof installImDeliveryStatus>>[0])=>ReturnType<ReturnType<typeof installImDeliveryStatus>>} publish
  * @param {ReturnType<typeof installGoalOrigin>} findGoal */
 function observeTurns(ctx,publish,findGoal) {
-  /** @typedef {{turn:number, origin?:any, current?:any, events:any[], incomplete?:boolean, mixed?:boolean, goalClaim?:{id:string,source:any,origin:any}, publications:ReturnType<typeof observePublications>, files:Set<string>, text?:string, reason?:string}} Turn */
+  /** @typedef {{turn:number, preview?:{turn:number,cancel:()=>void}, origin?:any, current?:any, events:any[], incomplete?:boolean, mixed?:boolean, goalClaim?:{id:string,source:any,origin:any}, publications:ReturnType<typeof observePublications>, files:Set<string>, text?:string, reason?:string}} Turn */
   /** @type {Map<string,Turn>} */
   const active = new Map();
   /** @type {Map<string,Turn>} */
   const turns = new Map();
+  // 入队时还没有宿主回合号。负数只用于本地预览，认领后沿用同一条平台回执。
+  let sequence = 0;
+  /** @type {Map<string,{id:string,claim:(state:Turn)=>void,cancel:()=>void}>} */
+  const pending = new Map();
+  /** @param {any} trigger */
+  const external = trigger => ctx.imConnector.list().some((/** @type {any} */ row)=>
+    row.externalTransport===true && row.satoriId===trigger.chat.bot && 'im-connector:'+row.id===trigger.chat.source);
+  /** @param {string} id @param {any} message @param {boolean} queued */
+  function acknowledge(id,message,queued) {
+    const messageId = message.id;
+    const trigger = ctx.im.sessions.trigger(id);
+    if (!trigger || trigger.via!=='platform' || trigger.sender.self!==false ||
+        message.source?.kind!=='im' || message.source.form!=='relay' || message.source.principal!=null ||
+        inboxId(id,trigger.key)!==messageId || pending.has(messageId)) return;
+    const platform = trigger.chat.bot.split(':',1)[0];
+    const client = platform==='telegram' ? ctx.get('assistantTelegram') :
+      platform==='wecom' ? ctx.get('assistantWecom') : undefined;
+    if (!client?.preview || external(trigger) || !currentSource(ctx,id,trigger,'final')) return;
+    const turn = --sequence;
+    /** @type {Turn|undefined} */
+    let owner;
+    const canPublish = () => !external(trigger) && currentSource(ctx,id,trigger,'final') &&
+      (!owner || (!owner.mixed && !owner.publications.attempted()));
+    /** @param {string} change */
+    const show = change => {
+      try {
+        void Promise.resolve(client.preview({sessionId:id,turn,trigger,change,activity:{segments:[]},canPublish})).catch(()=>{});
+      } catch { /* 临时提示不可阻断宿主入队。 */ }
+    };
+    const cancel = () => {
+      if (!owner) pending.delete(messageId);
+      void Promise.resolve(client.cancel?.(trigger,turn,id)).catch(()=>{});
+    };
+    pending.set(messageId,{id,cancel,claim(state) {
+      pending.delete(messageId);
+      owner = state;
+      state.preview = {turn,cancel};
+      if (queued) show('claimed');
+    }});
+    show(queued ? 'queued' : 'inbox');
+  }
+  ctx.on('agent/inbox/discarded', (/** @type {any} */ {agent,message}) => {
+    const entry = pending.get(message.id);
+    if (entry && entry.id === agent.session.id) entry.cancel();
+  }, {global:true});
+  ctx.effect(()=>()=>{ for (const entry of pending.values()) entry.cancel(); });
   ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ {type,data}) => {
+    if (type==='agent/inbox/spliced') {
+      const running = active.has(session.id);
+      if (running && data.target==='next-step') return;
+      for (const message of data.inserted) {
+        if (message.source?.kind==='im') {
+          try { acknowledge(session.id,message,running || data.start>0); }
+          catch { ctx.logger.warn('IM 入站提示不可用，继续处理消息'); }
+        }
+      }
+      return;
+    }
     if(type==='user/message') {
       const state=active.get(session.id);
       const claim=state?.goalClaim;
@@ -196,6 +253,9 @@ function observeTurns(ctx,publish,findGoal) {
   ctx.on('agent/inbox/claimed', (/** @type {any} */ {agent, turn, message}) => {
     const id = agent.session.id;
     const state = active.get(id);
+    const entry = pending.get(message.id);
+    if (entry && entry.id===id && (!state || state.origin || state.mixed || state.turn!==turn ||
+        turns.get(id+':'+turn)!==state)) entry.cancel();
     if (!state || state.turn !== turn || state.mixed) return;
     // Only RC1's committed setting notices and CHANGE are context, not
     // tasks. None of these can establish or replace a human claim.
@@ -213,14 +273,24 @@ function observeTurns(ctx,publish,findGoal) {
       return;
     }
     const input = claimedMessage(ctx,id,message);
-    if (!input || !currentSource(ctx,id,input,'read') || (state.origin && !sameOrigin(state.origin,input))) return;
+    if (!input || !currentSource(ctx,id,input,'read') || (state.origin && !sameOrigin(state.origin,input))) {
+      if (entry && entry.id===id && pending.has(message.id)) entry.cancel();
+      return;
+    }
     state.mixed = false;
     // Keep a single stable preview/receipt anchor across /steer. Tools and
     // questions see the latest *claimed* message, not another queued one.
     state.origin ??= input;
     state.current = input;
+    if (entry && entry.id===id && pending.has(message.id)) {
+      if (currentSource(ctx,id,input,'final') && !external(input)) entry.claim(state);
+      else entry.cancel();
+    }
   }, {global:true});
-  ctx.on('agent/disposed', (/** @type {any} */ {agent}) => { active.delete(agent.session.id); }, {global:true});
+  ctx.on('agent/disposed', (/** @type {any} */ {agent}) => {
+    active.delete(agent.session.id);
+    for (const entry of pending.values()) if (entry.id===agent.session.id) entry.cancel();
+  }, {global:true});
 
   ctx.effect(() => ctx.im.outputs.register({
     id: OUTPUT,
@@ -235,8 +305,7 @@ function observeTurns(ctx,publish,findGoal) {
       const client=service && ctx.get(service);
       const localRenderer=()=> {
         const trigger=turns.get(key)?.origin;
-        if (!client || !trigger || ctx.imConnector.list().some((/** @type {any} */ row)=>
-          row.externalTransport===true && row.satoriId===trigger.chat.bot && 'im-connector:'+row.id===trigger.chat.source)) return;
+        if (!client || !trigger || external(trigger)) return;
         return client;
       };
       const canPublish = () => {
@@ -248,16 +317,18 @@ function observeTurns(ctx,publish,findGoal) {
         update(/** @type {any} */ activity, /** @type {any} */ change) {
           const trigger = turns.get(key)?.origin;
           const canPreview=()=>!!localRenderer() && canPublish() && !turns.get(key)?.publications.attempted();
-          if (canPreview()) client?.preview?.({sessionId:id,turn,trigger,activity,change,canPublish:canPreview});
+          if (canPreview()) client?.preview?.({sessionId:id,turn:turns.get(key)?.preview?.turn ?? turn,trigger,activity,change,canPublish:canPreview});
         },
         async end() {
           const state = turns.get(key);
           if (!state) return;
+          const previewTurn = state.preview?.turn ?? turn;
           try {
             const trigger = state.origin;
             if (!trigger) return;
             const renderer=localRenderer();
-            if (!canPublish()) return await renderer?.cancel?.(trigger,turn,id);
+            if (!renderer) state.preview?.cancel();
+            if (!canPublish()) return await renderer?.cancel?.(trigger,previewTurn,id);
             let policy;
             try { policy=effectiveDisplay(ctx,trigger,{}); }
             catch { policy={replies:'final',usage:'off'}; }
@@ -266,10 +337,10 @@ function observeTurns(ctx,publish,findGoal) {
             const text=outcomePolicy.send==='suppress' ? '' : outcomePolicy.send==='notice' ? outcomePolicy.notice ?? '' :
               [terminal,outcomePolicy.notice].filter(Boolean).join('\n\n');
             const files=state.reason==='completed' && outcomePolicy.send!=='notice' && !state.publications.attemptedFile() ? [...state.files] : [];
-            if (!text?.trim() && !files.length) return await renderer?.cancel?.(trigger,turn,id);
-            const preview=outcomePolicy.send==='notice' || !text?.trim() ? (await renderer?.cancel?.(trigger,turn,id), undefined)
-              : await renderer?.finish?.(trigger,turn,id);
-            if (!canPublish()) return await renderer?.cancel?.(trigger,turn,id);
+            if (!text?.trim() && !files.length) return await renderer?.cancel?.(trigger,previewTurn,id);
+            const preview=outcomePolicy.send==='notice' || !text?.trim() ? (await renderer?.cancel?.(trigger,previewTurn,id), undefined)
+              : await renderer?.finish?.(trigger,previewTurn,id);
+            if (!canPublish()) return await renderer?.cancel?.(trigger,previewTurn,id);
             // ImOutputIO.send has no operationId in rc.1. Use the same bound
             // destination and the native receipt-aware sender, never a retry path.
             const anchor = ctx.get('assistantNativeIm')?.effectiveDisplay?.(trigger,{})?.anchor;
@@ -277,7 +348,7 @@ function observeTurns(ctx,publish,findGoal) {
             // An unquoted, unthreaded native send inherits the last trigger's
             // thread (send.ts:587–591), not its message key.
             if (!quote && !trigger.thread?.id && ctx.im.sessions.trigger(id)?.thread)
-              return await renderer?.cancel?.(trigger,turn,id);
+              return await renderer?.cancel?.(trigger,previewTurn,id);
             const outcome=await publish({sessionId:id,turn,trigger,text,files,quote,referrer:preview});
             if(outcome!=='confirmed')ctx.logger.warn('原生 IM 终稿未确认：%s (%s)，请核对原会话，不自动重发。',key,outcome);
           } finally { turns.delete(key); }

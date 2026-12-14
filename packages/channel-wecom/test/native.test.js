@@ -227,7 +227,7 @@ it('智能机器人流式首帧与终稿只用原始请求，后续分段再经�
   assert.equal(bot.frames.length,5);
 });
 
-async function passiveFixture(t, options, respond) {
+async function passiveFixture(t, options, respond, initialChange) {
   t.mock.timers.enable({apis:['Date','setTimeout'],now:10000});
   const previews = createPreviews();
   const bot = botFixture('one',previews,{streaming:'stream',...options},respond);
@@ -236,11 +236,23 @@ async function passiveFixture(t, options, respond) {
   bot.message({msgid:'id',from:{userid:'alice'},chattype:'group',chatid:'room',msgtype:'text',text:{content:'@one 你好'}},'original');
   const chat = bot.events[0].chat;
   const trigger = {key:'wecom:one|id',chat:{bot:'wecom:one',ref:chat},sender:{id:'alice'}};
-  const preview = segments => previews.preview({sessionId:'s',turn:1,trigger,activity:{segments},canPublish:() => true});
-  await preview([]);
+  const preview = (segments,change) => previews.preview({sessionId:'s',turn:1,trigger,activity:{segments},change,canPublish:() => true});
+  await preview([],initialChange);
   return {frames:bot.frames,preview,finish:()=>previews.finish(trigger,1,'s'),
     send:referrer=>bot.client.send({chat,referrer},{text:'最终答复'})};
 }
+
+it('企微排队、认领与终稿共用原回调和同一条流',async t=>{
+  const {frames,preview,finish,send}=await passiveFixture(t,{streaming:'status'},undefined,'queued');
+  assert.equal(frames[1].body.stream.content,'排队中…');
+  await preview([],'claimed');
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(frames[2].body.stream.content,'正在处理…');
+  await send(await finish());
+  assert.equal(frames[3].body.stream.finish,true);
+  assert.equal(new Set(frames.slice(1).map(frame=>frame.body.stream.id)).size,1);
+});
 
 it('企微关闭进度时 5 秒内首条终稿用原回调 Markdown，过期后只发原群主动消息',async t=>{
   for (const delay of [300,5400]) await t.test(String(delay),async t=>{

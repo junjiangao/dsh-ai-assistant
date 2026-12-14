@@ -113,7 +113,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
   }
 
   /** @param {PreviewUpdate} input */
-  function preview({sessionId, turn, trigger, activity, canPublish}) {
+  function preview({sessionId, turn, trigger, activity, change, canPublish}) {
     const bot = connections.get(trigger.chat.bot);
     if (!bot || !canPublish()) return;
     const key = keyOf(trigger, turn, sessionId);
@@ -133,8 +133,10 @@ export function createPreviews(settings = (_, defaults) => defaults) {
         state.timer.unref();
       }
       const messageId = Number(originalId(trigger));
-      if (bot.options.reaction && messageId) react(state,messageId);
+      if (bot.options.reaction !== false && messageId) react(state,messageId);
     }
+    // 入站只贴回执并启动 typing，正文草稿仍由真实活动驱动。
+    if (change === 'inbox' || change === 'queued' || change === 'claimed') return;
     // Coalesce updates to the latest snapshot rather than losing the last
     // delta when the model pauses for a long tool call.
     state.latest = partial(activity.segments, state.display);
