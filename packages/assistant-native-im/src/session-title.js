@@ -390,7 +390,7 @@ export function installImSessionTitle(ctx, options = {}) {
 
   /** @typedef {{revision:number, throughSeq:number, message:{seq:any, text:string}}} PendingWork */
   /** @typedef {{revision:number, controller:AbortController, signal:AbortSignal}} ActiveWork */
-  /** @typedef {{revision:number, awaitingLlm:boolean, pinned:boolean, pending?:PendingWork, active?:ActiveWork}} SessionWork */
+  /** @typedef {{revision:number, awaitingLlm:boolean, fallbackScheduled:boolean, pinned:boolean, pending?:PendingWork, active?:ActiveWork}} SessionWork */
   /** @type {Map<object, SessionWork>} */
   const work = new Map();
   /** Sessions currently executing our own `session.append('session/title', ...)`. */
@@ -402,7 +402,7 @@ export function installImSessionTitle(ctx, options = {}) {
   function stateFor(session) {
     let state = work.get(session);
     if (!state) {
-      state = { revision: 0, awaitingLlm: false, pinned: false };
+      state = { revision: 0, awaitingLlm: false, fallbackScheduled: false, pinned: false };
       work.set(session, state);
     }
     return state;
@@ -456,6 +456,31 @@ export function installImSessionTitle(ctx, options = {}) {
     const title = fallbackSessionTitle(message.text);
     if (!title) return false;
     return appendTitle(session, title);
+  }
+
+  /**
+   * Defer fallback title append past the synchronous `session/event`
+   * publication boundary because DSH's `SessionStore` rejects reentrant
+   * `session.append` calls while another event is being published.
+   * @param {any} session
+   * @param {SessionWork} state
+   * @param {{seq:any, text:string}} message
+   */
+  function scheduleFallback(session, state, message) {
+    if (state.fallbackScheduled) return;
+    state.fallbackScheduled = true;
+    queueMicrotask(() => {
+      state.fallbackScheduled = false;
+      if (disposed || state.pinned || work.get(session) !== state) return;
+      if (!isSessionLive(ctx, session)) return;
+      if (currentTitleOf(ctx, session) !== undefined) return;
+      try {
+        appendFallback(session, message);
+      } catch (error) {
+        if (disposed) return;
+        ctx.logger?.warn?.('IM 会话 %s 写入兜底标题失败：%s', session.id, String(error));
+      }
+    });
   }
 
   /** @param {any} session @param {SessionWork} state @param {PendingWork} pending @param {{provider:string, model:string}} route */
@@ -522,8 +547,8 @@ export function installImSessionTitle(ctx, options = {}) {
       const message = { seq: event.seq, text };
       const state = stateFor(session);
       if (current === undefined) {
-        appendFallback(session, message);
         state.awaitingLlm = true;
+        scheduleFallback(session, state, message);
       }
       if (state.awaitingLlm) {
         const revision = supersede(state, 'newer IM message superseded title generation');

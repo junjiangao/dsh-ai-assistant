@@ -28,6 +28,7 @@ function createHost({ llm, managedIds = ['im-1'], withSessionTitleService = true
       ...item
     }));
     let routeConfig = headerConfig;
+    let appending = false;
     const session = {
       id,
       events,
@@ -37,9 +38,17 @@ function createHost({ llm, managedIds = ['im-1'], withSessionTitleService = true
         routeConfig = config;
       },
       append(type, data) {
+        if (appending) {
+          throw new Error('session append cannot reenter while another append is being published');
+        }
         const event = { seq: nextSeq++, time: Date.now(), type, data };
         events.push(event);
-        emit('session/event', session, event);
+        appending = true;
+        try {
+          emit('session/event', session, event);
+        } finally {
+          appending = false;
+        }
         return event;
       }
     };
@@ -179,6 +188,7 @@ test('新建 IM 会话收到首条消息立即写入 fallback，request/header �
       text: '<im-chat key="wecom:1" type="direct" />\n<im-message seq="10" from="Gao">触发一次定时任务检查</im-message>'
     }]
   });
+  await Promise.resolve();
 
   const titlesAfterMsg = session.events.filter((e) => e.type === 'session/title');
   assert.equal(titlesAfterMsg.length, 1);
@@ -259,6 +269,7 @@ test('复用已有 requestHeader 的后续轮次未发 request/header，在 turn
     source: { kind: 'im', form: 'relay' },
     content: [{ type: 'text', text: '<im-message seq="5">请帮我整理这周的研发周报草稿</im-message>' }]
   });
+  await Promise.resolve();
   assert.equal(session.events.filter((e) => e.type === 'session/title').length, 1);
 
   session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
@@ -391,4 +402,25 @@ test('插件卸载（ctx.effect 清理）中止在途标题生成', async () => 
   assert.equal(observedSignal.aborted, false);
   host.disposeAll();
   assert.equal(observedSignal.aborted, true);
+});
+
+test('同 tick 收到首条消息后立即手动重命名时，延迟 fallback 不会覆盖用户标题', async () => {
+  const host = createHost({ managedIds: ['im-sync-rename'] });
+  const session = host.createSession('im-sync-rename');
+
+  session.append('user/message', {
+    source: { kind: 'im', form: 'relay' },
+    content: [{ type: 'text', text: '<im-message seq="1">原始消息</im-message>' }]
+  });
+  session.append('session/title', {
+    title: '立刻手动命名',
+    messageSeqs: [],
+    source: { kind: 'user' }
+  });
+  await flush();
+
+  const titles = session.events.filter((e) => e.type === 'session/title');
+  assert.equal(titles.length, 1);
+  assert.equal(titles[0].data.title, '立刻手动命名');
+  assert.equal(host.warnings.length, 0);
 });
