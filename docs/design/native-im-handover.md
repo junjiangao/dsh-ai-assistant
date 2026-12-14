@@ -1,6 +1,6 @@
 # 原生 IM 与常驻平台连接的分界
 
-**这是一份缺口分析，不是已经交付的在线模式。** [重构前的验收要求][prior]区分默认的停机维护与可选的常驻入口。现在管理员可从原聊天[确认同基座维护](rust-operations-cli.md#im-与升级的边界)，但停止服务也会停止原生适配器。[CLI](../../src/main.rs) 对 `--channel-online` 在准备候选前[明确拒绝](../../src/upgrade_target.rs)，不会悄悄换成维护。以下对照 DSH `0.3.0-rc.1` 的固定源码，不代表平台或 systemd 实测。
+**这是一份缺口分析，不是已经交付的在线模式。** [重构前的验收要求][prior]区分默认的停机维护与可选的常驻入口。现在管理员可从原聊天[确认同基座维护](rust-operations-cli.md#im-与升级的边界)，但停止服务也会停止原生适配器。[CLI](../../src/main.rs) 对 `--channel-online` 在准备候选前[明确拒绝](../../src/upgrade_target.rs)，不会悄悄换成维护。以下对照 DSH `0.3.0-rc.2` 的固定源码，不代表平台或 systemd 实测。组合结果按[离线验收条件](native-im-acceptance-gates.md)分别记录。
 
 ## 可以把长连接单独留在进程外吗？
 
@@ -26,33 +26,41 @@
 | [Telegram](../../packages/channel-telegram/src/platform.js) | `poll` 等待 `emit` 后才推进 offset；相册合并依赖已见消息，话题设置、按钮和预览也有状态。只能有一个轮询者和菜单发布者，不能缓存一份独立的业务准入策略。 |
 | [企微回调](../../packages/channel-wecom/src/server.js)与[长连接](../../packages/channel-wecom/src/bot-transport.js) | HTTP 回调等待 `accept`；WS 没有同等 ACK，且被动回复绑定原套接字、原请求和时间窗口。[媒体键](../../packages/channel-wecom/src/platform.js)只在内存映射中，需有归属、时限和失败回报；保留连接不能延长平台时限。 |
 | [Discord](../../packages/channel-discord/src/gateway.js) | 心跳的收到序号与等待 `dispatch` 后的 Resume 序号不同。进程内 Resume 状态不能代替持久暂存，不能用重连成功推断期间事件完整。 |
-| 飞书/Lark、QQ | 使用官方 Connector，不经过上述 `build` 边界。没有单独覆盖时，不能声称同一实例所有已启用账号都不断连。 |
+| 飞书/Lark、QQ | 默认走官方 Connector，仍没有配套常驻端点。任一账号**启用**但未被覆盖，即使离线、注册撤下或没有 source 也拒绝交接；停用记录不计入启用库存。飞书默认使用 `lark:<appId>` 作为 bot ID，但 Satori 的运行平台可报告 `feishu`，未来应按官方产品设置核对两份身份，不能把任意平台名当成别名。 |
 
 [prior]: https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/reliable-upgrade-and-messaging.md#L13-L25
-[constraints]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/README.zh.md#L286-L299
-[connector]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im-connector/src/index.ts#L482-L505
-[intake]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/intake.ts#L134-L186
-[button]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/outputs.ts#L132-L150
-[send]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/send.ts#L400-L428
-[api]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/api.ts#L708-L741
-[dispose]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/index.ts#L195-L218
+[constraints]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/README.zh.md#L286-L299
+[connector]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im-connector/src/index.ts#L482-L505
+[intake]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/intake.ts#L134-L186
+[button]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/outputs.ts#L132-L150
+[send]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/send.ts#L400-L428
+[api]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/api.ts#L708-L741
+[dispose]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/index.ts#L195-L218
 
 ## 同基座交接：已实现的离线边界
 
-[协调器](../../deploy/native-handover.mjs)和[常驻协议边界](../notes/native-resident-ingress.md)已有同进程事务回归和独立 Node 子进程的文本接管回归。**没有生产控制端或在线入口。** 下文仍是完整控制端必须兑现的约束，不是官方 rc.1 已有的能力。真实升级仍由 Rust 锁、计划、制品校验和结果文件负责。命令返回后才可由独立事务排空，不能让命令处理函数等待自身排空。
+[协调器](../../deploy/native-handover.mjs)和[常驻协议边界](../notes/native-resident-ingress.md)已有 Rust 交接记录、OS 子进程监督与平台 IPC 的隔离回归。**没有正式 RC 生产接入或在线入口。** 下文仍是完整控制端必须兑现的约束，不是官方 rc.2 已有的能力。真实升级仍由 Rust 锁、计划、制品校验和结果文件负责。命令返回后才可由独立事务排空，不能让命令处理函数等待自身排空。
 
-1. **隔离准备。** 上一版与候选都要有完整的助手提交或发布包摘要，且 DSH pin 及宿主构建摘要相同。只向 `prepare` 传入候选代次与上述标识。控制端必须在隔离环境核实制品、无平台凭据的连接和启动屏障；不能把声明版本或存在某个方法当成能力证明。没有控制端、候选不就绪或存在未覆盖账号时，不触碰生产代。用 Connector 的启用记录、显式 `externalTransport`、凭据修订、来源规则和运行状态逐项核对，不拉取密钥。即使只改访问规则也要重新预检。需要[候选宿主接口](upstream-candidates/README.md)提供原生事件回读 `ctx.im.getReceivedEvent(bot,eventId)`；普通消息被原生策略忽略时可结清暂存，但不能记为业务已执行。
+1. **隔离准备。** 上一版与候选都要有完整的助手提交或发布包摘要，且 DSH pin 及宿主构建摘要相同。只向 `prepare` 传入候选代次与上述标识。控制端必须在隔离环境核实制品、无平台凭据的连接和启动屏障；不能把声明版本或存在某个方法当成能力证明。没有控制端、候选不就绪或存在未覆盖账号时，不触碰生产代。用 Connector 的启用记录、显式 `externalTransport`、凭据修订、来源规则和运行状态逐项核对，不拉取密钥。候选启动和试探必须提供独立的 `connectorHeld` 读回，不能从 IM/Agent 停派推断账号已冻结；旧代也只有拿到配置冻结凭证后才过交接。Rust 检查写入者和阶段时核对这两类读回一致。即使只改访问规则也要重新预检。需要[候选宿主接口](upstream-candidates/README.md)提供原生事件回读 `ctx.im.getReceivedEvent(bot,eventId)`；普通消息被原生策略忽略时可结清暂存，但不能记为业务已执行。
 2. **停派而不打断。** 平台仍可暂存普通消息。等已派入的帧收到原生入站确认，再由控制端的 `fence` 阻止 Web、调度、恢复等新增工作，但允许旧任务完成。等待原生 [`agent.whenIdle()`][idle]（默认限 30 秒，仅观察，不取消回合），要求 `settle` 证实同一代所有工作、审批、命令、发送和回执已结算，再核对 IM 待处理、各 agent 收件箱和协议在途数。未排空而旧代归属明确时，恢复旧代继续工作，不重放已发请求。
 3. **单写与回退。** 旧代释放独占存储并读回无主后，才允许候选持有同一存储；候选仍不能产生业务副作用。逐个卸下旧适配器不应撤销旧代围栏。新适配器可以处于 `CONNECT`，须在 `resumeVerified` 内先等每个端点的状态确认，再回读全部原生 `ONLINE`、打开宿主屏障并核实唯一持有者。等待期间不允许发送或取件。候选未获派发且能确认安全撤销时，重新装入旧制品，用全新代次接管，旧句柄不可复用。已交接但激活回执丢失、归属不明或入站未确认时，不自动再次切换或补发。
-4. **故障保留点。** 仅在既有 Rust 事务目录下记录 `native-handover.json`，只含阶段和版本、代次标识。[Rust 恢复](../../src/upgrade_transaction.rs)遇到此文件即保留现场，不能拿停机维护擅自恢复。已核实的接管、保留或回退写到 `run/native-handover-last.json` 后移除活跃标记，仅清理空目录。这不是助手升级成功回执，也不代表业务消息送达。不确定时停止取件并撤销新发送和资源读取，分别报告围栏、检查点能否核实；不能据此断言断电恢复已验收。
+4. **故障保留点。** 候选交接在既有 Rust 事务目录下记录 `native-handover.json`。副作用前写入阶段、版本、代次和独占写入者证明；确认丢失时不启动第二个事务。[Rust 恢复](../../src/upgrade_transaction.rs)遇到此文件即保留现场，不能拿停机维护擅自恢复。已核实的接管、保留或回退写到 `run/native-handover-last.json` 后移除活跃标记，仅清理空目录。这不是助手升级成功回执，也不代表业务消息送达。不确定时停止取件并撤销新发送和资源读取，分别报告围栏、检查点能否核实；不能据此断言断电恢复已验收。
 
-### 本轮已验证的部件
+### 已验证的部件与证据边界
 
-- [宿主候选补丁](upstream-candidates/README.md#交接停派与-agent-准入)允许原生 IM 冷启动保持停派，在既有记录处理完后停止下一条派发及恢复，不重放按钮。真实 DSH `AgentRegistry` 与默认 `AgentLoop` 在无活动、无待处理记录时锁住新 Agent 的创建/恢复和收件箱写入；已有工作或未知驱动不会被强制中断。调度、Web 及插件中不经过 Agent 队列的副作用，仍须各自有监督端证明。
-- [IPC 试验](../../packages/assistant-native-im/src/resident-ipc.js)由父进程持有平台连接和 SQLite 暂存，用继承的私有 Node IPC 连接可替换子进程；通道绑定唯一代次和账号修订，不传平台密钥或文件路径。入站仍经 `residentBuild` 的源与原生回执校验；断连/未确认时保留状态，不自动重发或允许另一代接管。已知的部分发送 ID 可回传，未知结果不会升级为已发布。
-- [跨进程测试](../../packages/assistant-native-im/test/resident-ipc.test.js)使用真实父子进程和 SQLite，平台及 worker 中的 DSH 事件回读用替身。覆盖多账号停派后接管、候选等主管回读期间不能收发、出站回执未明不再发、旧代晚到以及接收 ACK 丢失后的阻止切换。单独的 [协调器测试](../../deploy/test/native-handover.test.js)继续覆盖事务、保持旧代及回退。宿主补丁由独立的实际 DSH 源码用例验证，未把两组离线证据当成一次部署验收。
+- **监督与检查点。** [监督端](../../deploy/native-supervisor.mjs)先在隔离目录探测候选构建；运行代通过真实子进程持有 SQLite 独占租约，旧代确认关库并正常退出后再次读回无主，才允许启动下一代。每批状态来自在运行的子进程；通知端点上线之后、放行之前要重新核对整个账户库存。[Rust 检查点适配](../../deploy/rust-handover-checkpoint.mjs)沿继承 stdio 交给持现有升级锁的同一个 Rust 进程；丢确认不会改用 Node 文件写入。Rust 核对代次、写入者和阶段顺序；发出开闸前落盘，开闸回执不明就保留检查点，只允许人工核对，不重放、不抢占。
+- **已运行的组合验收。** [组合用例](../../deploy/test/native-handover-combined.test.js)使用实际 Rust CLI、Node 协调器、两个 OS 进程及持久 SQLite 独占租约，以替身提供宿主和平台。覆盖正常交接、确认新代还未开闸时以全新代次恢复旧构建，和新代已开闸但回执丢失时保持隔离。[单独的原生存储回归](../../deploy/test/support/native-supervisor-store.mjs)直接加载固定上游 `ImStore` 和两类存储后端，验证旧代写入后的原生消息、回执和顺序可在新代读回，涵盖默认 JSON 及可选 SQLite。租约仍只约束参与协议的进程，不证明整个 DSH 的 JSONL 会话、其他插件域或不参与的默认宿主已经释放。
+- **原生 IM/Agent 部件。** 见[固定上游候选](upstream-candidates/README.md)。IM 可在启动时保持停派，并在运行期停止下一条记录；默认 AgentLoop 仅在没有回合、维护、创建和排队记录时停止准入。[收尾补丁](upstream-candidates/bb6cdc3-handover-output-quiescence.patch)检查原生分发、接收、会话链、渲染器、发送流及回执落盘，已进入的终稿继续收尾，不主动取消；只有正向读回安静后才封住新的原生发送。调度 FIFO 与 Web 会话写入的候选也接入准入检查，可避免停派后提前预留投递或让后台模型保存继续写库。[Connector 配置冻结](upstream-candidates/bb6cdc3-connector-freeze.patch)拒绝新增、原生开户、修改（包括启停与选项重启）、换密和删除，已进入队列的动作先完成，拒绝的动作不排队重放。平台注册/卸载仍属生命周期，直接凭据接口、其他 Web 设置、驻留进程自身的密钥轮换与绕过服务的写入不在该冻结范围；这些入口必须各自落实停写或证明确实不参与交接。[后续候选](upstream-candidates/bb6cdc3-settings-admission.patch)已在 Web 设置、默认模型、配置编辑器及绑定后的本地凭据接入同一准入；启动认证、外部存储、独立插件和直接编辑文件仍不由此证明。
+- **通道 IPC。** 实验桥接不传平台密钥、公开 socket 或 worker 提供的任意文件路径。端点用准确的原生消息回执清理暂存；未知结果和局部发送不重发。受限媒体模式已覆盖 TG、企微应用/机器人和 Discord 的多账号替身；每次请求附件合计不超过 128 KiB。TG/Discord 已接收入站的资源引用限原驻留实例、同账号及修订；resident 重启后不恢复旧引用。企微临时入站附件、走外置桥的文件、按钮、预览和出站引用仍拒绝。它仍是能力试验，不能作为完整库存，协调器拒绝任何声明的试验模式。
 
-此桥接只支持**普通文本**。超出范围的附件不会由实验桥接承诺暂存；未覆盖媒体、资源读取、引用/预览、按钮和常驻凭据生命周期。文本模式被协调器明确拒绝作为完整在线交接库存。还缺真实候选隔离执行及构建证明、全入口屏障、真实监督端与跨进程独占存储证明、完整账号及凭据托管、Rust 安装/激活与中断后对账。保持 `--channel-online` 禁用；不能把离线 `activated` 解释为 Rust 已提交或平台已交付。
+[完整 Profile 配置检查](../../deploy/test/support/assistant-profile-layout.mjs)仍只是官方 RC 配置组合。[安装版 Profile 夹具](../../deploy/test/support/profile/README.md)用固定补丁实际装载 Web、Scheduler 和助手插件，验证冻结、开放、再次冻结，并用两个独立宿主进程跑正常接管及放行前回退。替身 Telegram 入口保留同一会话 ID、两轮历史，终稿经原生回执各确认一次。旧、新进程使用同一份源码和不同的合成制品标识；可选组件和传输替身见夹具说明，不以此证明不同正式安装产物、所有写入口或真实通道。
 
-[idle]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/core/agent/src/runtime-types.ts#L216-L229
-[startup]: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/index.ts#L237-L274
+- **飞书/Lark 普通文本及单图候选。** [候选](upstream-candidates/bb6cdc3-lark-resident.patch)使用官方 Connector、WebSocket 和产品身份，宿主收件回读必须匹配当前代次、来源与消息；旧代、处理结果未知或回读不一致不返回平台确认。单图先核对原生历史，由 ImMediaStore 按归属读取最多 128 KiB；换代后旧引用不可读。[复现脚本](../../deploy/test/support/verify-lark-resident.mjs)用同进程端点和模拟网络覆盖话题、引用、点名；单图正向场景用打补丁的原生 ImService 与内存存储核对重复入站和按需读图，故障场景仍用宿主回读替身。不含卡片、其他媒体、发送或跨进程接管。
+- **QQ 被动纯文本试验。** [复现脚本](../../deploy/test/support/verify-qq-resident.mjs)用固定官方适配器、SQLite 和模拟连接验证端点换代，原账号的单聊、群聊被动预算不重置。组合脚本的 `--qq-resident` 另用两个独立 Loader 进程和原生 IM、Connector 与 JSON 存储验证同一历史的收件、投递回执和被动回复续接，回执未知不转主动发送。不验证安装版 Profile、Rust 升级事务、常驻进程重启恢复或其他消息类型。协调器拒绝该试验模式；两类官方账号都仍不计入生产可交接库存。
+
+[单锁安装交接试验](rust-operations-cli.md)另用不同内容的本地 Git 构建和两个最小 Profile，由 Rust 持同一把锁切换源码指针、Profile 和监督进程。实际加载入口的 SHA 在执行模块前核对，开闸前回退恢复这两个指针；首条或开闸回执缺失时保留已知代次和阻断记录。该夹具不运行正式安装器，不把交接审计写成升级成功。
+
+上线前仍需固定构建作为受支持宿主、完整 Profile 的各写入口与生命周期证明、全量启用账号与凭据迁移，以及正式安装事务与常驻监督的激活接口。保持 `--channel-online` 禁用；离线 `activated` 既不是 Rust 安装事务的 `committed`，也不是平台已交付。没有触发发布、真实平台、systemd 或 HMR。
+
+[idle]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/core/agent/src/runtime-types.ts#L216-L229
+[startup]: https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/index.ts#L237-L274

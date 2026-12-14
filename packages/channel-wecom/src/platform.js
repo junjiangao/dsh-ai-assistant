@@ -48,6 +48,9 @@ export function buildWecom({ appId, secret, options, emit, status, previews }, {
   });
 
   return {
+    // Only these transports consume the file locally. Bridge would
+    // forward a resident-owned temporary path to a different process.
+    residentFileUpload:config.mode==='bot' || config.mode==='wecom',
     async start() {
       if (bot) bot.start(post, report => status(report.ok ? 'online' : 'offline'));
       else {

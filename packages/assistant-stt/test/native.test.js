@@ -106,6 +106,24 @@ test('非指向消息、命令和失去准入的来源不触发自动转写', as
   assert.deepEqual(calls,['read']);
 });
 
+test('自动和按需转写只说明已知的原生附件拒收原因，不转发平台诊断',async()=>{
+  for (const [skipped,reason] of [
+    ['disabled','DSH 已关闭媒体下载'],
+    ['too-large','语音超过 DSH 单个附件大小限制'],
+    ['unavailable','DSH 附件存储服务不可用'],
+    ['platform diagnostic','当前语音附件不可用']
+  ]) {
+    const {ctx,trigger,run,calls}=mount({automatic:true});
+    ctx.im.media.readFile=async()=>({skipped,ref:{message:trigger.key,kind:'audio'}});
+    const result=await ctx.assistantStt.annotate(trigger);
+    assert.ok(result.text.includes('已保留附件引用。请向发送者说明：'+reason));
+    assert.doesNotMatch(result.text,/platform diagnostic/u);
+    assert.equal(result.content.children[0],trigger.content.children[0]);
+    await assert.rejects(run(),{message:reason});
+    assert.deepEqual(calls,[]);
+  }
+});
+
 test('入站已附平台转写时不重复提交，只有群策略选中的普通语音可继续', async () => {
   const {ctx,trigger,calls} = mount({automatic:true});
   assert.equal(await ctx.assistantStt.annotate({...trigger,referrer:{transcribedAudio:[1]}}),undefined);

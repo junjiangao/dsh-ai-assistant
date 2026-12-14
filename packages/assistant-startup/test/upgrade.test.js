@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createMaintenance, maintenancePlan, registerUpgradeCommand } from '../src/upgrade.js';
 
-const baseline = '0.3.0-rc.1';
+const baseline = '0.3.0-rc.2';
 const plan = {
   schema:1,target:{kind:'release',tag:'v2026.12.07.1',sha256:'b'.repeat(64)},
   dshPin:baseline,currentDsh:baseline,activeAssistant:'commit:'+'a'.repeat(40),
@@ -109,6 +109,11 @@ test('preflight is read-only, different DSH pin and offline service do not issue
   assert.match(await f.command(''),/须本机维护/u);
   assert.deepEqual(f.calls,[{file:'dsh-assistant',args:['upgrade','--dry-run','--check-target','--home',f.dir]}]);
   f.plan.dshPin=baseline;
+  f.plan.currentDsh='0.3.0-rc.1';
+  const migration=await f.command('check');
+  assert.match(migration,/须本机维护/u);
+  assert.doesNotMatch(migration,/upgrade run/u);
+  f.plan.currentDsh=baseline;
   f.plan.unitRunning=false;
   assert.doesNotMatch(await f.command('check'),/upgrade run/u);
   assert.equal(f.started,undefined);
@@ -391,7 +396,8 @@ test('the original chat can read the effective version after another local resul
   writeFileSync(f.file('upgrade-result.json'),JSON.stringify(facts));
   await f.manager.report();
   const text=f.sent.at(-1).text;
-  assert.match(text,/已回滚.*v2026\.12\.01\.1 SHA-256 f{12}。.*0\.3\.0-rc\.1/u);
+  assert.match(text,/已回滚.*v2026\.12\.01\.1 SHA-256 f{12}。/u);
+  assert.ok(text.includes('本次记录的 DSH：'+baseline+'。'));
   assert.doesNotMatch(text,/local|1{12}|2026\.12\.07/u);
   assert.doesNotMatch(readFileSync(f.file('upgrade-notice.json'),'utf8'),/local|1{12}|2026\.12\.07/u);
   f.complete('committed','other-request');

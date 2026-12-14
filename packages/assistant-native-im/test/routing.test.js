@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
+import { h as element } from '@deepseek-ai/cordis-plugin-im-core';
+import { apply as applyStt } from '../../assistant-stt/src/index.js';
 import { apply } from '../src/index.js';
 import { installRouting, OWNER } from '../src/routing.js';
 import { normalizeUpdate } from '../../channel-telegram/src/normalize.js';
@@ -422,6 +424,118 @@ test('同一机器人两个聊天、同一聊天两个话题交错输入：会�
     assert.deepEqual((await h.send(entries[i])).sessions,[id]);
   }
   assert.equal(h.sent.length,3);
+});
+
+// Exercise both plugin entry points. Mock only the selected provider and the
+// native media/read and session interfaces. The same UTF-8 budget guards all
+// deliveries in rc.1 sessions.ts, including the trigger when one is supplied.
+function voiceHost() {
+  const f=host({},true);
+  const reads=[],transcripts=[];
+  const wave=Buffer.from('524946462600000057415645666d74201000000001000100803e0000007d00000200100064617461020000000100','hex');
+  const provider={id:'local',location:'host-local',preparation:{phase:'ready'}};
+  f.services.speechToText={
+    snapshot:()=>({providers:[provider],selection:{providerId:provider.id,mode:'explicit'}}),
+    resolve({audio}) {assert.deepEqual(audio,wave);return {provider:{info:provider}};},
+    async transcribe(){return {text:transcripts.shift()};}
+  };
+  f.ctx.im.media={async readFile(chat,id,_signal,allow) {
+    const row=[...f.history.values()].find(item=>item.chat.key===chat && id==='#'+item.seq+'.1');
+    assert.ok(row && allow(row));
+    reads.push([row.thread.id,id]);
+    return {ref:{message:row.key,kind:'audio'},data:wave};
+  }};
+  f.ctx.im.config={maxInputBytes:2048,media:{maxItems:9}};
+  applyStt(f.ctx,{automatic:true});
+  const deliver=f.sessions.deliver;
+  f.sessions.deliver=async(id,input)=>{
+    assert.ok(Buffer.byteLength(JSON.stringify(input))<=f.ctx.im.config.maxInputBytes);
+    return deliver(id,input);
+  };
+  const rule={channel:'telegram',account:'a',chatId:'-42',mode:'fixed'};
+  f.bindings.push({...rule,threadId:'11',roleId:'ops'},{...rule,threadId:'12',roleId:'docs'});
+  f.roles.get('docs').cwd='/docs';
+  const voice=(thread,name)=>{
+    const message=f.input({chat:'-42',user:'17',type:'group',thread,name});
+    const frame=normalizeUpdate({message:{
+      chat:{id:-42,type:'supergroup',is_forum:true},message_id:message.seq,message_thread_id:Number(thread),
+      from:{id:17},reply_to_message:{message_id:98,from:{id:1}},
+      voice:{file_id:'voice-'+message.seq,mime_type:'audio/ogg'},caption:name ? '/'+name+'@FixtureBot' : ''
+    }},{id:'1',username:'fixturebot'});
+    assert.equal(frame.mentionsSelf,true);
+    const audio=frame.attachments[0];
+    assert.equal(audio.kind,'audio');
+    const content=element('message',...(frame.text ? [element.text(frame.text)] : []),
+      element(audio.kind,{src:'satori:telegram/a/assistant-assets/'+audio.id,mime:audio.mime}));
+    const row={...message,key:message.chat.bot+'|'+frame.id,thread:frame.thread,text:frame.text,content,referrer:frame.referrer};
+    assert.ok(Buffer.byteLength(JSON.stringify(row))+512<=f.ctx.im.config.maxInputBytes);
+    return row;
+  };
+  return {...f,reads,transcripts,voice};
+}
+
+test('Telegram 原话题语音经过真实转写与 IM 插件，排队附件、角色工作区和逆序终稿不串线',async()=>{
+  const f=voiceHost();
+  const inputs=[f.voice('11'),f.voice('12','queue')];
+  const saved=inputs.map(message=>JSON.stringify(message));
+  f.transcripts.push('核对系统状态','整理本周清单');
+  const ids=[];
+  for (const message of inputs) {
+    const response=await f.receive(message);
+    ids.push(response.sessions[0]);
+  }
+  assert.deepEqual(f.mounted,[{id:ids[0],role:'ops',cwd:'/ops'},{id:ids[1],role:'docs',cwd:'/docs'}]);
+  assert.deepEqual(f.reads,[['11','#1.1'],['12','#2.1']]);
+  assert.deepEqual(f.deliveries.map(d=>d.mode),['steer','followup']);
+  for (const i of [1,0]) {
+    const message=inputs[i],d=f.deliveries[i],copy=d.content[0];
+    assert.equal(d.id,message.key);
+    assert.equal(d.media,true);
+    assert.equal(copy.content.children[0],message.content.children.at(-1));
+    assert.match(copy.content.children.at(-1).attrs.content,i ? /#2\.1.*整理本周清单/u : /#1\.1.*核对系统状态/u);
+    assert.equal(JSON.stringify(f.history.get(message.key)),saved[i]);
+    const turn=f.begin(ids[i],0);
+    turn.im(message);
+    assert.equal(f.router.currentTrigger(ids[i]).key,message.key);
+    await turn.end('结论'+i);
+    const {chat,text,options}=f.sent.at(-1);
+    assert.deepEqual([chat,text,options.session,options.thread,options.quote],
+      [message.chat.key,'结论'+i,ids[i],message.thread.id,message.key]);
+  }
+  await f.receive(inputs[0]);
+  assert.equal(f.reads.length,2);
+  assert.equal(f.deliveries.length,2);
+});
+
+test('原生输入字节预算：保留能放下的完整转写；过长时原语音只交一次，原入口获知原因',async()=>{
+  const f=voiceHost();
+  const transcript='转写'.repeat(120);
+  f.transcripts.push(transcript);
+  await f.receive(f.voice('11'));
+  const first=f.deliveries[0];
+  assert.ok(first.content[0].content.children.at(-1).attrs.content.endsWith(transcript));
+  assert.equal(first.content[0].text,''); // the duplicated convenience field did not fit
+  assert.equal(f.replies.length,0);
+  f.services.commands.execute=async(_agent,command)=>{
+    assert.equal(command,'/plan');
+    return {result:{kind:'success'}};
+  };
+  for (const name of [undefined,'queue','steer','plan']) {
+    const message=f.voice('11',name);
+    f.transcripts.push('语音记录'.repeat(190));
+    const previous=f.deliveries.length;
+    const response=await f.receive(message);
+    assert.equal(f.deliveries.length,previous+1);
+    const delivery=f.deliveries.at(-1);
+    assert.equal(delivery.id,message.key);
+    assert.equal(delivery.media,true);
+    assert.deepEqual(delivery.content[0].content.children,[message.content.children.at(-1)]);
+    assert.equal(f.sessions.trigger(response.sessions[0]).key,message.key);
+    assert.match(name ? response.result.text : f.replies[0][0],/语音转写超出 DSH 输入大小限制/u);
+    if (!name) assert.ok(f.replies[0][1].operationId.endsWith(message.key));
+  }
+  assert.equal(f.replies.length,1);
+  assert.equal(f.reads.length,5);
 });
 
 test('同入口 /steer 续接回合，审批跟随已认领输入；连续 /queue 和重启各回原消息',async()=>{

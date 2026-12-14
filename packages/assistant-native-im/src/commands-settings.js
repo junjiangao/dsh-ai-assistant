@@ -66,12 +66,16 @@ function connector(ctx,message) {
     bot.satoriId === message.chat.bot && 'im-connector:' + bot.id === message.chat.source);
 }
 
+/** The inherited transport does not own a local preview/typing client.
+ * @param {any} bot */
+const externalOnly=bot=>bot?.externalTransport===true && ['telegram','wecom','discord'].includes(bot.platform);
+
 /** Connector stores the raw options. A WeCom smart bot added through
  * AddBotDialog may have no explicit mode; only its live adapter can confirm
  * support in that case, not a guess from its application id.
  * @param {any} ctx @param {any} message @param {any} bot */
 function wecomPreview(ctx,message,bot) {
-  return bot?.platform==='wecom' && (bot.options?.mode==='bot' ||
+  return bot?.platform==='wecom' && !externalOnly(bot) && (bot.options?.mode==='bot' ||
     (!bot.options?.mode && ctx.get('assistantWecom')?.capable?.(message)===true));
 }
 
@@ -88,7 +92,8 @@ function botDefaults(ctx,message,bot) {
 }
 
 /** @param {any} message */
-function displayFields(message) {
+function displayFields(message,external=false) {
+  if (external) return ['reply',...(message.chat.bot.startsWith('telegram:') ? ['trigger','anchor'] : []),'steps','replies','usage'];
   return ['reply','progress',...(message.chat.bot.startsWith('telegram:') ? ['typing','trigger','anchor']
     : message.chat.bot.startsWith('discord:') ? ['typing'] : []),'steps','replies','usage'];
 }
@@ -109,17 +114,18 @@ export function entryEditor(ctx) {
     const key = location(message);
     const bot = connector(ctx,message);
     if (!bot) return;
-    const policy = botDefaults(ctx,message,bot);
+    const external = externalOnly(bot);
+    const policy = external ? {reply:'final'} : botDefaults(ctx,message,bot);
     // streaming:off is a bot default, not a ban on a per-topic override.
-    const preview = bot.platform === 'telegram' || wecomPreview(ctx,message,bot);
+    const preview = !external && (bot.platform === 'telegram' || wecomPreview(ctx,message,bot));
     const fields = source.writable && source.dispatch.output === 'assistant-final'
-      ? [...displayFields(message).filter(field => field !== 'trigger'),'input'] : ['input'];
+      ? [...displayFields(message,external).filter(field => field !== 'trigger'),'input'] : ['input'];
     /** @type {Record<string,string>} */
     const defaults = {...base,...policy,input:defaultInput(source)};
     const previous = state.entries[key] ?? {};
     const controls = fields.map(field => ({
       field, values:field === 'reply' && !preview ? ['final'] : choices[field],
-      fallback:defaults[field], override:previous[field] ?? null
+      fallback:defaults[field], override:external && field==='reply' ? null : previous[field] ?? null
     }));
     return {key,controls,preview,
       /** @param {Record<string,string|null>|null} changes */
@@ -145,7 +151,9 @@ export function entryEditor(ctx) {
  * @param {any} ctx @param {any} message @param {Record<string,string>} [defaults] */
 export function effectiveDisplay(ctx,message,defaults={}) {
   const {input,...overrides} = read(ctx).entries[location(message)] ?? {};
-  return {...base,...botDefaults(ctx,message,connector(ctx,message)),...defaults,...overrides};
+  const bot=connector(ctx,message);
+  return {...base,...botDefaults(ctx,message,bot),...defaults,...overrides,
+    ...(externalOnly(bot) ? {reply:'final',typing:'off',progress:'off'} : {})};
 }
 
 /** @param {any} ctx @param {any} message @param {string} name @param {string} raw */
@@ -153,9 +161,10 @@ export function entryCommand(ctx,message,name,raw) {
   const input = name === 'input';
   const telegram = message.chat.bot.startsWith('telegram:');
   const source = ctx.im.sources.get(message.chat.source);
-  const fields = input ? ['input'] : displayFields(message);
-  const preview = telegram ? connector(ctx,message)?.platform === 'telegram'
-    : message.chat.bot.startsWith('wecom:') && ctx.get('assistantWecom')?.capable(message);
+  const bot=connector(ctx,message), external=externalOnly(bot);
+  const fields = input ? ['input'] : displayFields(message,external);
+  const preview = !external && (telegram ? bot?.platform === 'telegram'
+    : message.chat.bot.startsWith('wecom:') && ctx.get('assistantWecom')?.capable(message));
   const supported = preview ? choices.reply : ['final'];
   const state = read(ctx);
   const key = location(message);
@@ -188,7 +197,8 @@ export function entryCommand(ctx,message,name,raw) {
   }
   /** @type {Record<string,string>} */
   const values = {...effectiveDisplay(ctx,message),input:overrides.input ?? defaultInput(source)};
-  const rows = fields.map(field => field + ' · ' + values[field] + (Object.hasOwn(overrides,field) ? '（入口覆盖）' : '（默认）'));
+  const rows = fields.map(field => field + ' · ' + values[field] + (external && field==='reply' ? '（当前连接）'
+    : Object.hasOwn(overrides,field) ? '（入口覆盖）' : '（默认）'));
   if (!input && !preview) rows.push('此入口当前不提供临时步骤预览。');
   if (!input && !supported.includes(values.reply)) rows.push('当前入口不支持所选模式，使用终稿。');
   if (!input && values.reply === 'stream' && values.replies === 'final') rows.push('正文等待最终回答。');

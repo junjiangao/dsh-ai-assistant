@@ -115,6 +115,7 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir)
         .map_err(|error| format!("无法准备目标运行目录 {}：{error}", run_dir.display()))?;
+    let _offline = crate::upgrade_transaction::UpgradeLock::for_offline_data(&home)?;
     let lock_path = run_dir.join("host.pid");
     let mut lock = match PidLock::new(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

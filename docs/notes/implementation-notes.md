@@ -1,6 +1,6 @@
 # 实现说明
 
-> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/native-im-architecture.md)和[安装指南](../install.md)为准。
 
 ## 1. 宿主兼容性
 

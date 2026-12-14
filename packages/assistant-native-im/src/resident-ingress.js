@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
+import { resourceReferences } from './resource-reference.js';
 import { openBuffer } from './resident-buffer.js';
+import { readMedia, stageMedia, verifyAttachments } from './resident-media.js';
+import { buttonFrame, replyFields } from './resident-interactions.js';
 
 /** @typedef {import('./resident-buffer.js').Account} Account */
 /** @typedef {'online'|'offline'} Status */
 /** @typedef {{account:Account,ready:()=>boolean,accept:(frame:any)=>Promise<any>,status?:(value:Status)=>void|Promise<void>}} Endpoint */
-/** @typedef {{start:()=>Promise<void>,stop:()=>Promise<void>,send:(target:any,input:any)=>Promise<any>,readResource?:(id:string)=>Promise<any>}} Client */
+/** @typedef {{start:()=>Promise<void>,stop:()=>Promise<void>,send:(target:any,input:any)=>Promise<any>,readResource?:(id:string)=>Promise<any>,residentFileUpload?:boolean,confirmPassive?:(frame:any,admitted:boolean)=>void}} Client */
 /** @typedef {{emit:(frame:any)=>Promise<unknown>,status:(value:Status)=>void,canInteract?:(chat:string,message:string)=>boolean}} Hooks */
 
 const unavailable=()=>Object.assign(Error('Native transport generation is not active'),{published:'no'});
@@ -11,20 +15,53 @@ const unavailable=()=>Object.assign(Error('Native transport generation is not ac
 /** Protocol boundary, not a second IM host. Not selected by a production
  * profile. The caller owns credential routing, source readiness and the
  * business drain; this module only fences operations at the adapter seam.
- * @param {Parameters<typeof openBuffer>[0] & {payloadMode?:'text-only'}} options */
+ * @param {Parameters<typeof openBuffer>[0] & {payloadMode?:'text-only'|'bounded-media'|'bounded-interactions'}} options */
 export function createResidentIngress(options) {
+  return openIngress(options,false);
+}
+
+/** Isolated QQ-only proof. No generic client registration, IPC mode or
+ * production inventory. The official adapter lives on the resident side.
+ * @param {Parameters<typeof openBuffer>[0]} options */
+export function createQQIngressTrial(options) {
+  const {start,...control}=openIngress(options,true);
+  return {...control,
+    /** @param {Account} account @param {any} bot */
+    async startQQ(account,bot) {
+      const {qqPassiveClient}=await import('./resident-qq.js');
+      return start(account,hooks=>qqPassiveClient(account,bot,hooks));
+    }
+  };
+}
+
+/** @param {Parameters<typeof createResidentIngress>[0]} options @param {boolean} qq */
+function openIngress(options,qq) {
+  const {payloadMode}=options;
+  if (qq && payloadMode!==undefined) throw unavailable();
+  const platform=qq ? /^qq:[0-9]+$/u : /^(?:telegram|wecom|discord):.+/u;
+  const interactions=payloadMode==='bounded-interactions';
+  const media=payloadMode==='bounded-media' || interactions;
+  if (payloadMode!==undefined && payloadMode!=='text-only' && !media) throw unavailable();
   const accounts=options.accounts.map(({source,bot,revision})=>Object.freeze({source,bot,revision}));
   if (!accounts.length || new Set(accounts.map(a=>a.bot)).size!==accounts.length ||
       new Set(accounts.map(a=>a.source)).size!==accounts.length ||
-      accounts.some(a=>!/^im-connector:.+/u.test(a.source) || !/^(?:telegram|wecom|discord):.+/u.test(a.bot) ||
+      accounts.some(a=>!/^im-connector:.+/u.test(a.source) || !platform.test(a.bot) ||
         typeof a.revision!=='string' || !a.revision.trim())) throw Error('Incomplete native connector inventory');
+  // Only the parent can resolve stable platform IDs. A replacement DSH
+  // worker can read its own account's history during this resident lifetime;
+  // restarting the resident deliberately invalidates these opaque routes.
+  const resources=new Map(accounts.filter(a=>media && !a.bot.startsWith('wecom:'))
+    .map(a=>[a.bot,resourceReferences(randomUUID(),JSON.stringify([a.bot,a.source,a.revision]))]));
   const buffer=openBuffer({...options,accounts});
   /** @type {Map<string,Client>} */
   const clients=new Map();
   /** @type {Map<string,Map<string,Endpoint>>} */
   const workers=new Map();
   /** @type {Set<string>} */
-  const online=new Set(), pumping=new Set(), cards=new Set();
+  const online=new Set(), pumping=new Set();
+  /** @type {Map<string,{type:string,thread?:string,actions:Set<string>,seen:Set<string>,expires:number}>} */
+  const cards=new Map();
+  let cardEpoch=0;
   /** @type {Set<Promise<unknown>>} */
   const accepted=new Set(), operations=new Set();
   /** @type {string|null} */
@@ -48,6 +85,7 @@ export function createResidentIngress(options) {
   function pause() {
     paused=true;
     forwarding=false;
+    cardEpoch++;
     cards.clear();
   }
   function fault() {
@@ -83,10 +121,19 @@ export function createResidentIngress(options) {
           // receive must still belong to the same live native source.
           if (ready(endpoint)) {
             const eventId=row.frame.eventId ?? row.frame.id;
+            if (media && row.frame.attachments?.length) {
+              verifyAttachments(bot,row.frame);
+              for (const attachment of row.frame.attachments) {
+                const id=resources.get(bot)?.seal(attachment.id);
+                if (!id) throw unavailable();
+                attachment.id=id;
+              }
+            }
             const ack=await endpoint.accept(row.frame);
             confirmed=ready(endpoint) && ack?.bot===bot && ack.source===endpoint.account.source && ack.eventId===eventId;
+            if (qq && confirmed) clients.get(bot)?.confirmPassive?.(row.frame,ack.message===bot+'|'+row.frame.id);
           }
-        } catch { /* Keep the ambiguous record; never guess or resend. */ }
+        } catch { confirmed=false; /* Keep the ambiguous record; never guess or resend. */ }
         buffer.settle(row.seq,confirmed);
         if (!confirmed) pause();
       }).catch(fault).finally(()=>{
@@ -98,19 +145,27 @@ export function createResidentIngress(options) {
   /** @param {Account} account @param {any} frame */
   async function stage(account,frame) {
     if (closed || failed) throw unavailable();
-    if (options.payloadMode==='text-only' && (frame.button || frame.attachments?.length)) {
-      // A text-only process trial must not acknowledge unsupported frames.
-      if (frame.button) return false;
-      throw unavailable();
+    if (payloadMode) {
+      if (frame.button && !interactions) return false;
+      if (payloadMode==='text-only' && frame.attachments?.length) throw unavailable();
+      if (media) verifyAttachments(account.bot,frame);
     }
     if (frame.button) {
       // rc.1 interactions have no durable receive record. Only a live
       // message card issued on this uninterrupted generation can be used.
       const endpoint=generation && workers.get(generation)?.get(account.bot);
       const key=JSON.stringify([account.bot,frame.button.chat?.id,frame.button.message?.id]);
-      if (paused || !endpoint || !ready(endpoint) || !cards.has(key)) return false;
+      const card=cards.get(key);
+      if (!forwarding || paused || fenced || !endpoint || !ready(endpoint) || !card || card.expires<=Date.now()) return false;
+      if (interactions) {
+        try {frame=buttonFrame(account.bot,frame);} catch {return false;}
+        if (!card.actions.has(frame.button.id) || card.type!==frame.button.chat.type ||
+            card.thread!==frame.button.referrer?.thread || card.seen.size>=64 || card.seen.has(frame.eventId)) return false;
+        // Reserve before crossing IPC. A lost callback response is not replayable.
+        card.seen.add(frame.eventId);
+      }
       return track(accepted,async()=>{
-        if (paused || !ready(endpoint)) return false;
+        if (paused || !ready(endpoint) || cards.get(key)!==card) return false;
         await endpoint.accept(frame);
         return true;
       });
@@ -151,7 +206,7 @@ export function createResidentIngress(options) {
     for (const {bot} of accounts) queueMicrotask(()=>pump(bot));
   }
   const snapshot=()=>({
-    ...counts(),generation,paused,fenced,payloadMode:options.payloadMode,drained:fenced && !operations.size && !accepted.size,
+    ...counts(),generation,paused,fenced,payloadMode:qq ? 'qq-passive-trial' : payloadMode,drained:fenced && !operations.size && !accepted.size,
     inflight:operations.size+accepted.size,accounts:accounts.slice(),online:!failed && online.size===accounts.length
   });
   return {
@@ -163,7 +218,7 @@ export function createResidentIngress(options) {
       if (clients.has(bot)) throw unavailable();
       const client=build({
         emit:frame=>clients.get(bot)===client ? stage(bound,frame) : Promise.reject(unavailable()),
-        canInteract:(chat,message)=>!paused && cards.has(JSON.stringify([bot,chat,message])),
+        canInteract:(chat,message)=>forwarding && (cards.get(JSON.stringify([bot,chat,message]))?.expires ?? 0)>Date.now(),
         status:value=>{
           if (clients.get(bot)!==client) return;
           if (value==='online') online.add(bot); else online.delete(bot);
@@ -199,15 +254,41 @@ export function createResidentIngress(options) {
             !ready(endpoint) || clients.get(bot)!==client) throw unavailable();
       }
       return {
+        interactions,
         /** @param {any} target @param {any} input */
         async send(target,input) {
           admit();
+          const epoch=cardEpoch;
           return track(operations,async()=>{
+            if (payloadMode && (target.preview!==undefined || input.preview!==undefined ||
+                (!interactions && (input.buttons?.length || target.referrer || input.quote)) ||
+                (!media && (input.file || input.album)))) throw unavailable();
+            if (interactions) {
+              if (input.buttons?.length && (paused || epoch!==cardEpoch)) throw unavailable();
+              const {topic}=replyFields(bot,target.chat.id,target.thread,target.referrer,input);
+              target={chat:target.chat,...(topic===undefined ? {} : {thread:topic})};
+            }
+            if (media && (input.file || input.album)) {
+              if (bot.startsWith('wecom:') && client.residentFileUpload!==true) throw unavailable();
+              return stageMedia(input,prepared=>client.send(target,prepared));
+            }
+            if (qq) {
+              if (!online.has(bot) || counts().uncertain) throw unavailable();
+              try {return await client.send(target,input);}
+              catch (error) {
+                if (/** @type {any} */ (error)?.published!=='no') fault();
+                throw error;
+              }
+            }
             const parts=await client.send(target,input);
-            if (!paused && input.buttons?.length && Array.isArray(parts)) {
-              for (const part of parts) if (part?.id) {
-                cards.add(JSON.stringify([bot,target.chat.id,part.id]));
-                if (cards.size>1024) cards.delete(cards.values().next().value ?? '');
+            if (!paused && epoch===cardEpoch && input.buttons?.length && Array.isArray(parts)) {
+              // Both protocol adapters put controls on the final text chunk.
+              for (const part of interactions ? parts.slice(-1) : parts) if (part?.id) {
+                cards.set(JSON.stringify([bot,target.chat.id,part.id]),{type:target.chat.type,
+                  thread:bot.startsWith('telegram:') ? target.thread : undefined,
+                  actions:new Set(input.buttons.map((/** @type {any} */ b)=>b.id)),seen:new Set(),
+                  expires:Date.now()+(interactions ? 15*60000 : 3600000)});
+                if (cards.size>1024) cards.delete(cards.keys().next().value ?? '');
               }
             }
             return parts;
@@ -216,7 +297,12 @@ export function createResidentIngress(options) {
         /** @param {string} key */
         async readResource(key) {
           admit();
-          return track(operations,async()=>client.readResource?.(key));
+          const locator=payloadMode ? resources.get(bot)?.open(key) : key;
+          if (!locator) throw unavailable();
+          return track(operations,async()=>{
+            const result=await client.readResource?.(locator);
+            return media ? readMedia(result) : result;
+          });
         },
         async stop() {
           const current=workers.get(id);
@@ -298,7 +384,7 @@ export function createResidentIngress(options) {
 /** An explicit alternative build callback for registerNativePlatform, never
  * a fallback to direct login. Provisioning must supply a fresh host lifecycle
  * fence (including live Satori listener and connector revision) separately.
- * @param {{snapshot:()=>{accounts:Account[]},
+ * @param {{snapshot:()=>{accounts:Account[],preparedBytes?:boolean},
  *   attach:(id:string,endpoint:Endpoint)=>ReturnType<ReturnType<typeof createResidentIngress>['attach']> |
  *    Promise<ReturnType<ReturnType<typeof createResidentIngress>['attach']>>}} ingress
  * @param {string} generation
@@ -306,11 +392,14 @@ export function createResidentIngress(options) {
 export function residentBuild(ingress,generation,ready) {
   /** @param {Hooks & {bot:string,source:string,ctx:any}} config */
   return function build({bot,source,ctx,emit,status}) {
-    const account=ingress.snapshot().accounts.find(a=>a.bot===bot && a.source===source);
+    const snapshot=ingress.snapshot();
+    const account=snapshot.accounts.find(a=>a.bot===bot && a.source===source);
     if (!account) throw unavailable();
     /** @type {Awaited<ReturnType<typeof ingress.attach>>|undefined} */
     let bound;
     return {
+      preparedBytes:snapshot.preparedBytes===true,
+      get interactions() {return bound?.interactions===true;},
       async start() {
         bound=await ingress.attach(generation,{account,status,
           async accept(frame) {
@@ -329,11 +418,16 @@ export function residentBuild(ingress,generation,ready) {
             if (receipt.message!==key) return;
             const stored=im.history.get(key);
             const {admitted}=await import('./routing.js');
-            if (stored?.via==='platform' && stored.sender.self===false && admitted(ctx,stored) &&
+            // Adapter fibers are not injected with IM services. Resolve the
+            // optional capabilities through Cordis, then recheck live policy.
+            const imConnector=ctx.get('imConnector');
+            if (bot.startsWith('qq:') && (!frame.referrer?.qqPassiveV1 ||
+                frame.referrer.qqPassiveV1!==stored?.referrer?.qqPassiveV1)) return;
+            if (stored?.via==='platform' && stored.sender.self===false && imConnector && admitted({im,imConnector},stored) &&
                 stored.key===key && stored.chat.bot===bot &&
                 stored.chat.source===source && stored.chat.key===bot+'|'+frame.chat.id && stored.chat.ref.id===frame.chat.id &&
                 stored.chat.ref.type===frame.chat.type && stored.thread?.id===frame.thread?.id &&
-                stored.sender.id===frame.sender.id) return {source,bot,eventId};
+                stored.sender.id===frame.sender.id) return {source,bot,eventId,...(bot.startsWith('qq:') ? {message:key} : {})};
           },
           ready:()=>ready(account) && typeof ctx.get('im')?.getReceivedEvent==='function' &&
             ctx.get('im')?.sources.get(source)?.bot===bot &&

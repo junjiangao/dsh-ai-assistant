@@ -6,7 +6,7 @@ import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-run
 /** @typedef {{id:string,question:string,detail?:string,options?:{label:string,description?:string}[],multiSelect?:boolean,intent?:{kind:string,reject?:string}}} Question */
 /** @typedef {{selected:string[],id:string,custom?:string}} Answer */
 /** @typedef {{agent?:any,questions?:Question[],toolName?:string,reason?:string,displayReason?:{en?:string,zh?:string},signal?:AbortSignal,wait?:{callId:string,timed?:boolean}}} Request */
-/** @typedef {{id:string,origin:any,sessionId:string,questions?:Question[]}} Route */
+/** @typedef {{id:string,origin:any,sessionId:string,questions?:Question[],announcedSeq?:number}} Route */
 /** @typedef {Route & {settle:(value:any)=>void,announced:boolean,card?:string}} Pending */
 /** @typedef {Route & {questions:Question[],callId:string,expires:number}} Continued */
 const HANDLED = { kind:'handled', by:'assistant-im-interactions' };
@@ -23,6 +23,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
   const pending = new Map();
   /** @type {Set<()=>void>} */
   const withdraw = new Set();
+  let disposed = false;
   const dshHome = ctx.assistantStartup?.config?.dshHome;
   const file = typeof dshHome === 'string' ? join(dshHome,'run','native-im-question-routes.json') : undefined;
   const loaded = file ? readJsonIfExists(file) : [];
@@ -48,7 +49,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
   function present(req, next, approval) {
     const sessionId = req.agent?.session?.id;
     const origin = sessionId ? currentTrigger(sessionId) : undefined;
-    if (!origin || !canNotify(sessionId, origin) || !origin.sender?.id || !origin.chat?.source || req.signal?.aborted) return next();
+    if (disposed || !origin || !canNotify(sessionId, origin) || !origin.sender?.id || !origin.chat?.source || req.signal?.aborted) return next();
     const timedCall = req.wait?.timed && !req.questions?.some(q => q.intent) ? req.wait.callId : undefined;
     if (req.wait?.timed && (!file || !timedCall)) return next();
     const id = randomBytes(6).toString('hex');
@@ -71,7 +72,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     timeout.unref?.();
     /** @param {AbortSignal|undefined} signal */
     const abort = (signal) => settle(signal?.reason ?? new Error('interaction was withdrawn'));
-    const stop = () => abort(signal);
+    const stop = () => { pending.delete(id); abort(signal); };
     withdraw.add(stop);
     signal?.addEventListener('abort', stop, {once:true});
     pending.set(id, entry);
@@ -79,7 +80,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
       if (signal?.aborted) stop();
       else {
         void Promise.resolve().then(async () => {
-          if (signal?.aborted || !canNotify(sessionId, origin)) return settle(undefined);
+          if (pending.get(id)!==entry || signal?.aborted || !canNotify(sessionId, origin)) return settle(undefined);
           const supportsButtons = ctx.imConnector?.list?.().some((/** @type {any} */ row) =>
             row.enabled && ['telegram','discord'].includes(row.platform) && row.satoriId===origin.chat.bot);
           const content = supportsButtons ? cardContent(id,prompt,questions) : prompt;
@@ -88,7 +89,9 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
             ...(signal ? {signal} : {})
           });
           // A side-effect may be visible even if its receipt failed; fail closed unless verified sent.
-          if (reply.status !== 'confirmed') return settle(undefined);
+          if (pending.get(id)!==entry || signal?.aborted || reply.status !== 'confirmed' ||
+              !canNotify(sessionId,origin)) return settle(undefined);
+          if (Number.isSafeInteger(reply.message?.seq) && reply.message.seq>0) entry.announcedSeq=reply.message.seq;
           if (questions && timedCall && file) {
             const route = {
               key:origin.key,
@@ -99,7 +102,8 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
             // Store just the origin + answer schema; DSH owns the actual question/late-answer projection.
             const schema = questions.map(q => ({id:q.id,question:'',multiSelect:!!q.multiSelect,
               options:q.options?.map(o => ({label:o.label}))}));
-            continued.set(id,{id,sessionId,origin:route,questions:schema,callId:timedCall,expires:Date.now()+7*86_400_000});
+            continued.set(id,{id,sessionId,origin:route,questions:schema,callId:timedCall,announcedSeq:entry.announcedSeq,
+              expires:Date.now()+7*86_400_000});
             try { save(); }
             catch { continued.delete(id); ctx.logger.warn('无法持久化 IM 迟到提问路由。'); }
           }
@@ -126,7 +130,18 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     present(req, next, true), {global:true, prepend:true});
   ctx.on('user-questions/request', (/** @type {Request} */ req, /** @type {()=>any} */ next) =>
     present(req, next, false), {global:true, prepend:true});
-  ctx.effect(() => () => { for (const stop of withdraw) stop(); }, 'assistant-im-interactions: dispose');
+  ctx.effect(() => () => { disposed=true; for (const stop of withdraw) stop(); }, 'assistant-im-interactions: dispose');
+
+  /** @param {Continued} row */
+  function mayContinue(row) {
+    if (disposed || continued.get(row.id)!==row || row.expires<=Date.now()) return false;
+    try {
+      const session=ctx.get('sessions')?.get(row.sessionId);
+      const active=session && ctx.get('sessionProjections')?.getProjections(session,['userQuestions'])?.values?.userQuestions?.questions?.active;
+      // Without a projection, userQuestions.answer still makes the final decision.
+      return !Array.isArray(active) || active.some(item=>item.callId===row.callId && item.state==='continued');
+    } catch { return true; }
+  }
 
   ctx.on('im/button', (/** @type {any} */ event) => {
     const match = /^assistant-answer:([a-f0-9]{12}):(skip|[1-6])$/u.exec(event.id ?? '');
@@ -150,15 +165,16 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     const cmd = message?.command;
     if (!message?.addressed || !['answer','skip'].includes(cmd?.name)) return next();
     if (!acceptCommand(event)) return {kind:'ignored'};
-    const [ref = '', ...words] = cmd.rawInput.trim().split(/\s+/u);
-    const data = words.join(' ');
+    const input = cmd.rawInput.trim();
+    const ref = input.match(/^\S+/u)?.[0] ?? '';
+    const data = input.slice(ref.length).trimStart();
     function allowed(/** @type {Route} */ p) {
-      return source?.id === p.origin.chat.source && source?.writable === true &&
+      return !disposed && source?.id === p.origin.chat.source && source?.writable === true &&
         sameOrigin(message,p.origin) && canNotify(p.sessionId,p.origin);
     }
     const matches = [
       ...[...pending.values()].filter(p => p.announced && allowed(p)),
-      ...[...continued.values()].filter(p => !pending.has(p.id) && p.expires > Date.now() && allowed(p))
+      ...[...continued.values()].filter(p => !pending.has(p.id) && allowed(p) && mayContinue(p))
     ];
     const targets = cmd.name === 'skip' && (ref === 'all' || ref === '' && matches.length === 1)
       ? matches : matches.filter(p => p.id === ref);
@@ -169,6 +185,12 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     if (!targets.length) return reply('此入口没有匹配的待答项。');
     if (cmd.name === 'skip') {
       if (data) return reply('用法：/skip <编号|all>');
+      // DSH redelivers a pending command with the same per-chat sequence. Never
+      // resolve a new request that was announced after this unqualified skip.
+      if ((!ref || ref==='all') && targets.some(p=>!p.announcedSeq ||
+          !Number.isSafeInteger(message.seq) || message.seq<=p.announcedSeq)) {
+        return reply('无法确认待答项早于本次命令。请使用 /skip <编号> 指定。');
+      }
       let count = 0;
       for (const p of targets) {
         if (await complete(p,skipAnswer(p))) count++;
@@ -182,6 +204,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
 
     /** @param {Pending|Continued} p @param {any} value */
     async function complete(p,value) {
+      if (!allowed(p)) return false;
       if ('settle' in p) {
         if (!pending.delete(p.id)) return false;
         p.settle(value);
@@ -189,10 +212,10 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
         return true;
       }
       const service = ctx.get('userQuestions');
-      if (!service || !allowed(p)) return false;
+      if (!service || !mayContinue(p)) return false;
       try {
         const agent = await ctx.im.sessions.agent(p.sessionId);
-        if (!allowed(p)) return false;
+        if (!allowed(p) || !mayContinue(p)) return false;
         const submit=()=>service.answer(agent,p.callId,value);
         if (!(answerLate ? answerLate(agent,p,submit) : submit())) return false;
         forget(p.id);
@@ -209,14 +232,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
    * @param {string} sessionId */
   return function hasUnsettled(sessionId) {
     if ([...pending.values()].some(row=>row.sessionId===sessionId && canNotify(row.sessionId,row.origin))) return true;
-    const candidates=[...continued.values()].filter(row=>row.sessionId===sessionId && row.expires>Date.now() && canNotify(row.sessionId,row.origin));
-    if (!candidates.length) return false;
-    const session=ctx.get('sessions')?.get(sessionId);
-    try {
-      const projection=session && ctx.get('sessionProjections')?.getProjections(session,['userQuestions'])?.values?.userQuestions;
-      const active=projection?.questions?.active;
-      return !Array.isArray(active) || candidates.some(row=>active.some(item=>item.callId===row.callId && item.state==='continued'));
-    } catch { return true; }
+    return [...continued.values()].some(row=>row.sessionId===sessionId && canNotify(row.sessionId,row.origin) && mayContinue(row));
   };
 }
 

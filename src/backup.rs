@@ -97,6 +97,7 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
     // 现有 DSH 插件也以独占创建 host.pid 为准。归档期间占用同一锁，阻止该实例启动。
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| path_error(&run_dir, error))?;
+    let _offline = crate::upgrade_transaction::UpgradeLock::for_offline_data(&home)?;
     let lock_path = run_dir.join("host.pid");
     let mut lock = match CreatedFile::new(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

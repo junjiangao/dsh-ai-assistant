@@ -3,6 +3,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "cli/native_handover.rs"]
+mod native_handover;
+#[path = "cli/install_intent.rs"]
+mod install_intent;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -1068,6 +1073,7 @@ fn health_aggregates_service_heartbeat_listeners_and_unit_path() {
 fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
     let fixture = Fixture::new("upgrade-sync");
     // 创建“远端”仓库
+    fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
     fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
     fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
     fixture.file(
@@ -2807,6 +2813,7 @@ fn managed_sync_failure_keeps_old_cache_and_only_recovers_with_compatible_dsh() 
         write_upgrade_result_stub(&fixture, &old_commit);
         fixture.file("assistant data/profiles/assistant/package.json", "old-profile");
         fixture.file("assistant data/sessions/conversation", "existing data");
+        fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
         fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
         fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
         fixture.file("remote/deploy/upgrade-lib.mjs", "console.log('state\\tgone');\n");
@@ -3058,4 +3065,48 @@ fn native_im_start_gate_blocks_only_unresolved_handover() {
     assert_eq!(admission(), Some(1));
     fs::remove_file(f.0.join(marker)).unwrap();
     assert_eq!(admission(), Some(0));
+}
+
+#[test]
+fn upgrade_rc1_to_rc2_requires_local_maintenance_and_an_exact_target() {
+    let f = Fixture::new("upgrade-rc2");
+    prepare_upgrade_checkout(&f);
+    let remote = f.0.join("repo");
+    let home = f.0.join("assistant data");
+    let cache = home.join("repo");
+    f.file("assistant data/profiles/assistant/package.json",
+        r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
+    f.file("repo/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.1';\n");
+    commit_all(&remote, "active RC1");
+    run_git(&f.0, &["clone", "--quiet", remote.to_str().unwrap(), cache.to_str().unwrap()]);
+    let previous = git_stdout(&cache, &["rev-parse", "HEAD"]);
+    f.file("repo/deploy/gen-preset.mjs", include_str!("../deploy/gen-preset.mjs"));
+    commit_all(&remote, "target RC2");
+    let package = "npm/lib/node_modules/@deepseek-ai/dsh";
+    write_dsh(&f, package);
+    f.file(&format!("{package}/package.json"),
+        r#"{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.1","bin":{"dsh":"lib/bin.js"}}"#);
+    fs::create_dir(f.0.join("npm/bin")).unwrap();
+    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js", f.0.join("npm/bin/dsh")).unwrap();
+    let check = |extra: &[&str]| {
+        f.cli().env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
+            .env("UNEXPECTED_CALL", f.0.join("unexpected"))
+            .args(["upgrade", "--dry-run", "--check-target", "--no-systemd", "--channel", "dev", "--ref", "master", "--repo-url"])
+            .arg(&remote).args(extra).output().unwrap()
+    };
+    let out = check(&[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_success(out);
+    let plan: serde_json::Value = serde_json::from_str(stdout.lines()
+        .find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap();
+    assert_eq!(plan["currentDsh"], "0.3.0-rc.1");
+    assert_eq!(plan["dshPin"], "0.3.0-rc.2");
+    assert_eq!(plan["mode"], "maintenance");
+    assert_eq!(plan["target"]["commit"], git_stdout(&remote, &["rev-parse", "HEAD"]));
+    let blocked = check(&["--no-upgrade-dsh"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("--no-upgrade-dsh"));
+    assert_eq!(previous, git_stdout(&cache, &["rev-parse", "HEAD"]));
+    assert!(!home.join("run/upgrade-transaction").exists());
+    assert!(!f.0.join("unexpected").exists());
 }

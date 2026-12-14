@@ -70,6 +70,29 @@ function header(chat) {
   return '<im-chat key="' + escape(chat.key) + '" source="' + escape(chat.source) + '" type="' + escape(chat.ref.type) + '" />';
 }
 
+/** rc.1 sessions.ts checks the entire serialized delivery before recording
+ * the intent. An admitted audio message can still exceed that limit with
+ * the transcript and a second copy of the trigger. Decide before dispatch:
+ * never attempt a second delivery after an error.
+ * @param {any} ctx @param {any} trigger @param {any} original @param {any} annotated @param {string} mode */
+function voiceDelivery(ctx,trigger,original,annotated,mode) {
+  const base={id:trigger.key,mode,media:true,header:header(trigger.chat)};
+  const delivery={...base,trigger,content:[annotated]};
+  const limit=ctx.im.config?.maxInputBytes;
+  const fits=(/** @type {any} */ value)=>Buffer.byteLength(JSON.stringify(value))<=limit;
+  if (!Number.isSafeInteger(limit) || fits(delivery)) return {delivery};
+  // The native formatter reads the element tree. Do not repeat a long
+  // transcript verbatim in the convenience text field at the budget edge.
+  const lean={...delivery,content:[{...annotated,text:original.text}]};
+  if (fits(lean)) return {delivery:lean};
+  // A fresh input (including a command-free copy) retains the same native
+  // key, sender and topic. DSH can derive its trigger from that single row.
+  const raw={...base,content:[original]};
+  const command={...raw,trigger};
+  return {delivery:original!==trigger && fits(command) ? command : raw,
+    notice:'语音转写超出 DSH 输入大小限制，已提交原消息和附件引用，未附加转写。'};
+}
+
 /** DSH serializes im/message within each chat. Only routing preferences and role snapshots
  * live in the hosted record's meta; all IDs, inbox deliveries, retries and agents belong to DSH.
  * @param {any} ctx @param {{sessionIdleTimeoutMs?:number,inputMode?:(ctx:any,message:any)=>string|undefined,groupDecision?:(event:any)=>boolean|undefined|Promise<boolean|undefined>,hasPending?:(id:string)=>boolean,hasUnsettled?:(id:string)=>boolean}} [options] */
@@ -297,11 +320,17 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const valid=()=>commandTrigger(id)?.key===trigger.key && matches(sessions.get(id),trigger) && !!admitted(ctx,trigger);
     // A new /queue, /steer or /plan has the original voice media on its
     // command-free IM copy. A replay must not re-run a transcription provider.
-    const adjusted=previous?.key===trigger.key
-      ? await ctx.get('assistantStt')?.annotate(previous,valid,true) ?? previous : previous;
+    const annotated=previous?.key===trigger.key
+      ? await ctx.get('assistantStt')?.annotate(previous,valid,true) : undefined;
     if (!valid()) throw new Error('原生 IM 输入归属已变化。');
-    await sessions.deliver(id,{id:trigger.key,trigger,mode:mode === 'queue' ? 'followup' : 'steer',
-      ...(adjusted ? {content:[adjusted],media:true,header:header(trigger.chat)} : {content:[{type:'text',text}]})});
+    const method=mode === 'queue' ? 'followup' : 'steer';
+    if (annotated) {
+      const {delivery,notice}=voiceDelivery(ctx,trigger,previous,annotated,method);
+      await sessions.deliver(id,delivery);
+      return notice;
+    }
+    await sessions.deliver(id,{id:trigger.key,trigger,mode:method,
+      ...(previous ? {content:[previous],media:true,header:header(trigger.chat)} : {content:[{type:'text',text}]})});
   }
 
   /** @param {string} name @param {string} id @param {string} args */
@@ -467,9 +496,17 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     if (message.command) return await forward(record,message,next);
     const annotated = await ctx.get('assistantStt')?.annotate(message,valid,group === true);
     if (!valid()) return {kind:'ignored'};
-    const mode = inputMode?.(ctx,message);
-    await event.deliver(record.sessionId,{mode:mode === 'queue' ? 'followup' : mode ?? admitted(ctx,message).dispatch.delivery,
-      media:true,header:header(message.chat),...(annotated ? {content:[annotated],trigger:message} : {})});
+    const input = inputMode?.(ctx,message);
+    const mode = input === 'queue' ? 'followup' : input ?? admitted(ctx,message).dispatch.delivery;
+    const {delivery,notice}=annotated ? voiceDelivery(ctx,message,message,annotated,mode)
+      : {delivery:{mode,media:true,header:header(message.chat)},notice:undefined};
+    await event.deliver(record.sessionId,delivery);
+    if (notice && valid() && admitted(ctx,message).writable) {
+      try {
+        const receipt=await event.reply(notice,{operationId:OWNER+':voice-budget:'+message.key});
+        if (receipt?.status!=='confirmed') ctx.logger.warn('语音已提交，但转写超限提示未获确认。');
+      } catch { ctx.logger.warn('语音已提交，但转写超限提示未获确认。'); }
+    }
     return handled(record.sessionId);
   }, {prepend:true,global:true});
 

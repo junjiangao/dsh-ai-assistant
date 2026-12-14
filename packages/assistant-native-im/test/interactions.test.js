@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -11,21 +11,21 @@ const origin = {key:'telegram:5|1:8',chat:{source:'source-a',bot:'telegram:5',ke
 const agent = {session:{id:'session-1'}};
 function fixture(home,late) {
   const listeners = new Map(), prompts = [], replies = [];
-  let admitted = true;
+  let admitted = true, dispose, seq = 1;
   const ctx = {
     assistantStartup:{config:{dshHome:home}}, logger:{warn(){ }},
-    im:{async send(chat,text,options){prompts.push({chat,text,options}); return {status:'confirmed'};},
+    im:{async send(chat,text,options){prompts.push({chat,text,options}); return {status:'confirmed',message:{seq:++seq}};},
       sessions:{async agent(id){assert.equal(id,agent.session.id); return agent;}}},
-    on(name,fn){listeners.set(name,fn);},effect(){},
-    get(name){ assert.equal(name,'userQuestions'); return late ? {answer:late} : undefined;}
+    on(name,fn){listeners.set(name,fn);},effect(start){dispose=start();},
+    get(name){return name==='userQuestions' && late ? {answer:late} : undefined;}
   };
   installImInteractions(ctx, id => id === agent.session.id ? origin : undefined,
     (id,message) => admitted && id === agent.session.id && message.key === origin.key);
   const command = (name,rawInput,message=origin) => listeners.get('im/message')({
-    message:{...message,command:{name,rawInput}},source:{id:message.chat.source,writable:true},
+    message:{seq:++seq,...message,command:{name,rawInput}},source:{id:message.chat.source,writable:true},
     async reply(value){replies.push(value);}
   }, () => {throw new Error('interaction command reached dispatcher');});
-  return {ask:(name,req,next)=>listeners.get(name)(req,next),prompts,replies,command,revoke(){admitted=false;}};
+  return {ask:(name,req,next)=>listeners.get(name)(req,next),ctx,dispose,prompts,replies,command,revoke(){admitted=false;}};
 }
 const idIn = (text) => /\/answer ([a-f0-9]{12})/u.exec(text)?.[1];
 const questions = [{id:'q',question:'选定输出格式',options:[{label:'文本'},{label:'表格'}]}];
@@ -95,6 +95,78 @@ test('batches preserve the exact question IDs and structured choices', () => {
   const qs = [{...questions[0],multiSelect:true},{id:'brief',question:'需求',options:[]}];
   assert.deepEqual(parseAnswers(qs,'[[1,2],"格式简短"]'),{answers:[
     {id:'q',selected:['文本','表格']},{id:'brief',selected:[],custom:'格式简短'}]});
+});
+
+test('redelivered /skip and /skip all cannot resolve a later approval',async()=>{
+  const f=fixture();
+  const first=f.ask('approval/request',{agent},()=> 'fallback');
+  await setImmediate();
+  const command={...origin,key:'telegram:5|1:10',seq:3};
+  await f.command('skip','all',command);
+  assert.equal(await first,'rejected');
+  const second=f.ask('approval/request',{agent},()=> 'fallback');
+  await setImmediate();
+  for(const ref of ['', 'all']) {
+    await f.command('skip',ref,command);
+    assert.match(f.replies.at(-1),/请使用 \/skip/u);
+  }
+  await f.command('answer',idIn(f.prompts.at(-1).text)+' 1');
+  assert.equal(await second,'allowed-once');
+});
+
+test('worker disposal before dispatch and while awaiting ACK cannot publish or resurrect routes',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'native-withdraw-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const f=fixture(home);
+  const first=f.ask('approval/request',{agent},()=> 'fallback');
+  f.dispose();
+  assert.equal(await first,'cancelled');
+  assert.equal(f.prompts.length,0);
+  const g=fixture(home);
+  let ack;
+  g.ctx.im.send=()=>new Promise(resolve=>{ack=resolve;});
+  const second=g.ask('user-questions/request',{agent,questions,wait:{callId:'call-2',timed:true}},()=> 'fallback');
+  await setImmediate();
+  g.dispose();
+  await assert.rejects(second,/withdrawn/u);
+  ack({status:'confirmed',message:{seq:5}});
+  await setImmediate();
+  assert.equal(existsSync(join(home,'run','native-im-question-routes.json')),false);
+});
+
+test('late answers recheck the native projection and route after agent lookup',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'native-continued-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const c=new AbortController(), f=fixture(home);
+  const request=f.ask('user-questions/request',{agent,questions,wait:{callId:'call-1',timed:true},signal:c.signal},()=> 'fallback');
+  await setImmediate();
+  const raw=idIn(f.prompts[0].text)+' 1';
+  c.abort(new Error('elapsed'));
+  await assert.rejects(request,/elapsed/u);
+  let received=0;
+  const g=fixture(home,()=>{received++;return true;});
+  const get=g.ctx.get;
+  const active=[];
+  g.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
+    {getProjections:()=>({values:{userQuestions:{questions:{active}}}})}:get(name);
+  await g.command('answer',raw);
+  assert.equal(received,0);
+  active.push({callId:'call-1',state:'continued'});
+  await Promise.all([g.command('answer',raw),g.command('answer',raw)]);
+  assert.equal(received,1);
+});
+
+test('answer keeps line breaks and indentation in text and JSON values',async()=>{
+  const f=fixture();
+  const ask=f.ask('user-questions/request',{agent,questions:[{id:'q',question:'格式？'}]},()=> 'fallback');
+  await setImmediate();
+  const custom='first line\n  second  line';
+  await f.command('answer',idIn(f.prompts[0].text)+' '+custom);
+  assert.deepEqual(await ask,{answers:[{id:'q',selected:[],custom}]});
+  const pair=f.ask('user-questions/request',{agent,questions:[...questions,{id:'q2',question:'示例？'}]},()=> 'fallback');
+  await setImmediate();
+  await f.command('answer',idIn(f.prompts[1].text)+' [1,"keep   spaces"]');
+  assert.equal((await pair).answers[1].custom,'keep   spaces');
 });
 
 test('a native Telegram action is attributed to the exact stored prompt and settles once', async () => {

@@ -31,6 +31,7 @@
 # 通路；进程内 Worker 看门狗覆盖"主线程事件循环停摆"，Restart=on-failure 覆盖"进程直接消失"。
 [Unit]
 Description=Personal AI Assistant
+@UNGUARDED_WRITER_LIMITS@
 # 重启限流：5 分钟内最多 5 次。看门狗强杀 + 反复崩溃时不要无限重拉，留出排障窗口。
 StartLimitIntervalSec=300
 StartLimitBurst=5

@@ -6,9 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
  * dispatch outcome, command, agent run or outbound receipt is stored here.
  * @typedef {{source:string,bot:string,revision:string}} Account */
 
-/** Copy only the nested fields our three protocol adapters actually emit.
- * @param {any} frame */
-function encode(frame) {
+/** Copy only selected protocol fields. The isolated QQ trial carries an
+ * opaque local capability, never a raw QQ referrer, event or credential.
+ * @param {any} frame @param {boolean} qq */
+function encode(frame,qq) {
   /** @param {unknown} value */
   const string=value=>typeof value==='string' ? value : undefined;
   /** @param {unknown} value */
@@ -21,7 +22,7 @@ function encode(frame) {
     mentionsSelf:typeof frame.mentionsSelf==='boolean' ? frame.mentionsSelf : undefined,
     chat:{id:chat.id,type:chat.type,name:string(chat.name)},sender:{id:sender.id,name:string(sender.name)},
     thread:thread && {id:thread.id},quote:quote?.id && {id:string(quote.id),text:string(quote.text)},
-    referrer:ref && {
+    referrer:qq ? {qqPassiveV1:string(ref?.qqPassiveV1)} : ref && {
       chat:string(ref.chat),message:string(ref.message),thread:string(ref.thread),
       groupRouting:route && {messageId:string(route.messageId),mentions:strings(route.mentions)},
       transcribedAudio:Array.isArray(ref.transcribedAudio) ? ref.transcribedAudio.filter(Number.isSafeInteger) : undefined
@@ -63,7 +64,7 @@ export function openBuffer({directory,accounts,retentionMs,maxFrames=256,maxByte
       }
     }
     // A lost worker acknowledgement and a previous process's in-memory
-    // WeCom attachment handle cannot be proved recoverable on restart.
+    // WeCom attachment or QQ passive handle cannot be recovered on restart.
     db.exec("UPDATE frames SET state='uncertain' WHERE state='forwarding' OR ephemeral=1");
   } catch (error) { db.close(); throw error; }
   const expire=db.prepare(`UPDATE frames SET state='uncertain', payload=NULL
@@ -98,13 +99,14 @@ export function openBuffer({directory,accounts,retentionMs,maxFrames=256,maxByte
       if (current.get(bot,event)) return;
       // Only already-normalized protocol fields; never carry the transport,
       // application secret, raw callback or downloaded bytes into staging.
-      const payload=encode(frame);
+      const qq=bot.startsWith('qq:');
+      const payload=encode(frame,qq);
       const used=budget.get(bot);
       if (!used || Number(used.n)>=maxFrames || Number(used.size)+Buffer.byteLength(payload)>maxBytes) {
         throw Error('Native staging is full');
       }
       const now=Date.now();
-      insert.run(bot,source,revision,event,payload,now,now+retentionMs,bot.startsWith('wecom:') && frame.attachments?.length ? 1 : 0);
+      insert.run(bot,source,revision,event,payload,now,now+retentionMs,qq || (bot.startsWith('wecom:') && frame.attachments?.length) ? 1 : 0);
     },
     /** @param {string} bot */
     take(bot) {

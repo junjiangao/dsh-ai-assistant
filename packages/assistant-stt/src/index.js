@@ -67,6 +67,14 @@ async function recognize(host, config, trigger, id, signal, allowed) {
     if (!allowed()) throw Error();
     const item = await host.im.media.readFile(chat.key, id, signal,
       (/** @type {any} */ message) => message.key === key && message.chat.key === chat.key && allowed());
+    // rc.1 ImMediaStore also uses skipped for free-form platform errors.
+    // Explain only the known host outcomes; never relay the raw string.
+    if (item.skipped !== undefined) {
+      if (item.skipped === 'disabled') detail = 'DSH 已关闭媒体下载';
+      if (item.skipped === 'too-large') detail = '语音超过 DSH 单个附件大小限制';
+      if (item.skipped === 'unavailable') detail = 'DSH 附件存储服务不可用';
+      throw Error();
+    }
     if (item.ref.kind !== 'audio' || item.ref.message !== key || !item.data?.length) throw Error();
     detail = '音频转换失败；非标准 WAV 需要本机 ffmpeg';
     const audio = await asWave(item.data, signal);
@@ -122,7 +130,7 @@ async function annotate(host, config, message, allowed, selectedGroup) {
       notes.push('[IM 语音转写 ' + id + '，来自发送者] ' + text);
     } catch (error) {
       const reason = error instanceof Error ? error.message : '识别失败';
-      notes.push('[语音 ' + id + ' 转写失败，已保留附件。请向发送者说明：' + reason + ']');
+      notes.push('[语音 ' + id + ' 转写失败，已保留附件引用。请向发送者说明：' + reason + ']');
     }
   }
   if (!allowed()) return;

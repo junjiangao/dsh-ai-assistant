@@ -174,6 +174,35 @@ test('ambiguous receive or retention expiry holds the frame instead of replaying
   assert.throws(()=>fresh.resume('new'));
 });
 
+// Cordis Adapter contexts expose optional capabilities via get(), not
+// uninjected properties such as ctx.im. A receipt still needs live policy.
+test('resident adapter resolves IM services dynamically and verifies the current source before ACK',async()=>{
+  let endpoint;
+  const key=tg.bot+'|one';
+  const stored={key,via:'platform',sender:{id:'42',self:false},
+    chat:{bot:tg.bot,source:tg.source,key:tg.bot+'|42',ref:chat}};
+  const source={bot:tg.bot,dispatch:{},users:['42']};
+  const services={
+    im:{getReceivedEvent:()=>({receivedAt:1,message:key}),history:new Map([[key,stored]]),
+      sources:new Map([[tg.source,source]])},
+    imConnector:{list:()=>[telegramBot]},
+  };
+  const build=residentBuild({
+    snapshot:()=>({accounts:[tg]}),
+    attach(_generation,value){endpoint=value;return {async stop(){}};},
+  },'profile',()=>true);
+  const transport=build({...tg,ctx:{get:name=>services[name]},status:()=>{},emit:async()=>{}});
+  await transport.start();
+  try {
+    assert.deepEqual(await endpoint.accept(message('one')),ack(tg,message('one')));
+    source.users=['other'];
+    assert.equal(await endpoint.accept(message('one')),undefined);
+    source.users=['42'];
+    services.imConnector=undefined;
+    assert.equal(await endpoint.accept(message('one')),undefined);
+  } finally {await transport.stop();}
+});
+
 test('real Telegram adapter and Satori: one poller ACKs durable staging before a replacement native adapter is attached',async t=>{
   const ingress=fixture(t,[tg])();
   const staged=Promise.withResolvers(),second=Promise.withResolvers(),more=Promise.withResolvers();

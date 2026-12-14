@@ -53,9 +53,13 @@ jobs:
           echo "PNPM_HOME=$PNPM_HOME" >> "$GITHUB_ENV"
           echo "$PNPM_HOME/bin" >> "$GITHUB_PATH"
           BASELINE="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" deploy/gen-preset.mjs | head -n 1)"
+          [[ "$BASELINE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo 'Expected an exact DSH version'; exit 1; }
           echo "DSH_BASELINE=$BASELINE" >> "$GITHUB_ENV"
           pnpm add -g "@deepseek-ai/dsh@$BASELINE"
-          dsh --version
+          DSH_BIN="$(command -v dsh)"
+          ACTUAL="$("$DSH_BIN" --version)"
+          [[ "$ACTUAL" == "$BASELINE" ]] || { echo "DSH version mismatch: $ACTUAL != $BASELINE"; exit 1; }
+          node deploy/gen-preset.mjs --check --dsh-bin "$DSH_BIN"
 
       - name: Run JS typecheck, tests, and preset check
         run: pnpm verify

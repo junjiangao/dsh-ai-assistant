@@ -1,4 +1,4 @@
-# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.1）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.2）
 
 > **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
 
@@ -704,3 +704,19 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 - **通道**：审批选择见 §6，与 §14 的一次性工具审批分开。[投影发布](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.2.3-alpha.4/session-projection-publication/guide.zh.md)可合并一批事件的视图通知；终稿仍从 `session/event` 和 `agent/assistant-stream` 获取，不靠投影帧数结算。
 - **角色和委派**：[助手委派](../../packages/assistant-tasks/src/tasks.js)继续调用 `subagents.startActivation`，内置 [`spawn`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/subagent/subagent-spawn-in-process/src/index.ts) 已声明 `continuable = true`；独立工作区使用 `ctx.agents.create`。自定义本地子代理提供方用 `continuable: true` 取代 `prepareContinuable()`，一次性提供方仍实现 `start`；原先声明式创建 Agent 的插件改用 `ctx.agents.create` 和 `ctx.agents.resume`。
 - **可选执行主机**：工具改用 `host`、`exec.host` 和 `ctx.tools.setHosts`；[工作目录投影](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/session/working-directory/src/index.ts#L126-L151)保留本地 `cwd`，仅从 `workspace-root/change.data.host` 恢复远端选择。旧配置与会话处理见跨基座迁移。
+
+## 25. 0.3.0-rc.2 再适配
+
+以 [官方预发行版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2) 的 Git 提交 `3c8592f5417a5cb74e52832ac656260f3a3b58ee` 核对源码；运行版与 Web preset 使用 npm 的精确版本，不追随 dist-tag，也不把 npm 版本号当作源码构建证明。
+
+- [AgentLoop](https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/core/agent-loop/src/index.ts#L168-L207) 忽略旧的声明式 `agents`，不会据其创建 Agent。Assistant 安装预检仍明确提示迁移废弃配置，避免启动成功却未恢复原工作流。创建及恢复仍走宿主 `ctx.agents`。
+- rc.2 的官方 Web Bundle 新增 `cua.patch.yml`，这不是助手增加工具。曾选用独立 `dsh-cua-bundle` 的 Profile，连配置转储时也会触发[上游迁移](https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/boot/app-boot/src/migrate-cua.ts#L37-L82)，写回 Profile 配置并保留显式开关；生产 Profile 迁移应在备份后维护，核验请用新临时目录。
+- 飞书/Lark 的 rc.2 Git 源码调整了 Markdown 出站渲染，npm 安装仍按官方 IM Bundle 的 `~4.0.1` 解析适配器；实核的 `4.0.1` 未包含这组源码改动。源码与安装版的验收分别记录，不据此改变助手的入站内容、来源或启用门槛。
+- 固定源码的原生 IM 接管、外部 Connector、停派与回执补丁仍是[候选](../design/upstream-candidates/README.md)，不随官方 RC 生效。普通 Profile 不启用候选交接接口；跨宿主版本不作为同基座切代，`--channel-online` 保持关闭。
+
+本轮组件证据：
+
+- 发布版 Base 的 1 层与 Web 的 7 层，和固定 Git 源码声明顺序及文件内容一致。生成器按声明读全层，缺层或 Web/Base 版本不匹配时拒绝，即使手工传路径；标准 preset 正文与 rc.1 一致。
+- 官方 rc.2 的 Telegram、企微与 Discord 在 DSH 原生 IM、Connector、会话与权限生命周期中，用正常请求替身验证原话题及原聊天回传、语音与审批/提问；未确认的发送不补发。飞书/Lark 文本与单图、QQ 被动文本分别在固定 Git SDK 与 npm 4.0.1 SDK 中复验，仍有未覆盖的媒体、交互和持续连接。
+- 用固定 rc.2 源码逐个应用 10 份候选补丁，组合树是 `76d51282c39a49e450bcf3a26eca241616003b86`。27 项宿主组件回归和 2 项跨进程存储回读通过；源码树与真实部署不是同一项验证。
+- 官方未加补丁的 CLI 在新 Profile 转储中只注册一套 IM/Connector 和五类适配器；转储不代表启动。安装版 CLI 加候选补丁的 Linux Profile 实际启动，并核对 Web、调度、设置与凭据准入，以及默认未启用 CUA。QQ 双 Loader 与真实 Rust 检查点的正常切代、放行前回退均在离线夹具通过；候选进程用相同宿主源码及合成账号，不等同于生产在线升级。

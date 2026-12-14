@@ -27,10 +27,10 @@ dsh --version
 
 ## 从源码安装
 
-在当前仓库根目录运行。若全局 DSH 已匹配，跳过第一行。
+在当前仓库根目录运行。若全局 DSH 已匹配，跳过第一行。当前源码锁定 [DSH RC2](https://github.com/deepseek-ai/deepseek-harness/tree/3c8592f5417a5cb74e52832ac656260f3a3b58ee)，仍是预发布版。不要用会移动的 `latest` 或 `next` 代替精确版本。安装器会核对同一安装树的 `dsh-web-app`、`dsh-base`，并在 Profile 内单独安装同版本的 `dsh-im-bundle`。
 
 ```sh
-pnpm add -g @deepseek-ai/dsh@0.3.0-rc.1
+pnpm add -g @deepseek-ai/dsh@0.3.0-rc.2
 export PATH="$HOME/.local/bin:$PATH"
 cargo install --root "$HOME/.local" --path . --locked
 dsh-assistant install --local --bundle full
@@ -92,9 +92,11 @@ dsh-assistant upgrade --maintenance --sync
 
 ## 跨基座迁移
 
-以目标助手锁定的 DSH 版本为准。版本一致跳过全局 DSH 的 npm / pnpm 更新，Profile 依赖仍需核对。版本不同时，维护升级通过原包管理器更新唯一一套全局 DSH。助手回滚点保护受管代码、Profile 与服务单元，不复制或自动降级 DSH，不回滚用户历史。若旧助手与当前 DSH 不兼容，先由管理员恢复兼容基座，再运行 `upgrade --recover`。
+从 `0.3.0-rc.1` 到 `0.3.0-rc.2` 也属于跨基座变更，不能由聊天确认升级。请先完成旧版未决事务，备份后从本机安排维护。以目标助手锁定的 DSH 版本为准。版本一致跳过全局 DSH 的 npm / pnpm 更新，Profile 依赖仍需核对。版本不同时，维护升级通过原包管理器更新唯一一套全局 DSH。助手回滚点保护受管代码、Profile 与服务单元，不复制或自动降级 DSH，不回滚用户历史。若旧助手与当前 DSH 不兼容，先由管理员恢复兼容基座，再运行 `upgrade --recover`。
 
-检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。预检不是任意自定义插件的兼容性证明。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.1/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。预检不是任意自定义插件的兼容性证明。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.2/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+
+若旧 Profile 曾选用 `@deepseek-ai/dsh-cua-bundle`，请先备份 `package.json` 和 `cordis.patch.yml`，再确认是否继续启用电脑操作。RC2 [加载 Profile 时会迁移旧选项](notes/dsh-api-contract.md#25-030-rc2-再适配)，配置转储也可能写回原文件。只读演练请使用独立副本。
 
 ## 备份与恢复
 

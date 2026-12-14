@@ -7,7 +7,7 @@
 1. [常驻入口](../../packages/assistant-native-im/src/resident-ingress.js)按 Connector 来源、机器人及稳定配置修订绑定每条连接。只存放平台已解析、尚未交给 DSH 的普通消息。[本机 SQLite 暂存](../../packages/assistant-native-im/src/resident-buffer.js)使用独占锁、同步提交和私有目录；同一目录上的第二个入口必须先取得锁，才能构造轮询者或 WebSocket。Telegram 等提交后再推进 offset，企微 HTTP 等提交后才回成功，Discord 等提交后才推进可 Resume 的序号。企微 WS 没有同样的收件 ACK，不能保证暂存失败时平台会再投递。
 2. 工作代按账号顺序把原始消息 ID、话题、发件人、引用和附件标识传给 [NativeTransport](../../packages/assistant-native-im/src/transport.js) 的原生 `receive`。仅 Promise 成功并不证明 DSH 收到了事件。候选需要[宿主的外部适配器与入站回执接口](../design/upstream-candidates/README.md)，以 `bot + eventId` 查询持久回执；已入历史的消息另核对消息 key、来源、原聊天、话题、发送者与当前准入。按宿主规则忽略的事件只释放暂存，不报告为已执行。没有这些接口的官方 RC 不放行。
 
-暂存保留原始消息文字，不执行命令、不记业务结果或出站意图，也不预取附件。目录权限不能替代磁盘加密。每个账号默认最多 256 条、4 MiB 序列化正文；暂存时间须显式给定，上限是 [RC 最小去重窗口](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/im/src/config.ts#L45)一小时。超时清除正文并保留需核对的标识。未能证明入站确认、转交中断、过期、或前一常驻进程的企微临时附件均停止自动转交，不能换账号重放。失效按钮不落盘、不重放，不代替宿主审批。消息发送与资源读取只发给当前代，分段回执和不确定结果原样交还原生发布链。
+暂存保留原始消息文字，不执行命令、不记业务结果或出站意图，也不预取附件。目录权限不能替代磁盘加密。每个账号默认最多 256 条、4 MiB 序列化正文；暂存时间须显式给定，上限是 [RC 最小去重窗口](https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/experimental/im/src/config.ts#L45)一小时。超时清除正文并保留需核对的标识。未能证明入站确认、转交中断、过期、或前一常驻进程的企微临时附件均停止自动转交，不能换账号重放。失效按钮不落盘、不重放，不代替宿主审批。消息发送与资源读取只发给当前代，分段回执和不确定结果原样交还原生发布链。
 
 ## 交接顺序与边界
 

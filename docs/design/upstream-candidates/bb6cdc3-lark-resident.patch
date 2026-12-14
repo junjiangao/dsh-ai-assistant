@@ -1,0 +1,240 @@
+diff --git a/packages/experimental/im-connector-lark/src/resident.ts b/packages/experimental/im-connector-lark/src/resident.ts
+new file mode 100644
+index 00000000..14785a93
+--- /dev/null
++++ b/packages/experimental/im-connector-lark/src/resident.ts
+@@ -0,0 +1,234 @@
++/**
++ * Opt-in ordinary text and single-image intake only. Register in the resident INSTEAD of the normal
++ * platform, never alongside it. The worker owns native IM. No local dispatch,
++ * spool or retry: WsClient acknowledges ordinary messages only on resolution.
++ * Requires the Connector externalTransport and IM getReceivedEvent candidates.
++ * The caller supplies the current, immutable lease (a fresh object on change).
++ * No support for card callbacks (separate SDK answer deadline), uploads,
++ * recalls, reactions, outgoing messages or migration of existing records.
++ */
++import { randomUUID } from 'node:crypto'
++import type { Context } from '@deepseek-ai/cordis'
++import LarkBot, { isDict, readLarkReferrer } from '@deepseek-ai/cordis-plugin-im-adapter-lark'
++import { type Bot, createResourceFetcher, h, type InboundMessage, normalize, type Session, Status } from '@deepseek-ai/cordis-plugin-im-core'
++import type {} from '@deepseek-ai/dsh-im'
++import { larkPlatform } from './platform.ts'
++import { httpTransport } from './transport.ts'
++
++export interface LarkRoute {
++  readonly generation: string
++  readonly revision: string
++  readonly source: string
++  readonly bot: string
++  readonly selfId: string
++  readonly product: 'feishu' | 'lark'
++}
++
++export interface LarkFrame {
++  route: LarkRoute
++  message: Omit<InboundMessage, 'raw' | 'content'> &
++    ({ content: InboundMessage['content']; image?: never } | { image: string; content?: never })
++}
++
++interface Receipt {
++  route: LarkRoute
++  eventId: string
++  receivedAt: number
++}
++
++type Port = LarkRoute & { accept: (frame: LarkFrame) => Promise<Receipt> }
++
++function check(value: unknown): asserts value {
++  if (!value) throw new Error('Lark resident receipt unavailable')
++}
++
++// Never spread a port or forward a Session, raw callback, SDK bot or credential.
++function routeOf({ generation, revision, source, bot, selfId, product }: LarkRoute): LarkRoute {
++  return { generation, revision, source, bot, selfId, product }
++}
++
++function same(a: LarkRoute, b: LarkRoute): boolean {
++  return a.bot === b.bot && a.product === b.product && a.selfId === b.selfId &&
++    a.generation === b.generation && a.source === b.source && a.revision === b.revision
++}
++
++function bound(ctx: Context, bot: Bot, route: LarkRoute, external: boolean) {
++  const row = ctx.imConnector.list().find(item => item.enabled && item.satoriId === route.bot)
++  const state = row && ctx.imConnector.state(row.id)
++  // Cordis may proxy bot objects; Satori's login serial changes on remount.
++  check(state?.kind === 'running' && state.status === Status.ONLINE)
++  check(route.generation && route.revision && route.selfId && row?.platform === 'lark' &&
++    (row.externalTransport === true) === external && route.source === 'im-connector:' + row.id &&
++    route.bot === 'lark:' + row.appId && (row.options.platform ?? 'feishu') === route.product &&
++    bot.id === route.bot && bot.selfId === route.selfId && bot.platform === route.product &&
++    ctx.bots.some(item => item.id === bot.id && item.sn === bot.sn) && bot.status === Status.ONLINE &&
++    ctx.bots.filter(item => item.sid === bot.sid || item.id === bot.sid).length === 1 &&
++    ctx.im.sources.get(route.source)?.bot === route.bot)
++}
++
++// Use only the Satori URL created by the SDK's image decoder. The worker never
++// picks a URL, file key, path, API method or request headers. Cap references
++// per lease, and refuse rather than evict still-live records on saturation.
++const maxBytes = 128 * 1024
++interface ImageRead { route: LarkRoute; id: string; label: string; chat: string; sender: string }
++interface Grant { label: string; src: string; chat: string; sender: string; sn: number; expires: number }
++type Read = (input: ImageRead, signal: AbortSignal) => Promise<string>
++
++function authorized(ctx: Context, source: string, chat: string, sender: string) {
++  const rule = ctx.im.sources.get(source)
++  check(rule && (!rule.chats?.length || rule.chats.includes(chat)) && (!rule.users?.length || rule.users.includes(sender)))
++}
++
++function path(id: string, label: string) {
++  return '/lark-resident/' + Buffer.from(id).toString('base64url') + '/' + label
++}
++
++function imageSource(content: InboundMessage['content']) {
++  const [image] = content.children
++  check(content.children.length === 1 && image?.type === 'img' && typeof image.attrs.src === 'string')
++  return image.attrs.src
++}
++
++export function registerLarkResident(ctx: Context, active: (bot: string) => Port | undefined) {
++  const grants = new WeakMap<Port, Map<string, Grant>>()
++  const fetchImage = createResourceFetcher(ctx, { maxBytes, timeout: 30_000, redirect: 'error' })
++  const read: Read = async ({ route, id, label, chat, sender }, signal) => {
++    const port = active(route.bot)
++    const bot = ctx.bots.find(item => item.id === route.bot)
++    const grant = port && grants.get(port)?.get(id)
++    check(port && bot && grant && grant.label === label && grant.chat === chat && grant.sender === sender &&
++      bot.sn === grant.sn && same(port, route))
++    function live() {
++      signal.throwIfAborted()
++      check(port && bot && grant && active(route.bot) === port && same(port, route) && Date.now() < grant.expires)
++      bound(ctx, bot, route, false)
++      authorized(ctx, route.source, chat, sender)
++    }
++    live()
++    const result = await fetchImage(grant.src, signal).catch(() => undefined)
++    live()
++    check(result?.data.length && result.data.length <= maxBytes)
++    return Buffer.from(result.data).toString('base64')
++  }
++
++  class Resident extends LarkBot {
++    override async receive(session: Session): Promise<void> {
++      const port = active(this.id)
++      const message = session.message
++      check(port && session.bot.id === this.id && session.bot.sn === this.sn &&
++        session.type === 'message' && message?.id &&
++        session.event.id === message.id && message.sender.id && message.sender.id !== this.selfId)
++      const route = routeOf(port)
++      bound(ctx, this, route, false)
++      const { raw, id, chat, sender, content, time, mentions, thread, quote } = message
++      check(isDict(raw) && isDict(raw.message))
++      let body: { content: InboundMessage['content'] } | { image: string }
++      if (raw.message.message_type === 'image') {
++        const src = imageSource(content)
++        const data = JSON.parse(String(raw.message.content))
++        check(typeof data?.image_key === 'string' && data.image_key &&
++          src === this.getResourceUrl(id, data.image_key, 'image'))
++        const cache = grants.get(port) ?? new Map<string, Grant>()
++        const now = Date.now()
++        for (const [key, item] of cache) if (item.expires <= now) cache.delete(key)
++        const known = cache.get(id)
++        check(known || cache.size < 256)
++        const grant = known ?? { label: randomUUID(), src, sn: this.sn, chat: chat.id, sender: sender.id, expires: now + 3_600_000 }
++        check(grant.src === src && grant.sn === this.sn && grant.chat === chat.id && grant.sender === sender.id)
++        cache.set(id, grant)
++        grants.set(port, cache)
++        body = { image: grant.label }
++      } else {
++        check(raw.message.message_type === 'text')
++        body = { content }
++      }
++      const referrer = readLarkReferrer(message.referrer)
++      check(referrer?.messageId === id && referrer.chatId === chat.id && referrer.event_id)
++      const ack = await port.accept({ route: routeOf(port), message: {
++        id, chat, sender, ...body, time, mentions, referrer, ...thread ? { thread } : {}, ...quote ? { quote } : {},
++      } })
++      bound(ctx, this, route, false)
++      check(active(this.id) === port && same(route, port) && same(route, ack.route) &&
++        ack.eventId === id && Number.isSafeInteger(ack.receivedAt))
++    }
++  }
++  const dispose = ctx.imConnector.registerPlatform({ ...larkPlatform(httpTransport(ctx.http)), adapter: Resident })
++  return { dispose, read }
++}
++
++/** One route per mounted worker bot. Native media admission decides whether
++ * to request the bytes. A filtered or no-longer-readable message has none. */
++export function mountLarkReceiver(ctx: Context, bot: Bot, current: () => LarkRoute | undefined, read: Read) {
++  let closed = false
++  const live = () => closed ? undefined : current()
++  const remove = bot.defineInternalRoute('/lark-resident/:message/:label', async request => {
++    const owner = live()
++    check(owner && request.method === 'GET')
++    const route = routeOf(owner)
++    const { label } = request.params
++    const id = Buffer.from(request.params.message, 'base64url').toString()
++    function claim() {
++      request.signal.throwIfAborted()
++      check(owner && live() === owner && same(route, owner))
++      bound(ctx, bot, route, true)
++      const key = ctx.im.getReceivedEvent?.(route.bot, id)?.message
++      const stored = key && ctx.im.history.get(key)
++      check(key === route.bot + '|' + id && stored && stored.key === key && stored.via === 'platform' &&
++        stored.sender.self === false && stored.chat.bot === route.bot && stored.chat.source === route.source &&
++        stored.chat.key === route.bot + '|' + stored.chat.ref.id && imageSource(stored.content) === request.url &&
++        request.url === bot.getInternalUrl(path(id, label)))
++      authorized(ctx, route.source, stored.chat.ref.id, stored.sender.id)
++      return { chat: stored.chat.ref.id, sender: stored.sender.id }
++    }
++    const before = claim()
++    const bytes = await read({ route: routeOf(route), id, label, ...before }, request.signal)
++    const after = claim()
++    check(before.chat === after.chat && before.sender === after.sender && typeof bytes === 'string' &&
++      bytes.length <= 4 * Math.ceil(maxBytes / 3))
++    const data = Buffer.from(bytes, 'base64')
++    check(data.length && data.length <= maxBytes && data.toString('base64') === bytes)
++    return new Response(data)
++  })
++  return { receive: (frame: LarkFrame) => receiveLarkFrame(ctx, bot, live, frame), dispose() { closed = true; remove() } }
++}
++
++/** Restore plain JSON in the worker with Satori's own element normalizer. */
++async function receiveLarkFrame(ctx: Context, bot: Bot, current: () => LarkRoute | undefined, frame: LarkFrame): Promise<Receipt> {
++  const owner = current()
++  const { route, message } = frame
++  check(owner && same(owner, route) && ctx.im.getReceivedEvent)
++  bound(ctx, bot, route, true)
++  const { id, chat, sender, thread, quote, time, mentions } = message
++  const referrer = readLarkReferrer(message.referrer)
++  check(id && sender.id && sender.id !== route.selfId && chat.id && referrer?.messageId === id &&
++    referrer.chatId === chat.id && referrer.chatType === chat.type && referrer.event_id &&
++    thread?.root === referrer.rootId && thread?.id === (referrer.threadId ?? referrer.rootId))
++  let content: InboundMessage['content']
++  if (message.image !== undefined) {
++    check(typeof message.image === 'string' && /^[a-f0-9-]{36}$/.test(message.image))
++    content = normalize(h('img', { src: bot.getInternalUrl(path(id, message.image)) }))
++  } else {
++    content = normalize(message.content)
++    check(content.children.length && content.children.every(row => row.type === 'p' &&
++      row.children.every(child => child.type === 'text' || child.type === 'at')))
++  }
++  await bot.receive(bot.session({ type: 'message', id, timestamp: time, message: {
++    id, chat, sender, content, mentions, referrer, time, ...thread ? { thread } : {}, ...quote ? { quote } : {},
++  } }))
++  // No Satori listener also resolves. Only native durable readback settles
++  // the message. A policy-filtered event may have no history record.
++  bound(ctx, bot, route, true)
++  check(current() === owner && same(owner, route))
++  const receipt = ctx.im.getReceivedEvent(route.bot, id)
++  check(receipt && Number.isSafeInteger(receipt.receivedAt))
++  if (receipt.message !== undefined) {
++    const stored = ctx.im.history.get(receipt.message)
++    check(receipt.message === route.bot + '|' + id && stored?.key === receipt.message &&
++      stored.via === 'platform' && stored.sender.self === false && stored.sender.id === sender.id &&
++      stored.chat.source === route.source && stored.chat.bot === route.bot &&
++      stored.chat.key === route.bot + '|' + chat.id && stored.chat.ref.id === chat.id &&
++      stored.chat.ref.type === chat.type && stored.thread?.id === thread?.id && stored.thread?.root === thread?.root)
++    if (message.image !== undefined) check(imageSource(stored.content) === imageSource(content))
++  }
++  return { route: routeOf(owner), eventId: id, receivedAt: receipt.receivedAt }
++}

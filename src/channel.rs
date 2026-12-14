@@ -565,7 +565,7 @@ fn curl_bytes(url: &str, github_api: bool) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let output = Command::new("sha256sum")
         .arg(path)
         .output()

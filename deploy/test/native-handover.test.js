@@ -7,12 +7,12 @@ import { setImmediate } from 'node:timers/promises';
 import { createResidentIngress, residentBuild } from '../../packages/assistant-native-im/src/resident-ingress.js';
 import { handover } from '../native-handover.mjs';
 
-const dsh = '0.3.0-rc.1', build = 'c'.repeat(64);
+const dsh = '0.3.0-rc.2', build = 'c'.repeat(64);
 const from = {generation:'old',dsh,build,assistant:'commit:'+'a'.repeat(40)};
 const to = {generation:'new',dsh,build,assistant:'release:v1@sha256:'+'b'.repeat(64)};
 
 // The SQLite reception buffer and all generation routing are real. Only
-// platform I/O and the host/supervisor (not supplied by rc.1) are fixtures.
+// platform I/O and the host/supervisor (not supplied by the stock host) are fixtures.
 async function fixture(t, options={}) {
   const directory = mkdtempSync(join(tmpdir(),'native-handover-'));
   const journal = join(directory,'run','upgrade-transaction');
@@ -50,7 +50,7 @@ async function fixture(t, options={}) {
   async function mount(target,held) {
     assert.equal(f.owner,null);
     const {generation}=target;
-    f.owner={...target,ctx,held,barrier:true,links:[],revision:id=>accounts[Number(id)].revision};
+    f.owner={...target,ctx,held,connectorHeld:held,barrier:true,links:[],revision:id=>accounts[Number(id)].revision};
     for(const [i,account] of accounts.entries()) {
       status.set(String(i),2);
       const build=residentBuild(ingress,generation,()=>generation===f.owner?.generation &&
@@ -84,12 +84,13 @@ async function fixture(t, options={}) {
       f.calls.push('prepare');
       assert.deepEqual(Object.keys(target).sort(),['assistant','build','dsh','generation']);
       await f.probe?.(sources);
-      return {...target,isolated:true,ready:true,barrier:true,externalTransport:true,eventReceipts:true,...f.proof};
+      return {...target,isolated:true,ready:true,barrier:true,connectorHeld:true,externalTransport:true,eventReceipts:true,...f.proof};
     },
     async fence(gen) {
       assert.equal(f.owner.generation,gen);
       f.calls.push('fence');
       f.owner.held=true;
+      f.owner.connectorHeld=gen!==f.unfrozenGeneration;
       return true;
     },
     async settle(gen) {
@@ -117,6 +118,7 @@ async function fixture(t, options={}) {
       assert.equal(f.owner.generation,gen);
       assert.equal(ingress.snapshot().generation,gen);
       f.owner.held=false;
+      f.owner.connectorHeld=false;
       return !f.lostOpen;
     }
   };
@@ -166,6 +168,7 @@ test('with no supervisor, a different pin or no matching isolated probe, the cur
   const f=await fixture(t);
   assert.equal((await f.switch({supervisor:undefined})).status,'blocked');
   assert.equal((await f.switch({to:{...to,dsh:'0.4.0'}})).status,'blocked');
+  assert.equal((await f.switch({from:{...from,dsh:'0.3.0-rc.1'}})).status,'blocked');
   assert.equal((await f.switch({to:{...to,assistant:'release:v1'}})).status,'blocked');
   assert.equal((await f.switch({to:{...to,build:'d'.repeat(64)}})).status,'blocked');
   const {im}=f.owner.ctx;
@@ -193,13 +196,33 @@ test('with no supervisor, a different pin or no matching isolated probe, the cur
   assert.ok(f.calls.every(c=>c==='prepare'));
 });
 
-test('an otherwise ready text-only process trial is never a production handover inventory',async t=>{
-  const f=await fixture(t,{payloadMode:'text-only'});
+test('rejects a probe without native Connector hold proof before pausing the old generation',async t=>{
+  const f=await fixture(t);
+  f.proof={connectorHeld:false};
   assert.equal((await f.switch()).status,'blocked');
-  assert.deepEqual(f.calls,[]);
-  assert.equal(f.ingress.snapshot().generation,'old');
+  assert.deepEqual(f.calls,['prepare']);
   assert.equal(f.ingress.snapshot().paused,false);
   assert.equal(existsSync(f.marker),false);
+});
+
+test('held host with writable Connector roster remains paused and cannot release ownership',async t=>{
+  const f=await fixture(t);
+  f.unfrozenGeneration='old';
+  assert.equal((await f.switch()).status,'reconciliation-required');
+  assert.deepEqual(f.calls,['prepare','fence']);
+  assert.equal(f.ingress.snapshot().fenced,true);
+  assert.equal(f.mark().phase,'reconciliation-required');
+});
+
+test('a bounded process trial is never a full online handover inventory',async t=>{
+  for (const payloadMode of ['text-only','bounded-media','bounded-interactions']) {
+    const f=await fixture(t,{payloadMode});
+    assert.equal((await f.switch()).status,'blocked');
+    assert.deepEqual(f.calls,[]);
+    assert.equal(f.ingress.snapshot().generation,'old');
+    assert.equal(f.ingress.snapshot().paused,false);
+    assert.equal(existsSync(f.marker),false);
+  }
 });
 
 test('a result with no positive platform receipt is never sent again; unproven global drain retains the old generation',async t=>{
@@ -306,17 +329,90 @@ test('a secondary journal write failure does not hide an unknown transfer outcom
   assert.equal(f.calls.at(-1),'claim:new');
 });
 
-test('no staged frame reaches an early account until every adapter has actually reported ONLINE',async t=>{
+test('negative final ONLINE readback restores the old artifact before any candidate activation',async t=>{
   const f=await fixture(t);
   f.noOnline=3;
   f.beforeClaim=()=>f.emit(0,'waiting');
   const result=await f.switch();
-  assert.equal(result.status,'reconciliation-required');
-  assert.equal(result.fenced,true);
-  await setImmediate();
-  assert.equal(f.ingress.snapshot().pending,1);
+  assert.equal(result.status,'restored');
   assert.equal(f.calls.includes('open:new'),false);
-  assert.deepEqual(f.received,[]);
+  assert.ok(f.calls.includes('release:new'));
+  await t.waitFor(()=>assert.deepEqual(f.received,[[result.generation,'telegram:1','waiting','topic']]));
+  await t.waitFor(()=>assert.equal(f.ingress.snapshot().pending,0));
+});
+
+test('all production checks use new IPC observations, not live objects captured before notifications',async t=>{
+  const f=await fixture(t);
+  let observed=0;
+  f.supervisor.owner=async()=>{
+    const live=f.owner;
+    if (live===null) return null;
+    const status=structuredClone(live.ctx.im.status());
+    const rows=structuredClone(live.ctx.imConnector.list());
+    const states=new Map(rows.map(row=>[row.id,live.ctx.imConnector.state(row.id)]));
+    observed++;
+    return {...live,ctx:{...live.ctx,im:{...live.ctx.im,status:()=>status},
+      imConnector:{list:()=>rows,state:id=>states.get(id)}}};
+  };
+  f.supervisor.waitIdle=async(gen,ms)=>{
+    assert.equal(gen,'old');
+    assert.equal(ms,30000);
+    return true;
+  };
+  f.beforeClaim=()=>f.emit(2,'queued');
+  assert.equal((await f.switch()).status,'activated');
+  assert.ok(observed>=9);
+  await t.waitFor(()=>assert.deepEqual(f.received,[['new','wecom:3','queued','topic']]));
+});
+
+test('authoritative owner readback failure after old release never permits claiming a new writer',async t=>{
+  const f=await fixture(t);
+  f.supervisor.owner=async()=>{
+    if (f.owner===null) throw Error('owner observation unavailable');
+    return f.owner;
+  };
+  assert.equal((await f.switch()).status,'reconciliation-required');
+  assert.ok(f.calls.includes('release:old'));
+  assert.equal(f.calls.includes('claim:new'),false);
+  assert.equal(f.ingress.snapshot().fenced,true);
+});
+
+test('Rust-owned checkpoint receives independently observed phases and the JS fallback never writes the journal',async t=>{
+  const f=await fixture(t);
+  const received=[];
+  const checkpoint={async write(record){received.push(structuredClone(record));}};
+  assert.equal((await f.switch({journal:undefined,checkpoint})).status,'activated');
+  assert.equal(existsSync(f.marker),false);
+  assert.deepEqual(received.map(x=>x.phase),['pausing','fencing','releasing','claiming','resuming-activated',
+    'opening-activated','activated']);
+  const [, ,closed,claim,resume,open,active]=received.map(x=>x.proof);
+  assert.equal(closed.owner.generation,'old');
+  assert.equal(closed.drained,true);
+  assert.equal(claim.owner,null);
+  assert.equal(resume.owner.generation,'new');
+  assert.equal(resume.generation,'old');
+  assert.equal(open.generation,'new');
+  assert.equal(open.held,true);
+  assert.equal(open.connectorHeld,true);
+  assert.equal(open.fenced,true);
+  assert.equal(active.held,false);
+  assert.equal(active.connectorHeld,false);
+  assert.equal(active.fenced,false);
+});
+
+test('loss of Rust acknowledgement before opening does not fall back or reopen the old writer',async t=>{
+  const f=await fixture(t);
+  const stages=[];
+  const checkpoint={async write(record){
+    stages.push(record.phase);
+    if (record.phase.startsWith('opening-') || record.phase==='reconciliation-required') throw Error('pipe closed');
+  }};
+  const result=await f.switch({journal:undefined,checkpoint});
+  assert.deepEqual(result,{status:'reconciliation-required',fenced:true,checkpoint:false});
+  assert.deepEqual(stages.slice(-2),['opening-activated','reconciliation-required']);
+  assert.equal(existsSync(f.marker),false);
+  assert.equal(f.calls.includes('open:new'),false);
+  assert.equal(f.calls.includes('release:new'),false);
 });
 
 test('a durable event-only receipt settles staging but is not a business delivery',async t=>{
@@ -328,4 +424,20 @@ test('a durable event-only receipt settles staging but is not a business deliver
   assert.equal(f.ingress.snapshot().uncertain,0);
   assert.equal(f.owner.ctx.im.history.size,0);
   assert.deepEqual(f.sent,[]);
+});
+
+test('first checkpoint ACK lost: no retry, no change of owner and not a preflight refusal',async t=>{
+  const f=await fixture(t);
+  const phases=[];
+  const checkpoint={async write(record){
+    phases.push(record.phase);
+    throw Error('lost acknowledgement');
+  }};
+  const result=await f.switch({journal:undefined,checkpoint});
+  assert.deepEqual(phases,['pausing']);
+  assert.deepEqual(result,{status:'reconciliation-required',fenced:false,checkpoint:false});
+  assert.equal(f.ingress.snapshot().generation,'old');
+  assert.equal(f.ingress.snapshot().paused,false);
+  assert.equal(f.calls.includes('release:old'),false);
+  assert.equal(existsSync(f.marker),false);
 });

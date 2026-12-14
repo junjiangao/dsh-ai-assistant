@@ -4,7 +4,7 @@
 
 旧版 `73c334b` 的 `packages/assistant-startup/client.js:788–795,836–848` 和 `packages/channel-core/src/index.js:904–947` 允许 Web 所有者把同工作区空闲根会话交给现有入口。验收必须能用原会话 ID 继续原历史；仅新建一个 IM 会话、导入摘要、搜索 Web 历史或使用 `/resume` 均不算通过。
 
-固定基座 `dsh-v0.3.0-rc.1`（`bb6cdc38265d7e445b9ae6e18ff025cc918a9b87`）的 IM 包中，`sessions.ts:242–265,596–605` 的 ensure 会保留已有 ID 或按 key 派生 ID，且拒绝占用已有外部 ID。bind 只认已托管记录。启动恢复和 deliveredTo 也会按代次推导 ID。单在助手侧传一个 Web ID 或覆盖私有存储都不可行。
+固定基座 `dsh-v0.3.0-rc.2`（`3c8592f5417a5cb74e52832ac656260f3a3b58ee`）的 IM 包中，`sessions.ts:242–265,596–605` 的 ensure 会保留已有 ID 或按 key 派生 ID，且拒绝占用已有外部 ID。bind 只认已托管记录。启动恢复和 deliveredTo 也会按代次推导 ID。单在助手侧传一个 Web ID 或覆盖私有存储都不可行。
 
 ## 设计和用户边界
 

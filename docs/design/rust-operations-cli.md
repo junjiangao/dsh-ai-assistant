@@ -21,6 +21,8 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 安装、升级和诊断会依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级和数据根下的 `repo`。首次安装可建立该缓存，升级和诊断使用已找到的 checkout。安装来源和选项见[安装指南](../install.md)。
 服务管理、Web 和离线备份可独立运行。部署和备份命令的数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
 
+Rust 的 `install` 和 `upgrade` 只接受单个非空 `--home`。实际安装从准备缓存到记录版本都持有实例升级锁，锁内再次核对原生写入者和未决事务。没有本地源码时，`install --help` 只显示简要用法，`install --dry-run` 不下载仓库。直接运行 Shell 脚本没有这段全程互斥。已有交接或升级待处理时，`upgrade --dry-run --check-target` 不给出可执行维护计划，先在本机核对。
+
 ## 升级探测
 
 从 `dsh-assistant upgrade` 进入时，Rust 根据宿主机 npm 全局前缀或 pnpm 全局 shim 与依赖清单识别安装（不再支持 DSH 源码构建模式，也不再在 `dsh-releases/` 创建私有 npm DSH 副本）。
@@ -29,11 +31,19 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 从 PATH 探测且发现 npm、pnpm 两份全局安装时，需要明确指定 `--dsh-bin`。
 
 `--dry-run` 从包清单读取版本，不启动 DSH、npm、pnpm 或 Corepack。
-正式升级先核对 Node.js 版本（对齐 DSH `engines.node`）与 `dsh --version`，使用目标助手自己锁定的 DSH 版本，不查询 registry 的 alpha 或 latest；若本地 DSH 与目标基线不一致，在维护窗口内先按宿主机原包管理器（pnpm 12 或 npm 12，npm 12 自动附带所需 `--allow-scripts`）升级全局 DSH 并严格复核版本与 `dsh-web-app` preset，未通过则直接中止，绝不进入本项目 Profile 更新。传 `--no-upgrade-dsh` 时禁止自动升级 DSH，版本不匹配直接拒绝。
+正式升级先核对 Node.js 版本（对齐 DSH `engines.node`）与 `dsh --version`，使用目标助手自己锁定的 DSH 版本，不依赖 registry 的 alpha、next 或 latest 标签；若本地 DSH 与目标基线不一致，在维护窗口内先按宿主机原包管理器（pnpm 12 或 npm 12，npm 12 自动附带所需 `--allow-scripts`）升级全局 DSH 并严格复核版本与 `dsh-web-app` preset，未通过则直接中止，绝不进入本项目 Profile 更新。传 `--no-upgrade-dsh` 时禁止自动升级 DSH，版本不匹配直接拒绝。
 
 运行中的实例用 `dsh-assistant upgrade --maintenance` 进入维护窗口。受管缓存通过 `--sync [--repo-url <url>] [--ref <ref>]` 或 `--to <tag>` 更新时，先取得实例锁、处理上次未完成的事务，再准备独立的助手候选。预检或下载失败不替换活动代码，也不停服务。切换时先停稳、保存原源码和 Profile／单元快照，再把 `$DSH_HOME/repo` 切换到候选，最后验证新进程、心跳与 doctor。已有自管开发 checkout 不会被同步覆盖，`link:` 仍用于显式的开发安装。
 
 切换失败时离线恢复旧助手源码、Profile（含依赖）和原单元，不恢复或降级宿主 DSH，也不回滚历史会话和通道账本。若当前 DSH 已不兼容旧助手，恢复到文件后保持待处理，不冒然拉起；管理员用原 npm/pnpm 恢复兼容基座后执行 `dsh-assistant upgrade --recover --home <数据根>`。原服务本来停止时保持停止。进程内看门狗只管 daemon 健康。Linux 用户单元安装另提供一次性事务恢复：先更新 CLI 并重新运行安装器渲染用户单元。安装器校验服务 PATH 中选定的 CLI 与本轮控制器都支持启动门控；恢复单元固定使用这份 CLI 的绝对路径。不满足时首次迁移保留旧路径。受管实例写入请求日志后、任何停服和切换前，排队 `dsh-assistant-reconcile.service`。它在独立 cgroup 等待同一把 `flock`（包括尚在执行的子进程），正常结束不重复动作；worker 意外退出才接手未完成的事务。用户管理器启动时，`dsh-assistant-reconcile-boot.service` 只在事务目录非空时排队一次，不启用 linger、不循环重试、不重置 systemd 启动限流。守护未安装的旧实例和 `--no-systemd` 部署继续使用手动 `--recover`。未配置 linger 时，无登录用户管理器就不能保证立即恢复。
+
+**受管候选的中断核对。** 对新建的独立候选，[安装意图](../../src/upgrade_transaction/install_intent.rs)在执行部署脚本前写入 `request.json`，再随停服前检查点写入 `state.json`。两者记录同一 Git 完整提交或已校验的 Release 标签和归档摘要、DSH pin、新旧源码目录身份与原 Profile 清单摘要。提交前中断只允许按匹配的旧快照恢复，包括两次源码改名之间的空窗；不能在空窗内获准启动。已提交的事务只补写版本和结果，不重装；活动指针、目标 DSH 版本、已提交的 `package.json` 摘要等必须一致。证据缺失或冲突则保留现场，不根据退出码修复。摘要仅针对清单，不是整个依赖树的完整性证明；旧事务和自管 checkout 保持原流程。
+
+[原生交接](native-im-handover.md)的未决标记只记录最近核实的阶段和写入者证据。恢复时，代次同名但租约文件、PID 或本次持有凭据不符，只能报告归属不明。即使完全相符，也不证明全部入口已放行或安装生效。交接审计不代替上述安装意图；当前没有连接常驻监督进程并协调安装、开闸与故障恢复的生产协议。
+
+**单锁安装交接试验（仅离线）**：Linux 上运行 `cargo test --locked --offline --bin dsh-assistant -- native_handover::installed --test-threads=1`，需 Node 24、Git 和 sha256sum。Rust 在临时数据根持同一把升级锁准备两份不同的本地 Git 提交和最小 Profile，通过继承管道接收 Node 监督进程的检查点。监督进程不能提供安装路径或指令；Rust 只在持久化本地意图、核实交接阶段和写租约空缺后切换源码指针与 Profile。入口加载前校验 Node 实际读取的 ESM 源码 SHA；开闸和回执时再核对目录身份、提交、清单、入口及写租约。候选在开闸前未就绪则恢复原目录并以新代次重新认领；首条回执丢失保留原代，换指针后回执丢失则不认领新代，开闸回执丢失保留候选，三者都留下阻断标记，不自动重试。
+
+这不是正式安装器或常驻服务：安装计划仅测试可构造，`__native-handover` 只能记录交接证据，`upgrade --channel-online` 仍拒绝执行。测试使用宿主、平台及收件回执替身，未证明完整依赖、DSH 全入口停派、全账号覆盖或断电恢复。源码与 Profile 是分步切换，部分完成时只允许保留现场对账，不发布 `upgrade-result.json`。
 
 启动门控保存在独立 drop-in，受保护切换未完成时，默认启动任务不能抢跑半安装的 Profile。新版本或恢复后的旧版本只有在升级器显式授权本次开机的启动时才运行。升级期间临时要求停止请用 `dsh-assistant service stop`：维护意图随本次事务持久化，由 worker 与恢复单元共同遵守；裸 `systemctl stop` 无法区分升级器自己的停服，不用于表达新的维护停服意图。不可验证旧基座、恢复失败或受系统限流时保留日志供管理员处理。手动修复后 `dsh-assistant upgrade --recover --home <数据根>`，再按需启动。恢复不自行发送聊天内容，保留原事务的日志关联和本机结果。
 
@@ -65,7 +75,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 ### IM 与升级的边界
 
-DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/im-session-commands/src/commands.ts) 负责命令准入与重复消息回执。[维护命令](../../packages/assistant-startup/src/upgrade.js)只在 daemon 注册，不交给模型。要启用，须在宿主唯一生效的 `im-session-commands` 配置中保留完整 `passthrough` 列表（含 `upgrade`），设置 `allow: admins` 并在 `admins` 列出用户 ID 或 `botId|用户ID`（建议后者）。**此设置同时限制宿主其他特权命令**；默认 `allow: all` 不足以执行维护。没有原始 IM 命令的 Web 调用、不可写入口或无法确定当前配置时也不执行。助手不保存另一份管理员名单。
+DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/im-session-commands/src/commands.ts) 负责命令准入与重复消息回执。[维护命令](../../packages/assistant-startup/src/upgrade.js)只在 daemon 注册，不交给模型。要启用，须在宿主唯一生效的 `im-session-commands` 配置中保留完整 `passthrough` 列表（含 `upgrade`），设置 `allow: admins` 并在 `admins` 列出用户 ID 或 `botId|用户ID`（建议后者）。**此设置同时限制宿主其他特权命令**；默认 `allow: all` 不足以执行维护。没有原始 IM 命令的 Web 调用、不可写入口或无法确定当前配置时也不执行。助手不保存另一份管理员名单。
 
 1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1；明确为可执行维护、用户服务运行中且 DSH 已匹配目标基线时，说明将停机和可能漏收消息，给出 5 分钟一次性确认码。重做预检、`/upgrade cancel`、过期或进程重启会使旧码失效。跨基座必须在本机维护。
 2. **明确确认停机**：原发起人从同一来源、机器人、聊天、话题和会话发送 `/upgrade run <确认码>`。Telegram 另发带「确认停机升级 / 取消」按钮的原生会话卡：宿主命令的普通文本回复不附带会话归属，因此不在其上挂按钮。只有卡片回执已确认、原消息和卡片仍在、DSH 将点击归于原会话且发起人仍具有当前命令权限和可写绑定时才处理。按钮和文字共用同一计划，任一方式确认或取消后均不能再用；卡片无法核实时保留文字命令。已有未决通知、事务或活跃升级单元，以及用户服务状态无法核实时均不启动。只有 DSH 确认原地址已收到停机提醒且权限仍有效，才原子记录 `run/upgrade-notice.json`，用独立的 `systemd-run --user --collect` 单元执行 `dsh-assistant upgrade --maintenance --sync --no-upgrade-dsh --expect-target <完整计划> --home <DSH_HOME>`。不接受聊天提供的参数、脚本、版本或仓库地址。Rust 再校验原生安装、目标身份、当前助手版本和 DSH 基线。提交单元不等于升级成功。

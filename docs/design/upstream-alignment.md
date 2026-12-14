@@ -6,14 +6,14 @@
 
 **产品目标是让用户通过日常 IM 远程使用工作环境中的 DeepSeek Harness（DSH），从安排工作、跟进执行到收到成果。** 下一步先用独立 Profile 验证官方 IM Host 能完成哪些工作，再决定 Assistant 需要补充哪些能力。现有模块、协议、存储格式和默认策略均可重新评估。
 
-本文记录规划依据和验证顺序。尚未完成迁移、真实机器人联调或功能等价验收。当前部署行为仍以实现和[已知限制](../notes/implementation-notes.md)为准。
+本文保留首轮规划的历史基线；当前版本见[原生 IM 架构](native-im-architecture.md)。本文记录规划依据和验证顺序。尚未完成迁移、真实机器人联调或功能等价验收。当前部署行为仍以实现和[已知限制](../notes/implementation-notes.md)为准。
 
 ## 1. 判断依据
 
 | 对象 | 评估时的状态 | 对规划的影响 |
 | --- | --- | --- |
 | Assistant | `main`，`c04d40a`，共 13 个业务包，另有 Rust CLI 和部署脚本 | 用于盘点已有行为、用户数据和迁移成本 |
-| DSH | [dsh-v0.3.0-rc.1][upstream]，`bb6cdc3826`，与[项目基线](../../deploy/gen-preset.mjs)一致 | 本地上游的 `packages/` 和 `vendor/im/` 与标签一致。IM 等实验性接口需随版本复查 |
+| DSH | [dsh-v0.3.0-rc.1][upstream]，`bb6cdc3826`，与当时的项目基线一致 | 本地上游的 `packages/` 和 `vendor/im/` 与标签一致。IM 等实验性接口需随版本复查 |
 | 本机 Assistant 服务 | 评估时运行进程指向的安装包为 `0.3.0-alpha.1` | 不能据此认定已在 rc.1 上完成验收 |
 | 本机 Desktop | 据环境同步，rc.1 已加载 IM Bundle 和智能体会话搜索，机器人未绑定，搜索未实测 | 独立 Assistant Profile 需单独装配，凭据、索引及 IM 存储分开 |
 

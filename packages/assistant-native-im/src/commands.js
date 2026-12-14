@@ -247,9 +247,10 @@ async function submit(ctx,agent,record,message,name,raw) {
     ['img','image','audio','video','file'].includes(node.type))) return '用法：/' + name + ' <消息>。';
   const running = agent.status === 'running';
   const mode = retry ? 'queue' : name;
-  await service.submit(agent.session.id,message,raw,mode,ordinaryInput(previous ?? message,raw));
+  const notice=await service.submit(agent.session.id,message,raw,mode,ordinaryInput(previous ?? message,raw));
   if (retry) return '已重新提交上一条本人输入。';
-  return running ? mode === 'queue' ? '已提交到下一回合。' : '已提交插话，等待可用步骤。' : '已提交（会话原为空闲）。';
+  const result=running ? mode === 'queue' ? '已提交到下一回合。' : '已提交插话，等待可用步骤。' : '已提交（会话原为空闲）。';
+  return typeof notice==='string' ? result+'\n'+notice : result;
 }
 
 /** The rc.1 /plan handler creates a Web/user-source prompt when passed
@@ -267,8 +268,8 @@ async function planInput(ctx,agent,message,raw,signal) {
   if (output.kind!=='success' || raw==='off' || (!raw && !attachments)) return output.text ?? '计划模式未变更。';
   signal.throwIfAborted();
   const service=ctx.get('assistantNativeIm');
-  await service.submit(agent.session.id,message,raw,'steer',ordinaryInput(message,raw));
-  return '已开启 DSH 计划模式，并提交此消息；终稿和提问仍按原入口回传。';
+  const notice=await service.submit(agent.session.id,message,raw,'steer',ordinaryInput(message,raw));
+  return '已开启 DSH 计划模式，并提交此消息；终稿和提问仍按原入口回传。'+(typeof notice==='string' ? '\n'+notice : '');
 }
 
 /** DSH im-session-commands owns admission, command receipts and publication.

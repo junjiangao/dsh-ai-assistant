@@ -1,0 +1,325 @@
+diff --git a/packages/api/session-controller/src/commands.ts b/packages/api/session-controller/src/commands.ts
+index c266a245..84fd0503 100644
+--- a/packages/api/session-controller/src/commands.ts
++++ b/packages/api/session-controller/src/commands.ts
+@@ -176,7 +176,9 @@ export class SessionCommandController {
+         }
+         await this.ctx.llm.resolveCallConfig(selected)
+         agent.model.select(selected)
+-        void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
++        // Default persistence outlives the Remote reply. Reserve it separately
++        // before the command settles; do not make the user wait for a profile edit.
++        void this.ctx.agents.withAgentAdmission(() => this.ctx.agentDefaultModel.saveSelection(selected)).catch((error: unknown) => {
+           this.ctx.logger.warn(
+             `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
+           )
+diff --git a/packages/api/session-controller/src/index.ts b/packages/api/session-controller/src/index.ts
+index 0b923b13..52735737 100644
+--- a/packages/api/session-controller/src/index.ts
++++ b/packages/api/session-controller/src/index.ts
+@@ -184,11 +184,13 @@ export class SessionController extends TypertRemoteService {
+    */
+   private promote(observation: SessionObservation): void {
+     const sessionId = observation.header.id
+-    const task = (async () => {
++    // Do not reserve a long-lived follow stream. Only its optional cold
++    // activation enters; WebController releases the retained lease on refusal.
++    const task = this.ctx.agents.withAgentAdmission(async () => {
+       using ownedObservation = observation
+       const result = await this.agents.resolveObservedAgent(ownedObservation)
+       if ('error' in result) this.ctx.emit('api-session/error', sessionId, result.error.message)
+-    })().catch((error: unknown) => {
++    }).catch((error: unknown) => {
+       this.ctx.logger.error(`session-controller: background activation for "${sessionId}" failed: ${errorChain(error)}`)
+     })
+     this.promotions.add(task)
+@@ -236,8 +238,10 @@ export class SessionController extends TypertRemoteService {
+    * @returns the created or reused Session identity and its preset when configured.
+    */
+   @Remote('create')
+-  create(request: SessionCreateRequest): Promise<SessionCreateValue> {
+-    return this.commands.create(request)
++  async create(request: SessionCreateRequest): Promise<SessionCreateValue> {
++    // Reserve each mutating command before activation or preparation, not only
++    // AgentLoop entry: live Agents bypass resume and some writes bypass the loop.
++    return this.ctx.agents.withAgentAdmission(() => this.commands.create(request))
+   }
+
+   /**
+@@ -246,8 +250,8 @@ export class SessionController extends TypertRemoteService {
+    * @returns the normalized selection installed for the Session, without waiting for default persistence.
+    */
+   @Remote('selectModel')
+-  selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+-    return this.commands.selectModel(request)
++  async selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
++    return this.ctx.agents.withAgentAdmission(() => this.commands.selectModel(request))
+   }
+
+   /**
+@@ -256,8 +260,8 @@ export class SessionController extends TypertRemoteService {
+    * @returns the accepted title and durable event sequence.
+    */
+   @Remote('rename')
+-  rename(request: SessionRenameRequest): Promise<SessionRenameValue> {
+-    return this.commands.rename(request)
++  async rename(request: SessionRenameRequest): Promise<SessionRenameValue> {
++    return this.ctx.agents.withAgentAdmission(() => this.commands.rename(request))
+   }
+
+   /**
+@@ -268,8 +272,8 @@ export class SessionController extends TypertRemoteService {
+    * @returns the new Session identity.
+    */
+   @Remote('fork')
+-  fork(request: SessionForkRequest): Promise<SessionForkValue> {
+-    return this.commands.fork(request)
++  async fork(request: SessionForkRequest): Promise<SessionForkValue> {
++    return this.ctx.agents.withAgentAdmission(() => this.commands.fork(request))
+   }
+
+   /**
+@@ -302,7 +306,7 @@ export class SessionController extends TypertRemoteService {
+       ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+       ...(principal === undefined ? {} : { principal }),
+     }
+-    return this.commands.prompt(request, source)
++    return this.ctx.agents.withAgentAdmission(() => this.commands.prompt(request, source))
+   }
+
+   /**
+@@ -321,8 +325,8 @@ export class SessionController extends TypertRemoteService {
+    * @returns acknowledgement that the queue mutation was applied.
+    */
+   @Remote('updateQueue')
+-  updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue> {
+-    return this.commands.updateQueue(request)
++  async updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue> {
++    return this.ctx.agents.withAgentAdmission(() => this.commands.updateQueue(request))
+   }
+
+   /**
+@@ -332,7 +336,7 @@ export class SessionController extends TypertRemoteService {
+    */
+   @Remote('cancel')
+   cancel(request: SessionCancelRequest): SessionCancelValue {
+-    return this.commands.cancel(request)
++    return this.ctx.agents.withAgentAdmission(() => this.commands.cancel(request))
+   }
+
+   /**
+diff --git a/packages/api/session-controller/src/skill-catalog.ts b/packages/api/session-controller/src/skill-catalog.ts
+index c9865b0e..d2128984 100644
+--- a/packages/api/session-controller/src/skill-catalog.ts
++++ b/packages/api/session-controller/src/skill-catalog.ts
+@@ -47,7 +47,10 @@ export class SessionSkillCatalog extends TypertRemoteService {
+         ?? this.ctx.workingDirectory.defaultDirectory
+       agentPreset = observation.projections.values.agentPreset ?? undefined
+       const live = this.ctx.agents.get(sessionId)
+-      if (live !== undefined) cwd = await this.ctx.workingDirectory.ensure(live, signal)
++      // This apparent read can restore a directory and append workspace-root/change.
++      if (live !== undefined) {
++        cwd = await this.ctx.agents.withAgentAdmission(() => this.ctx.workingDirectory.ensure(live, signal))
++      }
+     } catch (error: unknown) {
+       if (error instanceof SessionQueryError
+         && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+diff --git a/packages/api/session-controller/src/state/listener.ts b/packages/api/session-controller/src/state/listener.ts
+index 15633a7c..15a3aac7 100644
+--- a/packages/api/session-controller/src/state/listener.ts
++++ b/packages/api/session-controller/src/state/listener.ts
+@@ -43,7 +43,7 @@ export class StateListener implements Disposable {
+       this.disposes.push(ctx.on('session/created', (session) => { notify(session.id) }, { global: true }))
+       this.disposes.push(ctx.on('session/disposed', (session) => { notify(session.id) }, { global: true }))
+       this.disposes.push(ctx.on('agent/status', ({ agent }) => { notify(agent.id) }, { global: true }))
+-      this.disposes.push(ctx.on('agent/created', ({ agent }) => { notify(agent.id) }, { global: true }))
++      this.disposes.push(ctx.on('agent/created', ({ agent }): undefined => { notify(agent.id) }, { global: true }))
+       this.disposes.push(ctx.on('agent/disposed', ({ agent }) => { notify(agent.id) }, { global: true }))
+       const dispose = ctx.effect(() => close, 'session-controller.state-listener')
+       this.disposes.push(() => { void dispose() })
+diff --git a/packages/api/session-controller/tests/web-write-admission.test.mjs b/packages/api/session-controller/tests/web-write-admission.test.mjs
+new file mode 100644
+index 00000000..18b275ef
+--- /dev/null
++++ b/packages/api/session-controller/tests/web-write-admission.test.mjs
+@@ -0,0 +1,180 @@
++/** Direct Remote methods on the production controller; no network or model calls. */
++import assert from 'node:assert/strict'
++import { test } from 'node:test'
++import { Service } from '@deepseek-ai/cordis'
++import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
++import SessionTitleService from '@deepseek-ai/dsh-session-title'
++import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
++import { boot, cleanRoots } from '../../../experimental/im/tests/support/sessions-harness.ts'
++import SessionController from '../src/index.ts'
++
++const defaults = { provider: 'mock', model: 'mock' }
++const held = { message: 'agent admission is held for handover' }
++
++async function setup(t, saveSelection = async () => {}) {
++  const harness = await boot({ withoutPresets: true })
++  t.after(async () => {
++    await harness.close()
++    await cleanRoots()
++  })
++  const { ctx, root } = harness
++  // The same direct test face as tests/test-remote.ts, on the real AgentLoop.
++  const dispose = () => {}
++  ctx.provide('typert', {
++    lookups: { configure: () => dispose },
++    contexts: { configureHost: () => dispose },
++    resources: { register: () => dispose },
++  })
++  ctx.provide('agentDefaultModel', { currentSelection: () => defaults, saveSelection })
++  ctx.provide('attachments', { imageLimits: {
++    maxImageBytes: 1000, maxImagesPerMessage: 1, maxMessageImageBytes: 1000,
++    maxImagePixels: 100, maxImageDimension: 10, mediaTypes: ['image/png'],
++  } })
++  ctx.provide('fileUploads', { registerAgentResolver: () => dispose })
++  await new SessionQueryEngine(ctx)[Service.init]()
++  await ctx.plugin(SessionTitleService, { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 40 })
++  const api = new SessionController(ctx, {})
++  await api[Service.init]()
++  const { sessionId } = await api.create({ cwd: root })
++  const agent = ctx.agents.get(sessionId)
++  assert.equal(agent.status, 'idle')
++  return { ctx, api, agent, sessionId, registry: ctx.agents }
++}
++
++test('held session Remote rejects seven write commands, permits reads, resumes only fresh work', async t => {
++  const { api, agent, sessionId, registry } = await setup(t)
++  const pending = api.rename({ sessionId, title: 'before hold' })
++  assert.equal(registry.tryHoldAgentAdmission(), undefined)
++  const { seq } = await pending
++  const before = agent.session.snapshotEvents()
++  const token = registry.tryHoldAgentAdmission()
++  assert.equal(typeof token, 'symbol')
++  const rename = { sessionId, title: 'held' }
++  await assert.rejects(api.create({}), held)
++  await assert.rejects(api.rename(rename), held)
++  await assert.rejects(api.selectModel({ sessionId, ...defaults }), held)
++  await assert.rejects(api.fork({ sessionId }), held)
++  await assert.rejects(api.updateQueue({ sessionId, itemId: 'pending', action: { kind: 'remove' } }), held)
++  await assert.rejects(api.prompt({
++    sessionId, requestId: 'pending', mode: 'queue', content: [{ type: 'text', text: 'hello' }],
++  }, new AbortController().signal), held)
++  assert.throws(() => api.cancel({ sessionId }), held)
++  const page = await api.events({ address: { kind: 'session', sessionId } }, new AbortController().signal)
++  assert.equal(page.cursor, seq)
++  assert.deepEqual(agent.session.snapshotEvents(), before)
++  assert.equal(registry.releaseAgentAdmission(token), true)
++  assert.equal((await api.rename({ sessionId, title: 'after release' })).title, 'after release')
++  assert.deepEqual(agent.session.snapshotEvents().slice(before.length).map(e => e.data.title), ['after release'])
++})
++
++test('selection holds through asynchronous validation and independent default persistence', async t => {
++  const catalog = Promise.withResolvers()
++  const entered = Promise.withResolvers()
++  const save = Promise.withResolvers()
++  const saved = []
++  const { api, agent, sessionId, registry, ctx } = await setup(t, async next => {
++    await save.promise
++    saved.push(next)
++  })
++  t.mock.method(ctx.llm, 'isModelInCatalog', async () => {
++    entered.resolve()
++    return catalog.promise
++  })
++  t.mock.method(ctx.llm, 'resolveCallConfig', async () => ({}))
++  const selection = { provider: 'mock', model: 'choice' }
++  const pending = api.selectModel({ sessionId, ...selection })
++  await entered.promise
++  assert.equal(registry.tryHoldAgentAdmission(), undefined)
++  assert.deepEqual(agent.model.current(), defaults)
++  catalog.resolve(true)
++  assert.deepEqual(await pending, { selected: selection })
++  assert.deepEqual(agent.model.current(), selection)
++  assert.deepEqual(saved, [])
++  assert.equal(registry.tryHoldAgentAdmission(), undefined)
++  save.resolve()
++  await new Promise(resolve => setImmediate(resolve))
++  assert.deepEqual(saved, [selection])
++  const token = registry.tryHoldAgentAdmission()
++  assert.equal(typeof token, 'symbol')
++  await assert.rejects(api.selectModel({ sessionId, ...defaults }), held)
++  assert.deepEqual(agent.model.current(), selection)
++  assert.deepEqual(saved, [selection])
++  assert.equal(registry.releaseAgentAdmission(token), true)
++})
++
++test('failed preparation or default persistence does not strand the admission counter', async t => {
++  const save = Promise.withResolvers()
++  const { api, sessionId, registry, ctx } = await setup(t, () => save.promise)
++  t.mock.method(ctx.llm, 'isModelInCatalog', async (_provider, model) => model === defaults.model)
++  t.mock.method(ctx.llm, 'resolveCallConfig', async () => ({}))
++  await assert.rejects(api.selectModel({ sessionId, ...defaults, model: 'absent' }), { code: 'session/model-unavailable' })
++  const token = registry.tryHoldAgentAdmission()
++  assert.equal(typeof token, 'symbol')
++  assert.equal(registry.releaseAgentAdmission(token), true)
++  assert.deepEqual(await api.selectModel({ sessionId, ...defaults }), { selected: defaults })
++  assert.equal(registry.tryHoldAgentAdmission(), undefined)
++  save.reject(new Error('profile save unavailable'))
++  await new Promise(resolve => setImmediate(resolve))
++  assert.equal(typeof registry.tryHoldAgentAdmission(), 'symbol')
++})
++
++test('skills.list directory recovery shares admission through its filesystem check', async t => {
++  const { ctx, registry, agent } = await setup(t)
++  const inspect = Promise.withResolvers()
++  const entered = Promise.withResolvers()
++  ctx.provide('fs', {
++    resolve: async path => path,
++    stat: async () => {
++      entered.resolve()
++      return inspect.promise
++    },
++  })
++  ctx.provide('skills', { list: async () => [] })
++  await ctx.plugin(WorkingDirectoryService, { defaultDirectory: agent.session.header.cwd })
++  const sessionId = 'unset-directory'
++  const { agent: live } = await registry.create({ sessionId, agentOptions: defaults })
++  const list = () => ctx.sessionSkillCatalog.list({ sessionId }, new AbortController().signal)
++  const changes = () => live.session.snapshotEvents().filter(e => e.type === 'workspace-root/change')
++  const token = registry.tryHoldAgentAdmission()
++  assert.equal(typeof token, 'symbol')
++  await assert.rejects(list(), /agent admission is held/)
++  assert.deepEqual(changes(), [])
++  assert.equal(registry.releaseAgentAdmission(token), true)
++  const pending = list()
++  await entered.promise
++  assert.equal(registry.tryHoldAgentAdmission(), undefined)
++  inspect.resolve({ type: 'directory' })
++  assert.deepEqual(await pending, { skills: [] })
++  assert.equal(changes().length, 1)
++  assert.equal(typeof registry.tryHoldAgentAdmission(), 'symbol')
++})
++
++test('cold Web activation is refused during a hold, passive follow retains no writer', async t => {
++  const { api, registry, agent, ctx } = await setup(t)
++  const sessionId = 'cold-web'
++  const handle = await registry.create({ sessionId, agentOptions: defaults, meta: { cwd: agent.session.header.cwd } })
++  await api.rename({ sessionId, title: 'cold' })
++  await handle.dispose()
++  const follow = activate => api.follow({
++    address: { kind: 'session', sessionId }, activate,
++  }, new AbortController().signal)
++  const token = registry.tryHoldAgentAdmission()
++  assert.equal(typeof token, 'symbol')
++  await assert.rejects(follow(true).next(), held)
++  const passive = follow(false)
++  assert.equal((await passive.next()).value.type, 'snapshot')
++  await passive.return()
++  assert.equal(registry.get(sessionId), undefined)
++  assert.equal(registry.releaseAgentAdmission(token), true)
++  const activated = Promise.withResolvers()
++  ctx.on('agent/created', ({ agent: active }) => {
++    if (active.id === sessionId) activated.resolve()
++  })
++  const active = follow(true)
++  assert.equal((await active.next()).value.type, 'snapshot')
++  await active.return()
++  await activated.promise
++  await new Promise(resolve => setImmediate(resolve))
++  assert.ok(registry.get(sessionId))
++  assert.equal(typeof registry.tryHoldAgentAdmission(), 'symbol')
++})

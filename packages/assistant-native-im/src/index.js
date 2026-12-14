@@ -230,7 +230,15 @@ function observeTurns(ctx,publish,findGoal) {
       const platform = (session.meta?.bot ?? hint?.chat.bot)?.split(':',1)[0];
       const service = platform === 'telegram' ? 'assistantTelegram' : platform === 'wecom' ? 'assistantWecom'
         : platform === 'discord' ? 'assistantDiscord' : undefined;
-      const renderer = service && ctx.get(service);
+      // An external connector has no process-local preview handle. Never
+      // borrow one from a direct account with the same platform/app id.
+      const client=service && ctx.get(service);
+      const localRenderer=()=> {
+        const trigger=turns.get(key)?.origin;
+        if (!client || !trigger || ctx.imConnector.list().some((/** @type {any} */ row)=>
+          row.externalTransport===true && row.satoriId===trigger.chat.bot && 'im-connector:'+row.id===trigger.chat.source)) return;
+        return client;
+      };
       const canPublish = () => {
         const state = turns.get(key);
         return !!state?.origin && !state.mixed && state.origin.chat.key === io.chat &&
@@ -239,8 +247,8 @@ function observeTurns(ctx,publish,findGoal) {
       return {
         update(/** @type {any} */ activity, /** @type {any} */ change) {
           const trigger = turns.get(key)?.origin;
-          const canPreview=()=>canPublish() && !turns.get(key)?.publications.attempted();
-          if (canPreview()) renderer?.preview?.({sessionId:id,turn,trigger,activity,change,canPublish:canPreview});
+          const canPreview=()=>!!localRenderer() && canPublish() && !turns.get(key)?.publications.attempted();
+          if (canPreview()) client?.preview?.({sessionId:id,turn,trigger,activity,change,canPublish:canPreview});
         },
         async end() {
           const state = turns.get(key);
@@ -248,6 +256,7 @@ function observeTurns(ctx,publish,findGoal) {
           try {
             const trigger = state.origin;
             if (!trigger) return;
+            const renderer=localRenderer();
             if (!canPublish()) return await renderer?.cancel?.(trigger,turn,id);
             let policy;
             try { policy=effectiveDisplay(ctx,trigger,{}); }

@@ -57,6 +57,24 @@ function host(t) {
 
 const update=({id,revision},changes)=>({id,revision,changes});
 
+test('external transports expose final-only display without erasing direct preferences',async t=>{
+  for (const platform of ['telegram','wecom','discord']) {
+    const {ctx,add,bots,request}=host(t), message=add(platform);
+    const direct=(await request()).body.entries[0];
+    if (direct.preview) assert.equal((await request(update(direct,{reply:'stream'}))).status,200);
+    bots[0].externalTransport=true;
+    const external=(await request()).body.entries[0];
+    assert.equal(external.preview,false);
+    assert.deepEqual(external.controls.find(c=>c.field==='reply').values,['final']);
+    assert.equal(external.controls.some(c=>['typing','progress'].includes(c.field)),false);
+    assert.match(entryCommand(ctx,message,'display','reply stream'),/此入口支持：final/u);
+    assert.match(entryCommand(ctx,message,'display','status'),/reply · final（当前连接）/u);
+    assert.equal(effectiveDisplay(ctx,message).reply,'final');
+    bots[0].externalTransport=false;
+    if (direct.preview) assert.equal(effectiveDisplay(ctx,message).reply,'stream');
+  }
+});
+
 test('DSH owner sees only current admitted physical entries, not duplicate sessions or private configuration',async t=>{
   const {add,request,bots,records}=host(t);
   add();

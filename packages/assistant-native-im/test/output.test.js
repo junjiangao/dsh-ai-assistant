@@ -211,6 +211,26 @@ test('超出展示缓存预算的已提交长终稿保留完整文字，不回�
   assert.equal(h.sent[0].text,text);
 });
 
+test('external transport never borrows a direct preview client; direct delivery is unchanged',async()=>{
+  for (const [platform,service] of [['telegram','assistantTelegram'],['wecom','assistantWecom'],['discord','assistantDiscord']]) {
+    const h=host(), bot=h.connect(platform), row=h.ctx.imConnector.list()[0];
+    row.satoriId=bot.trigger.chat.bot=h.sources.get(bot.trigger.chat.source).bot=platform+':app';
+    const calls=[];
+    h.services[service]={preview:()=>calls.push('preview'),finish:()=>{calls.push('finish');return {edit:'local'};}};
+    row.externalTransport=true;
+    const external=bot.begin();
+    external.claim(); external.preview(); await external.end();
+    assert.deepEqual(calls,[]);
+    assert.equal(h.sent[0].options.referrer,undefined);
+    assert.equal(h.sent[0].text,'结论');
+    row.externalTransport=false;
+    const direct=bot.begin(1);
+    direct.claim(); direct.preview(); await direct.end();
+    assert.deepEqual(calls,['preview','finish']);
+    assert.deepEqual(h.sent[1].options.referrer,{edit:'local'});
+  }
+});
+
 test('工具只确认未发送才回传终稿；未知或部分送达只提醒，不补发原文', async () => {
   for (const [status,name] of [['failed','im_reply'],['failed','im_send_file'],['partial','im_reply'],
     ['uncertain','im_send'],[undefined,'im_reply']]) {

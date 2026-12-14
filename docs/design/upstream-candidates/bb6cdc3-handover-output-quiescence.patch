@@ -1,0 +1,279 @@
+diff --git a/packages/experimental/im/src/index.ts b/packages/experimental/im/src/index.ts
+index 7e285215..2b6e0b78 100644
+--- a/packages/experimental/im/src/index.ts
++++ b/packages/experimental/im/src/index.ts
+@@ -118,6 +118,7 @@ export class ImService extends Service implements ImApi {
+       announced: key => this.intake.announced(key),
+       onResult: (bot, result) => { if (this.closing) this.recordOutbound(bot, result) },
+     })
++    if (config.startHeldForHandover) this.sender.holdPublications()
+     const dispatchers = new ImDispatchers(this.sessions)
+     this.dispatchers = dispatchers
+     this.sources = new ImSourceRegistry(config, {
+@@ -275,6 +276,7 @@ export class ImService extends Service implements ImApi {
+     this.timer = setInterval(() => {
+       this.intake.pump()
+       this.sessions.retry()
++      if (this.handoverHold !== undefined || (this.config.startHeldForHandover && !this.dispatchStarted)) return
+       void this.store.sweep(Date.now()).catch((error: unknown) => {
+         ctx.logger.warn('IM store sweep failed: %s', String(error))
+       })
+@@ -283,6 +285,7 @@ export class ImService extends Service implements ImApi {
+
+   private openDispatch(): void {
+     this.dispatchStarted = true
++    this.sender.releasePublications()
+     this.intake.release()
+     this.sessions.release()
+   }
+@@ -308,6 +311,21 @@ export class ImService extends Service implements ImApi {
+     return this.handoverHold === token && !this.closing
+   }
+
++  /**
++   * Native IM publication/settlement proof, not a whole-host barrier. Call
++   * after freezing connector admission and new Agent work, and wait outside
++   * the old request. Do not cancel a stream to manufacture quietness.
++   */
++  trySealHeldImWork(token: symbol): boolean {
++    if (typeof token !== 'symbol' || this.handoverHold !== token || this.closing ||
++        !this.intake.isHandoverQuiet() || !this.sessions.isHandoverQuiet() ||
++        !this.outputs.isHandoverQuiet() || !this.sender.isHandoverQuiet() ||
++        this.store.hasWritesInFlight() || this.store.pending().length !== 0) return false
++    // No new core sender calls between the proof and a confirmed reopening.
++    this.sender.holdPublications()
++    return true
++  }
++
+   /** A stale token, or composition not yet ready, cannot open dispatch. */
+   releaseHeldDispatch(token: symbol): boolean {
+     if (typeof token !== 'symbol' || !this.compositionReadyForDispatch ||
+diff --git a/packages/experimental/im/src/intake.ts b/packages/experimental/im/src/intake.ts
+index cb833f9f..fda9eeeb 100644
+--- a/packages/experimental/im/src/intake.ts
++++ b/packages/experimental/im/src/intake.ts
+@@ -366,6 +366,11 @@ export class ImIntake {
+     })
+   }
+
++  /** Physical intake must be paused externally before interpreting this readback. */
++  isHandoverQuiet(): boolean {
++    return this.held && this.receiving.size === 0 && this.announcing.size === 0 && this.draining.size === 0
++  }
++
+   /** Resolves when no dispatch is in flight (tests, shutdown). */
+   async idle(): Promise<void> {
+     while (this.draining.size > 0) await Promise.all(this.draining.values())
+diff --git a/packages/experimental/im/src/outputs.ts b/packages/experimental/im/src/outputs.ts
+index e5692879..096d6b1d 100644
+--- a/packages/experimental/im/src/outputs.ts
++++ b/packages/experimental/im/src/outputs.ts
+@@ -69,6 +69,13 @@ export class ImOutputRegistry implements ImOutputs {
+   private readonly open = new Map<SessionId, Open>()
+   /** Per session, the tail of the serialized begin/update/end chain. */
+   private readonly chains = new Map<SessionId, Promise<void>>()
++  // A broken renderer can lose the distinction between not sent and
++  // outcome unknown; don't treat a logged exception as a clean handover.
++  private rendererUncertain = false
++
++  isHandoverQuiet(): boolean {
++    return this.chains.size === 0 && this.open.size === 0 && !this.rendererUncertain
++  }
+   /** Recent reaction event ids (`${botId}|${eventId}`) already re-emitted, bounded FIFO. */
+   private readonly seenReactions = new Set<string>()
+
+@@ -303,6 +310,7 @@ export class ImOutputRegistry implements ImOutputs {
+     const sessionId = activity.session.sessionId
+     const next = (this.chains.get(sessionId) ?? Promise.resolve()).then(() => this.apply(activity, change))
+     const settled = next.catch((error: unknown) => {
++      this.rendererUncertain = true
+       this.ctx.logger.warn('IM output of session %s failed: %s', sessionId, error)
+     })
+     this.chains.set(sessionId, settled)
+@@ -350,6 +358,7 @@ export class ImOutputRegistry implements ImOutputs {
+     try {
+       return renderer.begin(activity, this.io(activity, target))
+     } catch (error: unknown) {
++      this.rendererUncertain = true
+       this.ctx.logger.warn('IM output %s failed to begin session %s: %s', id, record.sessionId, error)
+       return undefined
+     }
+@@ -366,6 +375,7 @@ export class ImOutputRegistry implements ImOutputs {
+     try {
+       await entry.output.end(entry.activity)
+     } catch (error: unknown) {
++      this.rendererUncertain = true
+       this.ctx.logger.warn('IM output renderer failed to end the turn %d of %s: %s',
+         entry.turn, sessionId, error instanceof Error ? error.message : String(error))
+     }
+diff --git a/packages/experimental/im/src/send.ts b/packages/experimental/im/src/send.ts
+index 5887f496..a3a7de72 100644
+--- a/packages/experimental/im/src/send.ts
++++ b/packages/experimental/im/src/send.ts
+@@ -147,6 +147,25 @@ export class ImSender {
+   private readonly openStreams = new Set<MessageStream>()
+   /** The receipt write chain. */
+   private readonly writes = new WriteQueue()
++  private publicationsHeld = false
++
++  holdPublications(): void {
++    this.publicationsHeld = true
++  }
++
++  releasePublications(): void {
++    this.publicationsHeld = false
++  }
++
++  isHandoverQuiet(): boolean {
++    return this.chains.size === 0 && this.inflight.size === 0 && this.settlements.size === 0 &&
++      this.openStreams.size === 0 && this.writes.isIdle() &&
++      ![...this.receipts.values()].some(receipt => receipt.status === 'pending')
++  }
++
++  private assertPublicationOpen(): void {
++    if (this.publicationsHeld) throw new ImError('unavailable', 'IM publications are held for handover.')
++  }
+
+   constructor(readonly ctx: Context, readonly config: ImConfig, readonly deps: ImSenderDeps) {}
+
+@@ -183,6 +202,7 @@ export class ImSender {
+
+   /** The body of {@link send}, async so every refusal is a rejection rather than a synchronous throw. */
+   private async publishNow(chat: ImChatKey, content: Fragment, options: ImSendOptions): Promise<ImSendResult> {
++    this.assertPublicationOpen()
+     const confinedThread = this.grant(chat, options.session, options)
+     const target = this.target(chat, confinedThread === undefined ? options : { ...options, thread: confinedThread })
+     const quoteId = this.quoteId(chat, options.quote)
+@@ -230,6 +250,7 @@ export class ImSender {
+    * @returns the stream, already gated on the grants check.
+    */
+   async stream(chat: ImChatKey, options: ImSendOptions & StreamOptions = {}): Promise<MessageStream> {
++    this.assertPublicationOpen()
+     const confinedThread = this.grant(chat, options.session, options)
+     const target = this.target(chat, confinedThread === undefined ? options : { ...options, thread: confinedThread })
+     const bot = this.botOf(chat)
+diff --git a/packages/experimental/im/src/serial.ts b/packages/experimental/im/src/serial.ts
+index 5e7ff8aa..bef65b88 100644
+--- a/packages/experimental/im/src/serial.ts
++++ b/packages/experimental/im/src/serial.ts
+@@ -23,6 +23,11 @@ export function runKeyed<K, T>(
+ /** Single-lane async write queue whose tail settles without rejecting. */
+ export class WriteQueue {
+   private tail: Promise<unknown> = Promise.resolve()
++  private pending = 0
++
++  isIdle(): boolean {
++    return this.pending === 0
++  }
+
+   /**
+    * Append `operation` after all queued writes.
+@@ -30,8 +35,10 @@ export class WriteQueue {
+    * @returns the promise of `operation`'s result.
+    */
+   run<T>(operation: () => Promise<T>): Promise<T> {
++    this.pending += 1
+     const result = this.tail.then(operation)
+-    this.tail = result.catch(() => {})
++    const complete = (): void => { this.pending -= 1 }
++    this.tail = result.then(complete, complete)
+     return result
+   }
+
+diff --git a/packages/experimental/im/src/sessions.ts b/packages/experimental/im/src/sessions.ts
+index d3e9f7de..8284d825 100644
+--- a/packages/experimental/im/src/sessions.ts
++++ b/packages/experimental/im/src/sessions.ts
+@@ -235,6 +235,12 @@ export class ImSessionHost implements ImSessions {
+     await this.recovering
+   }
+
++  /** Only this service's delivery/admission/recovery and queued writes. */
++  isHandoverQuiet(): boolean {
++    return this.held && !this.recovering && this.chains.size === 0 && this.writes.isIdle() &&
++      this.pendingDeliveries() === 0
++  }
++
+   /** Close the domain (agents are disposed by the host). */
+   async dispose(): Promise<void> {
+     this.disposed = true
+diff --git a/packages/experimental/im/src/store.ts b/packages/experimental/im/src/store.ts
+index d86ed085..1084e2c2 100644
+--- a/packages/experimental/im/src/store.ts
++++ b/packages/experimental/im/src/store.ts
+@@ -19,7 +19,6 @@ export interface ImDispatchState {
+ /** Outcomes kept in memory for `ctx.im.status().recent` (diagnostics only, never persisted). */
+ const RECENT_OUTCOMES = 100
+
+-const noop = () => {}
+
+ /**
+  * Byte size of one message-shaped value, the one unit `maxInputBytes` bounds: the draft the intake accepts and the
+@@ -59,6 +58,11 @@ export class ImStore implements ImHistory {
+   private readonly recentOutcomes: { key: ImMessageKey; outcome: ImOutcome; at: number }[] = []
+   /** The single write chain (see {@link serialize}). */
+   private chain: Promise<void> = Promise.resolve()
++  private writesPending = 0
++
++  hasWritesInFlight(): boolean {
++    return this.writesPending !== 0
++  }
+
+   constructor(readonly ctx: Context, readonly config: ImConfig) {}
+
+@@ -333,8 +337,10 @@ export class ImStore implements ImHistory {
+
+   /** Run one write on the store's chain; the chain itself never rejects. */
+   private serialize<T>(job: () => Promise<T>): Promise<T> {
++    this.writesPending += 1
+     const result = this.chain.then(job)
+-    this.chain = result.then(noop, noop)
++    const complete = (): void => { this.writesPending -= 1 }
++    this.chain = result.then(complete, complete)
+     return result
+   }
+
+diff --git a/packages/experimental/im/tests/im-dispatch-handover.test.mjs b/packages/experimental/im/tests/im-dispatch-handover.test.mjs
+index 02b0fe65..66e2d67e 100644
+--- a/packages/experimental/im/tests/im-dispatch-handover.test.mjs
++++ b/packages/experimental/im/tests/im-dispatch-handover.test.mjs
+@@ -89,3 +89,39 @@ test('hold stops the next native dispatch after the entered handler settles, and
+   await t.waitFor(() => assert.deepEqual(handled, ['first', 'second', 'third']))
+   await t.waitFor(() => assert.equal(ctx.im.status().pendingMessages, 0))
+ })
++
++test('an asynchronous final renderer blocks the native IM seal even after pending intake reaches zero', async (t) => {
++  const { ctx, send } = await mount(t, false, async () => ({ kind: 'ignored', reason: 'fixture' }))
++  await send('ordinary')
++  await t.waitFor(() => assert.equal(ctx.im.status().pendingMessages, 0))
++  const done = Promise.withResolvers(), entered = Promise.withResolvers()
++  ctx.im.outputs.register({
++    id:'slow-finish',
++    begin() {
++      return {
++        update() {},
++        async end() {entered.resolve();await done.promise},
++      }
++    },
++  })
++  const activity={
++    session:{sessionId:'synthetic-turn',output:'slow-finish',
++      bindings:[{chat:'fixture:app|chat',home:true,writable:true}]},
++    turn:1,status:'running',segments:[],startedAt:0,updatedAt:0,
++  }
++  ctx.emit('im/activity',activity,'start')
++  ctx.emit('im/activity',{...activity,status:'done'},'end')
++  const token=ctx.im.holdDispatchForHandover()
++  try {
++    await entered.promise
++    assert.equal(await ctx.im.waitHeldDispatch(token),true)
++    assert.equal(ctx.im.status().pendingMessages,0)
++    assert.equal(ctx.im.status().pendingDeliveries,0)
++    assert.equal(ctx.im.trySealHeldImWork(token),false)
++  } finally {done.resolve()}
++  await t.waitFor(()=>assert.equal(ctx.im.trySealHeldImWork(token),true))
++  await assert.rejects(ctx.im.send('fixture:app|chat','normal text'),/publications are held/u)
++  await assert.rejects(ctx.im.stream('fixture:app|chat'),/publications are held/u)
++  assert.equal(ctx.im.releaseHeldDispatch(token),true)
++  await assert.rejects(ctx.im.send('unknown-chat','ordinary text'),/not admitted/u)
++})

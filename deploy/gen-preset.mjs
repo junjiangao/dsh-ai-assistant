@@ -39,7 +39,7 @@ const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', '
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
 
 /** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
-const BASELINE_VERSION = '0.3.0-rc.1';
+const BASELINE_VERSION = '0.3.0-rc.2';
 
 /** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
 const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
@@ -64,8 +64,9 @@ const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
  * @returns {Options}
  */
 function parseArgs(argv) {
+  const explicitBin = argv.some(arg => arg === '--dsh-bin' || arg.startsWith('--dsh-bin='));
   /** @type {Options} */
-  const options = { check: false, strict: false, webApp: process.env.DSH_WEB_APP_DIR, dshBin: process.env.DSH_BIN, printWebApp: false };
+  const options = { check: false, strict: false, webApp: explicitBin ? undefined : process.env.DSH_WEB_APP_DIR, dshBin: process.env.DSH_BIN, printWebApp: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--check') options.check = true;
@@ -104,7 +105,7 @@ function readPackageJson(file) {
  * 找 `dsh-web-app` 包目录。找不到就报错并给出明确的解决方式，不做猜测。
  *
  * 定位顺序（与 DSH 自己的模块解析一致：先安装目录、再 profile）：
- *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT`（显式目录不校验版本，只提示）；
+ *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT`（必须与基线一致）；
  *  2. `dsh` 可执行文件里的 `NODE_PATH`（pnpm/npm 的 shim 把它写死在脚本里）；
  *  3. pnpm 全局 store 里的 `@deepseek-ai+dsh-web-app@*`；
  *  4. 本机桌面版的固定位置（`app.asar.unpacked` 与旧的 `app` 布局）。
@@ -124,10 +125,6 @@ function locateWebApp(explicit) {
   if (explicit !== undefined) {
     const candidate = resolve(explicit);
     if (!usable(candidate)) throw new Error('--web-app 指向的目录里没有 presets/standard.patch.yml：' + candidate);
-    const found = versionOf(candidate);
-    if (found !== BASELINE_VERSION) {
-      process.stderr.write('⚠️  --web-app 指向 dsh-web-app@' + String(found) + '，基线是 ' + BASELINE_VERSION + '；按指定目录继续。\n');
-    }
     return candidate;
   }
 
@@ -432,7 +429,8 @@ function validateGenerated(text) {
  */
 function readRows(file) {
   const rows = yaml.load(readFileSync(file, 'utf8'), { schema: EXPRESSION_SCHEMA });
-  return Array.isArray(rows) ? rows : [];
+  if (!Array.isArray(rows)) throw new Error('补丁层不是行数组：' + file);
+  return rows;
 }
 
 /**
@@ -453,10 +451,10 @@ function collectIds(row, into) {
  * 覆盖行找不到 id 时 `applyPatches` 只告警并跳过，等于"补丁悄悄失效"；DSH 升级改名后
  * 这正是最容易静默退化的地方（例如 webserver 改名 → loopback 固定与 openBrowser: false 失效）。
  *
- * @param {string[]} layers 宿主补丁层文件
+ * @param {any[]} hostRows 按 Base、Web 清单顺序解析的宿主补丁行
  * @returns {{ missingRows: string[], missingPackages: string[] }}
  */
-function validateReferences(layers) {
+function validateReferences(hostRows) {
   const closure=localPackageClosure(join(repoRoot,'packages/assistant-bundle'));
   const ownLayers=closure.packages.flatMap(row=>{const patch=row.manifest.dsh?.bundle?.patch;return (Array.isArray(patch) ? patch : typeof patch==='string' ? [patch]:[]).map(file=>join(row.source,file));});
   const bundleRows=ownLayers.flatMap(readRows);
@@ -475,7 +473,7 @@ function validateReferences(layers) {
   // Its real version, IDs and names are verified by profile-preflight after install.
   const catalog = JSON.parse(readFileSync(join(here,'plugin-catalog.json'),'utf8'));
   const known = new Set(catalog.nativeIm.map((/** @type {any} */ row) => row.id));
-  for (const file of layers) for (const row of readRows(file)) collectIds(row, known);
+  for (const row of hostRows) collectIds(row, known);
   const missingRows = overrides.filter((row) => !known.has(row.id) && !inserted.has(row.id)).map((row) => row.id);
 
   /** @type {string[]} */
@@ -497,10 +495,27 @@ function validateReferences(layers) {
   return { missingRows, missingPackages };
 }
 
+/**
+ * Match DSH app-boot/profile.ts bundlePatchFiles + bundlePatchPaths:
+ * the manifest, not a list of familiar filenames, selects the host rows.
+ * @param {string} dir @returns {string[]}
+ */
+function declaredLayers(dir) {
+  const patch = readPackageJson(join(dir, 'package.json'))?.dsh?.bundle?.patch;
+  const files = typeof patch === 'string' ? [patch] : patch;
+  if (!Array.isArray(files) || !files.length || !files.every(file => typeof file === 'string' && file)) {
+    throw new Error('无有效 dsh.bundle.patch 声明：' + dir);
+  }
+  return files.map(file => {
+    const path = join(dir, file);
+    if (!existsSync(path)) throw new Error('缺少 DSH Bundle 声明的补丁：' + path);
+    return path;
+  });
+}
+
 // 同树校验：dsh-web-app 与兄弟包 dsh-base 必须来自同一棵树（安装树或源码 worktree）。
 // 只做这一件事的 --print-web-app 分支不校验（它返回的是目录，调用方自己会再查）。
 const options = parseArgs(process.argv.slice(2));
-if(!options.printWebApp)generatePluginBundles({check:options.check});
 // --print-web-app：只解析"这一份 DSH"的安装树，供 install.sh 与校验共用同一份 DSH（reviewer #1）。
 if (options.printWebApp) {
   try {
@@ -528,18 +543,22 @@ function resolveWebApp(options) {
 
 /** @type {string} */
 let webApp;
-/** @type {{ baseDir: string }} */
-let installTree;
+/** @type {string[]} */
+let layers;
 try {
   webApp = resolveWebApp(options);
-  // 显式 --web-app 允许版本不一致（沿用原来的"警告后继续"），但**同树**不允许含糊：
+  // 安装与升级会传 --web-app；显式路径只指定位置，不能改变基线或生成另一版快照。
   // 源码树里兄弟目录叫 base，npm/pnpm 里叫 dsh-base，跨树链接会让快照与运行的 DSH 不是同一份。
   // 这里记下校验过的 baseDir：后面收集宿主 row 必须用它，不能再硬拼 "dsh-base"（源码树里叫 base）。
-  installTree = verifyInstallTree({
+  const installTree = verifyInstallTree({
     webAppDir: webApp,
-    expectedVersion: BASELINE_VERSION,
-    allowVersionMismatch: options.webApp !== undefined
+    expectedVersion: BASELINE_VERSION
   });
+  const webLayers = declaredLayers(webApp);
+  if (!webLayers.includes(join(webApp, 'presets', 'standard.patch.yml'))) {
+    throw new Error('当前 Web Bundle 未声明 standard preset');
+  }
+  layers = [...declaredLayers(installTree.baseDir), ...webLayers];
 } catch (error) {
   // 安装树定位/同树校验失败是配置问题，不该甩一屏栈：给一句人话 + 退出码即可。
   process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
@@ -558,17 +577,11 @@ const generated = [
   transform(source)
 ].join('\n');
 
-const layers = [
-  join(webApp, 'cordis.patch.yml'),
-  join(webApp, 'presets', 'standard.patch.yml'),
-  join(webApp, 'presets', 'ptc.patch.yml'),
-  join(webApp, 'presets', 'minimal.patch.yml'),
-  join(webApp, 'presets', 'cordis.patch.yml'),
-  // dsh-base 的目录名在源码树里是 base：用同树校验给出的真实路径，别硬拼。
-  join(installTree.baseDir, 'cordis.patch.yml')
-].filter((file) => existsSync(file));
 validateGenerated(generated);
-const { missingRows, missingPackages } = validateReferences(layers);
+// Parse every declared host layer before writing even a local plugin bundle.
+const hostRows = layers.flatMap(readRows);
+generatePluginBundles({check:options.check});
+const { missingRows, missingPackages } = validateReferences(hostRows);
 const missing = [...missingRows, ...missingPackages];
 
 if (missing.length > 0) {

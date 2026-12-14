@@ -22,4 +22,4 @@
 
 原版 `73c334b` 的 `packages/assistant-startup/client.js:788–795,836–848` 能向入口设置 POST 一个未绑定 Harness 会话 ID；旧 `packages/channel-core/src/index.js:904–947` 校验前一绑定、空闲根会话、工作区和角色后写入路由。当前 DSH IM 原生接回操作仅针对已有的助手 IM 会话：`/resume` 在本入口范围内选择；私聊话题中可用 `/topic restore` 接回同一私聊用户、同角色、同工作区且策略一致的会话。没有恢复从 Web 把尚未归属 IM 的任意 Harness 根会话接进来的功能。
 
-依据：DSH `bb6cdc3` 的 `packages/experimental/im/src/sessions.ts:242–267,387–393` 中，`ensure` 复用已有记录 ID 或按 key 生成宿主 ID，`bind` 先解析已托管的目标再替换绑定。把 Web 会话 ID 当作新的 key 并不能接回该会话。助手不通过改宿主记录或复制历史来模拟此效果。
+依据：DSH `3c8592f` 的 `packages/experimental/im/src/sessions.ts:242–267,387–393` 中，`ensure` 复用已有记录 ID 或按 key 生成宿主 ID，`bind` 先解析已托管的目标再替换绑定。把 Web 会话 ID 当作新的 key 并不能接回该会话。助手不通过改宿主记录或复制历史来模拟此效果。

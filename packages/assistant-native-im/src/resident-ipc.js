@@ -1,24 +1,31 @@
 import { randomUUID } from 'node:crypto';
+import { decodeBytes, transferMedia } from './resident-media.js';
+import { buttonFrame, replyFields } from './resident-interactions.js';
 
 /** @typedef {import('./resident-buffer.js').Account} Account */
 /** @typedef {ReturnType<typeof import('./resident-ingress.js').createResidentIngress>} Ingress */
+/** @typedef {ReturnType<typeof import('./resident-ingress.js').createQQIngressTrial>} QQTrial */
 /** @typedef {Parameters<Ingress['attach']>[1]} Endpoint */
 /** @typedef {ReturnType<Ingress['attach']>} Link */
 /** @typedef {import('node:child_process').ChildProcess | NodeJS.Process} Channel */
 /** @typedef {{value:any, error?:never} | {error:{published:'unknown'|'no',parts?:any[]},value?:never}} Reply */
 
-const protocol = 'dsh-resident/1';
+const protocol = 'dsh-resident/2';
 const maxBytes = 256 * 1024;
 const maxPending = 32;
-/** @type {WeakMap<Ingress,Set<string>>} */
+/** @type {WeakMap<Ingress|QQTrial,Set<string>>} */
 const boundGenerations=new WeakMap();
 const failure = (/** @type {'no'|'unknown'} */ published)=>Object.assign(
   Error(published==='no' ? 'Resident IPC did not dispatch' : 'Resident IPC outcome is unknown'),{published});
 
 const token = (/** @type {unknown} */ value)=>typeof value==='string' && value.length>0 && value.length<=512;
-const parts = (/** @type {any} */ value)=>Array.isArray(value) ? value.filter(x=>token(x?.id)).slice(0,64)
-  .map(({id,aliases,thread})=>({id,...(Array.isArray(aliases)?{aliases:aliases.filter(token).slice(0,64)}:{}),
-    ...(typeof thread==='string'?{thread}:{} )})) : [];
+const locator = (/** @type {unknown} */ value)=>typeof value==='string' && value.length<=1580 &&
+  /^r1\.[A-Za-z0-9_-]+$/u.test(value);
+const identifier = (/** @type {unknown} */ value)=>typeof value==='string' && token(value) &&
+  !/[\\/\u0000-\u001f\u007f]/u.test(value) && value.trim().length>0;
+const parts = (/** @type {any} */ value)=>Array.isArray(value) ? value.filter(x=>identifier(x?.id)).slice(0,64)
+  .map(({id,aliases,thread})=>({id,...(Array.isArray(aliases)?{aliases:aliases.filter(identifier).slice(0,64)}:{}),
+    ...(identifier(thread)?{thread}:{} )})) : [];
 
 /** Bounded, inherited child_process IPC, not an independently reachable
  * service. A lost reply is unknown; neither side retransmits requests.
@@ -97,7 +104,7 @@ function peer(channel,generation,receive,onClose,timeoutMs) {
       value=>reply(id,{value:value??null}),
       error=>{
         const known=parts(error?.parts);
-        return reply(id,{error:{published:!known.length && error?.published==='no'?'no':'unknown',parts:known}});
+        return reply(id,{error:{published:!error?.parts?.length && error?.published==='no'?'no':'unknown',parts:known}});
       }
     ).finally(()=>{inflight--;});
   }
@@ -122,18 +129,42 @@ function peer(channel,generation,receive,onClose,timeoutMs) {
   };
 }
 
-/** @param {any} target @param {any} input */
-function plainSend(target,input) {
-  if (!target || !token(target.chat?.id) || typeof input?.text!=='string' || input.file || input.album ||
-      input.buttons?.length || target.referrer || target.preview || input.quote || input.preview ||
+/**
+ * @param {string} bot @param {any} target @param {any} input
+ * @param {boolean} media @param {boolean} interactions @param {boolean} [decode] */
+function transferSend(bot,target,input,media,interactions,decode=false) {
+  const hasMedia=input?.file!==undefined || input?.album!==undefined;
+  if (!identifier(target?.chat?.id) || !input || (typeof input.text!=='string' && !(hasMedia && input.text===undefined)) ||
+      (hasMedia && !media) || target.preview!==undefined || input.preview!==undefined ||
+      (!interactions && ((input.buttons!==undefined && (!Array.isArray(input.buttons) || input.buttons.length)) ||
+        target.referrer!==undefined || input.quote!==undefined)) ||
       Object.keys(input).some(k=>!['text','file','album','buttons','signal','quote','preview'].includes(k)) ||
       Object.keys(target).some(k=>!['chat','thread','preview','referrer'].includes(k))) throw failure('no');
   const {id,type}=target.chat;
   if (!['group','direct'].includes(type)) throw failure('no');
   const thread=target.thread;
-  if (thread!==undefined && !token(thread) && !token(thread?.id)) throw failure('no');
-  return {target:{chat:{id,type},...(thread===undefined?{}:{thread:typeof thread==='string'?thread:{id:thread.id}})},
-    input:{text:input.text}};
+  const topic=typeof thread==='string' ? thread : thread?.id;
+  if (thread!==undefined && (!identifier(topic) || (media && (bot.startsWith('wecom:') ||
+      (bot.startsWith('discord:') && topic!==id))))) throw failure('no');
+  const reply=interactions ? replyFields(bot,id,topic,target.referrer,input) : {topic,fields:{}};
+  // The actual Telegram sender reads a string topic, not an inbound ThreadRef.
+  return {target:{chat:{id,type},...(reply.topic===undefined?{}:{thread:media || typeof thread==='string'?reply.topic:{id:reply.topic}})},
+    input:{text:input.text ?? '',...reply.fields,...(hasMedia ? transferMedia(bot,input,decode) : {})}};
+}
+
+// QQ can only answer a resident-issued route, never a bare chat. Keep
+// this wire projection separate from cards, generic quote and media modes.
+/** @param {any} target @param {any} input */
+function transferQQ(target,input) {
+  const route=target?.referrer?.qqPassiveV1;
+  const {id,type}=target?.chat ?? {};
+  if (!identifier(id) || !['direct','group'].includes(type) ||
+      typeof route!=='string' || !/^[0-9a-f-]{36}$/u.test(route) ||
+      Object.keys(target.referrer).length!==1 || Object.keys(target).some(k=>!['chat','referrer'].includes(k)) ||
+      !identifier(input?.operation) || input.operation.length>256 ||
+      typeof input.text!=='string' || !input.text.trim() || Buffer.byteLength(input.text)>1800 ||
+      Object.entries(input).some(([k,v])=>v!==undefined && !['text','operation','signal'].includes(k))) throw failure('no');
+  return {target:{chat:{id,type},referrer:{qqPassiveV1:route}},input:{text:input.text,operation:input.operation}};
 }
 
 /** Hold resident platform clients in the parent. The worker gets neither
@@ -141,8 +172,25 @@ function plainSend(target,input) {
  * @param {Ingress} ingress @param {string} generation
  * @param {import('node:child_process').ChildProcess} child @param {number} [timeoutMs] */
 export function bindResidentChild(ingress,generation,child,timeoutMs=30000) {
+  return bindPipe(ingress,generation,child,timeoutMs,false);
+}
+
+/** Not an eligible production inventory. Both sides opt into this
+ * separate QQ-only trial; do not widen bindResidentChild.
+ * @param {QQTrial} ingress @param {string} generation
+ * @param {import('node:child_process').ChildProcess} child @param {number} [timeoutMs] */
+export function bindQQTrialChild(ingress,generation,child,timeoutMs=30000) {
+  return bindPipe(ingress,generation,child,timeoutMs,true);
+}
+
+/** @param {Ingress|QQTrial} ingress @param {string} generation
+ * @param {import('node:child_process').ChildProcess} child @param {number} timeoutMs @param {boolean} qq */
+function bindPipe(ingress,generation,child,timeoutMs,qq) {
   const {accounts,payloadMode}=ingress.snapshot();
-  if (payloadMode!=='text-only' || accounts.length>maxPending) throw failure('no');
+  const interactions=payloadMode==='bounded-interactions';
+  const media=payloadMode==='bounded-media' || interactions;
+  if (accounts.length>maxPending || (qq ? payloadMode!=='qq-passive-trial' ||
+      accounts.some(a=>!/^qq:[0-9]+$/u.test(a.bot)) : payloadMode!=='text-only' && !media)) throw failure('no');
   const used=boundGenerations.get(ingress) ?? new Set();
   if (used.size>=4096 || used.has(generation)) throw failure('no');
   used.add(generation);
@@ -159,7 +207,7 @@ export function bindResidentChild(ingress,generation,child,timeoutMs=30000) {
         account,
         ready:()=>link.alive() && active.get(account.bot)?.key===key,
         async accept(frame) {
-          if (frame.button || frame.attachments?.length) throw failure('no');
+          if ((frame.button && !interactions) || (frame.attachments?.length && !media)) throw failure('no');
           return await link.call('accept',{bot:account.bot,key,frame});
         },
         async status(value) {
@@ -167,19 +215,23 @@ export function bindResidentChild(ingress,generation,child,timeoutMs=30000) {
         }
       });
       active.set(account.bot,{link:port,key});
-      return true;
+      return payloadMode;
     }
     const owned=active.get(body.bot);
     if (!owned || owned.key!==body.key) throw failure('no');
     if (cmd==='send') {
-      const {target,input}=plainSend(body.target,body.input);
+      const {target,input}=qq ? transferQQ(body.target,body.input) :
+        transferSend(body.bot,body.target,body.input,media,interactions,true);
       const published=await owned.link.send(target,input);
       const receipt=parts(published);
-      if (!receipt.length || receipt.length!==published.length) {
+      if (!receipt.length || receipt.length!==published.length ||
+          ('album' in input && input.album && (receipt.length!==input.album.length || new Set(receipt.map(p=>p.id)).size!==receipt.length))) {
+        if (qq) ingress.invalidate(generation);
         throw Object.assign(failure('unknown'),{parts:receipt});
       }
       return receipt;
     }
+    if (cmd==='resource' && media && locator(body.id)) return owned.link.readResource(body.id);
     if (cmd==='stop') {
       await owned.link.stop();
       active.delete(body.bot);
@@ -206,8 +258,21 @@ export function bindResidentChild(ingress,generation,child,timeoutMs=30000) {
  * @param {NodeJS.Process} channel @param {string} generation
  * @param {Account[]} accounts @param {number} [timeoutMs] */
 export function residentWorkerPort(channel,generation,accounts,timeoutMs=30000) {
+  return workerPipe(channel,generation,accounts,timeoutMs,false);
+}
+
+/** @param {NodeJS.Process} channel @param {string} generation
+ * @param {Account[]} accounts @param {number} [timeoutMs] */
+export function residentQQTrialPort(channel,generation,accounts,timeoutMs=30000) {
+  if (!accounts.length || accounts.some(a=>!/^qq:[0-9]+$/u.test(a.bot))) throw failure('no');
+  return workerPipe(channel,generation,accounts,timeoutMs,true);
+}
+
+/** @param {NodeJS.Process} channel @param {string} generation
+ * @param {Account[]} accounts @param {number} timeoutMs @param {boolean} qq */
+function workerPipe(channel,generation,accounts,timeoutMs,qq) {
   const inventory=accounts.map(({bot,source,revision})=>Object.freeze({bot,source,revision}));
-  /** @type {Map<string,{endpoint:Endpoint,key:string}>} */
+  /** @type {Map<string,{endpoint:Endpoint,key:string,media:boolean,interactions:boolean}>} */
   const local=new Map();
   const ipc=peer(channel,generation,async(cmd,body)=>{
     const bound=local.get(body?.bot);
@@ -217,7 +282,13 @@ export function residentWorkerPort(channel,generation,accounts,timeoutMs=30000) 
       await bound.endpoint.status?.(body.value);
       return true;
     }
-    if (cmd==='accept' && bound.endpoint.ready() && !body.frame?.button && !body.frame?.attachments?.length) {
+    if (cmd==='accept' && bound.endpoint.ready()) {
+      if (body.frame?.button) {
+        if (!bound.interactions) throw failure('no');
+        return await bound.endpoint.accept(buttonFrame(body.bot,body.frame));
+      }
+      if (body.frame?.attachments?.length && (!bound.media || body.bot.startsWith('wecom:') ||
+          body.frame.attachments.some((/** @type {any} */ item)=>!locator(item.id)))) throw failure('no');
       return await bound.endpoint.accept(body.frame);
     }
     throw failure('no');
@@ -227,23 +298,36 @@ export function residentWorkerPort(channel,generation,accounts,timeoutMs=30000) 
   },timeoutMs);
   return {
     close:ipc.close,
-    snapshot:()=>({accounts:inventory.slice()}),
+    snapshot:()=>({accounts:inventory.slice(),preparedBytes:true}),
     /** @param {string} owner @param {Endpoint} endpoint @returns {Promise<Link>} */
     async attach(owner,endpoint) {
       const {bot,source,revision}=endpoint.account;
       if (owner!==generation || local.has(bot) || !inventory.some(x=>x.bot===bot &&
           x.source===source && x.revision===revision)) throw failure('no');
       const key=randomUUID();
-      local.set(bot,{key,endpoint});
-      try {if (await ipc.call('attach',{bot,source,revision,key})!==true) throw failure('unknown');}
-      catch (error) {local.delete(bot);throw error;}
+      const current={key,endpoint,media:false,interactions:false};
+      local.set(bot,current);
+      try {
+        const mode=await ipc.call('attach',{bot,source,revision,key});
+        current.interactions=mode==='bounded-interactions';
+        current.media=mode==='bounded-media' || current.interactions;
+        if (qq ? mode!=='qq-passive-trial' : mode!=='text-only' && !current.media) throw failure('unknown');
+      } catch (error) {local.delete(bot);throw error;}
       return {
+        interactions:current.interactions,
         async send(target,input) {
           if (local.get(bot)?.key!==key || !endpoint.ready()) throw failure('no');
           input?.signal?.throwIfAborted();
-          return await ipc.call('send',{bot,key,...plainSend(target,input)});
+          const request=qq ? transferQQ(target,input) : transferSend(bot,target,input,current.media,current.interactions);
+          return await ipc.call('send',{bot,key,...request});
         },
-        async readResource() {throw failure('no');},
+        async readResource(id) {
+          if (!current.media || !locator(id) || bot.startsWith('wecom:') ||
+              local.get(bot)?.key!==key || !endpoint.ready()) throw failure('no');
+          const result=await ipc.call('resource',{bot,key,id});
+          if (result===null) return;
+          return {body:decodeBytes(result.bytes),mime:result.mime};
+        },
         async stop() {
           if (local.get(bot)?.key!==key) return;
           try {await ipc.call('stop',{bot,key});} finally {local.delete(bot);}

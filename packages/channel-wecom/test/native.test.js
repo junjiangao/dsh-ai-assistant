@@ -41,6 +41,7 @@ function botFixture(appId, previews, options = {}, respond = () => 0) {
 it('each native smart bot subscribes with its own credential and reports only confirmed sends', async t => {
   const a = botFixture('one'), b = botFixture('two');
   t.after(() => Promise.all([a.client.stop(), b.client.stop()]));
+  assert.equal(a.client.residentFileUpload,true);
   await Promise.all([a.connect(), b.connect()]);
   assert.deepEqual(a.frames[0].body, { bot_id: 'one', secret: 'fixture-one' });
   assert.deepEqual(b.frames[0].body, { bot_id: 'two', secret: 'fixture-two' });
@@ -87,6 +88,7 @@ it('encrypted callback on loopback ACKs only after native intake; application mo
   t.after(() => client.stop());
   await client.start();
   assert.deepEqual(states, ['online']);
+  assert.equal(client.residentFileUpload,true);
   function callback(id) {
     const { encrypt, msgSignature } = encryptMessage({ encodingAESKey, receiveId: 'ww-corp',
       message: buildXml({ FromUserName: 'alice', AgentID: '1000002', MsgId: id, MsgType: 'text', Content: 'hello' }) });
@@ -161,6 +163,7 @@ it('本机桥接 JSON 仅在原生接收完成后确认，按原 chat 回传文�
   });
   t.after(() => client.stop());
   await client.start();
+  assert.equal(client.residentFileUpload,false);
   const req = Object.assign(new EventEmitter(), {
     method:'POST', url:'/bridge/inbound', socket:{remoteAddress:'127.0.0.1'}, headers:{'x-bridge-key':'fixture'}
   });

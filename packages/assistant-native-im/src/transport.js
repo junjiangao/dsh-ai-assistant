@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, h, normalize } from '@deepseek-ai/cordis-plugin-im-core';
+import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, h, normalize, splitDirectives } from '@deepseek-ai/cordis-plugin-im-core';
 import z from '@deepseek-ai/schemastery';
 import { resourceReferences } from './resource-reference.js';
 
@@ -128,8 +128,13 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
           if (!this.isActive || this.status === Status.DISCONNECT) return;
           if (state === 'online') this.online(); else this.status=Status.RECONNECT;
         }});
+      // The prototype IPC worker has no bot credential. Its routes have
+      // already been sealed in the parent, which checks scope on every read.
+      this.residentResources=config.externalTransport===true && this.transport.preparedBytes===true &&
+        ['telegram','discord'].includes(platform);
       this.defineInternalRoute('/assistant-assets/:opaque', async request => {
-        const id = this.stableResources?.open(request.params.opaque) ?? this.resources.get(request.params.opaque);
+        const id = this.residentResources ? request.params.opaque :
+          this.stableResources?.open(request.params.opaque) ?? this.resources.get(request.params.opaque);
         const result = id === undefined ? undefined : await this.transport.readResource?.(id);
         if (!result) return new Response(null,{status:404});
         return result instanceof Response ? result
@@ -181,7 +186,7 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
       const elements = input.text?.trim() ? [h.text(input.text)] : [];
       for (const item of input.attachments ?? []) {
         if (!Object.hasOwn(media,item.kind) || typeof item.id !== 'string' || !item.id) continue;
-        const stable=this.stableResources?.seal(item.id);
+        const stable=this.residentResources ? item.id : this.stableResources?.seal(item.id);
         const key=stable ?? randomUUID();
         if(!stable) {
           this.resources.set(key,item.id);
@@ -218,6 +223,12 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
         const files = [];
         for (const item of payload.album ?? (payload.file ? [payload.file] : [])) {
           if (!item.bytes) throw new PlatformError('invalid','Missing prepared attachment',{published:'no'});
+          if (this.transport.preparedBytes===true) {
+            // The external resident owns staging. Do not give the IPC
+            // worker any path-taking operation on the parent filesystem.
+            files.push({bytes:item.bytes,name:item.name,kind:item.kind,...(item.caption ? {caption:item.caption} : {})});
+            continue;
+          }
           dir ??= await mkdtemp(join(tmpdir(),'dsh-im-out-'));
           const name = basename(String(item.name || 'attachment')).replace(/[\\/]/gu,'_');
           const path = join(dir,'staged-'+files.length+'-'+(name === '.' || name === '..' ? 'attachment' : name));
@@ -226,6 +237,8 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
         }
         sendContext.options?.signal?.throwIfAborted();
         const receipts=partsOf(await this.transport.send(target,{text:payload.text,quote:sendContext.quote,
+          ...(platform==='qq' && this.transport.preparedBytes===true ?
+            {operation:sendContext.options?.idempotencyKey} : {}),
           ...(payload.album ? {album:files} : {file:files[0]}),
           ...(payload.buttons ? {buttons:payload.buttons} : {}), signal:sendContext.options?.signal}));
         if (!receipts.length) throw new PlatformError('fatal','Platform did not confirm publication');
@@ -248,6 +261,19 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
     async publishNative(target,content,options) {
       /** @param {any[]} parts */
       const expand = parts => parts.flatMap(item => [item,...(item.raw?.assistantParts ?? [])]);
+      if (this.transport.preparedBytes===true) {
+        // A trailing card may share a logical message with earlier media
+        // drafts. Reject the whole operation before sending the first file.
+        const root=normalize(splitDirectives(content).content);
+        /** @param {any} node @param {string[]} types @returns {boolean} */
+        const has=(node,types)=>types.includes(node.type) || node.children.some((/** @type {any} */ child)=>has(child,types));
+        const controls=has(root,['button','button-group']);
+        if ((platform==='qq' && (has(root,Object.keys(media)) || !options?.idempotencyKey)) ||
+            (this.transport.interactions!==true && (controls || has(root,['quote']))) ||
+            (controls && (!buttons || has(root,Object.keys(media))))) {
+          throw new PlatformError('invalid','Unsupported resident interaction',{published:'no'});
+        }
+      }
       try {
         const result=await super.send(target,content,options);
         result.handle.parts=expand(result.handle.parts);

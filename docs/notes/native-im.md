@@ -9,7 +9,7 @@ DSH 的 `access.users` 限发送者，`access.chats` 限聊天。两项同时生
 Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发送者、聊天、话题、角色与工作区。会话隔离不等于操作系统或文件权限隔离；不同信任范围仍应分开配置机器人，需隔离主机文件和凭据时分别部署。工具权限和审批由 DSH 处理，Assistant 只把可归属的提问与审批送回原聊天，不通过聊天提升权限。
 
 - **扫码**：平台支持时，在 DSH 添加机器人时选仅允许扫码者，核对平台报告的账号、可写范围和调度设置。
-- **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
+- **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
 
 ## 在本机首次创建受限机器人
 
@@ -68,9 +68,10 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 
 - 原生 Web 配置默认 `output: "none"`，由模型调用 `im_reply`、`im_send` 或 `im_send_file` 发送；没有单独的终稿开关。若仅在 Web 看到答复，先核对调度、可写范围与实际发送工具调用。
 - 示例中的 `assistant-final` 是可选的[终稿输出器](../../packages/assistant-native-im/src/index.js)。只处理本轮实际认领、仍有可写绑定的原聊天。混合输入、单独的 Web 回合及无法确定来源的输出不额外转发。原生发送工具确认成功时不重复转发；明确未送达时可回传终稿（不会替发送文件工具重发附件）。部分送达或回执未知只发简短核对提示，不补发原文。
-- 聊天中的会话选择和延续使用 DSH 托管会话；`/sessions`、`/resume`、`/new` 和 `/stop` 只作用于当前入口范围。常用命令包括 `/model`、`/think`、`/task`、`/display`、`/input`、`/retry`、`/notify`。命令可用性受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/im-session-commands/src/config.ts)约束。全局通知目标与维护命令要求明确配置 DSH 原生管理员，不把已准入等同管理员。
+- 聊天中的会话选择和延续使用 DSH 托管会话；`/sessions`、`/resume`、`/new` 和 `/stop` 只作用于当前入口范围。常用命令包括 `/model`、`/think`、`/task`、`/display`、`/input`、`/retry`、`/notify`。命令可用性受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/im-session-commands/src/config.ts)约束。全局通知目标与维护命令要求明确配置 DSH 原生管理员，不把已准入等同管理员。
 - Telegram 的 `/model`、`/think` 和 `/sessions [数量]` 保留文字回复，另发当前会话的选择卡，每页最多 8 项。仅原发起人可在原话题内使用；翻页不延长 5 分钟有效期。切换会话或重启后重新查询。选中会话时按完整 ID 接回，不依赖后续列表的序号；没有卡片时仍可用 `/model <模型>`、`/think <档位>` 或 `/resume <会话 ID>`。
 - 原入口用 `/answer <编号> <选项>` 或 `/skip <编号|all>` 回应，Telegram、Discord 可发原生按钮。确认针对原账号、原话题、原发起人和本次请求；送达未知不能当成同意。服务重启后普通审批卡不恢复授权。
+- 不带编号的 `/skip` 及 `/skip all` 仅处理 DSH 在同一聊天中先于该命令记录的请求。旧命令重投或缺少序号时请显式指定编号。此检查只证明 DSH 的入库顺序，不等同于平台在离线期间的发送顺序。提问卡撤回后才到的发送回执不能重新创建答复入口。
 - `/delivery status` 查看 Assistant 自己的终稿；只续发未尝试或 DSH 明确未发出的分段。Telegram 长终稿由宿主逐段发布；`/delivery resolve <核对码> <段号> received|discard` 只结算当前入口的待核对段，不触发发送。任务另用 `/task status`、`/task retry`，已确认的分段不会重复补发。
 - 在「设置 → 个人助手 → 消息展示」可以按当前原生聊天/话题修改展示、使用量和输入方式；此处不修改准入、凭据或模型权限。
 - Telegram 的流式草稿、编辑与状态由原话题内的显示策略控制；企微智能机器人可选 `options.streaming: status|stream`，且受平台被动回复窗口约束。其他回复仍由 DSH 原生发布确认。跨重启不继续旧预览。
@@ -79,5 +80,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 ## 语音转写
 
 `full` 中的 `assistant_transcribe_voice({id: "#12.1"})` 按需读取 **当前回合已认领的 IM 语音附件**。用实际的附件标签，不传任意路径。默认只按需转写；给 `assistant-stt` 行设置 `config.automatic: true` 后可在已准入且选中入站时附上转写，失败保留原附件并说明原因。
+
+DSH 的 `maxInputBytes` 也限制包含转写和触发消息的整份投递。自动转写先去掉可省略的重复文本；仍放不下时不截断转写作为指令，而是保留原消息与附件引用，可写入口会收到超限说明。`/queue`、`/steer` 和带附件的 `/plan` 在命令回复中说明。不会因提示送达未知而再次提交语音。
 
 需另行装配 DSH 的 `@deepseek-ai/dsh-experimental-voice-input-bundle` 和可用的 `speechToText` 提供方。本地提供方优先；云端转写需在 DSH 中显式选定云提供方，并设置 `assistant-stt` 行的 `config.allowCloud: true`。标准 PCM16 单声道 16 kHz WAV 可直接使用；Ogg、AMR 等需在服务的 `PATH` 中提供 `ffmpeg`。可显式注册 HTTP 或本机命令为 DSH 语音提供方，不自动回退。官方 voice input bundle 的默认 auto 顺序可先选到云提供方；需要本机转写时显式选择对应本机 provider。

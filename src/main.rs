@@ -89,6 +89,10 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?).map(|allow| if allow { 0 } else { 1 }),
+        Some("__native-writer-admit") if args.len() == 3 && args[1] == "--home" && !args[2].is_empty() => {
+            upgrade_transaction::admit_native_writer(Path::new(&args[2])).map(|()| 0)
+        }
+        Some("__native-handover") => upgrade_transaction::native_handover::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
         Some("__upgrade-commit") => upgrade_transaction::commit(&args[1..]).map(|()| 0),
@@ -138,9 +142,14 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 (None, None, args[1..].to_vec())
             };
             let rest = rest_owned.as_slice();
-            let home = home_dir(rest)?;
+            let home = deployment_home(rest)?;
             let is_help = has_flag(rest, "--help") || has_flag(rest, "-h");
             let is_dry_or_help = has_flag(rest, "--dry-run") || is_help;
+            // Keep the same lock across cache bootstrap, installation and
+            // recording the active release. An initial read is not a lease.
+            let _install_guard = (command == "install" && !is_dry_or_help)
+                .then(|| upgrade_transaction::UpgradeLock::for_install(&home))
+                .transpose()?;
             let install_uses_existing_source = ["--local", "--offline", "--link"]
                 .iter()
                 .any(|flag| has_flag(rest, flag));
@@ -175,6 +184,13 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             } else {
                 match repo_root(repo.as_deref(), &home)? {
                     Some(root) => root,
+                    None if command == "install" && is_help => {
+                        println!("用法：dsh-assistant install [--home <目录>] [--channel stable|dev] [--pin <版本>] [--local|--offline|--link] [--dry-run] [--no-systemd] [--start]");
+                        return Ok(0);
+                    }
+                    None if command == "install" && is_dry_or_help => {
+                        return Err("没有本地 checkout，安装预检不会下载或创建仓库；请用 --repo 指定项目路径".into());
+                    }
                     // 没有本地 checkout 时只有 install 能给出明确参数提示或尝试自举。
                     None if command == "install" => {
                         skip_repo_sync = true;
@@ -237,7 +253,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         return Err(upgrade_target::refuse_online());
     }
     if let Some(plan) = &expected { upgrade_target::verify_maintenance(plan)?; }
-    let home = home_dir(&forwarded)?;
+    let home = deployment_home(&forwarded)?;
     let dry_run = has_flag(&forwarded, "--dry-run");
     if has_flag(raw_args, "--check-target") && !dry_run {
         return Err("--check-target 只能配合 --dry-run 使用".into());
@@ -269,6 +285,11 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
     if is_recover {
         upgrade_transaction::validate_recovery_args(raw_args)?;
+    }
+    if dry_run && (sync || to_version.is_some()) {
+        // No lock file or download just to reject a blocked IM confirmation.
+        // The real execution path repeats this check under the instance lock.
+        upgrade_transaction::require_clear_transaction(&home)?;
     }
     let guard = (!is_dry_or_help)
         .then(|| upgrade_transaction::UpgradeLock::acquire(&home, is_recover && upgrade_transaction::automatic_recovery()))
@@ -420,7 +441,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             }
             candidate = guard.as_ref().map(|guard| guard.stage()).transpose()?;
             let sync_home = candidate.as_ref().map_or(home.as_path(), |candidate| candidate.root());
-            if use_stable_release {
+            let staged = if use_stable_release {
                 sync_release_with_dsh_gate(
                     sync_home, &effective_url, to_version.as_deref(), dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
@@ -433,7 +454,11 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                     sync_home, &effective_url, &effective_ref, dsh_bin_arg.as_deref(),
                     no_upgrade_dsh, expected.as_ref(),
                 )
+            }?;
+            if let Some(candidate) = candidate.as_mut() {
+                candidate.bind_install(synced_release.as_ref(), expected.as_ref())?;
             }
+            Ok(staged)
         })();
         match sync_result {
             Ok(root) => root,
@@ -798,6 +823,18 @@ fn flag_value(args: &[OsString], flag: &str) -> Option<OsString> {
 
 fn has_flag(args: &[OsString], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
+}
+
+// A forwarded deployment script takes the last --home, whereas flag_value
+// reads the first. Resolve exactly one root before acquiring any lock.
+fn deployment_home(args: &[OsString]) -> Result<PathBuf, String> {
+    let count = args.iter().filter(|arg| {
+        *arg == "--home" || arg.to_str().is_some_and(|s| s.starts_with("--home="))
+    }).count();
+    if count > 1 || (count == 1 && flag_value(args, "--home").is_none()) {
+        return Err("--home 只能指定一个非空数据根".into());
+    }
+    home_dir(args)
 }
 
 /// 数据根：--home → ASSISTANT_HOME → ~/.dsh-assistant（与 deploy/install.sh 同源）。
