@@ -55,7 +55,7 @@ export async function composeHost(directory, stage, seed, generation) {
       return next(name, context)
     },
   })
-  const { ctx, home, dispose } = await installed(directory, stage, seed, async () => {
+  const { ctx, home, admission, dispose } = await installed(directory, stage, seed, async () => {
     residentBuild = (await import(url(join(native, 'resident-ingress.js')))).residentBuild
   })
   const reply = generation === 'old' ? 'first-response' : 'second-response'
@@ -73,7 +73,7 @@ export async function composeHost(directory, stage, seed, generation) {
     assert.deepEqual(rows.map(row => row.origin.key).sort(), ['telegram:1|before-transfer', 'telegram:1|during-transfer'])
   }
   return {
-    ctx, reply, client: () => client,
+    ctx, reply, admission, client: () => client,
     checkAdmission: () => checkAdmission(ctx),
     async receive(frame) {
       assert.equal(client.ready(), true)

@@ -40,6 +40,7 @@ export async function compose(directory, transport, seed = false, generation = '
   if (transport.module) {
     const { composeHost } = await import(transport.module)
     const app = await composeHost(directory, transport.stage, seed, generation)
+    if (!seed) assert.ok(app.admission?.held && app.admission.connectorHeld)
     const model = new ScriptedModel()
     model.reply = app.reply
     model.resolveModel = async (provider, id) => ({ provider, id, name: id, context: { contextWindow: 128_000 } })
@@ -138,20 +139,22 @@ export async function seed(transport) {
 }
 
 export async function boot({ mode, directory, generation }, transport, identity) {
-  const { ctx, model, client, dispose, receive, confirmed, checkAdmission } = await compose(directory, transport, false, generation)
+  const { ctx, model, client, dispose, receive, confirmed, checkAdmission, admission } = await compose(directory, transport, false, generation)
   const isolated = mode === 'prepare'
   assert.equal(process.connected === true, !isolated)
   let agent, dispatch, connector, opened = false
   function fence() {
+    if (admission) return admission.fence()
     connector = ctx.imConnector.tryHoldConfiguration()
     dispatch = ctx.im.holdDispatchForHandover()
-    agent = !opened && transport.module ? ctx.profileAdmission.token : ctx.agents.tryHoldAgentAdmission()
+    agent = ctx.agents.tryHoldAgentAdmission()
     for (const token of [agent, dispatch, connector]) assert.equal(typeof token, 'symbol')
     assert.equal(ctx.imConnector.isConfigurationHeld(connector), true)
     return true
   }
   async function settle() {
     await checkAdmission?.()
+    if (admission) return admission.settle()
     return ctx.imConnector.isConfigurationHeld(connector) &&
       await ctx.im.waitHeldDispatch(dispatch) && ctx.im.trySealHeldImWork(dispatch)
   }
@@ -174,7 +177,8 @@ export async function boot({ mode, directory, generation }, transport, identity)
     }
     return { sessionId, inputs }
   }
-  fence()
+  if (transport.module) assert.equal(await admission.settle(), true)
+  else fence()
   const rows = ctx.imConnector.list()
   assert.equal(rows.length, isolated ? 0 : 1)
   if (!isolated) {
@@ -189,7 +193,7 @@ export async function boot({ mode, directory, generation }, transport, identity)
       }
       if (operation === 'history') {
         assert.equal(model.requests.length, 0)
-        assert.equal(ctx.imConnector.isConfigurationHeld(connector), true)
+        assert.equal(admission ? admission.connectorHeld : ctx.imConnector.isConfigurationHeld(connector), true)
         return process.send(await history())
       }
       assert.equal(operation, 'accept')
@@ -215,11 +219,18 @@ export async function boot({ mode, directory, generation }, transport, identity)
   return {
     ...identity, ctx, barrier: true, externalTransport: true,
     revision: id => rows[0]?.id === id ? 'fixture' : undefined,
-    get held() { return Boolean(agent && dispatch) },
-    get connectorHeld() { return connector === undefined ? ctx.imConnector.isConfigurationHeld() : ctx.imConnector.isConfigurationHeld(connector) },
+    get held() { return admission ? admission.held : Boolean(agent && dispatch) },
+    get connectorHeld() {
+      if (admission) return admission.connectorHeld
+      return connector === undefined ? ctx.imConnector.isConfigurationHeld() : ctx.imConnector.isConfigurationHeld(connector)
+    },
     async probe() { return isolated && model.requests.length === 0 && await settle() },
     fence, settle,
     async open() {
+      if (admission) {
+        opened = admission.open()
+        return opened
+      }
       assert.equal(ctx.agents.releaseAgentAdmission(agent), true)
       assert.equal(ctx.imConnector.releaseConfiguration(connector), true)
       assert.equal(ctx.im.releaseHeldDispatch(dispatch), true)

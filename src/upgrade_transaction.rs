@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod native_handover;
 mod install_intent;
+pub(crate) mod release_inputs;
 
 const TRANSACTION_ENV: &str = "DSH_ASSISTANT_UPGRADE_TRANSACTION";
 const NATIVE_HANDOVER: &str = "native-handover.json";
@@ -33,6 +34,7 @@ pub struct UpgradeLock {
     home: PathBuf,
     journal: PathBuf,
     _lock: File,
+    inherited: bool,
 }
 
 impl UpgradeLock {
@@ -71,7 +73,7 @@ impl UpgradeLock {
         }
         let home = home.canonicalize().map_err(|error| error.to_string())?;
         let journal = home.join("run/upgrade-transaction");
-        Ok(Self { home, journal, _lock: lock })
+        Ok(Self { home, journal, _lock: lock, inherited: inherit })
     }
 
     /// host.pid is normally enough, but is vacant between two native owners.
@@ -129,7 +131,7 @@ impl UpgradeLock {
         outcome
     }
 
-    pub fn stage(&self) -> Result<Candidate, String> {
+    pub fn stage(&self) -> Result<Candidate<'_>, String> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
         let releases = self.home.join("assistant-releases");
         fs::create_dir_all(&releases).map_err(|error| format!("无法建立助手升级暂存目录：{error}"))?;
@@ -137,7 +139,7 @@ impl UpgradeLock {
         DirBuilder::new().mode(0o700).create(&dir)
             .map_err(|error| format!("无法准备候选助手：{error}"))?;
         sync_directory(&releases)?;
-        Ok(Candidate { dir, home: self.home.clone(), journal: self.journal.clone(), intent: Value::Null })
+        Ok(Candidate { dir, guard: self, intent: Value::Null })
     }
 }
 
@@ -253,28 +255,34 @@ fn authorized_start(journal: &Path) -> Result<(), String> {
     result
 }
 
-pub struct Candidate {
+// A stage cannot outlive the exact lock that prepared it. Matching home
+// paths after a later acquisition do not convey the earlier authority.
+pub struct Candidate<'a> {
     dir: PathBuf,
-    home: PathBuf,
-    journal: PathBuf,
+    guard: &'a UpgradeLock,
     intent: Value,
 }
 
-impl Candidate {
+impl Candidate<'_> {
     pub fn root(&self) -> &Path { &self.dir }
 
     pub fn bind_install(&mut self, release: Option<&channel::ReleaseBundle>, expected: Option<&Value>) -> Result<(), String> {
-        self.intent = install_intent::capture(&self.home, &self.dir.join("repo"), release, expected)?;
+        self.intent = Value::Null;
+        let mut intent = install_intent::capture(&self.guard.home, &self.dir.join("repo"), release, expected)?;
+        if release.is_some() && !self.guard.inherited {
+            intent["preparedProfile"] = release_inputs::prepare(self, &intent)?;
+        }
+        self.intent = intent;
         Ok(())
     }
 }
 
-impl Drop for Candidate {
+impl Drop for Candidate<'_> {
     fn drop(&mut self) {
         // Never remove a committed candidate (used by the live Profile/unit) or a
         // candidate an interrupted transaction may still need for recovery.
-        if !self.journal.exists()
-            && fs::read_link(self.home.join("repo")).ok().as_deref() != Some(self.dir.join("repo").as_path())
+        if !self.guard.journal.exists()
+            && fs::read_link(self.guard.home.join("repo")).ok().as_deref() != Some(self.dir.join("repo").as_path())
         {
             let _ = fs::remove_dir_all(&self.dir);
         }

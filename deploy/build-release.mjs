@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
+/** @type {string[]} */
+const profileFiles = JSON.parse(readFileSync(join(here, 'release-profile-inputs.json'), 'utf8'));
 
 /**
  * @typedef {object} BuildOptions
@@ -167,6 +169,12 @@ export function buildRelease(options) {
   );
 
   const tarballSha256 = sha256File(tarballPath);
+  // Measure the actual archived files, not a checkout that may have
+  // changed since packing. The Rust reader owns the same fixed allowlist.
+  const files = Object.fromEntries(profileFiles.map(name => {
+    const bytes = execFileSync('tar', ['-xOzf', tarballPath, prefix + '/' + name]);
+    return [name, createHash('sha256').update(bytes).digest('hex')];
+  }));
   /** @type {Array<{ name: string, sha256: string, os: string | null, arch: string | null }>} */
   const cliEntries = [];
   /** @type {string[]} */
@@ -193,6 +201,7 @@ export function buildRelease(options) {
     commit,
     dshBaseline,
     dshChannel: dshDistTag(dshBaseline),
+    profileInputs: { schema: 1, files },
     engines: {
       node: pkg.engines?.node ?? '^24.22.3 || >=26.13.1',
       npm: pkg.engines?.npm ?? '>=12',

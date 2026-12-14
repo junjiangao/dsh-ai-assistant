@@ -37,12 +37,18 @@ pub(super) fn capture(
     };
     if let Some(plan) = expected { target.verify(plan)?; }
     require(repo.canonicalize().as_deref().ok() == Some(repo))?;
-    Ok(json!({
+    let mut intent = json!({
         "schema":1, "mode":"maintenance", "candidateRepo":repo, "candidate":source(repo)?,
         "previous":source(&home.join("repo"))?, "dshPin":target.pin,
         "previousManifest":manifest(&home.join(super::PROFILE))?,
         "commit":target.commit(), "release":release.map(super::release_journal_fields)
-    }))
+    });
+    if let Some(bundle) = release {
+        if let Some(inputs) = bundle.verified_inputs(repo)? {
+            intent["profileInputs"] = inputs.clone();
+        }
+    }
+    Ok(intent)
 }
 
 // Compare the pre-script request, pre-stop checkpoint and actual pointers.
@@ -71,6 +77,9 @@ pub(super) fn verify(home: &Path, journal: &Path, state: Option<&Value>) -> Resu
         // optional legacy pin is not part of the artifact or operator policy.
         require(fixed.is_object() && ["tag", "sha256", "commit"].iter()
             .all(|key| fixed[*key] == release[*key]))?;
+        if let Some(inputs) = intent.get("profileInputs") {
+            super::release_inputs::verify(candidate, inputs)?;
+        }
         &fixed["commit"]
     } else {
         require(intent["release"].is_null() && intent["commit"].is_string()

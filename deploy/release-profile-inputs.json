@@ -1,0 +1,20 @@
+[
+  "deploy/install.sh",
+  "deploy/upgrade.sh",
+  "deploy/gen-preset.mjs",
+  "deploy/profile-bundles.mjs",
+  "deploy/profile-preflight.mjs",
+  "deploy/upgrade-lib.mjs",
+  "deploy/local-packages.mjs",
+  "packages/assistant-runtime/src/state-files.js",
+  "packages/assistant-core-bundle/package.json",
+  "packages/assistant-core-bundle/cordis.patch.yml",
+  "packages/assistant-core-bundle/generated/preset-standard.patch.yml",
+  "packages/assistant-bundle/package.json",
+  "packages/assistant-bundle/cordis.patch.yml",
+  "packages/assistant-startup/package.json",
+  "packages/assistant-startup/src/index.js",
+  "packages/assistant-native-im/package.json",
+  "packages/assistant-native-im/src/index.js",
+  "packages/assistant-native-im/src/transport.js"
+]

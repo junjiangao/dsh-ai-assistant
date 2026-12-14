@@ -48,8 +48,24 @@ try {
   await supervisor.claim(from);
   await supervisor.open('old');
   await ingress.resumeVerified('old',()=>true);
-  const result=await handover({ingress,checkpoint,from,to,supervisor:{
+  const result=await handover({ingress,from,to,checkpoint:{
+    async write(frame) {
+      if (scenario==='released-early' && frame.phase==='pausing') {
+        // Orderly exit after the last snapshot, before Rust checks the lease.
+        assert.equal(await supervisor.fence('old'),true);
+        assert.equal((await supervisor.settle('old')).settled,true);
+        assert.equal(await supervisor.release('old'),true);
+      }
+      return checkpoint.write(frame);
+    },
+  },supervisor:{
     ...supervisor,
+    async prepare(target) {
+      const probe=await supervisor.prepare(target);
+      // Older peers can report readiness without a measured bootstrap.
+      if (scenario==='unmeasured') delete probe.entrySha256;
+      return probe;
+    },
     async claim(target) {
       if (target.generation==='new') {
         await emit({id:'queued',eventId:'queued',chat:{id:'one',type:'direct'},sender:{id:'user'},text:'Hello'});
@@ -65,8 +81,14 @@ try {
   }});
   const live=await supervisor.owner();
   const unknown=scenario.startsWith('lost-'),reverted=scenario==='restored';
-  assert.equal(result.status,unknown?'reconciliation-required':scenario);
-  if (scenario==='lost-swap') {
+  const refused=scenario==='released-early' || scenario==='unmeasured';
+  assert.equal(result.status,unknown||refused?'reconciliation-required':scenario);
+  if (refused) {
+    assert.equal(result.checkpoint,false);
+    assert.deepEqual(claims,['old']);
+    assert.deepEqual(replies,[]);
+    assert.equal(scenario==='released-early'?live===null:live?.generation==='old',true);
+  } else if (scenario==='lost-swap') {
     assert.equal(live,null);
     assert.deepEqual(claims,['old']);
     assert.deepEqual(replies,[]);

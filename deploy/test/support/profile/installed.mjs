@@ -6,13 +6,15 @@ import { registerHooks } from 'node:module'
 import { Socket } from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { requireNativeHostHandover } from '../../../native-host-admission.mjs'
 import { normalizeProfileBundles } from '../../../profile-bundles.mjs'
 
 const repo = fileURLToPath(new URL('../../../../', import.meta.url))
 const url = path => pathToFileURL(path).href
 const read = path => JSON.parse(readFileSync(path, 'utf8'))
 
-function install(directory, stage, seed) {
+function install(directory, stage) {
   const home = join(directory, 'profile-home')
   const profile = join(home, 'profiles/assistant')
   const modules = join(profile, 'node_modules')
@@ -58,7 +60,7 @@ function install(directory, stage, seed) {
     { id: 'credentials', config: { watch: false } },
     { id: 'web-runtime', config: { openBrowser: false, printUrl: false, surfaceContext: true } },
     { id: 'im', config: { startHeldForHandover: true, retryIntervalMs: 60_000 } },
-    { id: 'im-connector', config: { startHeldForHandover: !seed } },
+    { id: 'im-connector', config: { startHeldForHandover: true } },
     { id: 'agent-default-model', config: { provider: 'mock', model: 'mock' } },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(overlay))
@@ -72,7 +74,7 @@ export async function installed(directory, stage, seed, prepare) {
   assert.equal(directory, process.cwd())
   assert.equal(directory, process.env.HOME)
   assert.equal(directory, process.env.TMPDIR)
-  const { roots, home, modules } = install(directory, stage, seed)
+  const { roots, home, modules } = install(directory, stage)
   const runtime = realpathSync(join(stage, 'node_modules/@deepseek-ai'))
   // No outbound sockets, including boot-time background integrations.
   let attempts = 0
@@ -111,12 +113,16 @@ export async function installed(directory, stage, seed, prepare) {
   })
   // Browser signers and journal initialization use modifyRecord even for reads. At this
   // point native startup must have finished; a still-busy provider cannot attest readiness.
-  assert.equal(ctx.credentials.bindWriteAdmission(ctx.agents), true)
+  await delay(0) // IM publishes Loader composition readiness on its next macrotask.
+  const admission = requireNativeHostHandover(ctx)
+  assert.equal(admission.held, true)
+  assert.equal(admission.connectorHeld, true)
+  assert.throws(() => requireNativeHostHandover(ctx), { message: 'native host admission unavailable' })
   assert.equal(ctx.get('hmr'), undefined)
   assert.equal(ctx.webServer.host, '127.0.0.1')
   assert.ok(ctx.webServer.port > 0)
   assert.equal(ctx.webApp.getAdvertisedUrl(), ctx.webServer.getOrigin())
-  assert.equal(ctx.imConnector.isConfigurationHeld(), !seed)
+  assert.equal(ctx.imConnector.isConfigurationHeld(), true)
   assert.deepEqual(ctx.imConnector.platforms().sort(), ['discord', 'lark', 'qq', 'telegram', 'wecom'])
   for (const key of ['profileAdmission', 'agentPresets', 'schedule', 'sessionController', 'im', 'imConnectorController',
     'credentialsController', 'settingsController', 'modelController', 'assistantRuntime', 'assistantStartup',
@@ -157,9 +163,14 @@ export async function installed(directory, stage, seed, prepare) {
   }
   assert.equal(ctx.assistantStartup.mode, 'daemon')
   assert.equal(ctx.assistantRuntime.dshHome, home)
-  assert.equal(typeof ctx.profileAdmission.token, 'symbol')
+  assert.equal(ctx.profileAdmission.token, undefined)
   await checkAdmission(ctx)
-  return { ctx, home, async dispose() {
+  if (seed) {
+    assert.deepEqual(ctx.imConnector.list(), [])
+    assert.equal(await admission.settle(), true)
+    assert.equal(admission.open(), true)
+  }
+  return { ctx, home, admission, async dispose() {
     await ctx.fiber.dispose()
     assert.equal(attempts, 0)
     assert.equal(existsSync(join(home, 'run/host.pid')), false)

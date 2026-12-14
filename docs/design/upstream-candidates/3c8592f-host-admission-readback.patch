@@ -1,0 +1,92 @@
+diff --git a/packages/core/agent/src/index.ts b/packages/core/agent/src/index.ts
+index d81b188d..547ad148 100644
+--- a/packages/core/agent/src/index.ts
++++ b/packages/core/agent/src/index.ts
+@@ -353,6 +353,12 @@ export class AgentRegistry extends Service {
+     }
+   }
+
++  /** Read without releasing. A supplied token must own this exact hold. */
++  isAgentAdmissionHeld(token?: symbol): boolean {
++    return arguments.length === 0 ? this.agentAdmissionHold !== undefined
++      : typeof token === 'symbol' && this.agentAdmissionHold === token
++  }
++
+   /** A stale token cannot open a later hold. */
+   releaseAgentAdmission(token: symbol): boolean {
+     if (typeof token !== 'symbol' || this.agentAdmissionHold !== token) return false
+diff --git a/packages/experimental/im/src/index.ts b/packages/experimental/im/src/index.ts
+index 2b6e0b78..ffc3ad29 100644
+--- a/packages/experimental/im/src/index.ts
++++ b/packages/experimental/im/src/index.ts
+@@ -326,10 +326,22 @@ export class ImService extends Service implements ImApi {
+     return true
+   }
+
++  /** With no argument include the startup hold. A supplied token must own the current hold. */
++  isDispatchHeld(token?: symbol): boolean {
++    if (this.closing) return false
++    return arguments.length === 0
++      ? this.handoverHold !== undefined || (this.config.startHeldForHandover === true && !this.dispatchStarted)
++      : typeof token === 'symbol' && this.handoverHold === token
++  }
++
++  /** Check composition and ownership without starting or recovering a single message. */
++  canReleaseHeldDispatch(token: symbol): boolean {
++    return this.compositionReadyForDispatch && this.isDispatchHeld(token)
++  }
++
+   /** A stale token, or composition not yet ready, cannot open dispatch. */
+   releaseHeldDispatch(token: symbol): boolean {
+-    if (typeof token !== 'symbol' || !this.compositionReadyForDispatch ||
+-        this.handoverHold !== token || this.closing) return false
++    if (!this.canReleaseHeldDispatch(token)) return false
+     this.handoverHold = undefined
+     this.openDispatch()
+     return true
+diff --git a/packages/experimental/im/tests/im-dispatch-handover.test.mjs b/packages/experimental/im/tests/im-dispatch-handover.test.mjs
+index 66e2d67e..a987fe65 100644
+--- a/packages/experimental/im/tests/im-dispatch-handover.test.mjs
++++ b/packages/experimental/im/tests/im-dispatch-handover.test.mjs
+@@ -38,6 +38,41 @@ async function mount(t, startHeldForHandover, listener) {
+   return { ctx, send, click }
+ }
+
++test('cold hold readback never releases a pending message or authorizes a stale token', async (t) => {
++  const handled = []
++  const { ctx, send } = await mount(t, true, async ({ message }) => {
++    handled.push(message.text)
++    return { kind: 'ignored', reason: 'fixture' }
++  })
++  assert.equal(ctx.im.isDispatchHeld(), true)
++  assert.equal(ctx.im.isDispatchHeld(undefined), false)
++  assert.equal(ctx.agents.isAgentAdmissionHeld(), false)
++  const agent = ctx.agents.tryHoldAgentAdmission()
++  const dispatch = ctx.im.holdDispatchForHandover()
++  await send('pending')
++  await t.waitFor(() => assert.equal(ctx.im.canReleaseHeldDispatch(dispatch), true))
++  assert.equal(ctx.im.isDispatchHeld(dispatch), true)
++  assert.equal(ctx.agents.isAgentAdmissionHeld(agent), true)
++  assert.equal(ctx.agents.isAgentAdmissionHeld(undefined), false)
++  assert.equal(ctx.im.canReleaseHeldDispatch(agent), false)
++  assert.deepEqual(handled, [])
++  assert.equal(ctx.im.status().pendingMessages, 1)
++  assert.equal(ctx.agents.releaseAgentAdmission(agent), true)
++  assert.equal(ctx.im.releaseHeldDispatch(dispatch), true)
++  assert.equal(ctx.im.isDispatchHeld(), false)
++  await t.waitFor(() => assert.deepEqual(handled, ['pending']))
++  const again = ctx.im.holdDispatchForHandover()
++  assert.equal(ctx.im.isDispatchHeld(), true)
++  assert.equal(ctx.im.canReleaseHeldDispatch(again), true)
++  assert.equal(ctx.im.isDispatchHeld(dispatch), false)
++  assert.equal(ctx.im.canReleaseHeldDispatch(dispatch), false)
++  assert.equal(ctx.im.releaseHeldDispatch(again), true)
++  const next = ctx.agents.tryHoldAgentAdmission()
++  assert.equal(ctx.agents.isAgentAdmissionHeld(), true)
++  assert.equal(ctx.agents.isAgentAdmissionHeld(agent), false)
++  assert.equal(ctx.agents.releaseAgentAdmission(next), true)
++})
++
+ test('native startup can acknowledge intake without starting dispatch until explicitly released', async (t) => {
+   const handled = [], buttons = []
+   const { ctx, send, click } = await mount(t, true, async ({ message }) => {

@@ -13,7 +13,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 mod installed;
-use installed::Installation;
+pub(super) mod resident;
+pub(super) use installed::Installation;
 
 const INVALID: &str = "原生 IM 交接状态或独占存储证明不一致，未获准继续";
 const WRITER: &str = "native-writer";
@@ -301,6 +302,11 @@ impl Transaction {
             record["installation"] = plan.evidence().clone();
             if !reconcile {
                 plan.verify(guard, frame, phase, &mut record)?;
+                // File measurements may span a process exit. Recheck the
+                // same writer after them, before creating the first marker.
+                if phase == "pausing" {
+                    self.writer(run, &frame["proof"], &frame["old"])?;
+                }
             }
         }
         if self.prior.is_none() {
@@ -364,9 +370,19 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
 
 // The control process can own the lock before staging and keep it through
 // final readback. A borrowed pipe must not reacquire a second flock.
-fn serve_locked(
-    guard: &UpgradeLock, install: Option<&Installation>, mut input: impl BufRead, mut output: impl Write,
+pub(super) fn serve_locked(
+    guard: &UpgradeLock, install: Option<&Installation>, input: impl BufRead, output: impl Write,
 ) -> Result<(), String> {
+    serve_session(guard, install, input, output, None)
+}
+
+fn serve_session(
+    guard: &UpgradeLock, install: Option<&Installation>, mut input: impl BufRead, mut output: impl Write,
+    initial: Option<&Value>,
+) -> Result<(), String> {
+    // Never silently rebase the plan supplied to the supervisor onto
+    // newly changed files. The standalone CLI always passes None.
+    if let Some(plan) = install { plan.revalidate(guard)?; }
     let mut state = Transaction::default();
     loop {
         let mut line = Vec::new();
@@ -374,6 +390,12 @@ fn serve_locked(
         require(line.len() <= 8192 && line.last() == Some(&b'\n'))?;
         let frame: Value = serde_json::from_slice(&line).map_err(|_| INVALID)?;
         let phase = frame["phase"].as_str().ok_or(INVALID)?;
+        if state.prior.is_none() {
+            if let Some(expected) = initial {
+                require(frame["old"]["generation"] == expected["generation"]
+                    && frame["proof"]["writer"] == expected["writer"])?;
+            }
+        }
         let done = state.checkpoint(guard, &frame, phase, install)?;
         writeln!(output, "{}", json!({"ok":true,"phase":phase}))
             .and_then(|_| output.flush()).map_err(|_| INVALID)?;

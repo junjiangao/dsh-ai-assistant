@@ -15,7 +15,7 @@ import { fsyncDir, writeJsonAtomicSync } from '../packages/assistant-runtime/src
  * @typedef {{write:(record:CheckpointRecord)=>Promise<void>}} Checkpoint
  * @typedef {{generation:string,assistant:string,dsh:string,build:string}} Deployment
  * @typedef {{pid:number,dev:string,ino:string,nonce:string}} WriterProof
- * @typedef {Deployment & {ctx:any,held:boolean,connectorHeld:boolean,barrier:boolean,revision:(id:string)=>string,writer?:WriterProof|null,entrySha256?:string}} Owner
+ * @typedef {Deployment & {ctx:any,held:boolean,connectorHeld:boolean,barrier:boolean,revision:(id:string)=>string,rosterComparison?:(id:string)=>string|undefined,writer?:WriterProof|null,entrySha256?:string}} Owner
  * @typedef {{
  *   owner:()=>Owner|null|Promise<Owner|null>,
  *   prepare:(target:Deployment)=>Promise<Deployment & {isolated:boolean,ready:boolean,barrier:boolean,connectorHeld:boolean,externalTransport:boolean,eventReceipts:boolean,entrySha256?:string}>,
@@ -45,7 +45,7 @@ function same(live,expected) {
  * and transport revisions. Changing only access does not restart an adapter.
  * Compare in memory; never persist account settings or admission policy.
  * @param {Owner} owner @param {ReturnType<Ingress['snapshot']>} link */
-function inventory({ctx,revision,barrier,held,connectorHeld},link,requireOnline=false) {
+function inventory({ctx,revision,barrier,held,connectorHeld,rosterComparison},link,requireOnline=false) {
   const connector = ctx.imConnector;
   const bots = connector.list().filter((/** @type {any} */ b)=>b.enabled);
   const state = ctx.im.status();
@@ -64,6 +64,12 @@ function inventory({ctx,revision,barrier,held,connectorHeld},link,requireOnline=
     requireProof(row?.externalTransport === true && rule?.dispatch && run?.kind === 'running' &&
       run.status === mounted?.status && (run.status === 1 || (held && !requireOnline && run.status === 2)) &&
       row.platform === mounted.platform && bot.startsWith(row.platform+':') && revision(row.id) === version);
+    if (rosterComparison !== undefined) {
+      const digest=rosterComparison(row.id);
+      requireProof(typeof digest==='string' && /^[0-9a-f]{64}$/u.test(digest));
+      return {bot,source,version,digest};
+    }
+    // In-process fixture only: no control channel to minimize.
     return structuredClone({bot,source,version,rule,access:row.access,options:row.options});
   });
 }

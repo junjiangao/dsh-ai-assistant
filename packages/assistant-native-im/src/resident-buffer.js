@@ -1,4 +1,4 @@
-import { mkdirSync, openSync, closeSync, statSync } from 'node:fs';
+import { mkdirSync, openSync, closeSync, statSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -45,6 +45,7 @@ export function openBuffer({directory,accounts,retentionMs,maxFrames=256,maxByte
   if (statSync(root).mode & 0o077) throw Error('Native staging requires a private directory');
   const file=join(root,'frames.db');
   closeSync(openSync(file,'a',0o600));
+  const identity=statSync(file,{bigint:true}), localFile=realpathSync(file);
   const db=new DatabaseSync(file);
   try {
     // One owner of the physical connections per instance. A second process
@@ -85,6 +86,15 @@ export function openBuffer({directory,accounts,retentionMs,maxFrames=256,maxByte
   const clear=db.prepare("DELETE FROM frames WHERE seq=? AND state='forwarding'");
   const hold=db.prepare("UPDATE frames SET state='uncertain' WHERE seq=?");
   return {
+    // Keep filenames out of transport snapshots and the control pipe.
+    // Do not reopen or close another fd on the locked SQLite file.
+    /** @param {string} home */
+    belongsTo(home) {
+      const current=join(home,'native-protocol','frames.db');
+      if (current!==localFile || realpathSync(current)!==current) return false;
+      const local=statSync(current,{bigint:true});
+      return local.isFile() && local.dev===identity.dev && local.ino===identity.ino;
+    },
     /** @param {Account} account @param {any} frame */
     append({source,bot,revision},frame) {
       const event=frame.eventId ?? frame.id;
