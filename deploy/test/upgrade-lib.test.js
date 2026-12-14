@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { versionReport } from '../doctor-version.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -240,14 +241,20 @@ describe('baseline / profile / 快照 / 心跳 / 单元 / shim', () => {
       const home = join(root, 'home');
       const installed = join(home, 'profiles', 'assistant', 'node_modules', '@junjiangao', 'assistant-bundle');
       assert.equal(bundleFreshness({ home, repoRoot: root }).state, 'missing');
+      assert.match(versionReport(home,root),/维护记录：未知.*缺少安装包/u);
       mkdirSync(installed, { recursive: true });
       writeFileSync(join(installed, 'package.json'), '{"name":"@junjiangao/assistant-bundle"}\n');
       const stale = bundleFreshness({ home, repoRoot: root });
       assert.equal(stale.state, 'stale');
+      mkdirSync(join(home,'run'),{recursive:true});
+      writeFileSync(join(home,'run','upgrade-result.json'),JSON.stringify({effectiveAppCommit:'a'.repeat(40)}));
+      assert.match(versionReport(home,root),/aaaaaaaaaaaa.*与当前源码不同/u);
       assert.deepEqual(stale.missing, ['@junjiangao/assistant-bundle/generated/preset.yml']);
       mkdirSync(join(installed, 'generated'), { recursive: true });
       writeFileSync(join(installed, 'generated', 'preset.yml'), 'x\n');
       assert.equal(bundleFreshness({ home, repoRoot: root }).state, 'fresh');
+      mkdirSync(join(home,'run','upgrade-transaction'));
+      assert.match(versionReport(home,root),/事务未结束.*与当前源码一致/u);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

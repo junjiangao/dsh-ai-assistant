@@ -34,6 +34,8 @@ export class Heartbeat {
   /** @type {NodeJS.Timeout | undefined} */
   #timer;
   #stopped = false;
+  /** @type {Map<string,()=>unknown>} */
+  #samplers = new Map();
   /**
    * @type {{ ts: number, pid: number, startedAt: number, lastPoll: number | null, lastGetMeOk: boolean | null,
    *   inFlight: number, queueDepth: number, dropped: number, lastError: string | null, adapters: Record<string, unknown> }}
@@ -95,6 +97,19 @@ export class Heartbeat {
     this.#state.adapters[adapter] = detail;
   }
 
+  /** 与心跳同频采样，不启动额外定时器。
+   * @param {string} name @param {()=>unknown} sample */
+  observe(name,sample) {
+    this.#samplers.set(name,sample);
+    this.write();
+    return () => {
+      if (this.#samplers.get(name)!==sample) return;
+      this.#samplers.delete(name);
+      delete this.#state.adapters[name];
+      this.write();
+    };
+  }
+
   /** @returns {HeartbeatState} 当前快照（浅拷贝） */
   snapshot() {
     return { ...this.#state, adapters: { ...this.#state.adapters } };
@@ -104,6 +119,10 @@ export class Heartbeat {
   write() {
     if (this.#stopped) return;
     this.#state.ts = this.#clock.now();
+    for (const [name,sample] of this.#samplers) {
+      try { this.report(name,sample()); }
+      catch { delete this.#state.adapters[name]; }
+    }
     try {
       writeJsonAtomicSync(this.path, this.#state);
     } catch (error) {

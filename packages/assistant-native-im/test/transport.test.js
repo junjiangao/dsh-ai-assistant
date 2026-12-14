@@ -4,12 +4,12 @@ import {Context,Satori,PartialSendError,PlatformError,h} from '@deepseek-ai/cord
 import {registerNativePlatform,z} from '../src/transport.js';
 
 /** @param {any} [send] */
-async function fixture(send = async () => ({id:'receipt-a'}), buttons = false) {
+async function fixture(send = async () => ({id:'receipt-a'}), buttons = false, platform='sample') {
   const ctx=new Context();
   await ctx.plugin(Satori);
   let connector, transport;
   registerNativePlatform({effect:fn=>fn(),imConnector:{registerPlatform(value){connector=value;return ()=>{};}}},{
-    platform:'sample',buttons,options:z.object({}),build(config){
+    platform,buttons,options:z.object({}),build(config){
       transport=config;
       return {async start(){},async stop(){},send,readResource:async id=>id==='voice/1' ? {body:new Uint8Array([3]),mime:'audio/wav'} : undefined};
     }
@@ -18,6 +18,16 @@ async function fixture(send = async () => ({id:'receipt-a'}), buttons = false) {
   await bot.start();
   return {ctx,bot,transport,connector};
 }
+
+test('企微受理标记通过原生适配器，保留未知状态并过滤异常正文',async()=>{
+  const {bot}=await fixture(async()=>{
+    throw Object.assign(Error('private detail'),{published:'unknown',acceptedWithoutId:true});
+  },false,'wecom');
+  try {
+    await assert.rejects(bot.send({chat:{id:'a',type:'direct'}},'hello'),
+      {published:'unknown',message:'assistant:accepted-without-id'});
+  } finally { await bot.dispose(); }
+});
 
 test('platform ingress waits for the native Satori acceptance and preserves topic, attachment and addressing', async () => {
   const {ctx,bot,transport,connector}=await fixture();

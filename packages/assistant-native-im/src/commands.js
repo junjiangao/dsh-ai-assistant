@@ -1,6 +1,8 @@
 import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { isImAdmin } from '@junjiangao/assistant-runtime/im-admin';
-import { effectiveDisplay, entryCommand, inputMode, notifyCommand } from './commands-settings.js';
+import { connector, effectiveDisplay, entryCommand, inputMode, notifyCommand } from './commands-settings.js';
+import { connectorSnapshot } from './connector-health.js';
+import { connectorLabel } from '@junjiangao/assistant-runtime/state-files';
 import { usageText } from './commands-usage.js';
 
 export { effectiveDisplay, inputMode, notifyDefault } from './commands-settings.js';
@@ -435,6 +437,11 @@ function extendStatus(ctx,outgoing) {
     }
     const full=message.command.rawInput.trim()==='full' && message.chat.ref.type==='direct' && isImAdmin(ctx,message);
     parts.push(identity(ctx,agent,record,message,full ? 'full' : ''));
+    const bot=connector(ctx,message);
+    if (bot) {
+      const [snapshot]=connectorSnapshot(ctx.get('imConnector'),[bot]);
+      parts.push(section('当前入口',['连接 · '+connectorLabel(snapshot?.state)+'（不代表消息已送达）']));
+    }
     const pending=service.pendingDeliveryCount?.(id);
     if (pending) parts.push(section('待处理投递',['未结算终稿 · ' + pending + '（发送 /delivery status 查看）']));
     outgoing.content = blocks(parts);

@@ -18,7 +18,8 @@ function fixture(home,outcomes,{segment=false,anchor='first',workspace}={}) {
       : name==='assistantNativeIm' ? {effectiveDisplay:()=>({anchor})} : undefined,
     im:{history:{get:()=>trigger},async send(chat,text,options){
       sends.push({chat,text,options});
-      return {status:outcomes.shift()??'confirmed'};
+      const result=outcomes.shift()??'confirmed';
+      return typeof result==='string' ? {status:result} : result;
     }},
     on(name,method){assert.equal(name,'im/message');handle=method;}
   }, (session, message)=>active && session==='session-1' && message.chat.key===trigger.chat.key);
@@ -127,4 +128,40 @@ test('已声明的工作区交付物沿原生 IM 独立发送；失败后不读�
   await next.command('retry');
   assert.equal(next.sends.length,0);
   assert.match(next.replies.at(-1),/附件不可用/u);
+  assert.match(next.replies.at(-1),/附件内容已变化/u);
+});
+
+test('超限附件不读取或上传，重启后仍可查看原因和处理建议',async t=>{
+  const home=instance(t);
+  const path='/work/private/report.zip';
+  let reads=0;
+  const workspace={
+    scopeOf:sessionId=>({sessionId,workspaceRoot:'/work'}),
+    stat:()=>({absolutePath:path,version:'v1',bytes:10*1024*1024+1}),
+    readBytes(){reads++;}
+  };
+  const f=fixture(home,[],{workspace});
+  assert.equal(await f.publish({...input,files:[path]}),'unavailable');
+  assert.equal(reads,0);
+  assert.equal(f.sends.length,1);
+  const next=fixture(home,[]);
+  await next.command('status');
+  assert.match(next.replies[0],/第 2 段（附件）.*未发送.*10 MiB.*压缩.*\/task status/su);
+  assert.doesNotMatch(next.replies[0],/private|report.zip/u);
+});
+
+test('企微仅受理和未知错误分开显示，核对前不重发或展示错误原文',async t=>{
+  const origin={...trigger,chat:{...trigger.chat,bot:'wecom:1'}};
+  for (const accepted of [true,false]) {
+    const home=instance(t);
+    const error=accepted ? 'assistant:accepted-without-id' : 'private transport error';
+    const f=fixture(home,[{status:'uncertain',error}]);
+    await f.publish({...input,trigger:origin});
+    const next=fixture(home,[]);
+    await next.command('retry','cmd',origin);
+    assert.equal(next.sends.length,0);
+    assert.equal(next.replies[0].includes('企业微信已受理'),accepted);
+    assert.match(next.replies[0],/不会自动重发.*\/delivery resolve [a-f0-9]{12} 1 received/u);
+    assert.doesNotMatch(next.replies[0],/private/u);
+  }
 });

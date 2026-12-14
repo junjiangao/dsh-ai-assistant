@@ -47,7 +47,8 @@ export async function preparePresented(ctx,sessionId,artifact) {
     !within(scope.workspaceRoot,artifact.path)) return;
   const before=await workspace.stat(scope,artifact.path,signal);
   if(!isPath(before?.absolutePath) || !within(scope.workspaceRoot,before.absolutePath) ||
-    typeof before.version!=='string' || !Number.isSafeInteger(before.bytes) || before.bytes<0 || before.bytes>MAX_BYTES) return;
+    typeof before.version!=='string' || !Number.isSafeInteger(before.bytes) || before.bytes<0) return;
+  if(before.bytes>MAX_BYTES) return {reason:'oversize'};
   const bytes=Buffer.alloc(before.bytes);
   const window=1024*1024;
   for(let offset=0;offset===0 || offset<before.bytes;offset+=window) {
@@ -55,11 +56,11 @@ export async function preparePresented(ctx,sessionId,artifact) {
     const file=await workspace.readBytes(scope,artifact.path,{range:{offset,length:Math.max(1,length)}},signal);
     if(file?.absolutePath!==before.absolutePath || file.version!==before.version || file.bytes!==before.bytes ||
       file.offset!==offset || file.eof!==(offset+length===before.bytes) ||
-      !(file.data instanceof Uint8Array) || file.data.length!==length) return;
+      !(file.data instanceof Uint8Array) || file.data.length!==length) return {reason:'inconsistent'};
     bytes.set(file.data,offset);
   }
   const digest=createHash('sha256').update(bytes).digest('hex');
-  if(artifact.digest && artifact.digest!==digest) return;
+  if(artifact.digest && artifact.digest!==digest) return {reason:'changed'};
   const name=basename(before.absolutePath);
   const [tag,mime]=types.get(extname(name).toLowerCase()) ?? /** @type {const} */ (['file','application/octet-stream']);
   const src='data:'+mime+';base64,'+bytes.toString('base64');

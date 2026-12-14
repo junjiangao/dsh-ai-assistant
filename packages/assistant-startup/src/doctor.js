@@ -1,7 +1,32 @@
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isAlive, readPidLock, readHeartbeat } from '@junjiangao/assistant-runtime/state-files';
+import { connectorLabel, isAlive, readPidLock, readHeartbeat } from '@junjiangao/assistant-runtime/state-files';
 import { identityProblems, loadIdentity } from './identity.js';
+
+/** 沿用 RC2 settings-controller 的提供方路径，只问配置状态，不取密钥或调用模型。
+ * @param {any} ctx @param {NodeJS.ProcessEnv} env
+ * @returns {Promise<Pick<Check,'status'|'detail'>>} */
+export async function modelCredential(ctx,env) {
+  const unknown = {status:/** @type {const} */('warn'),detail:'无法确认当前模型的凭据状态，未发起网络请求'};
+  try {
+    const selected = ctx.get?.('agentDefaultModel')?.currentSelection?.();
+    if (!selected?.provider) return unknown;
+    if (selected.provider === 'deepseek-account') return {status:'warn',detail:'当前使用账号登录，未验证登录状态'};
+    const provider = ctx.get('llm')?.listConfigurableProviders?.().find(
+      (/** @type {any} */ row) => row.provider === selected.provider);
+    if (!provider) return unknown;
+    let profile = ctx.get('settings')?.describe({redactSecrets:true}).find(
+      (/** @type {any} */ row) => row.ns === provider.settingsNs)?.value;
+    for (const key of provider.settingsPath) profile = profile?.[key];
+    const ref = profile?.apiKeyEnv;
+    if (typeof ref !== 'string' || !ref) return unknown;
+    const credentials = ctx.get('credentials');
+    const configured = credentials == null ? Boolean(env[ref]?.trim()) : (await credentials.describe(ref)).configured;
+    if (typeof configured !== 'boolean') return unknown;
+    return configured ? {status:'ok',detail:'当前模型凭据已配置，未验证在线可用性'}
+      : {status:'fail',detail:'当前模型的 API 密钥未配置，请在 DSH 模型设置中核对'};
+  } catch { return unknown; }
+}
 
 /**
  * @typedef {object} Check
@@ -58,6 +83,9 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
 
   add('工作区指令', 'ok', 'AGENTS.md 由 DSH 预设加载；全局文件' + (missing.includes('AGENTS') ? '未设置' : '存在'));
 
+  const credential = await modelCredential(ctx,env);
+  add('模型凭据',credential.status,credential.detail);
+
   // No calls or dummy prompts: the policy belongs to the primary provider;
   // fallback routes are a separate, explicitly configured stream extension.
   try {
@@ -96,8 +124,20 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   else if (isAlive(holder.pid)) add('单实例', 'ok', `pid ${holder.pid} 存活并持锁`);
   else add('单实例', 'warn', `pid ${holder.pid} 的锁是陈旧的（进程已不存在），下次启动会自动接管`);
 
-  // 离线诊断不启动 IM，也不把没有平台探针误判为连接失败。
-  add('消息通道', 'ok', '未探测平台连通性；请在 DSH Web 的 IM 连接器中查看各机器人状态');
+  // 只信任当前存活的锁持有者写出的新鲜快照。历史心跳不代表机器人仍在线。
+  const im = heartbeat?.adapters?.im;
+  const age = now - (heartbeat?.ts ?? NaN);
+  if (Array.isArray(im) && holder && heartbeat?.pid===holder.pid && isAlive(holder.pid) &&
+      age>=0 && age<=heartbeatStaleMs) {
+    const labels = im.map(row=>{
+      const platform = ['telegram','wecom','discord','lark','qq','feishu'].includes(row?.platform) ? row.platform : '其他';
+      return platform+' '+connectorLabel(row?.state);
+    });
+    add('消息通道',im.some(row=>row?.state!=='online') ? 'warn' : 'ok',
+      (labels.join('；') || '没有已启用的机器人')+'（'+Math.floor(age/1000)+' 秒前的连接器状态，未验证收发）');
+  } else {
+    add('消息通道', 'warn', '无当前进程的有效连接快照，未探测平台连通性；请在 DSH Web 查看');
+  }
   add('升级方式', 'ok', '本机维护升级；已配置的 DSH IM 管理员也可确认同基座停机维护，不支持在线热切换');
 
   for (const check of diagnostics) {

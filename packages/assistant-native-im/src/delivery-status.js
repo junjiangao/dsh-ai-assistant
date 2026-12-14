@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 import { preparePresented } from './presented-files.js';
+import { ACCEPTED_WITHOUT_ID } from './receipt-codes.js';
 
 const HANDLED = { kind:'handled', by:'assistant-im-delivery-status' };
 const statusText = {
@@ -12,7 +13,7 @@ const done = new Set(['confirmed','received']);
 const outcomes = new Set(['confirmed','failed','partial','uncertain']);
 const maxReceipts = 160;
 
-/** @typedef {{body?:string, artifact?:{path:string,digest?:string}, attempt:number, status:keyof typeof statusText}} Part */
+/** @typedef {{body?:string, artifact?:{path:string,digest?:string}, attachment?:boolean, reason?:string, attempt:number, status:keyof typeof statusText}} Part */
 /** @typedef {{id:string,sessionId:string,lane?:string,scopeKey?:string,origin:any,quote?:string,
  *  allQuotes?:boolean, parts:Part[], discarded?:boolean,lastRetry?:string}} Receipt */
 
@@ -74,7 +75,8 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
         let content=/** @type {any} */ (part.body);
         if(part.artifact) {
           const prepared=await preparePresented(ctx,entry.sessionId,part.artifact).catch(()=>undefined);
-          if(!prepared) {
+          if(!prepared || prepared.reason) {
+            part.reason=prepared?.reason;
             part.status='unavailable';
             try { save(); } catch { /* no publication was attempted */ }
             break;
@@ -104,6 +106,9 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
         try {
           const outcome = await ctx.im.send(entry.origin.chat.key,content,options);
           if (outcomes.has(outcome?.status)) state=outcome.status;
+          // RC2 将平台错误作为字符串透传。只保存明确的受理标记，其他异常保持未知。
+          if (entry.origin.chat.bot.startsWith('wecom:') && ['partial','uncertain'].includes(state) &&
+              outcome?.error===ACCEPTED_WITHOUT_ID) part.reason='accepted';
         } catch { /* nothing here proves no publication */ }
         part.status=state;
         try { save(); }
@@ -138,8 +143,31 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const r = id === undefined ? items.find(row=>!row.discarded && row.parts.some(part=>!done.has(part.status))) ?? items[0]
       : matching.length === 1 ? matching[0] : undefined;
     if (!r) return reply('当前入口没有匹配的助手终稿回执。任务结果使用 /task status。');
-    const describe = () => '【终稿投递状态】\n• ' + r.id.slice(0,12) + '：' + statusText[status(r)] + (r.parts.length<2 ? '' :
-      '\n' + r.parts.map((part,i)=>'  - 第 ' + (i+1) + ' 段：' + statusText[r.discarded && !done.has(part.status) ? 'discarded' : part.status]).join('\n'));
+    const describe = () => {
+      const code=r.id.slice(0,12);
+      const lines=['【终稿投递状态】','• '+code+'：'+statusText[status(r)]];
+      if (r.parts.length>1) r.parts.forEach((part,i)=>{
+        const label=part.attachment || part.artifact ? '（附件）' : '';
+        lines.push('  - 第 '+(i+1)+' 段'+label+'：'+statusText[r.discarded && !done.has(part.status) ? 'discarded' : part.status]);
+      });
+      const index=r.parts.findIndex(part=>!done.has(part.status));
+      const part=r.parts[index];
+      if (!r.discarded && part) {
+        if (part.status==='unavailable') {
+          lines.push(part.reason==='oversize' ? '附件超过单文件 10 MiB 限制，请压缩或拆分后重新提交。'
+            : part.reason==='changed' ? '附件内容已变化，未补发。请确认版本后重新提交。'
+            : part.reason==='inconsistent' ? '附件读取结果不一致，请等待文件写入完成后重新提交。'
+            : '请检查原工作区中的文件是否仍可读取，再重新提交。');
+        } else if (['partial','uncertain'].includes(part.status)) {
+          if (part.reason==='accepted') lines.push('企业微信已受理，未返回消息编号，无法确认送达。');
+          lines.push('不会自动重发。仅在核对第 '+(index+1)+' 段完整收到后使用 /delivery resolve '+code+' '+(index+1)+' received');
+        } else if (file && ['ready','failed'].includes(part.status)) {
+          lines.push('可用 /delivery retry '+code+' 从第 '+(index+1)+' 段续发。');
+        }
+      }
+      lines.push('回执仅说明投递状态，后台任务结果请查看 /task status <任务编号>。');
+      return lines.join('\n');
+    };
     if (sub === 'status') {
       const pending=items.filter(row=>!row.discarded && row.parts.some(part=>!done.has(part.status)));
       if (!id && pending.length>1) {
@@ -204,7 +232,7 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const allQuotes=!!quote && ctx.get?.('assistantNativeIm')?.effectiveDisplay?.(trigger,{})?.anchor==='all';
     /** @type {Receipt} */ const r = {id,sessionId,origin,quote,allQuotes,
       parts:[...plan.map((/** @type {string} */ body)=>({body,attempt:0,status:'ready'})),
-        ...files.map(path=>({artifact:{path},attempt:0,status:'ready'}))],
+        ...files.map(path=>({artifact:{path},attachment:true,attempt:0,status:'ready'}))],
       ...(record?.owner==='assistant-native-im' && typeof record.key==='string' && typeof record.meta?.scopeKey==='string'
         ? {lane:record.key,scopeKey:record.meta.scopeKey} : {})};
     receipts.set(id,r);

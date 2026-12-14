@@ -64,6 +64,19 @@ function runDoctor(box, args, extra = {}) {
 }
 
 describe('doctor.sh：显式参数锁定"检查哪个实例"', () => {
+  it('模型凭据由 Profile 核对，未设置默认环境变量不重复判错，保留宿主失败状态', () => {
+    const box=fixture();
+    try {
+      writeFileSync(join(box.config,'env'),'unset DEEPSEEK_API_KEY ASSISTANT_MODEL_KEY_ENV ASSISTANT_MODEL_BASE_URL\n');
+      const args=['--home',box.home,'--dsh-bin',box.dsh];
+      assert.doesNotMatch(runDoctor(box,args),/密钥 DEEPSEEK_API_KEY 未设置/u);
+      writeFileSync(join(box.config,'env'),'unset TEST_MODEL_KEY ASSISTANT_MODEL_BASE_URL\nASSISTANT_MODEL_KEY_ENV=TEST_MODEL_KEY\n');
+      assert.throws(()=>runDoctor(box,args),{status:1});
+      writeFileSync(join(box.config,'env'),'unset DEEPSEEK_API_KEY ASSISTANT_MODEL_KEY_ENV ASSISTANT_MODEL_BASE_URL\n');
+      writeFileSync(box.dsh,'#!/usr/bin/env bash\nexit 1\n');
+      assert.throws(()=>runDoctor(box,args),{status:1});
+    } finally { rmSync(box.root,{recursive:true,force:true}); }
+  });
   it('env 文件里的 DSH_HOME/DSH_BIN 不会盖掉显式传入的数据根与 dsh', () => {
     const box = fixture();
     try {

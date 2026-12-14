@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Status } from '@deepseek-ai/cordis-plugin-im-core';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -139,7 +140,11 @@ test('team live changes, preset lock and private /whoami full use native service
 });
 
 test('native /status replies keep DSH receipts and note a newer live model only for this operation',async t=>{
-  const {events,call,prepare,record}=host(t);
+  const {events,call,prepare,record,services,bot}=host(t);
+  const queried=[];
+  services.imConnector.list=()=>[{...bot,id:'other'},bot];
+  services.imConnector.state=id=>{queried.push(id);return {kind:'running',status:Status.RECONNECT};};
+  services.assistantNativeIm.pendingDeliveryCount=()=>2;
   await call('/model two');
   const message=prepare('/status');
   const original='会话：'+record.sessionId+'\n模型：one';
@@ -148,6 +153,8 @@ test('native /status replies keep DSH receipts and note a newer live model only 
   let next=0;
   await send(draft,async()=>next++);
   assert.match(draft.content,/当前会话模型 · two/);
+  assert.match(draft.content,/连接 · 重连中.*未结算终稿 · 2/su);
+  assert.deepEqual(queried,['a']);
   const other={...draft,content:original,options:{operationId:'session-commands:reply:other'}};
   await send(other,async()=>next++);
   assert.equal(other.content,original);

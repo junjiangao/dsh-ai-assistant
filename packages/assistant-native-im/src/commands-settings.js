@@ -61,7 +61,7 @@ export function inputMode(ctx,message) {
 }
 
 /** @param {any} ctx @param {any} message */
-function connector(ctx,message) {
+export function connector(ctx,message) {
   return ctx.get('imConnector')?.list().find((/** @type {any} */ bot) => bot.enabled &&
     bot.satoriId === message.chat.bot && 'im-connector:' + bot.id === message.chat.source);
 }

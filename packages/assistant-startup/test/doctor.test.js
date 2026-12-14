@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { runDoctor } from '../src/doctor.js';
+import { modelCredential, runDoctor } from '../src/doctor.js';
 
 /**
  * 造一个"看起来健康"的数据根。
@@ -38,6 +38,46 @@ function healthyHome() {
 }
 
 describe('doctor', () => {
+  it('只查询默认提供方的凭据状态，区分已配置、确实缺失和无法读取',async()=>{
+    const services={
+      agentDefaultModel:{currentSelection:()=>({provider:'selected'})},
+      llm:{listConfigurableProviders:()=>[{provider:'other'},{provider:'selected',settingsNs:'models',settingsPath:['primary']}]},
+      settings:{describe(options){
+        assert.equal(options.redactSecrets,true);
+        return [{ns:'models',value:{primary:{apiKeyEnv:'MODEL_REF'}}}];
+      }},
+      credentials:{describe:async ref=>({configured:ref==='MODEL_REF',preview:'do-not-print'})}
+    };
+    const ctx={get:name=>services[name]};
+    const report=await modelCredential(ctx,{});
+    assert.equal(report.status,'ok');
+    assert.doesNotMatch(report.detail,/do-not-print|MODEL_REF/u);
+    services.credentials.describe=async()=>({configured:false});
+    assert.equal((await modelCredential(ctx,{MODEL_REF:'unused'})).status,'fail');
+    services.credentials.describe=async()=>{throw Error('do-not-print');};
+    const unknown=await modelCredential(ctx,{});
+    assert.equal(unknown.status,'warn');
+    assert.doesNotMatch(unknown.detail,/do-not-print/u);
+    delete services.credentials;
+    assert.equal((await modelCredential(ctx,{MODEL_REF:'fixture'})).status,'ok');
+    assert.equal((await modelCredential(ctx,{})).status,'fail');
+  });
+
+  it('只展示新鲜且匹配 pid 锁的连接快照，重连不阻塞维护',async()=>{
+    const {home,now,ctx}=healthyHome();
+    async function check(pid,ts) {
+      const im=[{platform:'telegram',state:'reconnecting'},{platform:'wecom',state:'online'}];
+      writeFileSync(join(home,'run','heartbeat.json'),JSON.stringify({ts,pid,adapters:{im}}));
+      const report=await runDoctor({ctx,config:{dshHome:home},now,env:{}});
+      assert.equal(report.ok,true);
+      return report.checks.find(row=>row.name==='消息通道');
+    }
+    const live=await check(process.pid,now);
+    assert.equal(live.status,'warn');
+    assert.match(live.detail,/telegram 重连中.*wecom 在线/u);
+    assert.doesNotMatch((await check(process.pid,now-120000)).detail,/wecom 在线/u);
+    assert.doesNotMatch((await check(process.pid+1,now)).detail,/wecom 在线/u);
+  });
   it('离线诊断说明原生 IM 检查范围与维护升级方式', async () => {
     const fixture = healthyHome();
     const report = await runDoctor({
@@ -48,7 +88,7 @@ describe('doctor', () => {
     });
     assert.equal(report.ok, true);
     assert.equal(report.checks.filter((check) => check.status === 'fail').length, 0);
-    assert.equal(report.checks.find((check) => check.name === '消息通道')?.status, 'ok');
+    assert.equal(report.checks.find((check) => check.name === '消息通道')?.status, 'warn');
     assert.match(report.text, /未探测平台连通性/u);
     assert.match(report.text, /本机维护升级.*DSH IM 管理员.*同基座停机维护.*不支持在线热切换/u);
     assert.match(report.text, /助理诊断（DSH_HOME=/u);

@@ -127,11 +127,12 @@ export function buildWecom({ appId, secret, options, emit, status, previews }, {
         }
         throw Object.assign(new Error('企业微信消息发送失败'), {
           published: refused ? 'no' : 'unknown',
+          ...(failure?.acceptedWithoutId===true ? {acceptedWithoutId:true} : {}),
           retryAfterMs: refused ? failure?.retryAfterMs : undefined, parts
         });
       }
       if (acceptedWithoutId) throw Object.assign(new Error('企业微信已受理，未返回消息编号，送达待核对'), {
-        published:'unknown',parts
+        published:'unknown',acceptedWithoutId:true,parts
       });
       return parts;
     }

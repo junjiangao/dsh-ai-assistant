@@ -9,6 +9,7 @@ import { observePublications } from './output-publications.js';
 import { collectPresented } from './presented-files.js';
 import { installGoalOrigin } from './goal-origin.js';
 import { installImSessionTitle } from './session-title.js';
+import { connectorSnapshot } from './connector-health.js';
 import { createHash } from 'node:crypto';
 import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
 import { h, Status } from '@deepseek-ai/cordis-plugin-im-core';
@@ -25,6 +26,8 @@ const OUTPUT = 'assistant-final';
  * @param {any} ctx @param {{sessionIdleTimeoutMs?:number,groupRouting?:unknown}} [config] */
 export function apply(ctx,config = {}) {
   installImSessionTitle(ctx);
+  const heartbeat = ctx.get('assistantRuntime')?.daemon?.heartbeat;
+  if (heartbeat?.observe) ctx.effect(()=>heartbeat.observe('im',()=>connectorSnapshot(ctx.imConnector)));
   ctx.on('agent/created', async (/** @type {any} */ {agent}) => {
     const sessionId = agent.session.id;
     const record = ctx.im.sessions.get(sessionId);

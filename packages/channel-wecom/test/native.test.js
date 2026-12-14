@@ -194,7 +194,8 @@ it('桥接服务成功响应但未提供消息编号时标为送达未知，不�
     async emit() {}, status() {}
   }, {serverFactory:() => ({}), fetchImpl:async () => Response.json({ok:true})});
   t.after(() => client.stop());
-  await assert.rejects(client.send({chat:{type:'direct',id:'owner'}},{text:'普通消息'}), {published:'unknown', parts:[]});
+  await assert.rejects(client.send({chat:{type:'direct',id:'owner'}},{text:'普通消息'}),
+    error=>error.published==='unknown' && error.parts.length===0 && !error.acceptedWithoutId);
 });
 
 it('智能机器人流式首帧与终稿只用原始请求，后续分段再经主动消息发送', async t => {
@@ -326,7 +327,7 @@ it('企微被动终稿明确拒收才改主动投递，回执未知不重发，�
 
 it('智能企微只回 errcode=0 时继续串行发送，不能拿请求号当作终稿回执',async t=>{
   const {frames,finish,send}=await passiveFixture(t,{},(_,body)=>{delete body.msgid;return 0;});
-  await assert.rejects(send(await finish()),{published:'unknown',parts:[]});
+  await assert.rejects(send(await finish()),{published:'unknown',acceptedWithoutId:true,parts:[]});
   assert.equal(frames.length,3);
   assert.equal(frames[2].body.stream.finish,true);
 
@@ -337,7 +338,7 @@ it('智能企微只回 errcode=0 时继续串行发送，不能拿请求号当�
   t.after(()=>bot.client.stop());
   await bot.connect();
   await assert.rejects(bot.client.send({chat:{type:'direct',id:'alice'}},{text:'a'.repeat(4200)}),
-    {published:'unknown',parts:[{id:'sent-3'}]});
+    {published:'unknown',acceptedWithoutId:true,parts:[{id:'sent-3'}]});
   assert.deepEqual(bot.frames.slice(1).map(frame=>frame.body.markdown.content.length),[4096,104]);
 });
 

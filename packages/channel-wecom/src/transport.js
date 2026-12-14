@@ -221,7 +221,7 @@ function receipt(result) {
     throw Object.assign(new Error('企业微信拒收：接收人不可用'), { published: 'no' });
   }
   if (typeof result.msgid !== 'string' || !result.msgid.trim()) {
-    throw Object.assign(new Error('企业微信未返回消息编号'), { published: 'unknown' });
+    throw Object.assign(new Error('企业微信未返回消息编号'), { published: 'unknown', acceptedWithoutId:true });
   }
   return { message_id: result.msgid };
 }

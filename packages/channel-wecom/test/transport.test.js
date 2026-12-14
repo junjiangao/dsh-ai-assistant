@@ -49,6 +49,14 @@ function fakeApi(options = {}) {
 }
 
 describe('企业微信传输', () => {
+  it('应用返回 errcode=0 但无消息编号时只标记受理，不重复发送', async () => {
+    const api = fakeApi({onSend:()=>({errcode:0})});
+    const transport = createWecomTransport({config:httpConfig(),fetchImpl:api.fetchImpl});
+    await assert.rejects(transport.sendMessage({chatId:'owner',text:'终稿'}),
+      {published:'unknown',acceptedWithoutId:true});
+    assert.equal(api.calls.filter(call=>call.url.includes('/cgi-bin/message/send')).length,1);
+  });
+
   it('access_token 实例内缓存：两次出站只取一次 token', async () => {
     const api = fakeApi();
     let now = 1000;

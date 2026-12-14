@@ -1,12 +1,26 @@
 # 远程工作助理的上游能力对照与架构收敛计划
 
-2026-12-13 · 第一轮静态评估 · 待原型验证
+首轮规划于 2026-12-13 制定，进度更新于 2026-12-14。
+
+## 当前进度
+
+本轮架构重构和第 5 阶段核查已完成，进入第 6 阶段。当前基线为 DSH `0.3.0-rc.2`。下一轮按[工作计划](next-steps.md)推进，状态见[待办](backlog.md)。
+
+| 阶段 | 状态 | 结果 |
+| --- | --- | --- |
+| 0 确认需求 | 已完成 | 以 IM 发起、跟进、交付和 Web 接续为验收场景 |
+| 1 官方能力验证 | 已完成 | 已核对固定版本源码、Profile 装配和离线行为 |
+| 2 最小工作助理 | 已验收 | 用户确认通过 |
+| 3 平台迁移 | 已完成 | 统一使用 DSH 原生 IM，保留必要的平台协议适配 |
+| 4 业务收敛 | 已完成本轮范围 | 按场景明确宿主与扩展职责 |
+| 5 清理重复实现 | 已完成本轮核查 | 用户确认命令行为、附件等交互和重复能力三项核查完成，见[核查记录](native-im-parity.md) |
+| 6 持续跟随上游 | 进行中 | 按版本变化和实际使用反馈复查受影响的能力 |
+
+## 首轮规划背景
 
 > 本文保留为重构前的设计与验收依据。实际装配与未覆盖项见[原生 IM 架构](native-im-architecture.md)及[功能等价核对](native-im-parity.md)。当前决策不把真实机器人联调作为代码合入前置，但不取消原有使用场景的等价验收。设备配对和 Assistant 自有权限层是明确移除项，DSH 原生准入、权限与审批保留。
 
-**产品目标是让用户通过日常 IM 远程使用工作环境中的 DeepSeek Harness（DSH），从安排工作、跟进执行到收到成果。** 下一步先用独立 Profile 验证官方 IM Host 能完成哪些工作，再决定 Assistant 需要补充哪些能力。现有模块、协议、存储格式和默认策略均可重新评估。
-
-本文保留首轮规划的历史基线；当前版本见[原生 IM 架构](native-im-architecture.md)。本文记录规划依据和验证顺序。尚未完成迁移、真实机器人联调或功能等价验收。当前部署行为仍以实现和[已知限制](../notes/implementation-notes.md)为准。
+**产品目标是让用户通过日常 IM 远程使用工作环境中的 DeepSeek Harness（DSH），从安排工作、跟进执行到收到成果。** 以下各节保留首轮评估时的版本、假设和退出条件，供后续升级时对照。
 
 ## 1. 判断依据
 
@@ -43,9 +57,9 @@
 
 ### 当前最直接的产品冲突
 
-[新安装模板](../../deploy/templates/env.example)设置 `DSH_IM_DEVICE_MODE=strict`。[安装脚本](../../deploy/install.sh)只在环境文件缺失时复制模板。[设备模式](../../packages/channel-core/src/device-mode.js)还会保留迁移标记。因此新装默认值不能代表所有已有实例。
+[新安装模板](../../deploy/templates/env.example)设置 `DSH_IM_DEVICE_MODE=strict`。[安装脚本](../../deploy/install.sh)只在环境文件缺失时复制模板。[设备模式](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/packages/channel-core/src/device-mode.js)还会保留迁移标记。因此新装默认值不能代表所有已有实例。
 
-严格模式下，[通道入口](../../packages/channel-core/src/index.js)拒绝普通平台入站和附件，业务结果通过配对设备读取。[设备说明](../notes/device-companion.md)覆盖本机接口和 SDK，尚无配套移动客户端或跨机器通信。该路径无法单独满足手机 IM 直接工作的场景。
+严格模式下，[通道入口](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/packages/channel-core/src/index.js)拒绝普通平台入站和附件，业务结果通过配对设备读取。[设备说明](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/notes/device-companion.md)覆盖本机接口和 SDK，尚无配套移动客户端或跨机器通信。该路径无法单独满足手机 IM 直接工作的场景。
 
 建议验证普通 IM 在明确的用户、聊天、工作区与 DSH 工具权限下完成日常工作的可行性。逐项评估哪些操作确实需要额外确认或设备签名。设备配对可作为高可信访问选项。**本计划不变更现有授权设置，也不将普通 IM 身份视为设备签名的等价替代。** 已启用严格模式的实例若需切换，应明确告知权限变化并由管理员选择。
 
@@ -58,7 +72,7 @@
 | 机器人管理 | [Connector][connector] 管理平台注册、凭据、启停和接纳规则，[组合包][bundle]挂载飞书/Lark、QQ 与 Web 页面 | Assistant Profile 如何按需挂载，启动时规则是否先于适配器连接生效 |
 | 消息接收 | 平台事件去重、持久化后 ACK、按聊天串行分发、失败后重试 | ACK 与工作完成分开展示。监听器重试沿用稳定投递 ID，验证重启后不重复提交 |
 | 路由 | 命令或路由插件先处理，首个返回 `handled` 的监听器终止事件链。未接管的定向消息可交给 Dispatcher | 先实测默认行为。仅为工作区选择、隐私隔离或交互归属等明确缺口增加路由 |
-| 会话 | [ImSessions][api] 支持 `ensure`、`deliver`、`deliveredTo`、聊天和线程绑定、工具限制及父会话 | 对照当前 [sessionController.prompt](../../packages/channel-core/src/inbound.js) 的插入与排队行为，验证 Web 可见性和旧会话接续 |
+| 会话 | [ImSessions][api] 支持 `ensure`、`deliver`、`deliveredTo`、聊天和线程绑定、工具限制及父会话 | 对照当前 [sessionController.prompt](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/packages/channel-core/src/inbound.js) 的插入与排队行为，验证 Web 可见性和旧会话接续 |
 | 命令 | [官方命令插件][commands] 提供停止、重置、状态、帮助及命令透传 | 核对命令作用范围、管理员和回复目标，尤其是一个聊天绑定多个会话时 |
 | 审批与提问 | DSH 提供 [审批][approval]、[提问][questions] 和 IM 交互事件 | 验证交互归属、取消、过期及 Web 分流，必要时补应答插件 |
 | 输出 | 默认 `output: none`，智能体通过 IM 工具主动发送。指定渲染器可发布轮次输出 | 对比主动发送和自动终稿。测试普通回答、主动通知、进度、附件及工具已发送后的终稿 |
@@ -69,7 +83,7 @@
 - **会话共享。** [默认 Dispatcher][dispatcher]按接纳规则共享历史，多个聊天可进入同一会话。先验证单用户体验，再对比按工作区、聊天、话题划分的方案。若使用自定义路由，明确未接管消息是否允许进入默认分派。
 - **权限。** 会话的 `writable` 限制与插件直接回复的接纳检查不同。机器人接纳、聊天读写、工具执行、私人记忆和历史访问分别核对。
 - **交付。** 多个插件可以协作。按提交、命令、结果通知分别定义幂等键和恢复行为，不要求同一机器人所有环节由一个组件承担。
-- **恢复。** 官方 IM 存储目录限单进程独占，流式输出不能跨重启续传。会话重置会更换 ID，旧任务的通知目标需单独验证。以用户可接受的中断时间评估[共享入口](../notes/shared-im-gateway.md)是否值得保留。
+- **恢复。** 官方 IM 存储目录限单进程独占，流式输出不能跨重启续传。会话重置会更换 ID，旧任务的通知目标需单独验证。以用户可接受的中断时间评估[共享入口](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/notes/shared-im-gateway.md)是否值得保留。
 
 ### 平台选择
 

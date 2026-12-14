@@ -237,4 +237,9 @@ function inspect(home) {
   } catch { warn(next, '无法可靠读取已加载环境或 EnvironmentFile；未使用终端 PATH 猜测'); }
 }
 
-inspect(process.argv[2]);
+const home=process.argv[2];
+try {
+  const {versionReport}=await import('./doctor-version.mjs');
+  console.log(versionReport(home));
+} catch { warn('版本','无法读取版本信息'); }
+inspect(home);

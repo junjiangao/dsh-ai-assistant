@@ -1,6 +1,14 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+const connectorLabels = {online:'在线',connecting:'连接中',reconnecting:'重连中',offline:'离线',
+  starting:'启动中',stopped:'已停止',conflict:'账号冲突',failed:'启动失败',unavailable:'适配器不可用'};
+/** @param {unknown} state */
+export function connectorLabel(state) {
+  return typeof state==='string' && Object.hasOwn(connectorLabels,state)
+    ? connectorLabels[/** @type {keyof typeof connectorLabels} */ (state)] : '未知';
+}
+
 /**
  * 尽力把目录项落盘：打开目录 fsync，失败不致命（部分文件系统不支持）。
  * @param {string} dir
@@ -55,7 +63,7 @@ export function readJsonIfExists(path) {
 /**
  * 只读读取心跳（doctor 用；不启动插件）。
  * @param {string} path
- * @returns {{ ts?: number, pid?: number, lastPoll?: number | null, lastGetMeOk?: boolean | null, inFlight?: number, queueDepth?: number, lastError?: string | null } | undefined}
+ * @returns {{ ts?: number, pid?: number, adapters?:Record<string,unknown>, lastPoll?: number | null, lastGetMeOk?: boolean | null, inFlight?: number, queueDepth?: number, lastError?: string | null } | undefined}
  */
 export function readHeartbeat(path) {
   const value = readJsonIfExists(path);

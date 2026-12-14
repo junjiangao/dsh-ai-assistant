@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, h, normalize, splitDirectives } from '@deepseek-ai/cordis-plugin-im-core';
 import z from '@deepseek-ai/schemastery';
 import { resourceReferences } from './resource-reference.js';
+import { ACCEPTED_WITHOUT_ID } from './receipt-codes.js';
 
 export { z };
 
@@ -294,7 +295,8 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
       if (PlatformError.is(error)) return error;
       const known=partsOf(error?.parts);
       const kind=error?.retryAfterMs ? 'rate-limit' : error?.kind === 'retryable' ? 'retryable' : 'fatal';
-      return Object.assign(new PlatformError(kind,'Platform operation failed',{
+      const accepted=platform==='wecom' && error?.published==='unknown' && error?.acceptedWithoutId===true;
+      return Object.assign(new PlatformError(kind,accepted ? ACCEPTED_WITHOUT_ID : 'Platform operation failed',{
         published:!known.length && error?.published === 'no' ? 'no' : 'unknown', retryAfterMs:error?.retryAfterMs,
       }),known.length ? {assistantParts:known}:{});
     }
