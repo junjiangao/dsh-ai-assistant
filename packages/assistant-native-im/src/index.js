@@ -100,7 +100,14 @@ function currentSource(ctx, sessionId, trigger, mode) {
   const {source, key} = trigger.chat;
   const live = ctx.im.sessions.get(sessionId);
   if (live?.sessionId !== sessionId) return false;
-  if (!matches(live,trigger) && (live?.owner !== 'dispatcher' || live.key !== 'im:dispatcher:' + source)) return false;
+  // A delayed result keeps its recorded topic. A newer open binding for the
+  // same chat may still publish into that topic: DSH accepts the explicit
+  // thread on an open binding, and we never fall back to another topic.
+  const openBinding = mode === 'notify' && live?.owner === OWNER &&
+    live.bindings.some((/** @type {any} */ binding) =>
+      binding.chat === key && binding.writable && binding.thread === undefined);
+  if (!matches(live,trigger) && !openBinding &&
+      (live?.owner !== 'dispatcher' || live.key !== 'im:dispatcher:' + source)) return false;
   const current = admitted(ctx,trigger);
   if (!current) return false;
   if (mode !== 'read' && !current.writable) return false;

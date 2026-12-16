@@ -169,6 +169,30 @@ test('归档遇到用户已修改的任务，不覆盖其目标、不宣称已�
   assert.equal(sent.length,0);
 });
 
+test('宿主重置会话前把活动 session 目标转到独立调度会话，保留原聊天锚点',async t=>{
+  const {create,services,events,parent,sent,tasks,target}=schedule(t);
+  create({kind:'session',sessionId:parent.id});
+  const originalView=services.schedule.view;
+  const item={...originalView(),status:'active',target:{kind:'session',sessionId:parent.id},updatedAt:'2026-12-01T01:00:00Z'};
+  services.schedule.view=()=>item;
+  services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
+  services.agentPresets={presetForSession:()=> 'composed'};
+  const calls=[];
+  services.schedule.edit=async request=>{
+    calls.push(request);
+    item.target={kind:'new_once',sessionId:target};
+    return item;
+  };
+  events['im/session/reset']({sessionId:parent.id},'session-commands:/new');
+  await settled();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].expectedUpdatedAt,item.updatedAt);
+  assert.deepEqual(calls[0].patch.target,{kind:'new_once',create:{cwd:'/work/original',agentPreset:'composed'}});
+  assert.equal(tasks.isScheduleSession(target),true);
+  assert.equal(sent.length,0);
+  services.schedule.view=originalView;
+});
+
 test('独立调度保留原角色人格和实际目录，但登记角色不能让它成为 Web 委派入口',async t=>{
   const {create,services,events,parent,target,message,tools,tasks}=schedule(t);
   const snapshots=new Map([[parent.id,{roleId:'qa',cwd:'/project',persona:'复核交付'}]]);

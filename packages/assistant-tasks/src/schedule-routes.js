@@ -43,6 +43,36 @@ export function installScheduleNotifications(ctx,dir) {
     writeJsonAtomicSync(resultsPath,[...results]);
   }
 
+  /** Move active session targets off a session DSH is about to archive or
+   * replace, keeping the creator's home trigger (chat, sender, topic) intact.
+   * @param {string} id
+   * @returns {Promise<Array<{key:string,owner:Creator}>>} */
+  async function migrateTarget(id) {
+    const schedule=ctx.get('schedule');
+    /** @type {Array<{key:string,owner:Creator}>} */
+    const migrated=[];
+    if(!schedule?.edit)return migrated;
+    for(const [key,owner] of creators) {
+      if(owner.targetId!==id || closed || !currentDestination(ctx,owner.home))continue;
+      const task=await schedule.view({id:key});
+      if(task.status!=='active' || task.executionActive || task.target?.kind!=='session' ||
+        task.target.sessionId!==id || !task.involvedSessionIds?.includes(owner.home.sessionId))continue;
+      const meta=await readSessionMetadata(ctx,id);
+      const plan=ctx.get('im')?.sessions.get(id)?.composition;
+      const cwd=meta.cwd ?? plan?.cwd,agentPreset=meta.agentPreset ?? plan?.agentPreset;
+      if(!cwd || !agentPreset || closed || !currentDestination(ctx,owner.home))continue;
+      const next=await schedule.edit({id:key,action:'update',expectedUpdatedAt:task.updatedAt ?? null,
+        patch:{target:{kind:'new_once',create:{cwd,agentPreset}}}});
+      if(next?.target?.kind!=='new_once' || !next.target.sessionId)continue;
+      if(owner.targetId!==owner.home.sessionId) (owner.detachedIds ??= []).push(id);
+      owner.targetId=next.target.sessionId;
+      isolated.add(next.target.sessionId);
+      writeJsonAtomicSync(path,[...creators]);
+      migrated.push({key,owner});
+    }
+    return migrated;
+  }
+
   /** @param {string} id @param {any} message */
   function created(id,message) {
     if(message.isError || message.content?.length!==1 || message.content[0].type!=='text')return;
@@ -145,24 +175,7 @@ export function installScheduleNotifications(ctx,dir) {
   // schedule targets. Explicit stopActivity skips this event and remains a stop.
   /** @param {string} id */
   async function moveBeforeArchive(id) {
-    const schedule=ctx.get('schedule');
-    if(!schedule?.edit)return;
-    for(const [key,owner] of creators) {
-      if(owner.targetId!==id || closed || !currentDestination(ctx,owner.home))continue;
-      const task=await schedule.view({id:key});
-      if(task.status!=='active' || task.executionActive || task.target?.kind!=='session' ||
-        task.target.sessionId!==id || !task.involvedSessionIds?.includes(owner.home.sessionId))continue;
-      const meta=await readSessionMetadata(ctx,id);
-      const plan=ctx.get('im')?.sessions.get(id)?.composition;
-      const cwd=meta.cwd ?? plan?.cwd,agentPreset=meta.agentPreset ?? plan?.agentPreset;
-      if(!cwd || !agentPreset || closed || !currentDestination(ctx,owner.home))continue;
-      const next=await schedule.edit({id:key,action:'update',expectedUpdatedAt:task.updatedAt ?? null,
-        patch:{target:{kind:'new_once',create:{cwd,agentPreset}}}});
-      if(next?.target?.kind!=='new_once' || !next.target.sessionId)continue;
-      if(owner.targetId!==owner.home.sessionId) (owner.detachedIds ??= []).push(id);
-      owner.targetId=next.target.sessionId;
-      isolated.add(next.target.sessionId);
-      writeJsonAtomicSync(path,[...creators]);
+    for(const {key,owner} of await migrateTarget(id)) {
       if(!closed && await notify(ctx,owner.home,'归档前已将定时任务 '+key+' 转到独立调度会话，仍通知本聊天。',
         'assistant:schedule:archive:'+key+':'+id)!=='confirmed')ctx.logger.warn('调度迁移通知未确认。');
     }
@@ -174,6 +187,15 @@ export function installScheduleNotifications(ctx,dir) {
     finally {pending.delete(work);}
     return next();
   },{global:true,prepend:true});
+  // DSH replaces a hosted session generation on reset. Its old session ID can
+  // no longer run reminders, so move session targets before resuming delivery.
+  ctx.on('im/session/reset',(/** @type {any} */ record)=>{
+    const id=record?.sessionId;
+    if(typeof id!=='string' || closed)return;
+    const work=migrateTarget(id).then(()=>wake(),()=>ctx.logger.warn('定时任务未确认迁移，请核对 DSH 会话重置状态。'));
+    pending.add(work);
+    void work.finally(()=>pending.delete(work));
+  },{global:true});
   ctx.inject(['systemPrompt'],(/** @type {any} */ child)=>child.effect(()=>child.get('systemPrompt').section({
     name:'assistant-schedule-targets',order:200,interpolate:false,
     text:(/** @type {any} */ {session})=>ctx.get('assistantNativeIm')?.currentTrigger(session?.id)
