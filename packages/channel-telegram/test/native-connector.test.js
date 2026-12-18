@@ -53,7 +53,7 @@ test('real Satori + offline Bot API: native intake, menu, progress, final edit r
     const preview=services.get('assistantTelegram');
     const trigger={key:'telegram:101|'+message.id,chat:{bot:'telegram:101',key:'telegram:101|-300',ref:message.chat},
       referrer:message.referrer,thread:message.thread};
-    await preview.preview({trigger,sessionId:'s1',turn:4,canPublish:()=>true,activity:{segments:[{kind:'text',text:'进度'}]}});
+    await preview.preview({trigger,sessionId:'s1',turn:4,canPublish:()=>true,activity:{startedAt:Date.now()-2000,segments:[{kind:'text',text:'进度'}]}});
     const referrer=await preview.finish(trigger,4,'s1');
     const target={chat:message.chat,thread:'8'};
     const result=await bot.send({...target,referrer},h('message',h('quote',{id:message.id}),h('p','**终稿**')));

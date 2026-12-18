@@ -206,7 +206,7 @@ it('智能机器人流式首帧与终稿只用原始请求，后续分段再经�
   bot.message({msgid:'m', from:{userid:'alice'}, msgtype:'text', text:{content:'你好'}}, 'request-1');
   const trigger = {key:'wecom:one|m', chat:{bot:'wecom:one',ref:bot.events[0].chat},sender:{id:'alice'}};
   assert.equal(previews.capable(trigger),true);
-  await previews.preview({sessionId:'s',turn:2,trigger,activity:{segments:[{kind:'text',text:'正文开头'}]},canPublish:() => true});
+  await previews.preview({sessionId:'s',turn:2,trigger,activity:{startedAt:Date.now()-2000,segments:[{kind:'text',text:'正文开头'}]},canPublish:() => true});
   bot.message({msgid:'m2', from:{userid:'alice'}, msgtype:'text', text:{content:'下一条'}}, 'request-2');
   const referrer = await previews.finish(trigger,2,'s');
   assert.equal(bot.frames[1].cmd,'aibot_respond_msg');
@@ -239,6 +239,10 @@ async function passiveFixture(t, options, respond, initialChange) {
   const trigger = {key:'wecom:one|id',chat:{bot:'wecom:one',ref:chat},sender:{id:'alice'}};
   const preview = (segments,change) => previews.preview({sessionId:'s',turn:1,trigger,activity:{segments},change,canPublish:() => true});
   await preview([],initialChange);
+  if (!initialChange) {
+    t.mock.timers.tick(2000);
+    await setImmediate();
+  }
   return {frames:bot.frames,preview,finish:()=>previews.finish(trigger,1,'s'),
     send:referrer=>bot.client.send({chat,referrer},{text:'最终答复'})};
 }
@@ -249,7 +253,7 @@ it('企微排队、认领与终稿共用原回调和同一条流',async t=>{
   await preview([],'claimed');
   t.mock.timers.tick(1000);
   await setImmediate();
-  assert.equal(frames[2].body.stream.content,'正在处理…');
+  assert.equal(frames[2].body.stream.content,'正在处理… · 1s');
   await send(await finish());
   assert.equal(frames[3].body.stream.finish,true);
   assert.equal(new Set(frames.slice(1).map(frame=>frame.body.stream.id)).size,1);
@@ -352,7 +356,7 @@ it('企微详细进度仅采用工具名；最终投递前取消会撤销尚未�
   const trigger={key:'wecom:one|m',chat:{bot:'wecom:one',ref:chat},sender:{id:'alice'}};
   await previews.preview({sessionId:'s',turn:1,trigger,canPublish:()=>true,
     activity:{segments:[{kind:'tool',name:'read_file',status:'running',args:{file:'temp.txt'}}]}});
-  assert.equal(bot.frames[1].body.stream.content,'正在使用工具… · read_file');
+  assert.equal(bot.frames[1].body.stream.content,'正在执行操作…\n● 读取文件 · read_file\n共 1 次操作 · 0s');
   const referrer=await previews.finish(trigger,1,'s');
   await previews.cancel(trigger,1,'s');
   await assert.rejects(bot.client.send({chat,referrer},{text:'最终答复'}),{published:'no'});
@@ -368,12 +372,12 @@ it('企微默认只发终稿，显式 status 不展示推理或工具参数，�
   bot.message({msgid:'m', from:{userid:'alice'}, msgtype:'text', text:{content:'你好'}});
   const trigger = {key:'wecom:one|m', chat:{bot:'wecom:one',ref:bot.events[0].chat},sender:{id:'alice'}};
   let allowed = true;
-  const update = {sessionId:'s',turn:2,trigger,activity:{segments:[{kind:'reasoning',text:'内部推理'}]},canPublish:() => allowed};
+  const update = {sessionId:'s',turn:2,trigger,activity:{startedAt:Date.now()-2000,segments:[{kind:'reasoning',text:'内部推理'}]},canPublish:() => allowed};
   await previews.preview(update);
   assert.equal(bot.frames.length,1);
   policy = {reply:'status'};
   await previews.preview(update);
-  assert.equal(bot.frames[1].body.stream.content,'正在处理…');
+  assert.equal(bot.frames[1].body.stream.content,'正在思考… · 2s');
   allowed = false;
   await previews.cancel(trigger,2,'s');
   assert.equal(bot.frames.length,2);
@@ -392,4 +396,26 @@ it('仅企微群回传前导点名顺序及真实群消息 ID，私聊和请求�
   assert.equal(bot.events[0].mentionsSelf,true);
   assert.deepEqual(bot.events[1].referrer,{groupRouting:{mentions:[]}});
   assert.equal(bot.events[2].referrer,undefined);
+});
+
+it('企微状态模式持续更新同一条流，终稿不含工具和思考内容',async t=>{
+  const {frames,preview,finish,send}=await passiveFixture(t,{streaming:'status'});
+  const segments=[{kind:'text',text:'过程说明'},{kind:'tool',name:'read',status:'running',args:'参数'}];
+  await preview(segments);
+  t.mock.timers.tick(1600);
+  await setImmediate();
+  assert.match(frames.at(-1).body.stream.content,/● 读取文件/u);
+  segments[1].status='done';
+  await preview([...segments,{kind:'reasoning',text:'私有思考'}]);
+  t.mock.timers.tick(1600);
+  await setImmediate();
+  assert.match(frames.at(-1).body.stream.content,/✓ 读取文件/u);
+  await send(await finish());
+  t.mock.timers.tick(20000);
+  await setImmediate();
+  const streams=frames.slice(1).map(f=>f.body.stream);
+  assert.equal(new Set(streams.map(s=>s.id)).size,1);
+  assert.doesNotMatch(JSON.stringify(streams),/过程说明|参数|私有思考/u);
+  assert.equal(streams.at(-1).content,'最终答复');
+  assert.equal(streams.at(-1).finish,true);
 });

@@ -1,3 +1,4 @@
+import { createProgress } from '@junjiangao/assistant-native-im/progress';
 import { randomUUID } from 'node:crypto';
 import { splitTextByBytes } from './render.js';
 
@@ -6,8 +7,8 @@ import { splitTextByBytes } from './render.js';
 /** @typedef {{key:string,chat:{bot:string,ref:{id:string}},sender:{id:string}}} Trigger */
 /** @typedef {{reply:string,progress?:string,replies?:string,steps?:string}} Display */
 /** @typedef {{bot:Bot,botId:string,key:string,chat:string,reply:NonNullable<ReturnType<Bot['claim']>>,policy:Display,
- *   last:number,previous?:string,latest?:string,busy?:Promise<void>,muted?:boolean,canPublish:()=>boolean,
- *   refresh?:NodeJS.Timeout,deadline?:NodeJS.Timeout,sealing?:Promise<void>}} State */
+ *   progress?:ReturnType<typeof createProgress>,previous?:string,muted?:boolean,canPublish:()=>boolean,
+ *   deadline?:NodeJS.Timeout,sealing?:Promise<void>}} State */
 
 /** Mirror DSH activity into an ephemeral WeCom bot reply. No second turn
  * queue, no direct publication of the final answer, and no private reasoning.
@@ -20,43 +21,27 @@ export function createPreviews(settings = (_, defaults) => defaults) {
   /** @param {Trigger} trigger @param {number} turn @param {string} sessionId */
   const keyOf = (trigger, turn, sessionId) => JSON.stringify([trigger.key, turn, sessionId]);
 
-  /** Coalesce snapshots without losing the last update before a slow tool.
-   * @param {string} key @param {State} state */
-  function flush(key,state) {
-    if (turns.get(key) !== state || state.muted || state.sealing || state.busy || state.refresh ||
-        !state.latest || state.latest === state.previous || !state.reply.active() || !state.canPublish()) return state.busy;
-    const delay = state.last + 1000 - Date.now();
-    if (state.previous && delay > 0) {
-      state.refresh = setTimeout(() => {
-        state.refresh = undefined;
-        void flush(key,state);
-      },delay).unref();
-      return;
-    }
+  /** @param {string} key @param {State} state @param {string} text */
+  async function write(key,state,text) {
+    if (state.previous===text) return;
     if (!state.previous) {
       // Leave 15 s of the six-minute stream to close the preview. This is
       // never a final answer; a later DSH publication uses the original chat.
       state.deadline = setTimeout(() => {
         if (turns.get(key) !== state) return;
-        clearTimeout(state.refresh);
-        state.sealing = Promise.resolve(state.busy).then(async () => {
+        state.sealing = Promise.resolve(state.progress?.stop()).then(async () => {
           if (state.previous && !state.muted && state.reply.active() && state.canPublish()) {
             await state.reply.frame(state.policy.progress === 'off' ? state.previous : '处理仍在进行，结果将在完成后发送。',true);
           }
         }).catch(() => {});
       },345000).unref();
     }
-    state.previous = state.latest;
-    state.last = Date.now();
-    state.busy = state.reply.frame(state.previous,false).then(() => {}, () => {state.muted = true;})
-      .finally(() => {
-        state.busy = undefined;
-        void flush(key,state);
-      });
-    return state.busy;
+    state.previous = text;
+    try { await state.reply.frame(text,false); }
+    catch { state.muted=true; }
   }
 
-  /** @param {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly any[]},change?:string,canPublish:()=>boolean}} input */
+  /** @param {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly import('@junjiangao/assistant-native-im/progress').Segment[],startedAt?:number},change?:string,canPublish:()=>boolean}} input */
   function preview({sessionId, turn, trigger, activity, change, canPublish}) {
     const connection = bots.get(trigger.chat.bot);
     if (!connection || !canPublish()) return;
@@ -69,22 +54,15 @@ export function createPreviews(settings = (_, defaults) => defaults) {
       if (policy.reply === 'final') return;
       const reply = bot.claim(trigger);
       if (!reply) return;
-      state = {bot,botId:trigger.chat.bot,key,reply,chat:trigger.chat.ref.id,policy,last:0,canPublish};
+      state = {bot,botId:trigger.chat.bot,key,reply,chat:trigger.chat.ref.id,policy,canPublish};
       turns.set(key,state);
     }
     if (state.muted || state.sealing || !state.reply.active()) return;
-    const last = activity.segments.at(-1);
-    const {reply,replies,progress,steps} = state.policy;
-    let text = change === 'queued' ? '排队中…' : '正在处理…';
-    if (reply === 'stream' && replies !== 'final' && last?.kind === 'text' && last.text.trim()) text = last.text;
-    else if (progress === 'off') text = state.previous ? '…' : '';
-    else if (last?.kind === 'tool' && steps !== 'compact') {
-      const name = steps === 'detailed' && typeof last.name === 'string' && /^[\w.-]{1,64}$/u.test(last.name)
-        ? ' · ' + last.name : '';
-      text = (last.status === 'running' ? '正在使用工具…' : '正在整理结果…') + name;
-    }
-    state.latest = splitTextByBytes(text, connection.config.maxTextBytes)[0];
-    return flush(key,state);
+    const current=state;
+    current.progress ??= createProgress(current.policy,
+      ()=>turns.get(key)===current && !current.sealing && !current.muted && current.reply.active() && current.canPublish(),
+      text=>write(key,current,splitTextByBytes(text,connection.config.maxTextBytes)[0]));
+    return current.progress.update(activity,change);
   }
 
   /** @param {Trigger} trigger @param {number} turn @param {string} sessionId @param {boolean} final */
@@ -97,10 +75,9 @@ export function createPreviews(settings = (_, defaults) => defaults) {
       return;
     }
     turns.delete(key);
-    clearTimeout(state.refresh);
     clearTimeout(state.deadline);
     if (state.sealing) return await state.sealing;
-    await state.busy;
+    await state.progress?.stop();
     if (state.muted || !state.reply.active()) return;
     if (!final) {
       if (state.previous && state.canPublish()) await state.reply.frame('此处的流式回复已结束。', true).catch(() => {});
@@ -127,7 +104,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
       return () => {
         if (bots.get(id)?.bot === bot) bots.delete(id);
         for (const table of [turns,edits]) for (const [key,state] of table) if (state.bot === bot) {
-          clearTimeout(state.refresh);
+          void state.progress?.stop();
           clearTimeout(state.deadline);
           table.delete(key);
         }

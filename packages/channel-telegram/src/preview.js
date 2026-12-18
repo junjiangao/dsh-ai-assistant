@@ -1,3 +1,4 @@
+import { createProgress } from '@junjiangao/assistant-native-im/progress';
 import { randomInt, randomUUID } from 'node:crypto';
 import { createTelegramBudget } from './budget.js';
 import { threadForAction, threadForSend } from './normalize.js';
@@ -5,30 +6,11 @@ import { threadForAction, threadForSend } from './normalize.js';
 /** @typedef {ReturnType<typeof import('./transport.js').createHttpTransport>} Api */
 /** @typedef {{streaming?:'auto'|'edit'|'off',reaction?:boolean,showThinking?:boolean,groupTrigger?:'mention'|'all'|'off'|'legacy',proxy?:string,markdown?:boolean,commandMenuCleanup?:string}} TelegramOptions */
 /** @typedef {{key:string,chat:{bot:string,key:string,ref:{type:string,id:string}},thread?:{id:string},referrer?:{message?:string}}} Trigger */
-/** @typedef {{kind:'text',text:string}|{kind:'tool',status:string,name:string}|{kind:'reasoning',text:string}} Segment */
-/** @typedef {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly Segment[]},change:string,canPublish:()=>boolean}} PreviewUpdate */
+/** @typedef {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly import('@junjiangao/assistant-native-im/progress').Segment[],startedAt?:number},change:string,canPublish:()=>boolean}} PreviewUpdate */
 /** @typedef {{reply:string,progress?:string,replies?:string,typing?:string,steps?:string,anchor?:string}} Display */
 /** @typedef {{api:Api,options:TelegramOptions,budget:ReturnType<typeof createTelegramBudget>,reactions:Set<()=>Promise<void>>}} Connection */
 /** @typedef {{bot:Connection, chatId:number,thread?:string,trigger:Trigger, display:Display, draft?:number, messageId?:number,
- * clearReaction?:()=>Promise<void>, latest?:string, refresh?:NodeJS.Timeout,
- * last:number, text:string, busy?:Promise<void>, closed?:boolean, muted?:boolean, typing?:boolean, timer?:NodeJS.Timeout, canPublish:()=>boolean}} Preview */
-
-/** No reasoning, tool arguments, results or pre-tool narration. Final text comes
- * exclusively from the native renderer, never this partial transcript.
- * @param {readonly Segment[]} segments @param {Display} display */
-function partial(segments, display) {
-  if (display.reply === 'final') return '';
-  const last = segments.at(-1);
-  if (display.reply === 'stream' && display.replies !== 'final' && last?.kind === 'text' && last.text.trim()) {
-    return '⏳ ' + last.text.slice(0, 4090).replace(/[\uD800-\uDBFF]$/u, '');
-  }
-  if (display.progress === 'off') return '';
-  if (last?.kind === 'tool' && display.steps !== 'compact') {
-    const name = display.steps === 'detailed' && /^[\w.-]{1,64}$/u.test(last.name) ? ' · ' + last.name : '';
-    return (last.status === 'running' ? '⏳ 正在使用工具' : '⏳ 正在整理结果') + name;
-  }
-  return last?.kind === 'reasoning' ? '⏳ 正在思考…' : '⏳ 正在处理…';
-}
+ * clearReaction?:()=>Promise<void>, progress?:ReturnType<typeof createProgress>, previous?:string, closed?:boolean, muted?:boolean, typing?:boolean, timer?:NodeJS.Timeout, canPublish:()=>boolean}} Preview */
 
 /** @param {Trigger} trigger */
 function originalId(trigger) {
@@ -125,7 +107,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
       const display = settings(trigger, {reply:bot.options.streaming === 'off' ? 'final' : 'stream',
         progress:bot.options.showThinking === false ? 'off' : 'on'});
       const draft = trigger.chat.ref.type === 'direct' && bot.options.streaming !== 'edit' ? randomInt(1, 0x7fffffff) : undefined;
-      state = {bot, chatId, thread, trigger, display, draft, last:-Infinity, text:'', canPublish};
+      state = {bot, chatId, thread, trigger, display, draft, canPublish};
       turns.set(key,state);
       if (display.typing !== 'off') {
         typing(state);
@@ -135,32 +117,20 @@ export function createPreviews(settings = (_, defaults) => defaults) {
       const messageId = Number(originalId(trigger));
       if (bot.options.reaction !== false && messageId) react(state,messageId);
     }
-    // 入站只贴回执并启动 typing，正文草稿仍由真实活动驱动。
+    // 入站只贴回执并启动 typing，正文草稿由真实活动驱动。
     if (change === 'inbox' || change === 'queued' || change === 'claimed') return;
-    // Coalesce updates to the latest snapshot rather than losing the last
-    // delta when the model pauses for a long tool call.
-    state.latest = partial(activity.segments, state.display);
-    return flush(state);
-  }
-
-  /** @param {Preview} state @returns {Promise<void>|undefined} */
-  function flush(state) {
-    const text = state.latest;
-    if (state.closed || state.muted || state.busy || !text || text === state.text) return state.busy;
-    const wait = state.last + 1000 - Date.now();
-    if (wait > 0) {
-      state.refresh ??= setTimeout(()=>{state.refresh=undefined; flush(state);},wait).unref();
-      return;
-    }
-    clearTimeout(state.refresh);
-    state.refresh = undefined;
-    state.last = Date.now();
-    state.text = text;
-    // Never retry an unacknowledged preview or queue stale deltas behind a slow API.
-    state.busy = state.bot.budget.run(String(state.chatId),'preview',async()=>{
-      if (allowed(state)) await update(state,text);
-    }).catch(()=>{state.muted = true;}).finally(()=>{state.busy = undefined; flush(state);});
-    return state.busy;
+    const current=state;
+    current.progress ??= createProgress(current.display,()=>!current.muted && allowed(current),async (text,body)=>{
+      const value=(body ? '⏳ ' : '')+text.slice(0,4090).replace(/[\uD800-\uDBFF]$/u,'');
+      // 截断后相同的正文不能重复编辑，避免 Telegram 拒绝后停掉后续进度。
+      if (current.previous===value) return;
+      await current.bot.budget.run(String(current.chatId),'preview',async()=>{
+        if (!allowed(current)) return;
+        await update(current,value);
+        current.previous=value;
+      });
+    });
+    return current.progress.update(activity,change);
   }
 
   /** @param {Trigger} trigger @param {number} turn @param {string} sessionId @param {boolean} final */
@@ -179,9 +149,8 @@ export function createPreviews(settings = (_, defaults) => defaults) {
     turns.delete(key);
     state.closed = true;
     clearInterval(state.timer);
-    clearTimeout(state.refresh);
     void state.clearReaction?.();
-    await state.busy;
+    await state.progress?.stop();
     if (!state.messageId || connections.get(trigger.chat.bot) !== state.bot) return;
     if (!final) {
       await state.bot.api.deleteMessage({chatId:state.chatId,messageId:state.messageId}).catch(()=>{});
@@ -211,7 +180,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
         if (connections.get(id) === bot) connections.delete(id);
         for (const [key,state] of turns) if (state.bot === bot) {
           clearInterval(state.timer);
-          clearTimeout(state.refresh);
+          void state.progress?.stop();
           state.closed = true;
           turns.delete(key);
         }

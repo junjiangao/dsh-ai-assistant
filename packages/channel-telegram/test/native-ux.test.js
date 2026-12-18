@@ -31,7 +31,7 @@ function fixture(overrides={},options={},display={}) {
   const detach=previews.attach(config.appId,api,{reaction:false,...options});
   const transport=buildTelegram({...config,previews,options},{transport:api});
   const preview=(message,segments,canPublish=()=>true)=>previews.preview({sessionId:'s1',turn:2,trigger:message,
-    change:'delta',canPublish,activity:{segments}});
+    change:'delta',canPublish,activity:{segments,startedAt:Date.now()-2000}});
   const finish=message=>previews.finish(message,2,'s1');
   const cancel=message=>previews.cancel(message,2,'s1');
   const send=(message,referrer,text)=>transport.send({chat:message.chat.ref,thread:message.thread?.id,referrer},
@@ -58,7 +58,7 @@ test('private auto streams ephemeral drafts on the original thread and sends one
   const {preview,finish,calls,send}=fixture({},{reaction:true});
   const message=trigger('42','1');
   await preview(message,[{kind:'reasoning',text:'private deliberation'}]);
-  t.mock.timers.tick(1200);
+  t.mock.timers.tick(1600);
   await preview(message,[{kind:'tool',name:'run',args:'private input',result:'private result',status:'running'}]);
   t.mock.timers.tick(1200);
   await preview(message,[{kind:'text',text:'半句'}]);
@@ -168,7 +168,7 @@ test('streaming off, status-only, disabled typing, explicit edit and permission 
   await edit.preview(message,[{kind:'text',text:'must not leak'}]);
   assert.equal(edit.calls[0][0],'send');
   assert.equal(edit.calls[0][1].replyTo,undefined);
-  assert.equal(edit.calls[0][1].text,'⏳ 正在处理…');
+  assert.equal(edit.calls[0][1].text,'正在处理… · 2s');
   await edit.cancel(message);
   assert.deepEqual(edit.calls[1],['delete',{chatId:42,messageId:51}]);
 });
@@ -351,13 +351,13 @@ test('cooldown is shared across topics; only a rejected first edit can be retrie
   await bot.start();
   try {
     const event=trigger('-100','9');
-    await previews.preview({trigger:event,sessionId:'s1',turn:1,canPublish:()=>true,activity:{segments:[{kind:'text',text:'进度'}]}});
+    await previews.preview({trigger:event,sessionId:'s1',turn:1,canPublish:()=>true,activity:{startedAt:Date.now()-2000,segments:[{kind:'text',text:'进度'}]}});
     const referrer=await previews.finish(event,1,'s1');
     const target={chat:event.chat.ref,thread:'9',referrer};
     await assert.rejects(bot.send(target,{text:'终稿'}),error=>error.published==='no');
     assert.deepEqual(edits,[31]);
     const other=trigger('-100','8');
-    await previews.preview({trigger:other,sessionId:'s2',turn:2,canPublish:()=>true,activity:{segments:[{kind:'text',text:'次要进度'}]}});
+    await previews.preview({trigger:other,sessionId:'s2',turn:2,canPublish:()=>true,activity:{startedAt:Date.now()-2000,segments:[{kind:'text',text:'次要进度'}]}});
     assert.equal(await previews.finish(other,2,'s2'),undefined);
     assert.equal((await bot.send(target,{text:'终稿'}))[0].id,'-100:31');
     assert.deepEqual(edits,[31,31]);
@@ -429,4 +429,38 @@ test('an idle polling cursor can follow a new update generation without changing
     assert.deepEqual(offsets,[0,100,0,5]);
     assert.deepEqual(events,['42:12','42:13']);
   } finally {await bot.stop();}
+});
+
+test('群聊长正文截断后不重复编辑，操作和最终答复仍复用同一条消息',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:10000});
+  const {preview,finish,send,calls}=fixture({}, {}, {typing:'off'});
+  const message=trigger('-100','9');
+  const long='文'.repeat(4100);
+  await preview(message,[{kind:'text',text:long}]);
+  t.mock.timers.tick(1000);
+  await preview(message,[{kind:'text',text:long+'后续'}]);
+  assert.deepEqual(calls.map(([method])=>method),['send']);
+  t.mock.timers.tick(1600);
+  await preview(message,[{kind:'text',text:long},{kind:'tool',name:'bash',status:'running'}]);
+  assert.match(calls[1][1].text,/● 执行命令/);
+  await send(message,await finish(message),'已完成');
+  t.mock.timers.tick(20000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.map(([method])=>method),['send','edit','edit']);
+  assert.equal(calls[2][1].messageId,51);
+  assert.equal(calls[2][1].text,'已完成');
+});
+
+test('短回合只发终稿，不创建或残留预览',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:10000});
+  const {previews,finish,send,calls}=fixture({}, {}, {typing:'off'});
+  const message=trigger('-100','9');
+  await previews.preview({sessionId:'s1',turn:2,trigger:message,change:'delta',canPublish:()=>true,
+    activity:{startedAt:Date.now(),segments:[{kind:'text',text:'答案'}]}});
+  t.mock.timers.tick(900);
+  await send(message,await finish(message),'答案');
+  t.mock.timers.tick(10000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.map(([method])=>method),['send']);
+  assert.equal(calls[0][1].text,'答案');
 });

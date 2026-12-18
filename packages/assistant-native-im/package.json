@@ -9,6 +9,7 @@
   "exports": {
     ".": "./src/index.js",
     "./transport": "./src/transport.js",
+    "./progress": "./src/progress.js",
     "./package.json": "./package.json",
     "./provision": "./src/provision.js"
   },
