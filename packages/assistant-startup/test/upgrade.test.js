@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createMaintenance, maintenancePlan, registerUpgradeCommand } from '../src/upgrade.js';
 
-const baseline = '0.3.0-rc.2';
+const baseline = '0.3.0-rc.4';
 const plan = {
   schema:1,target:{kind:'release',tag:'v2026.12.07.1',sha256:'b'.repeat(64)},
   dshPin:baseline,currentDsh:baseline,activeAssistant:'commit:'+'a'.repeat(40),

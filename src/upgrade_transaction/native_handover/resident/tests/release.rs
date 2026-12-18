@@ -161,13 +161,13 @@ fn run(scenario: &str, lost: &'static str) {
 }
 
 #[test]
-#[ignore = "requires a local RC2 pnpm store, cache and hoisted workspace template"]
+#[ignore = "requires a local RC4 pnpm store, cache and hoisted workspace template"]
 fn paired_release_activation() { run("activated",""); }
 
 #[test]
-#[ignore = "requires a local RC2 pnpm store, cache and hoisted workspace template"]
+#[ignore = "requires a local RC4 pnpm store, cache and hoisted workspace template"]
 fn paired_release_restore() { run("restored",""); }
 
 #[test]
-#[ignore = "requires a local RC2 pnpm store, cache and hoisted workspace template"]
+#[ignore = "requires a local RC4 pnpm store, cache and hoisted workspace template"]
 fn paired_release_uncertain_open() { run("lost-opening","opening-activated"); }

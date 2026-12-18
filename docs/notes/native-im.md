@@ -9,7 +9,7 @@ DSH 的 `access.users` 限发送者，`access.chats` 限聊天。两项同时生
 Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发送者、聊天、话题、角色与工作区。会话隔离不等于操作系统或文件权限隔离；不同信任范围仍应分开配置机器人，需隔离主机文件和凭据时分别部署。工具权限和审批由 DSH 处理，Assistant 只把可归属的提问与审批送回原聊天。
 
 - **扫码**：平台支持时，在 DSH 添加机器人时选仅允许扫码者，核对平台报告的账号、可写范围和调度设置。
-- **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
+- **手工输入凭据**：当前 RC 的 [Web 表单](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/client-ui-im-connector/src/client/AddBotDialog.tsx#L161-L166) 会提交 `users: []`、`chats: []`、`writable: true`。即使尚未启用调度，也不等于限制了接收范围。需要限制时用下方首次创建方式，勿先建一个开放的机器人。
 
 ## 在本机首次创建受限机器人
 
@@ -68,7 +68,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 
 - 原生 Web 配置默认 `output: "none"`，由模型调用 `im_reply`、`im_send` 或 `im_send_file` 发送；没有单独的终稿开关。若仅在 Web 看到答复，先核对调度、可写范围与实际发送工具调用。
 - 示例中的 `assistant-final` 是可选的[终稿输出器](../../packages/assistant-native-im/src/index.js)。只处理本轮实际认领、仍有可写绑定的原聊天。混合输入、单独的 Web 回合及无法确定来源的输出不额外转发。原生发送工具确认成功时不重复转发；明确未送达时可回传终稿（不会替发送文件工具重发附件）。部分送达或回执未知只发简短核对提示，不补发原文。
-- 聊天中的会话选择和延续使用 DSH 托管会话；`/sessions`、`/resume`、`/new` 和 `/stop` 只作用于当前入口范围。常用命令包括 `/model`、`/think`、`/task`、`/display`、`/input`、`/retry`、`/notify`。命令可用性受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/im-session-commands/src/config.ts)约束。全局通知目标与维护命令要求明确配置 DSH 原生管理员，不把已准入等同管理员。
+- 聊天中的会话选择和延续使用 DSH 托管会话；`/sessions`、`/resume`、`/new` 和 `/stop` 只作用于当前入口范围。常用命令包括 `/model`、`/think`、`/task`、`/display`、`/input`、`/retry`、`/notify`。命令可用性受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im-session-commands/src/config.ts)约束。全局通知目标与维护命令要求明确配置 DSH 原生管理员，不把已准入等同管理员。
 - Telegram 的 `/model`、`/think` 和 `/sessions [数量]` 保留文字回复，另发当前会话的选择卡，每页最多 8 项。仅原发起人可在原话题内使用；翻页不延长 5 分钟有效期。切换会话或重启后重新查询。选中会话时按完整 ID 接回，不依赖后续列表的序号；没有卡片时仍可用 `/model <模型>`、`/think <档位>` 或 `/resume <会话 ID>`。
 - 原入口用 `/answer <编号> <选项>` 或 `/skip <编号|all>` 回应，Telegram、Discord 可发原生按钮。确认针对原账号、原话题、原发起人和本次请求；送达未知不能当成同意。服务重启后普通审批卡不恢复授权。
 - 不带编号的 `/skip` 及 `/skip all` 仅处理 DSH 在同一聊天中先于该命令记录的请求。旧命令重投或缺少序号时请显式指定编号。此检查只证明 DSH 的入库顺序，不等同于平台在离线期间的发送顺序。提问卡撤回后才到的发送回执不能重新创建答复入口。

@@ -14,7 +14,7 @@ function install(profile,name,release=false,extra=false) {
   mkdirSync(profile,{recursive:true});
   copyFileSync(new URL('./support/native-supervisor-worker.mjs',import.meta.url),join(profile,'host.mjs'));
   const assistant=release?'release:v1.'+name+'@sha256:'+name.repeat(64):'commit:'+name.repeat(40);
-  const dsh='0.3.0-rc.2';
+  const dsh='0.3.0-rc.4';
   writeFileSync(join(profile,'package.json'),JSON.stringify({
     ...(release?{}:{assistant}),dependencies:{'@deepseek-ai/dsh-im-bundle':dsh}
   }));

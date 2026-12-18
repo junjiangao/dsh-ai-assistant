@@ -1,6 +1,6 @@
 # 重构后续工作清单
 
-2026-12-14 · DSH `0.3.0-rc.2` · 第 6 阶段进行中
+2026-12-18 · DSH `0.3.0-rc.4` · 第 6 阶段进行中
 
 [原生 DSH 架构](native-im-architecture.md) · [重构进度](upstream-alignment.md) · [下一步工作计划与验收标准](next-steps.md)
 

@@ -18,7 +18,7 @@ fn upgrade(stop: &str) -> Fixture {
     f.file("assistant data/run/native-handover-last.json", r#"{"schema":1,"phase":"activated"}"#);
     f.file("remote/deploy/install.sh", "");
     f.file("remote/deploy/bin/doctor.sh", "");
-    f.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.2';\n");
+    f.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.4';\n");
     f.file("remote/deploy/upgrade-lib.mjs", "console.log('state\\tgone');");
     f.file("remote/deploy/upgrade.sh", r#"
 set -eu
@@ -31,12 +31,12 @@ if [ "$STOP" = runtime ]; then
   exit 70
 fi
 if [ "$STOP" = committed ]; then
-  "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.2
+  "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.4
 fi
 printf '{}' > "$ASSISTANT_HOME/run/native-writer.json"
 "#);
     init_git(&f.0.join("remote"));
-    write_executable(&f, "bin/dsh", "#!/bin/sh\necho 0.3.0-rc.2\n");
+    write_executable(&f, "bin/dsh", "#!/bin/sh\necho 0.3.0-rc.4\n");
     let output = f.cli().env("STOP", stop).env("DSH_BIN", f.0.join("bin/dsh"))
         .env("DSH_ASSISTANT_UPGRADE_LOG", "original.log")
         .args(["upgrade", "--maintenance", "--sync", "--no-systemd", "--channel", "dev", "--ref", "master", "--repo-url"])
@@ -56,7 +56,7 @@ printf '{}' > "$ASSISTANT_HOME/run/native-writer.json"
     let intent = &request["installIntent"];
     assert_eq!(intent["mode"], "maintenance");
     assert_eq!(intent["commit"], git_stdout(&f.0.join("remote"), &["rev-parse", "HEAD"]));
-    assert_eq!(intent["dshPin"], "0.3.0-rc.2");
+    assert_eq!(intent["dshPin"], "0.3.0-rc.4");
     assert_eq!(intent["candidateRepo"], fs::read_link(home.join("repo")).unwrap().to_str().unwrap());
     assert!(intent.get("writer").is_none());
     assert!(!f.cli().args(["upgrade", "--recover"]).output().unwrap().status.success());
@@ -155,7 +155,7 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 cp "$ASSISTANT_HOME/run/upgrade-transaction/request.json" "$ASSISTANT_HOME/request-copy.json"
 node "$repo/deploy/profile-bundles.mjs" --repo "$repo" --protocol file --bundle full \
     --manifest "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.2
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.4
 cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-copy.json"
 "#);
     let tag = "v0.1.0-inputs";
@@ -168,7 +168,7 @@ cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-c
         asset("release-manifest.json"),asset(manifest["tarball"]["name"].as_str().unwrap())
     ]});
     f.file("release.json",&release.to_string());
-    write_executable(&f,"bin/dsh","#!/bin/sh\necho 0.3.0-rc.2\n");
+    write_executable(&f,"bin/dsh","#!/bin/sh\necho 0.3.0-rc.4\n");
     assert_success(f.cli().env("DSH_BIN",f.0.join("bin/dsh"))
         .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",f.0.join("release.json").display()))
         .args(["upgrade","--to",tag,"--maintenance","--no-systemd"]).output().unwrap());
@@ -182,7 +182,7 @@ cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-c
         format!("release:{tag}@sha256:{}",manifest["tarball"]["sha256"].as_str().unwrap()));
     let profile = home.join("profiles/assistant");
     let installed = read(&profile.join("package.json"));
-    assert_eq!(installed["dependencies"]["@deepseek-ai/dsh-im-bundle"],"0.3.0-rc.2");
+    assert_eq!(installed["dependencies"]["@deepseek-ai/dsh-im-bundle"],"0.3.0-rc.4");
     assert_eq!(installed["dependencies"]["@junjiangao/assistant-bundle"],
         format!("file:{}/packages/assistant-bundle",fs::canonicalize(home.join("repo")).unwrap().display()));
     assert_eq!(fs::read_to_string(profile.join("cordis.patch.yml")).unwrap(),"# unchanged\n[]\n");

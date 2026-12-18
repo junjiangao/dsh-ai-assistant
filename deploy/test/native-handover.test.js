@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createResidentIngress, residentBuild } from '../../packages/assistant-native-im/src/resident-ingress.js';
 import { handover } from '../native-handover.mjs';
 
-const dsh = '0.3.0-rc.2', build = 'c'.repeat(64);
+const dsh = '0.3.0-rc.4', build = 'c'.repeat(64);
 const from = {generation:'old',dsh,build,assistant:'commit:'+'a'.repeat(40)};
 const to = {generation:'new',dsh,build,assistant:'release:v1@sha256:'+'b'.repeat(64)};
 

@@ -33,7 +33,7 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
     const checked = execFileSync(process.execPath, [
       join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check', '--dsh-bin', dsh
     ], {encoding:'utf8',env:{...process.env,DSH_WEB_APP_DIR:join(REPO_ROOT,'not-the-selected-tree')}});
-    assert.match(checked,/dsh-web-app@0\.3\.0-rc\.2.*核对均通过/u);
+    assert.match(checked,/dsh-web-app@0\.3\.0-rc\.4.*核对均通过/u);
     const webapp = execFileSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' })
       .trim().split('\n').at(-1) ?? '';
     if (!existsSync(join(webapp, 'cordis.patch.yml'))) {
@@ -59,7 +59,7 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
         join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--check', '--web-app', join(bundle, 'web-app')
       ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       assert.match(output, /核对均通过/u);
-      // Both files are in the RC2 Web manifest, not in the old fixed list.
+      // Both files are in the RC4 Web manifest, not in the old fixed list.
       for (const layer of ['cua.patch.yml','presets/chat.patch.yml']) {
         const file=join(bundle,'web-app',layer);
         renameSync(file,file+'.saved');
@@ -88,7 +88,7 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
   });
 });
 
-it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 RC2', t=>{
+it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 RC4', t=>{
   const root=mkdtempSync(join(tmpdir(),'gen-preset-rc-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const web=join(root,'dsh-web-app'), base=join(root,'dsh-base');
@@ -98,7 +98,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
   for (const [dir,name] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
     for (const [path,pkg] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
       writeFileSync(join(path,'package.json'),JSON.stringify({
-        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.3.0-rc.2'
+        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.3.0-rc.4'
       }));
     }
     for (const args of [['--check'],['--strict'],[]]) {
@@ -106,7 +106,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
         join(REPO_ROOT,'deploy/gen-preset.mjs'),...args,'--web-app',web
       ],{encoding:'utf8'});
       assert.equal(result.status,1);
-      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.3.0-rc.2'),result.stderr);
+      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.3.0-rc.4'),result.stderr);
     }
   }
 });

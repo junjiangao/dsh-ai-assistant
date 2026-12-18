@@ -19,7 +19,7 @@ describe('deploy/build-release.mjs', () => {
   it('清单遵循 DSH 的 npm dist-tag，RC 属于 next，不能跟随 alpha', () => {
     assert.equal(dshDistTag('0.2.3-alpha.4'), 'alpha');
     assert.equal(dshDistTag('0.3.0-canary.1'), 'canary');
-    assert.equal(dshDistTag('0.3.0-rc.2'), 'next');
+    assert.equal(dshDistTag('0.3.0-rc.4'), 'next');
     assert.equal(dshDistTag('0.3.0'), 'latest');
   });
 
@@ -44,7 +44,7 @@ describe('deploy/build-release.mjs', () => {
     );
     writeFileSync(
       join(fakeRepo, 'deploy', 'gen-preset.mjs'),
-      "const BASELINE_VERSION = '0.3.0-rc.2';\n"
+      "const BASELINE_VERSION = '0.3.0-rc.4';\n"
     );
     writeFileSync(fakeCli, '#!/bin/sh\necho dsh-assistant 0.1.0\n');
 
@@ -56,7 +56,7 @@ describe('deploy/build-release.mjs', () => {
     });
 
     assert.equal(result.manifest.version, 'v2026.12.07');
-    assert.equal(result.manifest.dshBaseline, '0.3.0-rc.2');
+    assert.equal(result.manifest.dshBaseline, '0.3.0-rc.4');
     assert.equal(result.manifest.dshChannel, 'next');
     assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');

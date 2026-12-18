@@ -1,4 +1,4 @@
-# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.2）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.4）
 
 > **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
 
@@ -720,3 +720,9 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 - 官方 rc.2 的 Telegram、企微与 Discord 在 DSH 原生 IM、Connector、会话与权限生命周期中，用正常请求替身验证原话题及原聊天回传、语音与审批/提问；未确认的发送不补发。飞书/Lark 文本与单图、QQ 被动文本分别在固定 Git SDK 与 npm 4.0.1 SDK 中复验，仍有未覆盖的媒体、交互和持续连接。
 - 用固定 rc.2 源码逐个应用 10 份候选补丁，组合树是 `76d51282c39a49e450bcf3a26eca241616003b86`。27 项宿主组件回归和 2 项跨进程存储回读通过；源码树与真实部署不是同一项验证。
 - 官方未加补丁的 CLI 在新 Profile 转储中只注册一套 IM/Connector 和五类适配器；转储不代表启动。安装版 CLI 加候选补丁的 Linux Profile 实际启动，并核对 Web、调度、设置与凭据准入，以及默认未启用 CUA。QQ 双 Loader 与真实 Rust 检查点的正常切代、放行前回退均在离线夹具通过；候选进程用相同宿主源码及合成账号，不等同于生产在线升级。
+
+## 26. 0.3.0-rc.4 依赖更新
+
+安装和升级锁定 [DSH RC4](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3)。CLI、Web、Base 和 Profile 的 IM Bundle 使用同一版本。按该标签重新生成两个标准预设后，仅来源版本注释变化。
+
+第 25 节的集成验证和上游候选补丁仍对应 RC2，不能据此认定 RC4 已通过候选补丁或真实平台验收。

@@ -3068,8 +3068,8 @@ fn native_im_start_gate_blocks_only_unresolved_handover() {
 }
 
 #[test]
-fn upgrade_rc1_to_rc2_requires_local_maintenance_and_an_exact_target() {
-    let f = Fixture::new("upgrade-rc2");
+fn upgrade_rc1_to_rc4_requires_local_maintenance_and_an_exact_target() {
+    let f = Fixture::new("upgrade-rc4");
     prepare_upgrade_checkout(&f);
     let remote = f.0.join("repo");
     let home = f.0.join("assistant data");
@@ -3081,7 +3081,7 @@ fn upgrade_rc1_to_rc2_requires_local_maintenance_and_an_exact_target() {
     run_git(&f.0, &["clone", "--quiet", remote.to_str().unwrap(), cache.to_str().unwrap()]);
     let previous = git_stdout(&cache, &["rev-parse", "HEAD"]);
     f.file("repo/deploy/gen-preset.mjs", include_str!("../deploy/gen-preset.mjs"));
-    commit_all(&remote, "target RC2");
+    commit_all(&remote, "target RC4");
     let package = "npm/lib/node_modules/@deepseek-ai/dsh";
     write_dsh(&f, package);
     f.file(&format!("{package}/package.json"),
@@ -3100,7 +3100,7 @@ fn upgrade_rc1_to_rc2_requires_local_maintenance_and_an_exact_target() {
     let plan: serde_json::Value = serde_json::from_str(stdout.lines()
         .find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap();
     assert_eq!(plan["currentDsh"], "0.3.0-rc.1");
-    assert_eq!(plan["dshPin"], "0.3.0-rc.2");
+    assert_eq!(plan["dshPin"], "0.3.0-rc.4");
     assert_eq!(plan["mode"], "maintenance");
     assert_eq!(plan["target"]["commit"], git_stdout(&remote, &["rev-parse", "HEAD"]));
     let blocked = check(&["--no-upgrade-dsh"]);
