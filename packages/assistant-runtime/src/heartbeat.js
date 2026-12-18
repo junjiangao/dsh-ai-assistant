@@ -14,6 +14,7 @@ import { systemClock } from './util.js';
  * @property {number} queueDepth
  * @property {string | null} lastError
  * @property {Record<string, unknown>} adapters
+ * @property {Record<string, unknown>} [runtime]
  */
 
 /**
@@ -36,9 +37,12 @@ export class Heartbeat {
   #stopped = false;
   /** @type {Map<string,()=>unknown>} */
   #samplers = new Map();
+  /** @type {(() => Record<string, unknown> | undefined) | undefined} */
+  #runtimeSampler;
   /**
    * @type {{ ts: number, pid: number, startedAt: number, lastPoll: number | null, lastGetMeOk: boolean | null,
-   *   inFlight: number, queueDepth: number, dropped: number, lastError: string | null, adapters: Record<string, unknown> }}
+   *   inFlight: number, queueDepth: number, dropped: number, lastError: string | null, adapters: Record<string, unknown>,
+   *   runtime?: Record<string, unknown> }}
    */
   #state;
 
@@ -110,9 +114,26 @@ export class Heartbeat {
     };
   }
 
+  /** 与心跳同频采样运行证据，写入顶层 `runtime` 字段，不启动额外定时器。
+   * @param {() => Record<string, unknown> | undefined} sample */
+  observeRuntime(sample) {
+    this.#runtimeSampler = sample;
+    this.write();
+    return () => {
+      if (this.#runtimeSampler !== sample) return;
+      this.#runtimeSampler = undefined;
+      delete this.#state.runtime;
+      this.write();
+    };
+  }
+
   /** @returns {HeartbeatState} 当前快照（浅拷贝） */
   snapshot() {
-    return { ...this.#state, adapters: { ...this.#state.adapters } };
+    return {
+      ...this.#state,
+      adapters: { ...this.#state.adapters },
+      ...(this.#state.runtime ? { runtime: { ...this.#state.runtime } } : {})
+    };
   }
 
   /** @returns {void} */
@@ -122,6 +143,15 @@ export class Heartbeat {
     for (const [name,sample] of this.#samplers) {
       try { this.report(name,sample()); }
       catch { delete this.#state.adapters[name]; }
+    }
+    if (this.#runtimeSampler) {
+      try {
+        const value = this.#runtimeSampler();
+        if (value && typeof value === 'object') this.#state.runtime = value;
+        else delete this.#state.runtime;
+      } catch {
+        delete this.#state.runtime;
+      }
     }
     try {
       writeJsonAtomicSync(this.path, this.#state);

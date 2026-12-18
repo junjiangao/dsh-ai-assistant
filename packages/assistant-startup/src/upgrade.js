@@ -16,9 +16,12 @@ const VERSION = /^[0-9][0-9A-Za-z.+-]{0,79}$/u;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const RELEASE = /^v[0-9][0-9A-Za-z.+-]{0,79}$/u;
 const ID = /^[a-f0-9]{24}$/u;
+const GEN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const COMPAT_CLASSES = new Set(['bidirectional', 'reversible', 'irreversible', 'unknown']);
 const outcomes = new Map([
   ['committed','维护升级已提交。'], ['skipped','本次维护已跳过。'],
-  ['rolled_back','维护未成功，助手已回滚。'], ['failed','维护失败，请在本机核对实际生效版本和日志。']
+  ['rolled_back','维护未成功，助手已回滚。'], ['failed','维护失败，请在本机核对实际生效版本和日志。'],
+  ['needs_attention','维护需要人工介入，请在本机核对恢复状态与日志。']
 ]);
 
 /** Only Rust's unique target-plan v1 record is authoritative. No stdout diagnostics reach chat.
@@ -30,7 +33,7 @@ export function maintenancePlan(output) {
   let plan;
   try { plan = JSON.parse(lines[0].slice(prefix.length)); } catch { return; }
   if (plan?.schema !== 1 || plan.mode !== 'maintenance' || plan.executable !== true || plan.reason !== null ||
-      typeof plan.unitRunning !== 'boolean' || !['pnpm', 'npm'].includes(plan.source) ||
+      typeof plan.unitRunning !== 'boolean' || !['private', 'pnpm', 'npm'].includes(plan.source) ||
       typeof plan.currentDsh !== 'string' || !VERSION.test(plan.currentDsh) ||
       typeof plan.dshPin !== 'string' || !VERSION.test(plan.dshPin)) return;
   const active = plan.activeAssistant;
@@ -43,13 +46,46 @@ export function maintenancePlan(output) {
   } else if (['local','git'].includes(target?.kind) && typeof target.commit === 'string' && COMMIT.test(target.commit)) {
     identity = {kind:target.kind, commit:target.commit};
   } else return;
-  return {schema:1, mode:'maintenance', executable:true, reason:null, target:identity,
-    dshPin:plan.dshPin, currentDsh:plan.currentDsh, activeAssistant:active, source:plan.source, unitRunning:plan.unitRunning};
+
+  /** @type {Record<string, unknown>} */
+  const extra = {};
+  if ('currentGenerationId' in plan) {
+    if (plan.currentGenerationId !== null && !(typeof plan.currentGenerationId === 'string' && GEN_ID.test(plan.currentGenerationId))) return;
+    extra.currentGenerationId = plan.currentGenerationId;
+  }
+  if ('compatibility' in plan) {
+    const compat = plan.compatibility;
+    if (compat === null) extra.compatibility = null;
+    else if (typeof compat === 'string' && COMPAT_CLASSES.has(compat)) extra.compatibility = compat;
+    else if (compat && typeof compat === 'object' && typeof compat.class === 'string' && COMPAT_CLASSES.has(compat.class)) {
+      extra.compatibility = { class: compat.class };
+    } else return;
+  }
+  for (const flag of ['crossHost', 'runtimeReuse', 'downtimeRequired']) {
+    if (flag in plan) {
+      if (typeof plan[flag] !== 'boolean') return;
+      extra[flag] = plan[flag];
+    }
+  }
+
+  return /** @type {any} */ ({
+    schema:1, mode:'maintenance', executable:true, reason:null, target:identity,
+    dshPin:plan.dshPin, currentDsh:plan.currentDsh, activeAssistant:active, source:plan.source, unitRunning:plan.unitRunning,
+    ...extra
+  });
 }
 
-/** @typedef {NonNullable<ReturnType<typeof maintenancePlan>>} Plan */
+/** @typedef {{
+ *   schema: 1, mode: 'maintenance', executable: true, reason: null,
+ *   target: {kind:'release', tag:string, sha256:string} | {kind:'local'|'git', commit:string},
+ *   dshPin: string, currentDsh: string, activeAssistant: string | null,
+ *   source: 'private'|'pnpm'|'npm', unitRunning: boolean,
+ *   currentGenerationId?: string | null,
+ *   compatibility?: string | { class: string } | null,
+ *   crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
+ * }} Plan */
 /** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string}}, thread?:{id:string}}}} Origin */
-/** @typedef {{status:string,effectiveAssistant?:string,toDshVersion?:string}} Outcome */
+/** @typedef {{status:string,effectiveAssistant?:string,effectiveGenerationId?:string,toDshVersion?:string}} Outcome */
 /** @typedef {{schema:1, id:string, origin:Origin, pending?:string, missing?:string, missingAt?:number, final?:string, outcome?:Outcome}} Notice */
 /** @typedef {{code:string,expires:number,plan?:Plan,card?:{key:string,token:string,origin:Origin}}} Pending */
 /** @typedef {(file:string, args:string[], timeout:number)=>Promise<{ok:boolean,stdout:string}>} Runner */
@@ -59,20 +95,22 @@ export function maintenancePlan(output) {
 /** @param {any} result @returns {Outcome|undefined} */
 function outcomeOf(result) {
   if (!outcomes.has(result?.status)) return;
-  const {status,effectiveAssistant,effectiveAppCommit,toDshVersion} = result;
+  const {status,effectiveAssistant,effectiveAppCommit,effectiveGenerationId,toDshVersion} = result;
   return {
     status,
     effectiveAssistant:typeof effectiveAssistant === 'string' && ASSISTANT_ID.test(effectiveAssistant) ? effectiveAssistant :
       typeof effectiveAppCommit === 'string' && COMMIT.test(effectiveAppCommit) ? 'commit:'+effectiveAppCommit : undefined,
+    effectiveGenerationId:typeof effectiveGenerationId === 'string' && GEN_ID.test(effectiveGenerationId) ? effectiveGenerationId : undefined,
     toDshVersion:typeof toDshVersion === 'string' && VERSION.test(toDshVersion) ? toDshVersion : undefined
   };
 }
 
 /** @param {Outcome} outcome */
 function describe(outcome) {
-  const {status,effectiveAssistant:identity,toDshVersion} = outcome;
+  const {status,effectiveAssistant:identity,effectiveGenerationId,toDshVersion} = outcome;
   const version = identity?.startsWith('commit:') ? identity.slice(7,19) : identity?.slice(8).replace(/@sha256:(.{12}).+$/u,' SHA-256 $1');
   return String(outcomes.get(status)) + (version ? ' 本次生效助手：'+version+'。' : '') +
+    (effectiveGenerationId ? ' 本次生效代：'+effectiveGenerationId+'。' : '') +
     (toDshVersion ? ' 本次记录的 DSH：'+toDshVersion+'。' : '');
 }
 
@@ -277,8 +315,13 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     if (!plan || closed || signal.aborted || !allowed(ctx,origin)) return '无法核实精确升级计划。'+LOCAL;
     const target = plan.target.kind === 'release' ? plan.target.tag+' '+plan.target.sha256?.slice(0,12)
       : (plan.target.kind === 'git' ? 'Git ' : '本地源码 ')+plan.target.commit?.slice(0,12);
-    const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。';
-    if (plan.currentDsh !== plan.dshPin || !plan.unitRunning) return text+'基座不匹配或服务未运行，须本机维护。';
+    const genSuffix = plan.currentGenerationId ? '，当前代 '+plan.currentGenerationId : '';
+    const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。';
+    const isCrossHost = plan.crossHost === true || plan.currentDsh !== plan.dshPin || (plan.source === 'private' && plan.runtimeReuse === false);
+    const compatClass = typeof plan.compatibility === 'string' ? plan.compatibility : plan.compatibility?.class;
+    if (isCrossHost || !plan.unitRunning || compatClass === 'irreversible') {
+      return text+'基座不匹配、不可逆迁移或服务未运行，须本机维护（请在本机执行 dsh-assistant upgrade --prepare 与 dsh-assistant upgrade --maintenance）。';
+    }
     const pending = {...entry,expires:now()+TTL,plan};
     plans.set(key,pending);
     try { await controls(origin,pending,text,signal); }
@@ -320,10 +363,14 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       if (warning !== 'confirmed' || !ready()) return '维护提醒未确认或授权已变化。'+LOCAL;
       mkdirSync(join(dshHome,'logs'),{recursive:true,mode:0o700});
       writeJsonAtomicSync(noticePath,{schema:1,id,origin});
+      const forwardEnvKeys = ['PATH','PNPM_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','ASSISTANT_CONFIG_DIR'];
+      if (entry.plan.source !== 'private' && env.DSH_ASSISTANT_MANAGED !== '1') {
+        forwardEnvKeys.splice(2, 0, 'DSH_BIN');
+      }
       const launched = await runner('systemd-run',[
         '--user','--unit=dsh-assistant-upgrade-'+id,'--collect',
         '--setenv=DSH_ASSISTANT_UPGRADE_LOG='+log,'--setenv=DSH_HOME='+dshHome,
-        ...['PATH','PNPM_HOME','DSH_BIN','XDG_CONFIG_HOME','XDG_DATA_HOME','ASSISTANT_CONFIG_DIR']
+        ...forwardEnvKeys
           .filter(k=>env[k]).map(k=>'--setenv='+k+'='+env[k]),
         '--property=StandardOutput=append:'+log,'--property=StandardError=append:'+log,
         '--',...(isAbsolute(cli) ? [cli] : ['/usr/bin/env','dsh-assistant']),

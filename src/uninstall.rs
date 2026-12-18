@@ -7,16 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const HELP: &str = "\
-用法：dsh-assistant uninstall [--home <数据根>] [--purge --yes]
+用法：dsh-assistant uninstall [--home <数据根>] [--remove-runtimes] [--purge --yes]
 
 停止并禁用 dsh-assistant.service，移除 systemd 用户单元并重载。
 默认保留数据根（~/.dsh-assistant）与配置目录（~/.config/dsh-assistant）；
-仅在同时传入 --purge 与 --yes 时一并删除。";
+  --remove-runtimes  仅移除私有运行时与部署制品，保留用户业务数据
+  --purge --yes      一并删除数据根与配置目录（未决事务期间禁止删除恢复材料）";
 const IM_GATEWAY: &str = "dsh-assistant-im-gateway.service";
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
     let mut purge = false;
     let mut yes = false;
+    let mut remove_runtimes = false;
     let mut home_args: Vec<OsString> = Vec::new();
 
     let mut iter = args.iter();
@@ -28,6 +30,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             }
             Some("--purge") => purge = true,
             Some("--yes") => yes = true,
+            Some("--remove-runtimes") => remove_runtimes = true,
             Some("--home") => {
                 let value = iter
                     .next()
@@ -53,6 +56,12 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     }
 
     let home = home_dir(&home_args)?;
+    // Section 9: 未决事务期间不得删除恢复材料。
+    if (purge || remove_runtimes) && (crate::private_runtime::switch::has_pending_private_txn(&home)
+        || home.join("run/upgrade-transaction/journal.json").is_file())
+    {
+        return Err("检测到未决升级事务，禁止删除恢复材料或清理数据根；请先执行 dsh-assistant upgrade --recover".into());
+    }
     let config_dir = config_dir()?;
     let unit_file = unit_file_path()?;
 
@@ -98,6 +107,11 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
         remove_dir_if_exists(&home, "数据根")?;
         remove_dir_if_exists(&config_dir, "配置目录")?;
         println!("卸载并清理完成。");
+    } else if remove_runtimes {
+        for sub in ["runtimes", "releases", "deployments", "staging", "rollback", "quarantine"] {
+            remove_dir_if_exists(&home.join(sub), sub)?;
+        }
+        println!("已移除私有程序目录，并保留用户数据根：{}", home.display());
     } else {
         println!("已保留数据根：{}", home.display());
         println!("已保留配置目录：{}", config_dir.display());

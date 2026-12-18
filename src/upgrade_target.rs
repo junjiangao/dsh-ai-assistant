@@ -53,8 +53,10 @@ impl Target {
 
 pub(crate) struct Probe {
     pub current: String,
-    source: String,
-    running: bool,
+    pub source: String,
+    pub running: bool,
+    pub current_generation_id: Option<String>,
+    pub runtime_reuse: Option<bool>,
 }
 
 pub(crate) fn refuse_online() -> String {
@@ -83,11 +85,27 @@ pub(crate) struct UpgradePlan<'a> {
 
 impl UpgradePlan<'_> {
     pub fn report(&self) {
+        let compatibility = crate::private_runtime::model::evaluate_compatibility(
+            Some(&self.probe.current),
+            &self.target.pin,
+            None,
+        );
         let plan = json!({
-            "schema":1, "target":self.target.identity, "dshPin":self.target.pin,
-            "currentDsh":self.probe.current, "activeAssistant":self.active,
-            "mode":"maintenance", "executable":true, "reason":null,
-            "source":self.probe.source, "unitRunning":self.probe.running,
+            "schema": 1,
+            "target": self.target.identity,
+            "dshPin": self.target.pin,
+            "currentDsh": self.probe.current,
+            "activeAssistant": self.active,
+            "mode": "maintenance",
+            "executable": true,
+            "reason": null,
+            "source": self.probe.source,
+            "unitRunning": self.probe.running,
+            "currentGenerationId": self.probe.current_generation_id,
+            "compatibility": compatibility,
+            "crossHost": self.probe.current != self.target.pin,
+            "runtimeReuse": self.probe.runtime_reuse.unwrap_or(self.probe.current == self.target.pin),
+            "downtimeRequired": true,
         });
         println!("upgrade: target-plan {plan}");
     }
@@ -119,10 +137,16 @@ pub(crate) fn inspect(
     let mut records = stdout.lines().filter_map(|line| line.strip_prefix(PREFIX));
     let fields = records.next().unwrap_or_default().split('\t').collect::<Vec<_>>();
     match fields.as_slice() {
-        [version, baseline, source @ ("npm" | "pnpm"), running @ ("0" | "1")]
+        [version, baseline, source @ ("private" | "npm" | "pnpm"), running @ ("0" | "1")]
             if records.next().is_none() && *baseline == pin && !version.is_empty()
                 && !version.contains(char::is_whitespace) =>
-            Ok(Probe {current: version.to_string(), source: source.to_string(), running: *running == "1"}),
+            Ok(Probe {
+                current: version.to_string(),
+                source: source.to_string(),
+                running: *running == "1",
+                current_generation_id: None,
+                runtime_reuse: None,
+            }),
         _ => Err("部署脚本没有返回唯一、有效的 DSH 目标预检记录".into()),
     }
 }

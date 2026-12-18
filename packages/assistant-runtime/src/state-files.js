@@ -63,7 +63,7 @@ export function readJsonIfExists(path) {
 /**
  * 只读读取心跳（doctor 用；不启动插件）。
  * @param {string} path
- * @returns {{ ts?: number, pid?: number, adapters?:Record<string,unknown>, lastPoll?: number | null, lastGetMeOk?: boolean | null, inFlight?: number, queueDepth?: number, lastError?: string | null } | undefined}
+ * @returns {{ ts?: number, pid?: number, adapters?:Record<string,unknown>, runtime?:Record<string,any>, lastPoll?: number | null, lastGetMeOk?: boolean | null, inFlight?: number, queueDepth?: number, lastError?: string | null } | undefined}
  */
 export function readHeartbeat(path) {
   const value = readJsonIfExists(path);

@@ -65,6 +65,7 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
     };
     let listeners = query_listeners(target_pid);
     let unit_path = check_unit_path(service.environment.as_deref());
+    let deployment = build_deployment_evidence(&home, &heartbeat);
 
     let mut issues: Vec<String> = Vec::new();
     let is_active = service.available && service.active_state == "active" && service.main_pid > 0;
@@ -135,6 +136,14 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         ));
     }
 
+    if let Some(mismatches) = deployment["mismatches"].as_array() {
+        for m in mismatches {
+            if let Some(msg) = m.as_str() {
+                issues.push(msg.to_owned());
+            }
+        }
+    }
+
     let status = if !is_active {
         "down"
     } else if issues.is_empty() {
@@ -166,7 +175,9 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 "queueDepth": heartbeat.queue_depth,
                 "lastError": heartbeat.last_error,
                 "adapters": heartbeat.adapters,
+                "runtime": heartbeat.runtime,
             },
+            "deployment": deployment,
             "process": {
                 "hostPid": host_pid,
                 "hostPidMatches": host_pid.is_some() && service.main_pid > 0 && host_pid == Some(service.main_pid),
@@ -243,6 +254,15 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 format!("缺少 {}", unit_path.missing.join(", "))
             }
         );
+        if deployment["managed"] == true {
+            println!(
+                "部署代际：已提交={} 运行中={} DSH(已提交={}/运行中={})",
+                deployment["committedGenerationId"].as_str().unwrap_or("-"),
+                deployment["runningGenerationId"].as_str().unwrap_or("-"),
+                deployment["committedDshVersion"].as_str().unwrap_or("-"),
+                deployment["runningDshVersion"].as_str().unwrap_or("-"),
+            );
+        }
         if !issues.is_empty() {
             println!("问题：");
             for issue in &issues {
@@ -345,7 +365,7 @@ fn query_service() -> ServiceInfo {
     }
 }
 
-struct HeartbeatInfo {
+pub(crate) struct HeartbeatInfo {
     present: bool,
     pid: Option<u32>,
     pid_matches: bool,
@@ -355,6 +375,7 @@ struct HeartbeatInfo {
     queue_depth: Option<u64>,
     last_error: Option<String>,
     adapters: Value,
+    runtime: Option<Value>,
     parse_error: Option<String>,
 }
 
@@ -372,6 +393,7 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
                 queue_depth: None,
                 last_error: None,
                 adapters: json!({}),
+                runtime: None,
                 parse_error: None,
             };
         }
@@ -390,6 +412,7 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
                 queue_depth: None,
                 last_error: None,
                 adapters: json!({}),
+                runtime: None,
                 parse_error: Some(error.to_string()),
             };
         }
@@ -413,6 +436,10 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
         .get("adapters")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let runtime = value
+        .get("runtime")
+        .filter(|v| v.is_object())
+        .cloned();
 
     HeartbeatInfo {
         present: true,
@@ -424,8 +451,132 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
         queue_depth,
         last_error,
         adapters,
+        runtime,
         parse_error: None,
     }
+}
+
+pub(crate) fn build_deployment_evidence(home: &Path, heartbeat: &HeartbeatInfo) -> Value {
+    use crate::private_runtime::{model::ActivePointer, resolver, switch};
+
+    let managed = resolver::is_managed_instance(home);
+    let next_start = resolver::describe_next_start_target(home);
+    let pending_txn = switch::has_pending_private_txn(home);
+    let heartbeat_freshness = if !heartbeat.present {
+        "missing"
+    } else if heartbeat.stale {
+        "stale"
+    } else {
+        "fresh"
+    };
+
+    let running_gen = heartbeat
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt["generationId"].as_str())
+        .map(str::to_owned);
+    let launched_gen = heartbeat
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt["launchedGenerationId"].as_str())
+        .map(str::to_owned);
+    let running_dsh = heartbeat
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt["dshVersion"].as_str())
+        .map(str::to_owned);
+    let running_entry = heartbeat
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt["dshEntry"].as_str())
+        .map(str::to_owned);
+
+    let mut committed_gen: Option<String> = None;
+    let mut committed_dsh: Option<String> = None;
+    let mut committed_entry: Option<String> = None;
+    let mut mismatches: Vec<String> = Vec::new();
+
+    if pending_txn {
+        mismatches.push("存在未结束的联合升级事务，请执行 dsh-assistant upgrade --recover".into());
+    }
+
+    if managed {
+        match ActivePointer::load(home) {
+            Ok(Some(active)) => {
+                committed_gen = Some(active.generation_id.clone());
+                match resolver::resolve_managed_runtime(home, None) {
+                    Ok(resolved) => {
+                        committed_dsh = Some(resolved.runtime.version.clone());
+                        committed_entry = Some(resolved.runtime.entry.to_string_lossy().into_owned());
+                        if let Some(ref rg) = running_gen {
+                            if rg != &resolved.generation_id {
+                                mismatches.push(format!(
+                                    "运行进程代（{rg}）与已提交代（{}）不一致",
+                                    resolved.generation_id
+                                ));
+                            }
+                        }
+                        if let (Some(ref lg), Some(ref rg)) = (&launched_gen, &running_gen) {
+                            if lg != rg {
+                                mismatches.push(format!(
+                                    "启动期望代（{lg}）与实际加载代（{rg}）不一致"
+                                ));
+                            }
+                        }
+                        if let Some(ref rd) = running_dsh {
+                            if rd != &resolved.runtime.version {
+                                mismatches.push(format!(
+                                    "运行进程 DSH 版本（{rd}）与已提交代（{}）不一致",
+                                    resolved.runtime.version
+                                ));
+                            }
+                        }
+                        if let Some(ref re) = running_entry {
+                            let actual_real = Path::new(re)
+                                .canonicalize()
+                                .unwrap_or_else(|_| PathBuf::from(re));
+                            if actual_real != resolved.runtime.entry {
+                                mismatches.push(format!(
+                                    "运行进程 DSH 入口（{}）与已提交私有入口（{}）不一致",
+                                    actual_real.display(),
+                                    resolved.runtime.entry.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        mismatches.push(format!("已提交代 {} 校验失败：{err}", active.generation_id));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                mismatches.push(format!("active.json 损坏：{err}"));
+            }
+        }
+    }
+
+    let legacy_inv = if managed {
+        Value::Null
+    } else {
+        resolver::legacy_inventory(home)
+    };
+
+    json!({
+        "managed": managed,
+        "committedGenerationId": committed_gen,
+        "runningGenerationId": running_gen,
+        "launchedGenerationId": launched_gen,
+        "nextStartTarget": next_start,
+        "committedDshVersion": committed_dsh,
+        "runningDshVersion": running_dsh,
+        "committedDshEntry": committed_entry,
+        "runningDshEntry": running_entry,
+        "heartbeatFreshness": heartbeat_freshness,
+        "mismatches": mismatches,
+        "pendingTransaction": pending_txn,
+        "legacyInventory": legacy_inv,
+    })
 }
 
 fn read_host_pid(path: &Path) -> Option<u32> {

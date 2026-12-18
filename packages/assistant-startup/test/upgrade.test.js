@@ -440,3 +440,62 @@ test('an online handover cannot be requested as implicit maintenance or recover 
   assert.equal(f.calls.some(c=>c.file==='systemd-run'),false);
   assert.equal(existsSync(f.file('upgrade-notice.json')),false);
 });
+
+test('A11: private runtime same-host plan confirms without forwarding DSH_BIN, cross-host directs to local CLI, and needs_attention/unknown receipt never replays',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  f.plan={
+    ...plan,
+    source:'private',
+    currentGenerationId:'gen-0123456789abcdef',
+    compatibility:'bidirectional',
+    crossHost:false,
+    runtimeReuse:true,
+    downtimeRequired:true
+  };
+  assert.deepEqual(maintenancePlan(line(f.plan)),f.plan);
+
+  // Cross-host flag blocks chat execution even if versions match, directs to local CLI.
+  f.plan.crossHost=true;
+  const crossText=await f.command('check');
+  assert.match(crossText,/gen-0123456789abcdef/u);
+  assert.match(crossText,/须本机维护/u);
+  assert.match(crossText,/dsh-assistant upgrade --prepare/u);
+  assert.doesNotMatch(crossText,/\/upgrade run/u);
+  assert.equal(f.sent.length,0,'cross-host must not send Telegram confirmation card');
+
+  // Irreversible compatibility also blocks chat execution.
+  f.plan.crossHost=false;
+  f.plan.compatibility='irreversible';
+  assert.match(await f.command('check'),/须本机维护/u);
+
+  // Runtime reuse = false on private source blocks chat execution.
+  f.plan.compatibility='bidirectional';
+  f.plan.runtimeReuse=false;
+  assert.match(await f.command('check'),/须本机维护/u);
+
+  // Same-host private plan succeeds and drops DSH_BIN forwarding.
+  f.plan.runtimeReuse=true;
+  await f.run();
+  assert.ok(f.started);
+  assert.equal(f.started.args.some(arg=>arg.startsWith('--setenv=DSH_BIN=')),false,'managed private instance must not forward DSH_BIN');
+
+  // needs_attention with effectiveGenerationId and unknown delivery receipt never auto-replays.
+  const {id}=JSON.parse(f.started.notice);
+  writeFileSync(f.file('upgrade-result.json'),JSON.stringify({
+    status:'needs_attention',
+    effectiveGenerationId:'gen-0123456789abcdef',
+    toDshVersion:baseline,
+    logPath:join(f.dir,'logs','upgrade-'+id+'.log')
+  }));
+  f.receipt='unknown';
+  const before=f.sent.length;
+  await f.manager.report();
+  assert.equal(f.sent.length,before+1);
+  assert.match(f.sent.at(-1).text,/需要人工介入.*本次生效代：gen-0123456789abcdef。/u);
+  // Subsequent report must NOT replay the unknown receipt.
+  f.receipt='confirmed';
+  await f.manager.report();
+  assert.equal(f.sent.length,before+1,'unknown delivery receipt must never auto-replay');
+  assert.match(await f.command('status'),/上次结果未确认送达，不自动重发/u);
+});

@@ -127,8 +127,23 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   // 只信任当前存活的锁持有者写出的新鲜快照。历史心跳不代表机器人仍在线。
   const im = heartbeat?.adapters?.im;
   const age = now - (heartbeat?.ts ?? NaN);
-  if (Array.isArray(im) && holder && heartbeat?.pid===holder.pid && isAlive(holder.pid) &&
-      age>=0 && age<=heartbeatStaleMs) {
+  const freshLiveHeartbeat = Boolean(holder && heartbeat?.pid === holder.pid && isAlive(holder.pid) &&
+      age >= 0 && age <= heartbeatStaleMs);
+  if (freshLiveHeartbeat && heartbeat?.runtime && typeof heartbeat.runtime === 'object') {
+    const rt = heartbeat.runtime;
+    const failedPlugins = Array.isArray(rt.plugins) ? rt.plugins.filter((/** @type {any} */ p) => p?.status === 'failed').length : 0;
+    const parts = [
+      `模式 ${rt.launchMode ?? '未知'}`,
+      `代 ${rt.generationId ?? '未验证'}`,
+      rt.dshVersion ? `DSH ${rt.dshVersion}` : 'DSH 未知',
+      rt.imBundleVersion ? `IM Bundle ${rt.imBundleVersion}` : undefined,
+      failedPlugins > 0 ? `${failedPlugins} 个插件失败` : undefined
+    ].filter(Boolean);
+    const mismatch = rt.launchedGenerationId && rt.generationId !== rt.launchedGenerationId;
+    add('运行证据', failedPlugins > 0 || mismatch ? 'warn' : 'ok',
+      parts.join('；') + (mismatch ? `（期望代 ${rt.launchedGenerationId} 与实际不符）` : ''));
+  }
+  if (Array.isArray(im) && freshLiveHeartbeat) {
     const labels = im.map(row=>{
       const platform = ['telegram','wecom','discord','lark','qq','feishu'].includes(row?.platform) ? row.platform : '其他';
       return platform+' '+connectorLabel(row?.state);

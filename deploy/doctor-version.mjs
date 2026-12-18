@@ -31,5 +31,17 @@ export function versionReport(home,repoRoot=resolve(import.meta.dirname,'..')) {
     const diff=bundleFreshness({home,repoRoot});
     profile=diff.state==='fresh' ? '与当前源码一致' : diff.state==='missing' ? '缺少安装包' : '与当前源码不同';
   } catch { /* 源码或安装目录不可读取，不推断版本。 */ }
-  return '  源码：'+source+'；上次维护记录：'+recorded+'；Profile 本地包：'+profile+'（不推断运行进程版本）';
+  let activeInfo='';
+  try {
+    const active=JSON.parse(readFileSync(join(run,'active.json'),'utf8'));
+    if (typeof active?.generationId==='string' && active.generationId) {
+      let rtLabel='';
+      try {
+        const dep=JSON.parse(readFileSync(join(home,'deployments',active.generationId,'manifest.json'),'utf8'));
+        if (typeof dep?.runtime?.version==='string') rtLabel='（DSH '+dep.runtime.version+'）';
+      } catch { /* 清单缺失时只显示代 ID */ }
+      activeInfo='；活动代：'+active.generationId+rtLabel;
+    }
+  } catch { /* 非受管实例无 active.json */ }
+  return '  源码：'+source+'；上次维护记录：'+recorded+activeInfo+'；Profile 本地包：'+profile+'（不推断运行进程版本）';
 }

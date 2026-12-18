@@ -56,6 +56,8 @@ START=0
 USE_SYSTEMD=1
 BUNDLE_PROTOCOL="file"
 BUNDLE_FLAVOR=""
+RUNTIME_ROOT="${DSH_RUNTIME_ROOT:-}"
+EXPLICIT_DSH_BIN="${DSH_BIN:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -67,6 +69,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "install: --bundle 需要 core 或 full" >&2; exit 2; }
       BUNDLE_FLAVOR="$2"; shift ;;
     --bundle=*) BUNDLE_FLAVOR="${1#--bundle=}" ;;
+    --runtime-root)
+      [ "$#" -ge 2 ] || { echo "install: --runtime-root 需要目录参数" >&2; exit 2; }
+      RUNTIME_ROOT="$2"; shift ;;
+    --runtime-root=*) RUNTIME_ROOT="${1#--runtime-root=}" ;;
+    --dsh-bin)
+      [ "$#" -ge 2 ] || { echo "install: --dsh-bin 需要可执行文件路径" >&2; exit 2; }
+      EXPLICIT_DSH_BIN="$2"; shift ;;
+    --dsh-bin=*) EXPLICIT_DSH_BIN="${1#--dsh-bin=}" ;;
     --local) LOCAL=1 ;;
     --offline) OFFLINE=1 ;;
     --repo-url)
@@ -225,12 +235,52 @@ if [ -n "${PNPM_HOME:-}" ]; then
     if [ -d "$dir" ]; then export PATH="$PATH:$dir"; fi
   done
 fi
-DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
-[ -n "$DSH_BIN" ] || { echo "install: 找不到 dsh（pnpm add -g @deepseek-ai/dsh）" >&2; exit 1; }
 NODE_BIN="$(command -v node || true)"
 [ -n "$NODE_BIN" ] || { echo "install: 找不到 node" >&2; exit 1; }
 PNPM_BIN="$(type -P pnpm || true)"
 [ -n "$PNPM_BIN" ] || { echo "install: 找不到 pnpm：请先安装 pnpm 12+，并把启动器目录加入 PATH" >&2; exit 1; }
+
+# 受管实例（已存在 run/active.json 或显式传入 --runtime-root）绝不回退到 PATH 搜索全局 dsh。
+MANAGED_INSTANCE=0
+if [ -f "$ASSISTANT_HOME/run/active.json" ]; then
+  MANAGED_INSTANCE=1
+fi
+if [ -n "$RUNTIME_ROOT" ]; then
+  runtime_info="$("$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" private-runtime-tree --runtime-dir "$RUNTIME_ROOT")" || exit 1
+  RESOLVED_ENTRY="$(printf '%s\n' "$runtime_info" | awk -F'\t' '$1=="entry"{print $2}')"
+  if [ -n "$EXPLICIT_DSH_BIN" ]; then
+    if [ "$(realpath -m -- "$EXPLICIT_DSH_BIN" 2>/dev/null || printf '%s' "$EXPLICIT_DSH_BIN")" != "$(realpath -m -- "$RESOLVED_ENTRY" 2>/dev/null || printf '%s' "$RESOLVED_ENTRY")" ]; then
+      echo "install: 传入的 DSH_BIN=$EXPLICIT_DSH_BIN 与私有运行时入口 $RESOLVED_ENTRY 冲突（受管实例禁止混用全局 dsh）" >&2
+      exit 1
+    fi
+  fi
+  DSH_BIN="$RESOLVED_ENTRY"
+elif [ "$MANAGED_INSTANCE" -eq 1 ]; then
+  managed_json=""
+  if [ -n "${DSH_ASSISTANT_RESOLVED_RUNTIME_JSON:-}" ]; then
+    managed_json="$DSH_ASSISTANT_RESOLVED_RUNTIME_JSON"
+  else
+    cli_resolver="${DSH_ASSISTANT_UPGRADE_PROBE:-$(command -v dsh-assistant || true)}"
+    if [ -n "$cli_resolver" ] && [ -x "$cli_resolver" ] && managed_json="$("$cli_resolver" __resolve-runtime --home "$ASSISTANT_HOME" --json 2>/dev/null)"; then
+      :
+    else
+      managed_json="$("$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" managed-runtime --home "$ASSISTANT_HOME" --json)" || exit 1
+    fi
+  fi
+  RESOLVED_ENTRY="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); if(!d.managed||!d.entry){process.exit(1);} process.stdout.write(d.entry);' "$managed_json")" \
+    || { echo "install: 受管实例 active.json 无法解析有效私有运行时入口，拒绝回退到 PATH" >&2; exit 1; }
+  RUNTIME_ROOT="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.runtimeDir||"");' "$managed_json")"
+  if [ -n "$EXPLICIT_DSH_BIN" ]; then
+    if [ "$(realpath -m -- "$EXPLICIT_DSH_BIN" 2>/dev/null || printf '%s' "$EXPLICIT_DSH_BIN")" != "$(realpath -m -- "$RESOLVED_ENTRY" 2>/dev/null || printf '%s' "$RESOLVED_ENTRY")" ]; then
+      echo "install: 受管实例拒绝矛盾的 DSH_BIN=$EXPLICIT_DSH_BIN（活动私有运行时入口为 $RESOLVED_ENTRY）" >&2
+      exit 1
+    fi
+  fi
+  DSH_BIN="$RESOLVED_ENTRY"
+else
+  DSH_BIN="${EXPLICIT_DSH_BIN:-$(command -v dsh || true)}"
+  [ -n "$DSH_BIN" ] || { echo "install: 找不到 dsh（请使用 dsh-assistant install 安装私有运行时，或显式提供 --runtime-root / DSH_BIN）" >&2; exit 1; }
+fi
 
 # 单元 PATH 用 fnm 的默认别名目录（跟随默认版本），而不是解析后的版本目录：
 # 版本目录在升级 node 后失效；systemd 里的 sh 脚本不读 shell 初始化，裸 node 找不到。
@@ -354,8 +404,13 @@ install: DSH 版本不匹配，拒绝继续（安装/校验/运行必须用同�
 EOF
   exit 1
 fi
-# preset 校验也必须用同一棵树：把 DSH_BIN 解析出的 dsh-web-app 显式传下去。
-if ! WEB_APP_DIR="$(node "$REPO_ROOT/deploy/gen-preset.mjs" --print-web-app --dsh-bin "$DSH_BIN")"; then
+# preset 校验也必须用同一棵树：优先按私有运行时根目录校验，否则按 DSH_BIN 同树校验。
+if [ -n "$RUNTIME_ROOT" ]; then
+  if ! WEB_APP_DIR="$("$NODE_BIN" "$REPO_ROOT/deploy/gen-preset.mjs" --print-web-app --runtime-root "$RUNTIME_ROOT")"; then
+    echo "install: 无法定位私有运行时 $RUNTIME_ROOT 内的同树 dsh-web-app（需要 @deepseek-ai/dsh-web-app@$BASELINE_VERSION）" >&2
+    exit 1
+  fi
+elif ! WEB_APP_DIR="$("$NODE_BIN" "$REPO_ROOT/deploy/gen-preset.mjs" --print-web-app --dsh-bin "$DSH_BIN")"; then
   echo "install: 无法定位 $DSH_BIN 所属安装树里的 dsh-web-app（需要 @deepseek-ai/dsh-web-app@$BASELINE_VERSION）" >&2
   exit 1
 fi
@@ -370,7 +425,8 @@ node "$REPO_ROOT/deploy/profile-preflight.mjs" "$PROFILE_DIR" "$DSH_HOME"
 
 # ── 1. 目录骨架 ────────────────────────────────────────────────────────────────
 for dir in "$DSH_HOME" "$DSH_HOME/identity" "$DSH_HOME/identity-history" "$DSH_HOME/skills" \
-           "$DSH_HOME/memory" \
+           "$DSH_HOME/memory" "$DSH_HOME/runtimes" "$DSH_HOME/releases" "$DSH_HOME/deployments" \
+           "$DSH_HOME/staging" "$DSH_HOME/rollback" \
            "$DSH_HOME/sessions" "$DSH_HOME/storages" "$DSH_HOME/workspace" "$DSH_HOME/workspace/inbox" \
            "$DSH_HOME/run" "$DSH_HOME/audit" "$DSH_HOME/logs" "$CONFIG_DIR"; do
   run mkdir -p "$dir"
@@ -524,12 +580,16 @@ render() {
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
   if ! node -e '
 const fs = require("node:fs");
-const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli, guarded] = process.argv.slice(1);
+const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli, guarded, managedUnit] = process.argv.slice(1);
 let content = fs.readFileSync(templatePath, "utf8");
 const recoveryHome = require("node:path").resolve(assistantHome).replaceAll("%", "%%");
 const execArg = value => JSON.stringify(value.replaceAll("$", () => "$$"));
+const serviceExecStart = managedUnit === "1" && recoveryCli
+  ? execArg(recoveryCli.replaceAll("%", "%%")) + " run --home " + execArg(recoveryHome)
+  : dshBin + " --profile assistant";
 const replacements = [
   ["@REPO_ROOT@", repoRoot],
+  ["@SERVICE_EXEC_START@", serviceExecStart],
   ["@DSH_BIN@", dshBin],
   ["@ASSISTANT_HOME@", assistantHome],
   ["@DSH_HOME@", dshHome],
@@ -552,7 +612,7 @@ for (const [token, value] of replacements) {
   content = content.replaceAll(token, () => value);
 }
 fs.writeFileSync(outPath, content, "utf8");
-' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" "$guarded" \
+' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" "$guarded" "${managed_unit:-0}" \
       || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1
@@ -564,12 +624,28 @@ if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   # Direct shell/source installs may not have the Rust CLI. An older CLI must
   # not install a gate it cannot satisfy, especially during migration rollback.
   guarded=0
+  managed_unit=0
   service_cli="$(PATH="$SERVICE_PATH" type -P dsh-assistant || true)"
-  supports_recovery() { [ -n "$1" ] && [ "$("$1" __upgrade-admit --protocol 2>/dev/null)" = 1 ]; }
+  cli_protocol() { [ -n "$1" ] && "$1" __upgrade-admit --protocol 2>/dev/null || true; }
+  supports_recovery() {
+    local p
+    p="$(cli_protocol "$1")"
+    [ "$p" = 1 ] || [ "$p" = 2 ]
+  }
+  supports_managed_run() {
+    local p
+    p="$(cli_protocol "$1")"
+    [ "$p" = 2 ]
+  }
   if supports_recovery "$service_cli" && {
     [ -z "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ] || supports_recovery "$DSH_ASSISTANT_UPGRADE_PROBE";
   }; then
     guarded=1
+    if supports_managed_run "$service_cli" && {
+      [ -z "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ] || supports_managed_run "$DSH_ASSISTANT_UPGRADE_PROBE";
+    }; then
+      managed_unit=1
+    fi
   elif [ -f "$UNIT_DIR/dsh-assistant-reconcile.service" ]; then
     echo "install: 已安装事务守护，但服务 PATH 或本次控制器的 CLI 不兼容；请先 self-update" >&2
     exit 1

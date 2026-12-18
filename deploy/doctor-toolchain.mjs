@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
 // doctor 只需要这些变量。不要把获取到的整份环境、文件内容或命令 stderr 交给终端。
@@ -105,8 +105,8 @@ function findTool(name, path) {
   return '';
 }
 
-/** @param {string} stage @param {Map<string, string>} env @param {string} [directDsh] */
-function check(stage, env, directDsh) {
+/** @param {string} stage @param {Map<string, string>} env @param {string} [directDsh] @param {boolean} [managedInstance] */
+function check(stage, env, directDsh, managedInstance = false) {
   const path = env.get('PATH');
   if (!path) {
     warn(stage, 'PATH 缺失或为空，无法确认工具链；未使用终端 PATH');
@@ -115,7 +115,8 @@ function check(stage, env, directDsh) {
   const cli = env.get('DSH_ASSISTANT_BIN')?.trim();
   const dsh = directDsh || env.get('DSH_BIN') || 'dsh';
   const results = { node: findTool('node', path), pnpm: findTool('pnpm', path),
-    dsh: findTool(dsh, path), 'dsh-assistant': findTool(cli || 'dsh-assistant', path),
+    dsh: managedInstance && !directDsh ? '' : findTool(dsh, path),
+    'dsh-assistant': findTool(cli || 'dsh-assistant', path),
     npm: findTool('npm', path) };
   // upgrade.sh 只在服务 PATH 中完全找不到 pnpm 时使用这个旧单元兼容分支。
   if (results.pnpm === '') {
@@ -131,15 +132,18 @@ function check(stage, env, directDsh) {
     }
   }
   // npm 安装的全局入口通常解引用至 lib/node_modules；pnpm / 自定义包装器不作此断言。
-  const npmRequired = results.dsh && canonical(results.dsh).includes('/lib/node_modules/@deepseek-ai/dsh/');
+  const npmRequired = !managedInstance && results.dsh && canonical(results.dsh).includes('/lib/node_modules/@deepseek-ai/dsh/');
   const missing = [];
   for (const [name, executablePath] of Object.entries(results)) {
-    const required = ['node', 'pnpm', 'dsh'].includes(name) ||
-      (name === 'dsh-assistant' && Boolean(cli)) || (name === 'npm' && npmRequired);
+    const required = ['node', 'pnpm'].includes(name) ||
+      (name === 'dsh' && !managedInstance) ||
+      (name === 'dsh-assistant' && (Boolean(cli) || managedInstance)) ||
+      (name === 'npm' && npmRequired);
     if (executablePath) console.log('  ' + stage + ' ' + name + '：' + JSON.stringify(executablePath));
     else if (executablePath === null) {
       warn(stage, name + ' 依赖相对路径，无法确认');
     } else if (required) missing.push(name);
+    else if (name === 'dsh' && managedInstance) console.log('  ' + stage + ' dsh：由私有运行时 active.json 托管（不使用全局 PATH）');
     else if (name === 'dsh-assistant') warn(stage, '缺少 dsh-assistant，通道升级不可用');
     else console.log('  ' + stage + ' npm：未找到（仅 npm 安装的 DSH 需要）');
   }
@@ -171,6 +175,7 @@ function binding(home, env) {
 
 /** @param {string} home */
 function inspect(home) {
+  const managedInstance = Boolean(home) && existsSync(join(home, 'run', 'active.json'));
   const current = '运行中单元工具链';
   const next = '下次启动单元工具链';
   let state;
@@ -194,7 +199,7 @@ function inspect(home) {
         // 或 cmdline 中实际可辨识的入口作为证据，不把新加载的 unit 设置当作当前进程配置。
         const argv = readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
         const direct = argv.slice(0, 2).find(arg => isAbsolute(arg) && /\/dsh(?:\.(?:mjs|cjs|js))?$/u.test(arg));
-        check(current + '（进程启动环境）', runningEnv, direct);
+        check(current + '（进程启动环境）', runningEnv, direct, managedInstance);
       } else warn(current, bound === 'other' ? 'MainPID 指向其他数据根，跳过' : '无法确认 MainPID 属于此数据根');
     } catch { warn(current, '无法读取 MainPID 启动环境，或进程已切换'); }
   } else warn(current, state.get('ActiveState') === 'inactive' ? '单元未运行，无可核对的 MainPID' : '没有稳定的 MainPID，运行环境未知');
@@ -226,14 +231,16 @@ function inspect(home) {
     const bound = binding(home, effective);
     if (bound !== 'target') { warn(next, bound === 'other' ? '指向其他数据根，跳过' : '已加载配置无法确认此数据根'); return; }
     const exec = property('ExecStart');
-    // ExecStart 包装器可能另行修改环境；不要把解析到的 PATH 宣称为包装器执行后的环境。
+    // ExecStart 包装器可能另行修改环境；托管入口 `dsh-assistant run --home ...` 为标准入口。
     const direct = exec.length === 1 ? exec[0][0] : '';
+    const execArgv = exec.length === 1 && Array.isArray(exec[0][1]) ? exec[0][1] : [];
     const directDsh = /\/dsh(?:\.(?:mjs|cjs|js))?$/u.test(direct) ? direct : '';
-    if (direct && !directDsh) { warn(next, '自定义 ExecStart，以下仅检查服务配置环境，不推断包装器内部环境'); }
+    const isManagedRun = Boolean(direct) && execArgv[1] === 'run' && (execArgv[2] === '--home' || String(execArgv[2] ?? '').startsWith('--home='));
+    if (direct && !directDsh && !isManagedRun) { warn(next, '自定义 ExecStart，以下仅检查服务配置环境，不推断包装器内部环境'); }
     if (runtimePath !== undefined && runtimePath !== effective.get('PATH')) {
       warn(next, 'PATH 不同于当前 MainPID；应依据下次启动的检查结果排障');
     }
-    check(next, effective, directDsh);
+    check(next, effective, directDsh, managedInstance || isManagedRun);
   } catch { warn(next, '无法可靠读取已加载环境或 EnvironmentFile；未使用终端 PATH 猜测'); }
 }
 

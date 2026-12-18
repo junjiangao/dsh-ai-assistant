@@ -188,7 +188,7 @@ fn unit_condition_checks_native_lease_without_a_maintenance_directory() {
     let old = t.f.0.join("protocol 1");
     super::write_executable(&t.f, "protocol 1", "#!/bin/sh\n[ \"$1\" = __upgrade-admit ]\n");
     let old = old.to_str().unwrap();
-    assert_eq!(t.f.cli().args(["__upgrade-admit", "--protocol"]).output().unwrap().stdout, b"1\n");
+    assert_eq!(t.f.cli().args(["__upgrade-admit", "--protocol"]).output().unwrap().stdout, b"2\n");
     assert!(!t.run.join("upgrade-transaction").exists());
     assert!(!t.gate(cli));
     assert!(!t.gate(old));

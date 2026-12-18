@@ -1,9 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { EXPRESSION_SCHEMA } from './plugin-bundles.mjs';
+import { listExtraPlugins, normalizeProfileBundles } from './profile-bundles.mjs';
 import { isInside, readBaseline, resolvePackageDir } from './upgrade-lib.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -171,6 +173,309 @@ export function checkProfileRows(profile, home) {
   for (const row of entries.values()) checkRow(row);
 }
 
+/**
+ * 读取单个文件的 SHA-256，不存在时返回 null（不读取或暴露明文内容）。
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+function optionalFileSha256(filePath) {
+  try {
+    const stat = lstatSync(filePath);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+      throw new Error('配置文件类型异常或超过大小限制：' + filePath);
+    }
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+const MANAGED_DEP_NAMES = new Set([IM, CORE, FULL]);
+
+/**
+ * 计算用户可编辑配置的确定性指纹（不记录明文凭据，不因业务存储增长而变化）。
+ * @param {{ home: string, profileDir?: string }} input
+ */
+export function fingerprintUserConfig({ home, profileDir }) {
+  const resolvedHome = resolve(home);
+  const resolvedProfile = resolve(profileDir ?? join(resolvedHome, 'profiles', 'assistant'));
+  const profileCordisPatch = optionalFileSha256(join(resolvedProfile, 'cordis.patch.yml'));
+  const instanceCordisPatch = optionalFileSha256(join(resolvedHome, 'cordis.patch.yml'));
+  const imProvision = optionalFileSha256(join(resolvedHome, 'im-provision.json'));
+  /** @type {string[]} */
+  let extraPlugins = [];
+  /** @type {Record<string, string>} */
+  const extraPluginDeps = {};
+  const manifestPath = join(resolvedProfile, 'package.json');
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    extraPlugins = listExtraPlugins(manifest);
+    if (manifest.dependencies && typeof manifest.dependencies === 'object') {
+      for (const name of Object.keys(manifest.dependencies).sort()) {
+        if (MANAGED_DEP_NAMES.has(name)) continue;
+        const spec = manifest.dependencies[name];
+        if (typeof spec === 'string') extraPluginDeps[name] = spec;
+      }
+    }
+  }
+  const payload = {
+    schemaVersion: 1,
+    profileCordisPatch,
+    instanceCordisPatch,
+    imProvision,
+    extraPlugins,
+    extraPluginDeps
+  };
+  const digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return { ...payload, digest };
+}
+
+/**
+ * 切换前复核用户配置与额外插件是否发生漂移。
+ * @param {{ expected: ReturnType<typeof fingerprintUserConfig>, home: string, profileDir?: string }} input
+ * @returns {{ drifted: boolean, changes: string[], actual: ReturnType<typeof fingerprintUserConfig> }}
+ */
+export function checkConfigDrift({ expected, home, profileDir }) {
+  const actual = fingerprintUserConfig({ home, profileDir });
+  /** @type {string[]} */
+  const changes = [];
+  if (expected.profileCordisPatch !== actual.profileCordisPatch) changes.push('profile-cordis-patch');
+  if (expected.instanceCordisPatch !== actual.instanceCordisPatch) changes.push('instance-cordis-patch');
+  if (expected.imProvision !== actual.imProvision) changes.push('im-provision');
+  if (JSON.stringify(expected.extraPlugins) !== JSON.stringify(actual.extraPlugins)) changes.push('extra-plugins');
+  if (JSON.stringify(expected.extraPluginDeps) !== JSON.stringify(actual.extraPluginDeps)) changes.push('extra-plugin-deps');
+  return { drifted: changes.length > 0, changes, actual };
+}
+
+/**
+ * 检查候选 Profile 的可移动性：无临时/staging 路径残留、无断链、无 dev-only link: 依赖，
+ * 并可执行一次等价离线换位验证。
+ * @param {{ profileDir: string, stagingRoot: string, allowedReleaseRoots?: string[], testRelocate?: boolean }} input
+ * @returns {{ movable: boolean, issues: string[], relocatedTested: boolean }}
+ */
+export function verifyProfileMovability({ profileDir, stagingRoot, allowedReleaseRoots = [], testRelocate = true }) {
+  const resolvedProfile = resolve(profileDir);
+  const resolvedStaging = resolve(stagingRoot);
+  const realStaging = existsSync(resolvedStaging) ? realpathSync(resolvedStaging) : resolvedStaging;
+  const realAllowed = allowedReleaseRoots.map(dir => existsSync(dir) ? realpathSync(dir) : resolve(dir));
+  /** @type {string[]} */
+  const issues = [];
+
+  const manifestPath = join(resolvedProfile, 'package.json');
+  if (!existsSync(manifestPath)) {
+    return { movable: false, issues: ['缺少候选 Profile package.json：' + manifestPath], relocatedTested: false };
+  }
+  const manifestText = readFileSync(manifestPath, 'utf8');
+  if (manifestText.includes(resolvedStaging) || manifestText.includes(realStaging)) {
+    issues.push('package.json 含有 staging 临时路径残留');
+  }
+  const manifest = JSON.parse(manifestText);
+  if (manifest.dependencies && typeof manifest.dependencies === 'object') {
+    for (const [name, spec] of Object.entries(manifest.dependencies)) {
+      if (typeof spec !== 'string') continue;
+      if (spec.startsWith('link:')) {
+        issues.push('生产候选 Profile 不允许使用 dev-only link: 依赖：' + name);
+      } else if (spec.startsWith('file:')) {
+        const target = resolve(resolvedProfile, spec.slice(5));
+        const realTarget = existsSync(target) ? realpathSync(target) : target;
+        if (isInside(resolvedStaging, target) || isInside(realStaging, realTarget)) {
+          issues.push('file: 依赖指向 staging 临时目录：' + name + ' -> ' + spec);
+        } else if (realAllowed.length > 0 && !realAllowed.some(rootDir => isInside(rootDir, realTarget))) {
+          issues.push('file: 依赖未指向固定制品目录：' + name + ' -> ' + realTarget);
+        }
+      }
+    }
+  }
+
+  const lockPath = join(resolvedProfile, 'pnpm-lock.yaml');
+  if (existsSync(lockPath)) {
+    const lockText = readFileSync(lockPath, 'utf8');
+    if (lockText.includes(resolvedStaging) || lockText.includes(realStaging)) {
+      issues.push('pnpm-lock.yaml 含有 staging 临时路径残留');
+    }
+  }
+
+  // 扫描 node_modules/.bin 脚本与符号链接，禁止残留 staging 路径或断链。
+  const modulesDir = join(resolvedProfile, 'node_modules');
+  const binDir = join(modulesDir, '.bin');
+  if (existsSync(binDir)) {
+    for (const entry of readdirSync(binDir)) {
+      const full = join(binDir, entry);
+      const stat = lstatSync(full);
+      if (stat.isSymbolicLink()) {
+        const rawTarget = readlinkSync(full);
+        if (rawTarget.includes(resolvedStaging) || rawTarget.includes(realStaging)) {
+          issues.push('.bin 符号链接含有 staging 路径：' + entry);
+        }
+        if (!existsSync(full)) issues.push('.bin 符号链接悬空：' + entry);
+      } else if (stat.isFile() && stat.size <= 64 * 1024) {
+        const text = readFileSync(full, 'utf8');
+        if (text.includes(resolvedStaging) || text.includes(realStaging)) {
+          issues.push('.bin 启动脚本含有 staging 路径：' + entry);
+        }
+      }
+    }
+  }
+
+  if (existsSync(modulesDir)) {
+    /** @param {string} dir @param {number} depth */
+    const scanSymlinks = (dir, depth) => {
+      if (depth > 4) return;
+      for (const entry of readdirSync(dir)) {
+        if (entry === '.bin') continue;
+        const full = join(dir, entry);
+        const stat = lstatSync(full);
+        if (stat.isSymbolicLink()) {
+          const rawTarget = readlinkSync(full);
+          if (rawTarget.includes(resolvedStaging) || rawTarget.includes(realStaging)) {
+            issues.push('node_modules 符号链接含有 staging 路径：' + full);
+          }
+          if (!existsSync(full)) {
+            issues.push('node_modules 符号链接悬空：' + full);
+          }
+        } else if (stat.isDirectory() && (entry.startsWith('@') || entry === '.pnpm' || depth < 2)) {
+          scanSymlinks(full, depth + 1);
+        }
+      }
+    };
+    scanSymlinks(modulesDir, 0);
+  }
+
+  // 等价离线换位测试：在同级目录临时重命名并验证包清单仍可解析，随后还原。
+  let relocatedTested = false;
+  if (testRelocate && issues.length === 0) {
+    const relocated = join(dirname(resolvedProfile), '.reloc-verify-' + String(process.pid) + '-' + String(Date.now()));
+    renameSync(resolvedProfile, relocated);
+    try {
+      relocatedTested = true;
+      const movedManifest = JSON.parse(readFileSync(join(relocated, 'package.json'), 'utf8'));
+      const checkPackages = [CORE, IM, ...(movedManifest.dependencies?.[FULL] !== undefined ? [FULL] : [])];
+      for (const pkgName of checkPackages) {
+        const pkgJson = join(relocated, 'node_modules', pkgName, 'package.json');
+        if (!existsSync(pkgJson)) {
+          issues.push('离线换位后无法读取必需包清单：' + pkgName);
+        }
+      }
+    } finally {
+      renameSync(relocated, resolvedProfile);
+    }
+  }
+
+  return { movable: issues.length === 0, issues, relocatedTested };
+}
+
+/**
+ * 在隔离的 staging/<planId>/ 中准备候选 assistant Profile，并验证其可移动性与配置指纹。
+ * 不挂载活动账号、真实存储或常驻服务。
+ * @param {{
+ *   stagingDir: string,
+ *   releaseDir: string,
+ *   dshBin: string,
+ *   baseline?: string,
+ *   flavor?: 'core' | 'full',
+ *   existingProfileDir?: string,
+ *   instanceHome?: string,
+ *   offline?: boolean
+ * }} input
+ */
+export function prepareStagingProfile({
+  stagingDir,
+  releaseDir,
+  dshBin,
+  baseline,
+  flavor = 'full',
+  existingProfileDir,
+  instanceHome,
+  offline = false
+}) {
+  const resolvedStaging = resolve(stagingDir);
+  const resolvedRelease = realpathSync(resolve(releaseDir));
+  const verifyHome = join(resolvedStaging, 'verify-home');
+  const stagedVerifyProfile = join(verifyHome, 'profiles', 'assistant');
+  const finalStagedProfile = join(resolvedStaging, 'profile');
+  const targetBaseline = baseline || readBaseline(join(resolvedRelease, 'deploy', 'gen-preset.mjs'));
+
+  rmSync(verifyHome, { recursive: true, force: true });
+  rmSync(finalStagedProfile, { recursive: true, force: true });
+  mkdirSync(stagedVerifyProfile, { recursive: true });
+
+  // 只复制安全的用户层声明，绝不挂载活动账号、sessions/storages/im-provision.json。
+  /** @type {any} */
+  let baseManifest = { name: 'dsh-profile-assistant', private: true };
+  if (existingProfileDir && existsSync(join(existingProfileDir, 'package.json'))) {
+    baseManifest = JSON.parse(readFileSync(join(existingProfileDir, 'package.json'), 'utf8'));
+  }
+  const normalized = normalizeProfileBundles(baseManifest, {
+    flavor,
+    repo: resolvedRelease,
+    protocol: 'file',
+    imVersion: targetBaseline
+  });
+  writeFileSync(join(stagedVerifyProfile, 'package.json'), JSON.stringify(normalized, null, 2) + '\n', 'utf8');
+
+  if (existingProfileDir && existsSync(join(existingProfileDir, 'cordis.patch.yml'))) {
+    copyFileSync(join(existingProfileDir, 'cordis.patch.yml'), join(stagedVerifyProfile, 'cordis.patch.yml'));
+  }
+  if (instanceHome && existsSync(join(instanceHome, 'cordis.patch.yml'))) {
+    copyFileSync(join(instanceHome, 'cordis.patch.yml'), join(verifyHome, 'cordis.patch.yml'));
+  }
+
+  checkProfileRows(stagedVerifyProfile, verifyHome);
+
+  const installArgs = ['plugin', '--profile', 'assistant', 'install'];
+  const installEnv = {
+    ...process.env,
+    HOME: verifyHome,
+    DSH_HOME: verifyHome,
+    ASSISTANT_HOME: verifyHome,
+    DSH_ASSISTANT_WATCHDOG: '0',
+    DSH_ASSISTANT_ISOLATED_VERIFY: '1',
+    npm_config_manage_package_manager_versions: 'false',
+    NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false',
+    ...(offline ? { COREPACK_ENABLE_NETWORK: '0', npm_config_offline: 'true' } : {})
+  };
+  const installed = spawnSync(dshBin, installArgs, {
+    cwd: verifyHome,
+    env: installEnv,
+    encoding: 'utf8'
+  });
+  if (installed.status !== 0) {
+    throw new Error('隔离准备 Profile 安装失败：' + (installed.stderr || installed.stdout || 'exit ' + String(installed.status)).trim());
+  }
+
+  checkNativeBundle(join(stagedVerifyProfile, 'node_modules', IM), targetBaseline);
+  const measured = measureManagedProfile(verifyHome, resolvedRelease);
+
+  renameSync(stagedVerifyProfile, finalStagedProfile);
+  const movability = verifyProfileMovability({
+    profileDir: finalStagedProfile,
+    stagingRoot: resolvedStaging,
+    allowedReleaseRoots: [resolvedRelease],
+    testRelocate: true
+  });
+  if (!movability.movable) {
+    throw new Error('候选 Profile 未通过可移动性检查：\n  ' + movability.issues.join('\n  '));
+  }
+
+  const userConfigFingerprint = instanceHome
+    ? fingerprintUserConfig({ home: instanceHome, profileDir: existingProfileDir })
+    : fingerprintUserConfig({ home: verifyHome, profileDir: finalStagedProfile });
+  const profileLockDigest = optionalFileSha256(join(finalStagedProfile, 'pnpm-lock.yaml'));
+
+  return {
+    schemaVersion: 1,
+    stagedProfileDir: finalStagedProfile,
+    baseline: targetBaseline,
+    flavor,
+    extraPlugins: listExtraPlugins(normalized, flavor),
+    profileLockDigest,
+    managedProof: measured,
+    userConfigFingerprint,
+    movability
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     if (!process.argv[2]) throw new Error('需要 Profile 目录');
@@ -179,6 +484,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     } else if (process.argv[2] === '--measure-managed') {
       if(process.argv.length!==5) throw Error('需要 --measure-managed <实例根> <候选源码目录>');
       console.log(JSON.stringify(measureManagedProfile(process.argv[3],process.argv[4])));
+    } else if (process.argv[2] === '--fingerprint') {
+      if (!process.argv[3]) throw Error('需要 --fingerprint <实例根> [Profile 目录]');
+      console.log(JSON.stringify(fingerprintUserConfig({ home: process.argv[3], profileDir: process.argv[4] })));
+    } else if (process.argv[2] === '--check-drift') {
+      if (!process.argv[3] || !process.argv[4]) throw Error('需要 --check-drift <实例根> <期望指纹JSON文件> [Profile 目录]');
+      const expected = JSON.parse(readFileSync(process.argv[4], 'utf8'));
+      const result = checkConfigDrift({ expected, home: process.argv[3], profileDir: process.argv[5] });
+      console.log(JSON.stringify(result));
+      if (result.drifted) process.exitCode = 1;
+    } else if (process.argv[2] === '--verify-movable') {
+      if (!process.argv[3] || !process.argv[4]) throw Error('需要 --verify-movable <Profile 目录> <staging 根目录> [固定制品目录]');
+      const result = verifyProfileMovability({
+        profileDir: process.argv[3],
+        stagingRoot: process.argv[4],
+        allowedReleaseRoots: process.argv[5] ? [process.argv[5]] : [],
+        testRelocate: true
+      });
+      console.log(JSON.stringify(result));
+      if (!result.movable) process.exitCode = 1;
     } else {
       checkProfileRows(resolve(process.argv[2]), process.argv[3]);
     }

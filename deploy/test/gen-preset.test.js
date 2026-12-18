@@ -30,12 +30,16 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
       t.skip('本机没有全局 dsh，跳过（该用例需要一份真实安装树）');
       return;
     }
+    const probeWeb = spawnSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' });
+    if (probeWeb.status !== 0) {
+      t.skip('本机 dsh 安装树不含同树 dsh-web-app（如 AppImage 启动器），跳过');
+      return;
+    }
     const checked = execFileSync(process.execPath, [
       join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check', '--dsh-bin', dsh
     ], {encoding:'utf8',env:{...process.env,DSH_WEB_APP_DIR:join(REPO_ROOT,'not-the-selected-tree')}});
     assert.match(checked,/dsh-web-app@0\.3\.0-rc\.4.*核对均通过/u);
-    const webapp = execFileSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' })
-      .trim().split('\n').at(-1) ?? '';
+    const webapp = probeWeb.stdout.trim().split('\n').at(-1) ?? '';
     if (!existsSync(join(webapp, 'cordis.patch.yml'))) {
       t.skip('本机安装树里没有 dsh-web-app 的 cordis.patch.yml，跳过');
       return;

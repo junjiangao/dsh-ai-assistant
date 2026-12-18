@@ -1,8 +1,10 @@
 # 个人 AI 助理的 systemd 用户单元模板（唯一的单元：单主服务 + 进程内 Worker 看门狗）。
 #
 # 由 deploy/install.sh 渲染出 ~/.config/systemd/user/dsh-assistant.service：
-#   @REPO_ROOT@    本仓库的绝对路径（ExecStartPre 的启动快照脚本）
-#   @DSH_BIN@      dsh 可执行文件的绝对路径（pnpm 的 shim）
+#   @REPO_ROOT@          本仓库的绝对路径（ExecStartPre 的启动快照脚本）
+#   @SERVICE_EXEC_START@ 托管实例为 `<abs-dsh-assistant> run --home <ASSISTANT_HOME>`；
+#                        仅旧版/源码直装无托管 CLI 时保留 `@DSH_BIN@ --profile assistant`
+#   @DSH_BIN@            旧版兼容占位（托管模式下由 dsh-assistant run 按 active.json 移交私有运行时）
 #   @ASSISTANT_HOME@ 数据根（默认 ~/.dsh-assistant）—— 同时注入 DSH_HOME 与 ASSISTANT_HOME，
 #                  让 ExecStartPre 的 identity-snapshot.sh 与 doctor.sh 用同一个根
 #   @CONFIG_DIR@   env 文件所在目录（默认 ~/.config/dsh-assistant）
@@ -39,7 +41,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ExecStartPre=@REPO_ROOT@/deploy/bin/identity-snapshot.sh
-ExecStart=@DSH_BIN@ --profile assistant
+ExecStart=@SERVICE_EXEC_START@
 # 两个变量指向同一个根：DSH 只认 DSH_HOME，仓库里的脚本只认 ASSISTANT_HOME。
 # 只注入 DSH_HOME 时，自定义 --home 的部署会让 ExecStartPre 的快照写回默认目录。
 Environment=DSH_HOME=@ASSISTANT_HOME@

@@ -46,22 +46,77 @@ ASSISTANT_HOME="$LOCKED_ASSISTANT_HOME"
 DSH_HOME="$LOCKED_DSH_HOME"
 export ASSISTANT_HOME
 export DSH_HOME
-if [ -n "$LOCKED_DSH_BIN" ]; then
-  DSH_BIN="$LOCKED_DSH_BIN"
-else
-  DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
-fi
+export DSH_ASSISTANT_WATCHDOG=0
 
 status=0
 if [ ! -f "$DSH_HOME/profiles/assistant/package.json" ]; then
   echo "doctor: $DSH_HOME 下没有 profile assistant；先跑 deploy/install.sh" >&2
   exit 2
 fi
-if [ -z "$DSH_BIN" ]; then
-  echo "doctor: 找不到 dsh；请设置 DSH_BIN" >&2
-  status=1
+
+MANAGED_MODE=0
+MANAGED_NODE=""
+MANAGED_ENTRY=""
+MANAGED_GEN=""
+MANAGED_RUNTIME_ID=""
+if [ -f "$DSH_HOME/run/active.json" ]; then
+  MANAGED_MODE=1
+  managed_json=""
+  if [ -n "${DSH_ASSISTANT_RESOLVED_RUNTIME_JSON:-}" ]; then
+    managed_json="$DSH_ASSISTANT_RESOLVED_RUNTIME_JSON"
+  else
+    cli_resolver="${DSH_ASSISTANT_BIN:-$(PATH="$DIAGNOSTIC_PATH" command -v dsh-assistant || true)}"
+    if [ -n "$cli_resolver" ] && [ -x "$cli_resolver" ] && managed_json="$("$cli_resolver" __resolve-runtime --home "$DSH_HOME" --json 2>/dev/null)"; then
+      :
+    elif PATH="$DIAGNOSTIC_PATH" command -v node >/dev/null 2>&1; then
+      managed_json="$(PATH="$DIAGNOSTIC_PATH" node "$REPO_ROOT/deploy/upgrade-lib.mjs" managed-runtime --home "$DSH_HOME" --json 2>&1)" || {
+        echo "doctor: 受管实例运行时解析失败（禁止回退到 PATH）：$managed_json" >&2
+        managed_json=""
+        status=1
+      }
+    else
+      echo "doctor: 受管实例缺少 dsh-assistant 与 node，无法解析私有运行时（禁止回退到 PATH）" >&2
+      status=1
+    fi
+  fi
+  if [ -n "$managed_json" ] && PATH="$DIAGNOSTIC_PATH" command -v node >/dev/null 2>&1; then
+    parsed_rt="$(PATH="$DIAGNOSTIC_PATH" node -e '
+      const d = JSON.parse(process.argv[1]);
+      if (!d.managed || !d.entry || !d.node) process.exit(1);
+      process.stdout.write([d.node, d.entry, d.generationId || "", d.runtimeId || ""].join("\t"));
+    ' "$managed_json" 2>/dev/null || true)"
+    if [ -n "$parsed_rt" ]; then
+      MANAGED_NODE="$(printf '%s' "$parsed_rt" | cut -f1)"
+      MANAGED_ENTRY="$(printf '%s' "$parsed_rt" | cut -f2)"
+      MANAGED_GEN="$(printf '%s' "$parsed_rt" | cut -f3)"
+      MANAGED_RUNTIME_ID="$(printf '%s' "$parsed_rt" | cut -f4)"
+      if [ -n "$LOCKED_DSH_BIN" ]; then
+        if [ "$(realpath -m -- "$LOCKED_DSH_BIN" 2>/dev/null || printf '%s' "$LOCKED_DSH_BIN")" != "$(realpath -m -- "$MANAGED_ENTRY" 2>/dev/null || printf '%s' "$MANAGED_ENTRY")" ]; then
+          echo "doctor: 受管实例拒绝矛盾的 --dsh-bin/DSH_BIN=$LOCKED_DSH_BIN（活动私有运行时入口为 $MANAGED_ENTRY）" >&2
+          status=1
+        fi
+      fi
+      if [ "$status" -eq 0 ]; then
+        echo "  受管运行时：gen=${MANAGED_GEN:-未知} runtime=${MANAGED_RUNTIME_ID:-未知} entry=$MANAGED_ENTRY"
+        "$MANAGED_NODE" "$MANAGED_ENTRY" --profile assistant --doctor || status=$?
+      fi
+    else
+      echo "doctor: 受管实例运行时清单无效，拒绝回退到 PATH" >&2
+      status=1
+    fi
+  fi
 else
-  "$DSH_BIN" --profile assistant --doctor || status=$?
+  if [ -n "$LOCKED_DSH_BIN" ]; then
+    DSH_BIN="$LOCKED_DSH_BIN"
+  else
+    DSH_BIN="${DSH_BIN:-$(command -v dsh || true)}"
+  fi
+  if [ -z "$DSH_BIN" ]; then
+    echo "doctor: 找不到 dsh；请设置 DSH_BIN" >&2
+    status=1
+  else
+    "$DSH_BIN" --profile assistant --doctor || status=$?
+  fi
 fi
 
 # 默认模型由 Profile 内的 Doctor 按 DSH 当前选择检查。仅显式配置的旧环境变量探针另行执行。

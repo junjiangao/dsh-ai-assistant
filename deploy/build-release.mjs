@@ -4,12 +4,14 @@
  *
  * 用法：
  *   node deploy/build-release.mjs --version <tag> --out-dir <dir> [--cli-asset <path> ...]
+ *                                 [--dsh-bin <path>] [--web-app <dir>] [--im-bundle <dir>]
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyInstallTree } from './upgrade-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
@@ -22,6 +24,9 @@ const profileFiles = JSON.parse(readFileSync(join(here, 'release-profile-inputs.
  * @property {string} outDir
  * @property {string[]} cliAssets
  * @property {string} repoRoot
+ * @property {string | undefined} [dshBin]
+ * @property {string | undefined} [webAppDir]
+ * @property {string | undefined} [imBundleDir]
  */
 
 /**
@@ -32,6 +37,12 @@ export function parseArgs(argv) {
   let version = '';
   let outDir = '';
   let root = repoRoot;
+  /** @type {string | undefined} */
+  let dshBin;
+  /** @type {string | undefined} */
+  let webAppDir;
+  /** @type {string | undefined} */
+  let imBundleDir;
   /** @type {string[]} */
   const cliAssets = [];
 
@@ -43,6 +54,12 @@ export function parseArgs(argv) {
     else if (arg?.startsWith('--out-dir=')) outDir = arg.slice('--out-dir='.length);
     else if (arg === '--repo') root = resolve(argv[++i] ?? '');
     else if (arg?.startsWith('--repo=')) root = resolve(arg.slice('--repo='.length));
+    else if (arg === '--dsh-bin') dshBin = resolve(argv[++i] ?? '');
+    else if (arg?.startsWith('--dsh-bin=')) dshBin = resolve(arg.slice('--dsh-bin='.length));
+    else if (arg === '--web-app') webAppDir = resolve(argv[++i] ?? '');
+    else if (arg?.startsWith('--web-app=')) webAppDir = resolve(arg.slice('--web-app='.length));
+    else if (arg === '--im-bundle') imBundleDir = resolve(argv[++i] ?? '');
+    else if (arg?.startsWith('--im-bundle=')) imBundleDir = resolve(arg.slice('--im-bundle='.length));
     else if (arg === '--cli-asset') {
       const value = argv[++i];
       if (!value) throw new Error('--cli-asset 需要文件路径');
@@ -53,7 +70,7 @@ export function parseArgs(argv) {
       cliAssets.push(resolve(value));
     } else if (arg === '--help' || arg === '-h') {
       process.stdout.write(
-        '用法：node deploy/build-release.mjs --version <tag> --out-dir <dir> [--cli-asset <path> ...]\n'
+        '用法：node deploy/build-release.mjs --version <tag> --out-dir <dir> [--cli-asset <path> ...] [--dsh-bin <path>] [--web-app <dir>] [--im-bundle <dir>]\n'
       );
       process.exit(0);
     } else {
@@ -67,7 +84,7 @@ export function parseArgs(argv) {
   if (!outDir) {
     throw new Error('--out-dir 需要输出目录路径');
   }
-  return { version, outDir: resolve(outDir), cliAssets, repoRoot: root };
+  return { version, outDir: resolve(outDir), cliAssets, repoRoot: root, dshBin, webAppDir, imBundleDir };
 }
 
 /**
@@ -136,14 +153,110 @@ function parseAssetPlatform(name) {
 }
 
 /**
+ * 计算 profileInputs.files 的确定性摘要，与 Rust artifactId 契约对齐。
+ * @param {Record<string, string>} files
+ * @returns {string}
+ */
+export function computeProfileInputsDigest(files) {
+  const hash = createHash('sha256');
+  for (const name of Object.keys(files).sort()) {
+    hash.update(name + '\0' + files[name] + '\n');
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * 计算发布制品摘要（与 Rust Canonical Contract v1 一致）。
+ * @param {{ version: string, tarballSha256: string, profileInputsDigest: string }} input
+ * @returns {string}
+ */
+export function computeReleaseArtifactDigest({ version, tarballSha256, profileInputsDigest }) {
+  return createHash('sha256')
+    .update(`release\0${version}\0${tarballSha256}\0${profileInputsDigest}`)
+    .digest('hex');
+}
+
+/**
+ * 交叉检查生成预设、CLI、Web、Base 和 IM Bundle 的精确版本与 dshBaseline 一致。
+ * @param {{ repoRoot: string, dshBaseline: string, dshBin?: string, webAppDir?: string, imBundleDir?: string }} input
+ */
+export function crossCheckReleaseBaseline({ repoRoot: root, dshBaseline, dshBin, webAppDir, imBundleDir }) {
+  /** @type {Record<string, string>} */
+  const presetHeaders = {};
+  for (const rel of [
+    'packages/assistant-core-bundle/generated/preset-standard.patch.yml',
+    'packages/assistant-bundle/generated/preset-standard.patch.yml'
+  ]) {
+    const fullPath = join(root, rel);
+    if (!existsSync(fullPath)) continue;
+    const text = readFileSync(fullPath, 'utf8');
+    const match = text.match(/^# 源：@deepseek-ai\/dsh-web-app@([^\s/]+)\/presets\/standard\.patch\.yml$/mu);
+    if (!match?.[1]) {
+      throw new Error(`生成预设缺少版本来源声明：${rel}`);
+    }
+    if (match[1] !== dshBaseline) {
+      throw new Error(`生成预设版本 ${match[1]} 与 dshBaseline ${dshBaseline} 不一致：${rel}`);
+    }
+    presetHeaders[rel] = match[1];
+  }
+
+  /** @type {string | null} */
+  let cliVersion = null;
+  if (dshBin) {
+    const out = execFileSync(dshBin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      .trim().split('\n').at(-1)?.trim() ?? '';
+    if (out !== dshBaseline) {
+      throw new Error(`CLI 版本 ${out || '未知'} 与 dshBaseline ${dshBaseline} 不一致：${dshBin}`);
+    }
+    cliVersion = out;
+  }
+
+  /** @type {string | null} */
+  let webVersion = null;
+  /** @type {string | null} */
+  let baseVersion = null;
+  if (webAppDir) {
+    const tree = verifyInstallTree({ webAppDir, expectedVersion: dshBaseline });
+    webVersion = tree.webAppVersion;
+    baseVersion = tree.baseVersion;
+  }
+
+  /** @type {string | null} */
+  let imBundleVersion = null;
+  if (imBundleDir) {
+    const manifest = JSON.parse(readFileSync(join(imBundleDir, 'package.json'), 'utf8'));
+    if (manifest.name !== '@deepseek-ai/dsh-im-bundle' || manifest.version !== dshBaseline) {
+      throw new Error(`IM Bundle ${manifest.name}@${manifest.version} 与 dshBaseline ${dshBaseline} 不一致：${imBundleDir}`);
+    }
+    imBundleVersion = manifest.version;
+  }
+
+  return {
+    baseline: dshBaseline,
+    presetHeaders,
+    cliVersion,
+    webVersion,
+    baseVersion,
+    imBundleVersion
+  };
+}
+
+/**
  * @param {BuildOptions} options
  */
 export function buildRelease(options) {
-  const { version, outDir, cliAssets, repoRoot: root } = options;
+  const { version, outDir, cliAssets, repoRoot: root, dshBin, webAppDir, imBundleDir } = options;
   mkdirSync(outDir, { recursive: true });
 
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const dshBaseline = readDshBaseline(root);
+  const crossCheck = crossCheckReleaseBaseline({
+    repoRoot: root,
+    dshBaseline,
+    ...(dshBin ? { dshBin } : {}),
+    ...(webAppDir ? { webAppDir } : {}),
+    ...(imBundleDir ? { imBundleDir } : {})
+  });
   const commit = readGitCommit(root);
 
   const tarballName = `dsh-ai-assistant-${version}.tar.gz`;
@@ -175,6 +288,8 @@ export function buildRelease(options) {
     const bytes = execFileSync('tar', ['-xOzf', tarballPath, prefix + '/' + name]);
     return [name, createHash('sha256').update(bytes).digest('hex')];
   }));
+  const profileInputsDigest = computeProfileInputsDigest(files);
+  const artifactDigest = computeReleaseArtifactDigest({ version, tarballSha256, profileInputsDigest });
   /** @type {Array<{ name: string, sha256: string, os: string | null, arch: string | null }>} */
   const cliEntries = [];
   /** @type {string[]} */
@@ -201,7 +316,10 @@ export function buildRelease(options) {
     commit,
     dshBaseline,
     dshChannel: dshDistTag(dshBaseline),
-    profileInputs: { schema: 1, files },
+    artifactDigest,
+    artifactId: `rel-${version}-${artifactDigest.slice(0, 16)}`,
+    dshCrossCheck: crossCheck,
+    profileInputs: { schema: 1, digest: profileInputsDigest, files },
     engines: {
       node: pkg.engines?.node ?? '^24.22.3 || >=26.13.1',
       npm: pkg.engines?.npm ?? '>=12',

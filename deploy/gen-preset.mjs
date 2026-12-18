@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { generatePluginBundles } from './plugin-bundles.mjs';
 import { localPackageClosure } from './local-packages.mjs';
-import { verifyInstallTree } from './upgrade-lib.mjs';
+import { isInside, verifyInstallTree } from './upgrade-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
@@ -56,6 +56,7 @@ const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
  * @property {boolean} strict
  * @property {string | undefined} webApp
  * @property {string | undefined} dshBin 用于 --print-web-app：定位"这一份" DSH 的 dsh-web-app
+ * @property {string | undefined} runtimeRoot 私有 DSH 运行时根目录（只允许同树 Web/Base，禁止跨树/全局拼凑）
  * @property {boolean} printWebApp 只解析并打印该 DSH 安装树里的 dsh-web-app 目录
  */
 
@@ -65,8 +66,16 @@ const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
  */
 function parseArgs(argv) {
   const explicitBin = argv.some(arg => arg === '--dsh-bin' || arg.startsWith('--dsh-bin='));
+  const explicitRuntime = argv.some(arg => arg === '--runtime-root' || arg.startsWith('--runtime-root='));
   /** @type {Options} */
-  const options = { check: false, strict: false, webApp: explicitBin ? undefined : process.env.DSH_WEB_APP_DIR, dshBin: process.env.DSH_BIN, printWebApp: false };
+  const options = {
+    check: false,
+    strict: false,
+    webApp: (explicitBin || explicitRuntime) ? undefined : process.env.DSH_WEB_APP_DIR,
+    dshBin: explicitRuntime ? undefined : process.env.DSH_BIN,
+    runtimeRoot: explicitBin ? undefined : process.env.DSH_RUNTIME_ROOT,
+    printWebApp: false
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--check') options.check = true;
@@ -76,12 +85,15 @@ function parseArgs(argv) {
     else if (argument?.startsWith('--web-app=')) options.webApp = argument.slice('--web-app='.length);
     else if (argument === '--dsh-bin') options.dshBin = argv[++index];
     else if (argument?.startsWith('--dsh-bin=')) options.dshBin = argument.slice('--dsh-bin='.length);
+    else if (argument === '--runtime-root') options.runtimeRoot = argv[++index];
+    else if (argument?.startsWith('--runtime-root=')) options.runtimeRoot = argument.slice('--runtime-root='.length);
     else if (argument === '--help' || argument === '-h') {
       process.stdout.write([
-        '用法：node deploy/gen-preset.mjs [--check] [--strict] [--web-app <dsh-web-app 目录>]',
-        '      node deploy/gen-preset.mjs --print-web-app [--dsh-bin <dsh 可执行文件>]',
+        '用法：node deploy/gen-preset.mjs [--check] [--strict] [--web-app <dsh-web-app 目录> | --runtime-root <私有运行时目录> | --dsh-bin <dsh 可执行文件>]',
+        '      node deploy/gen-preset.mjs --print-web-app [--runtime-root <私有运行时目录> | --dsh-bin <dsh 可执行文件>]',
         '',
         '--print-web-app  打印该 dsh 安装树里的 dsh-web-app 目录（供 install.sh 与校验共用同一份 DSH）',
+        '--runtime-root   仅在该私有 DSH 运行时安装树内解析并核对 Web/Base，禁止跨树或全局拼凑',
         ''
       ].join('\n'));
       process.exit(0);
@@ -294,6 +306,58 @@ function locateWebAppForBin(dshBin) {
     '该可执行文件附近找到的候选：\n  ' + (found.length === 0
       ? '（没有 dsh-web-app 目录）'
       : found.map((entry) => dsh_web_app_note(entry)).join('\n  '))
+  ].join('\n'));
+}
+
+/**
+ * 仅在指定的私有 DSH 运行时根目录内定位 `dsh-web-app`，禁止跨树或全局拼凑。
+ * @param {string} runtimeRoot
+ * @returns {string}
+ */
+function locateWebAppForRuntimeRoot(runtimeRoot) {
+  const resolvedRoot = resolve(runtimeRoot.trim());
+  if (!existsSync(resolvedRoot)) {
+    throw new Error('--runtime-root 指向的目录不存在：' + resolvedRoot);
+  }
+  const realRoot = safeRealpath(resolvedRoot);
+  /** @param {string} dir */
+  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  /** @param {string} dir @returns {string | undefined} */
+  const versionOf = (dir) => {
+    const manifest = readPackageJson(join(dir, 'package.json'));
+    return typeof manifest?.version === 'string' ? manifest.version : undefined;
+  };
+  /** @type {string[]} */
+  const candidates = [
+    join(resolvedRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app')
+  ];
+  const pnpmDir = join(resolvedRoot, 'node_modules', '.pnpm');
+  for (const entry of safeReaddir(pnpmDir)) {
+    if (entry.startsWith('@deepseek-ai+dsh-web-app@') || entry.startsWith('@deepseek-ai+dsh@')) {
+      candidates.push(join(pnpmDir, entry, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+    }
+  }
+  /** @type {{ dir: string, version: string | undefined, inside: boolean }[]} */
+  const found = [];
+  for (const candidate of [...new Set(candidates)].filter(usable)) {
+    const realCandidate = safeRealpath(candidate);
+    found.push({
+      dir: candidate,
+      version: versionOf(candidate),
+      inside: isInside(realRoot, realCandidate)
+    });
+  }
+  const escaped = found.find((entry) => !entry.inside);
+  if (escaped !== undefined && found.every((entry) => !entry.inside)) {
+    throw new Error('私有运行时 ' + resolvedRoot + ' 中的 dsh-web-app 指向树外路径（禁止跨树/全局拼凑）：' + safeRealpath(escaped.dir));
+  }
+  const matched = found.find((entry) => entry.inside && entry.version === BASELINE_VERSION);
+  if (matched !== undefined) return matched.dir;
+  throw new Error([
+    '私有运行时 ' + resolvedRoot + ' 内没有同树的 dsh-web-app@' + BASELINE_VERSION + '（禁止跨树或全局拼凑）。',
+    '该运行时内找到的候选：\n  ' + (found.length === 0
+      ? '（没有 dsh-web-app 目录）'
+      : found.map((entry) => dsh_web_app_note(entry) + (entry.inside ? '' : '（树外链接）')).join('\n  '))
   ].join('\n'));
 }
 
@@ -519,7 +583,10 @@ const options = parseArgs(process.argv.slice(2));
 // --print-web-app：只解析"这一份 DSH"的安装树，供 install.sh 与校验共用同一份 DSH（reviewer #1）。
 if (options.printWebApp) {
   try {
-    process.stdout.write(locateWebAppForBin(options.dshBin) + '\n');
+    const printed = typeof options.runtimeRoot === 'string' && options.runtimeRoot.trim() !== ''
+      ? locateWebAppForRuntimeRoot(options.runtimeRoot)
+      : locateWebAppForBin(options.dshBin);
+    process.stdout.write(printed + '\n');
     process.exit(0);
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
@@ -529,6 +596,7 @@ if (options.printWebApp) {
 /**
  * 选哪一棵 dsh-web-app：
  *  - 显式 `--web-app` 优先；
+ *  - 其次若给了 `--runtime-root` / `DSH_RUNTIME_ROOT`，只认该私有运行时安装树内部；
  *  - 否则若给了 `DSH_BIN`（环境变量或 `--dsh-bin`），**只认它自己的安装树**——安装、校验、运行必须同一份；
  *    这里不静默回退到其它匹配版本的目录，配置错误就应该失败。
  *  - 都没有才用自动发现（CI / 纯校验场景）。
@@ -537,6 +605,9 @@ if (options.printWebApp) {
  */
 function resolveWebApp(options) {
   if (options.webApp !== undefined) return locateWebApp(options.webApp);
+  if (typeof options.runtimeRoot === 'string' && options.runtimeRoot.trim() !== '') {
+    return locateWebAppForRuntimeRoot(options.runtimeRoot);
+  }
   if (typeof options.dshBin === 'string' && options.dshBin.trim() !== '') return locateWebAppForBin(options.dshBin);
   return locateWebApp(undefined);
 }
@@ -547,13 +618,24 @@ let webApp;
 let layers;
 try {
   webApp = resolveWebApp(options);
-  // 安装与升级会传 --web-app；显式路径只指定位置，不能改变基线或生成另一版快照。
+  // 安装与升级会传 --web-app 或 --runtime-root；显式路径只指定位置，不能改变基线或生成另一版快照。
   // 源码树里兄弟目录叫 base，npm/pnpm 里叫 dsh-base，跨树链接会让快照与运行的 DSH 不是同一份。
   // 这里记下校验过的 baseDir：后面收集宿主 row 必须用它，不能再硬拼 "dsh-base"（源码树里叫 base）。
   const installTree = verifyInstallTree({
     webAppDir: webApp,
     expectedVersion: BASELINE_VERSION
   });
+  if (typeof options.runtimeRoot === 'string' && options.runtimeRoot.trim() !== '') {
+    const realRuntime = safeRealpath(resolve(options.runtimeRoot.trim()));
+    if (!isInside(realRuntime, installTree.webAppReal) || !isInside(realRuntime, installTree.baseReal)) {
+      throw new Error([
+        '私有运行时校验失败：Web 或 Base 超出运行时根目录（禁止跨树/全局拼凑）：',
+        '  runtimeRoot -> ' + realRuntime,
+        '  dsh-web-app -> ' + installTree.webAppReal,
+        '  dsh-base    -> ' + installTree.baseReal
+      ].join('\n'));
+    }
+  }
   const webLayers = declaredLayers(webApp);
   if (!webLayers.includes(join(webApp, 'presets', 'standard.patch.yml'))) {
     throw new Error('当前 Web Bundle 未声明 standard preset');

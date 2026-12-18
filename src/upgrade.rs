@@ -57,6 +57,35 @@ pub fn probe(args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
+/// Read-only discovery of global pnpm/npm DSH installations for legacy inventory (P0, Section 8.1).
+pub fn discover_legacy_dsh() -> Vec<Value> {
+    let config = Config::read();
+    let mut results = Vec::new();
+    for (shim, install) in config.pnpm_installations() {
+        results.push(json!({
+            "kind": install.kind,
+            "shim": shim.to_string_lossy(),
+            "root": install.root.to_string_lossy(),
+            "version": install.version,
+            "entry": install.entry.to_string_lossy(),
+            "globalRoot": install.global_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }));
+    }
+    let dummy = Path::new("");
+    let node_path = crate::private_runtime::runtime_store::find_in_path("node")
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/node"));
+    for install in config.npm_installations(dummy, dummy, &node_path) {
+        results.push(json!({
+            "kind": install.kind,
+            "root": install.root.to_string_lossy(),
+            "version": install.version,
+            "entry": install.entry.to_string_lossy(),
+            "prefix": install.prefix.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }));
+    }
+    results
+}
+
 struct Config {
     home: Option<PathBuf>,
     config_home: Option<PathBuf>,

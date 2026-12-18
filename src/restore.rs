@@ -89,6 +89,20 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
     if include_env && !has_env {
         return Err(format!("归档 {} 中不包含 config/env", archive.display()));
     }
+    if entries.iter().any(|e| e == "backup-meta.json") {
+        if let Some(meta) = read_backup_meta(&archive) {
+            let meta_os = meta["platform"]["os"].as_str();
+            let meta_arch = meta["platform"]["arch"].as_str();
+            if meta_os.is_some_and(|o| o != env::consts::OS)
+                || meta_arch.is_some_and(|a| a != env::consts::ARCH)
+            {
+                eprintln!(
+                    "dsh-assistant: 提示：备份来自 {:?}/{:?}，当前主机为 {}/{}；跨主机恢复后请复核绝对路径、工作区与账号归属，恢复不会自动启动服务。",
+                    meta_os, meta_arch, env::consts::OS, env::consts::ARCH
+                );
+            }
+        }
+    }
 
     let home = home_dir(&home_args)?;
     let repo = repo_root(explicit_repo, &home)?.ok_or_else(|| {
@@ -246,6 +260,21 @@ fn validate_archive_entry(entry: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn read_backup_meta(archive: &Path) -> Option<serde_json::Value> {
+    let output = Command::new("tar")
+        .env_remove("TAR_OPTIONS")
+        .env_remove("GZIP")
+        .args(["--extract", "--gzip", "--to-stdout", "--file"])
+        .arg(archive)
+        .arg("backup-meta.json")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn restore_env_file(archive: &Path, config_dir: &Path, env_path: &Path) -> Result<(), String> {

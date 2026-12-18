@@ -4,6 +4,7 @@ import { runDoctor } from './doctor.js';
 import { identityProblems, loadIdentity, registerIdentitySections } from './identity.js';
 import { runOnce } from './once.js';
 import { registerFallbackSettings } from './fallback-settings.js';
+import { registerRuntimeEvidence } from './runtime-evidence.js';
 import { registerUpgradeCommand } from './upgrade.js';
 
 /** 稳定插件名。 */
@@ -118,6 +119,7 @@ export function apply(ctx, rawConfig = {}) {
     return;
   }
 
+  registerRuntimeEvidence(ctx, runtime, config, internals.env);
   registerUpgradeCommand(ctx, config.dshHome);
   registerFallbackSettings(ctx);
   ctx.logger.info(`assistant-startup: daemon 模式（DSH_HOME=${config.dshHome}）`);

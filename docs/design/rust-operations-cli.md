@@ -5,18 +5,21 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 
 | 命令 | 当前职责 |
 | --- | --- |
-| `install`、`doctor` | 调用部署脚本完成安装和诊断，首次安装支持从 GitHub 自举。`doctor` 同时核对 `heartbeat.json` 新鲜度及运行中 MainPID 与已加载 systemd 用户单元下次启动的工具路径（`node`、`pnpm`、`dsh`、`dsh-assistant`，npm 安装来源还需 `npm`）。读取已加载的 drop-in 和可解析的 EnvironmentFile；无法核实时提示未知，不使用终端 PATH 推断，也不执行这些工具。 |
-| `upgrade` | Rust 探测宿主机 npm 12 / pnpm 12 全局 DSH、检查版本锁定（`pin`）、前置校验目标 `dshBaseline` 门禁、可选 `--sync` / `--to <tag>` 拉取稳定版压缩包或同步开发分支、管理升级锁和回滚点、停启服务，并在事务结束时原子写入 `$DSH_HOME/run/upgrade-result.json`。部署脚本负责按原包管理器升级全局 DSH（npm 12 自动附带 `--allow-scripts`）、Profile 刷新与运行验收；传 `--no-upgrade-dsh` 时仅做严格版本门禁而不自动升 DSH。 |
+| `run --home <dir> [--candidate-txn <id>]` | 统一受管启动入口：核验实例、`run/active.json`（或本次事务授权的候选代）、私有运行时入口与 Profile 后，在 Linux 上 `exec` 移交给同进程官方 DSH（`--profile assistant`）。受管实例拒绝回退到 `PATH` 或冲突的 `DSH_BIN`/`--dsh-bin`，且发现未决切换事务时执行启动门控。 |
+| `install`、`doctor` | 准备私有 DSH 运行时（`runtimes/<runtimeId>/`）、固定助手制品（`releases/<artifactId>/`）、部署清单（`deployments/<generationId>/manifest.json`）与 `assistant` Profile，首次成功后原子写入 `run/active.json`；`doctor` 复用同一运行时解析器，核对 `heartbeat.json` 新鲜度、实际运行证据（`runtime` 字段）及单元有效路径。 |
+| `upgrade` | 支持 `--dry-run --check-target`（输出含 `source: "private"\|"pnpm"\|"npm"`、`currentGenerationId`、`compatibility`、`crossHost`、`runtimeReuse`、`downtimeRequired` 的 `target-plan` v1）、`--prepare`（在线准备隔离候选与可移动 Profile 并返回 `planId`）、`--maintenance --plan <planId>`（离线联合切换与原子提交 `run/active.json`）、`--recover`（按断点幂等恢复）与 `--rollback [--to-generation <genId>]`（经兼容性核验的显式反向维护事务）。终态原子写入 `$DSH_HOME/run/upgrade-result.json`（含 `needs_attention` 与代际字段）。 |
+| `legacy inventory\|adopt [--json]` | 只读盘点共存的全局/桌面/源码 DSH 安装与旧实例状态（`inventory`），或在核对来源与重建旧组合后受控接管为私有运行时（`adopt`）。 |
+| `gc [--apply] [--purge-quarantine] [--json]` | 基于清单、未决事务、未过期计划与保留标记计算引用，默认只读预览；`--apply` 移入可恢复隔离目录 `quarantine/<gcId>/`，绝不清理活动代或最近可恢复旧代。 |
 | `channel [status\|set <stable\|dev>]` | 查看或切换更新通道（持久化在 `$DSH_HOME/run/channel.json`）；CLI 安装默认 `stable`（拉取 GitHub Release 稳定版压缩包），可切换 `dev` 追踪 `main` 分支。 |
 | `pin [<版本>\|--current]` / `unpin` | 锁定或解除当前实例版本锁定；默认不锁定。仅 `pin` 或安装时显式 `--pin` 写入版本锁；`upgrade --to <版本>` 只选择本次目标，不创建、替换或解除版本锁。 |
-| `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 下载 GitHub Release 校验 `--version` 后原子替换，或 `--from-source` 通过 `cargo install --locked` 编译安装）。 |
+| `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 与 `--from-source`），核对 CLI 协议版本（`CLI_PROTOCOL_VERSION = 2`）并在存在未决维护事务时拒绝替换。 |
 | `service status\|start\|stop\|restart\|enable\|disable` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
-| `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`，输出 `healthy` / `degraded` / `down`（`healthy` 返回 0，其余返回 1）。 |
+| `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`（含顶层 `runtime` 实际加载证据）、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`；`--json` 附加 `deployment`（分列已提交代、运行进程报告代、下次启动目标、宿主版本、心跳新鲜度、不一致原因、未决事务与旧环境盘点），输出 `healthy` / `degraded` / `down`。 |
 | `logs [-f] [-n <N>] [--since <time>] [--priority <lvl>]` | 包装 `journalctl --user -u dsh-assistant.service`（非 `-f` 模式默认 `-n 100 --no-pager`，支持透传额外 journalctl 参数）。 |
 | `web` | 启动用户单元，从本次启动日志取得登录地址并调用本机浏览器。 |
-| `backup --output <路径>` | Rust 管理人可读的命令入口、运行锁、归档范围和原子发布，调用 GNU tar 生成 gzip 归档。 |
-| `restore --input <归档>` | 校验归档无路径穿越、持有目标 `host.pid` 锁、解包 `data/`、按需恢复 `0600` 权限的 `config/env`（不覆盖已有文件除非 `--force`）、移开旧 `pnpm-lock.yaml` 并调用 `deploy/install.sh --local` 重建 Profile。 |
-| `uninstall [--home <dir>] [--purge --yes]` | 停止并禁用 `dsh-assistant.service`，删除 `~/.config/systemd/user/dsh-assistant.service` 并 `daemon-reload`；默认保留数据与配置目录，仅同时传入 `--purge --yes` 时一并删除。 |
+| `backup --output <路径> [--offline-bundle] [--include-env]` | Rust 管理人可读的命令入口、运行锁、部署清单/锁摘要元数据（`backup-meta.json`）、归档范围和原子发布，调用 GNU tar 生成 gzip 归档；默认区分用户数据与可重建程序缓存，传 `--offline-bundle` 时另行包含完整离线制品。 |
+| `restore --input <归档>` | 校验归档无路径穿越、持有目标 `host.pid` 锁、核对目标环境与匹配运行时，离线还原 `data/` 与 Profile（按需恢复 `0600` 的 `config/env`），跨主机时提示核对绝对路径、工作区与账号归属且不自动启动。 |
+| `uninstall [--home <dir>] [--remove-runtimes] [--purge --yes]` | 区分注销服务、移除私有程序（`--remove-runtimes`）与删除用户数据（`--purge --yes`）；未决事务期间拒绝删除恢复材料，默认保留共享工具与桌面安装。 |
 
 安装、升级和诊断会依次查找 `--repo`、`DSH_ASSISTANT_REPO`、当前目录及其上级和数据根下的 `repo`。首次安装可建立该缓存，升级和诊断使用已找到的 checkout。安装来源和选项见[安装指南](../install.md)。
 服务管理、Web 和离线备份可独立运行。部署和备份命令的数据根优先取 `--home`，其次是 `ASSISTANT_HOME`，默认是 `~/.dsh-assistant`。
@@ -91,22 +94,22 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im-session-commands/src/commands.ts) 负责命令准入与重复消息回执。[维护命令](../../packages/assistant-startup/src/upgrade.js)只在 daemon 注册，不交给模型。要启用，须在宿主唯一生效的 `im-session-commands` 配置中保留完整 `passthrough` 列表（含 `upgrade`），设置 `allow: admins` 并在 `admins` 列出用户 ID 或 `botId|用户ID`（建议后者）。**此设置同时限制宿主其他特权命令**；默认 `allow: all` 不足以执行维护。没有原始 IM 命令的 Web 调用、不可写入口或无法确定当前配置时也不执行。助手不保存另一份管理员名单。
 
-1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1；明确为可执行维护、用户服务运行中且 DSH 已匹配目标基线时，说明将停机和可能漏收消息，给出 5 分钟一次性确认码。重做预检、`/upgrade cancel`、过期或进程重启会使旧码失效。跨基座必须在本机维护。
-2. **明确确认停机**：原发起人从同一来源、机器人、聊天、话题和会话发送 `/upgrade run <确认码>`。Telegram 另发带「确认停机升级 / 取消」按钮的原生会话卡：宿主命令的普通文本回复不附带会话归属，因此不在其上挂按钮。只有卡片回执已确认、原消息和卡片仍在、DSH 将点击归于原会话且发起人仍具有当前命令权限和可写绑定时才处理。按钮和文字共用同一计划，任一方式确认或取消后均不能再用；卡片无法核实时保留文字命令。已有未决通知、事务或活跃升级单元，以及用户服务状态无法核实时均不启动。只有 DSH 确认原地址已收到停机提醒且权限仍有效，才原子记录 `run/upgrade-notice.json`，用独立的 `systemd-run --user --collect` 单元执行 `dsh-assistant upgrade --maintenance --sync --no-upgrade-dsh --expect-target <完整计划> --home <DSH_HOME>`。不接受聊天提供的参数、脚本、版本或仓库地址。Rust 再校验原生安装、目标身份、当前助手版本和 DSH 基线。提交单元不等于升级成功。
-3. **回报**：`/upgrade status` 查询状态。进程重启前后均核对活动单元、未恢复事务及结果的唯一日志关联；只按真实结果区分提交、跳过、失败、已回滚，缺少关联结果时报告未知。待恢复与终态分别向原消息投递一次。重新核验管理员、来源、机器人、会话绑定、原消息和连接状态，不猜最近聊天；入口不可用时暂缓，部分送达或回执未知不重发。主动通知不含原始输出或日志路径。未决通知无法核实时先在本机核查，不覆盖旧记录。
+1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1（支持 `source: "private" | "pnpm" | "npm"` 及可选 `currentGenerationId`、`compatibility`、`crossHost`、`runtimeReuse`、`downtimeRequired`）；仅当明确为可执行维护、用户服务运行中、同基座（`crossHost !== true`、`currentDsh === dshPin`、私有运行时 `runtimeReuse !== false`）且非不可逆迁移时，才给出 5 分钟一次性确认码。重做预检、`/upgrade cancel`、过期或进程重启会使旧码失效。跨基座或不可逆迁移只展示计划并提示本机执行 `dsh-assistant upgrade --prepare` 与 `dsh-assistant upgrade --maintenance`。
+2. **明确确认停机**：原发起人从同一来源、机器人、聊天、话题和会话发送 `/upgrade run <确认码>`。Telegram 另发带「确认停机升级 / 取消」按钮的原生会话卡：宿主命令的普通文本回复不附带会话归属，因此不在其上挂按钮。只有卡片回执已确认、原消息和卡片仍在、DSH 将点击归于原会话且发起人仍具有当前命令权限和可写绑定时才处理。按钮和文字共用同一计划，任一方式确认或取消后均不能再用；卡片无法核实时保留文字命令。已有未决通知、事务或活跃升级单元，以及用户服务状态无法核实时均不启动。只有 DSH 确认原地址已收到停机提醒且权限仍有效，才原子记录 `run/upgrade-notice.json`，用独立的 `systemd-run --user --collect` 单元执行 `dsh-assistant upgrade --maintenance --sync --no-upgrade-dsh --expect-target <完整计划> --home <DSH_HOME>`（受管私有实例不透传 `DSH_BIN`，避免与统一入口冲突）。不接受聊天提供的参数、脚本、版本或仓库地址。Rust 再校验原生安装、目标身份、当前助手版本和 DSH 基线。提交单元不等于升级成功。
+3. **回报**：`/upgrade status` 查询状态。进程重启前后均核对活动单元、未恢复事务及结果的唯一日志关联；只按真实结果区分提交、跳过、失败、已回滚和需要人工介入（`needs_attention`），缺少关联结果时报告未知。待恢复与终态分别向原消息投递一次。重新核验管理员、来源、机器人、会话绑定、原消息和连接状态，不猜最近聊天；入口不可用时暂缓，部分送达或回执未知不重发。主动通知不含原始输出或日志路径。未决通知无法核实时先在本机核查，不覆盖旧记录。
 
 「暂未收到关联结果」只是一次独立提醒，不占用终态回执。独立单元退出后如果只有上次操作的结果，仍保留本次通知；在新的明确维护取代它之前，迟到且匹配的结果仍可回报。缺失提醒发起后至少 10 分钟内不接受新维护；此后仍须重新预检、明确确认并复核活动单元、事务与待报结果。不会自动重跑升级。
 
-终态只保留已关联的 Rust 状态、`effectiveAssistant`（缺少时可取 `effectiveAppCommit`）和 `toDshVersion` 的有效值。原会话的 `/upgrade status` 可查看这次操作生效的版本；即使后续本机操作覆盖全局结果，也不把它混同于这次操作。显示的是事务当时的记录，不是主机当前版本探测，未核实的字段不展示。
+终态只保留已关联的 Rust 状态、`effectiveAssistant`（缺少时可取 `effectiveAppCommit`）、`effectiveGenerationId`（如存在）和 `toDshVersion` 的有效值。原会话的 `/upgrade status` 可查看这次操作生效的版本；即使后续本机操作覆盖全局结果，也不把它混同于这次操作。显示的是事务当时的记录，不是主机当前版本探测，未核实的字段不展示。
 
 原生 IM 没有可验证的[新旧进程交接](native-im-handover.md)，插件重载不能替代升级事务。CLI 对 `--channel-online` 在准备候选和停服之前返回非零，`target-plan` 中为 `executable: false`、`reason: "native_im_handover_unsupported"`，不会改走停机操作。旧在线交接事务需用原版本完成。
 
 ## 服务健康、日志与生命周期
 
-- **`dsh-assistant health [--home <dir>] [--json]`**：聚合 `systemctl --user show dsh-assistant.service`（`ActiveState`、`SubState`、`MainPID`、`NRestarts`、`ActiveEnterTimestamp`、`Environment`）、`$DSH_HOME/run/heartbeat.json`（PID 与 `MainPID` 比对、心跳年龄 > 90s 判为过期、`inFlight`、`queueDepth`、`lastError`、`adapters`）、`$DSH_HOME/run/host.pid`、回环监听检查（`ss -lntpH`）与单元有效 `PATH` 检查（`node`、`pnpm`、`~/.local/bin`）。综合状态为 `healthy` 时退出码 0，`degraded` 或 `down` 退出码 1。
+- **`dsh-assistant health [--home <dir>] [--json]`**：聚合 `systemctl --user show dsh-assistant.service`（`ActiveState`、`SubState`、`MainPID`、`NRestarts`、`ActiveEnterTimestamp`、`Environment`）、`$DSH_HOME/run/heartbeat.json`（PID 与 `MainPID` 比对、心跳年龄 > 90s 判为过期、`inFlight`、`queueDepth`、`lastError`、`adapters` 及顶层 `runtime` 实际加载证据）、`$DSH_HOME/run/host.pid`、回环监听检查（`ss -lntpH`）与单元有效 `PATH` 检查；`--json` 附加 `deployment` 对象（`managed`、`committedGenerationId`、`runningGenerationId`、`nextStartTarget`、`committedDshVersion`、`runningDshVersion`、`heartbeatFreshness`、`mismatches`、`pendingTransaction`、`legacyInventory`）。综合状态为 `healthy` 时退出码 0，`degraded` 或 `down` 退出码 1。
 - **`dsh-assistant logs [-f|--follow] [-n|--lines <N>] [--since <time>] [--priority <lvl>] [extra args]`**：封装 `journalctl --user -u dsh-assistant.service`，非跟随模式默认附带 `-n 100 --no-pager`。
-- **`dsh-assistant self-update [--from-release|--from-source] [--bin-dir <dir>] [--repo-url <url>] [--ref <ref>] [--home <dir>]`**：默认安装至 `~/.local/bin/dsh-assistant`。`--from-release` 查询 GitHub Releases 下载匹配架构的二进制到目标目录临时文件，校验 `--version` 后原子替换（无发布包时提示改用 `--from-source`）；`--from-source`（或无发布包时的默认回退）复用显式或当前本地 checkout，或在独立临时目录同步源码后执行 `cargo install --root <bin-dir 上级> --path <repo> --locked`，不改写在用助手源码。
-- **`dsh-assistant uninstall [--home <dir>] [--purge --yes]`**：停止并禁用用户单元、删除 `~/.config/systemd/user/dsh-assistant.service` 并刷新 `systemd --user`。默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant` 并打印保留路径；仅同时传入 `--purge` 与 `--yes` 时才会删除数据与配置目录。
+- **`dsh-assistant self-update [--from-release|--from-source] [--bin-dir <dir>] [--repo-url <url>] [--ref <ref>] [--home <dir>]`**：默认安装至 `~/.local/bin/dsh-assistant`。更新前检查未决维护事务及目标实例的 `minCliProtocol`（`CLI_PROTOCOL_VERSION = 2`），存在未决事务或协议不兼容时拒绝替换。`--from-release` 查询 GitHub Releases 下载匹配架构的二进制到目标目录临时文件，校验 `--version` 后原子替换（无发布包时提示改用 `--from-source`）；`--from-source` 复用显式或当前本地 checkout，或在独立临时目录同步源码后执行 `cargo install --root <bin-dir 上级> --path <repo> --locked`，不改写在用助手源码。
+- **`dsh-assistant uninstall [--home <dir>] [--remove-runtimes] [--purge --yes]`**：停止并禁用用户单元、删除 `~/.config/systemd/user/dsh-assistant.service` 并刷新 `systemd --user`；存在未决维护事务时拒绝删除恢复材料。默认保留 `~/.dsh-assistant` 与 `~/.config/dsh-assistant`；传 `--remove-runtimes` 移除私有运行时/制品/部署目录而保留用户数据；仅同时传入 `--purge` 与 `--yes` 时才会删除数据与配置目录。
 
 ## 备份与恢复演练
 
@@ -114,8 +117,7 @@ DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/bl
 与 DSH daemon 的单实例锁互斥。遇到仍存在的 PID 锁时先确认进程状态，再处理残留锁。
 归档写到数据根外已存在的目录，文件权限为 0600，同名文件会保留。
 
-`data/` 包含数据根里的身份、记忆、会话、调度、DSH 原生存储、助手任务、工作区和 Profile 清单。跳过 `devices/`、`channels/`、`im-gateway/`、`run/`、
-`backups/`、`dsh-releases/`、`assistant-releases/`、`repo/`、profile 的 `node_modules` 和会话锁。目录树内的符号链接保留原目标。
+`data/` 包含数据根里的身份、记忆、会话、调度、DSH 原生存储、助手任务、工作区和 Profile 清单，并在归档内附带 `backup-meta.json`（记录当前部署清单、锁摘要与恢复所需版本来源）。默认跳过 `devices/`、`channels/`、`im-gateway/`、`run/`、`backups/`、`runtimes/`、`releases/`、`staging/`、`quarantine/`、`dsh-releases/`、`assistant-releases/`、`repo/`、profile 的 `node_modules` 和会话锁；需要离线灾备时可显式传 `--offline-bundle` 包含完整制品。目录树内的符号链接保留原目标。
 传入 `--include-env` 时，另外把 `$ASSISTANT_CONFIG_DIR/env` 保存为 `config/env`，默认配置目录是 `~/.config/dsh-assistant`。
 归档可能包含会话内容和 DSH 凭据，按敏感文件保存。
 
@@ -146,6 +148,6 @@ ASSISTANT_CONFIG_DIR="$recovery/config" dsh-assistant --repo /path/to/checkout i
 若原 Profile 使用 `link:` 模式，安装时加 `--link`。归档中的 `config/env` 如存在，先检查其中的凭据和本机路径，再合并到恢复实例的配置文件中。迁移机器时还需核对历史会话记录引用的工作目录。
 真实恢复演练还需确认目标实例可读取原会话和调度状态，再按部署安排切换用户服务。
 
-## 后续迁移
+## 私有运行时与联合升级
 
-进一步把 Profile 依赖准备移出维护窗口，并在真实 systemd 环境验证源代码、npm/pnpm 跨版本切换及失败回滚。单实例停止后模块连接需要重新建立。
+已按[DSH 私有运行时与助手联合升级](private-dsh-runtime.md)完成 P0～P5 实现（Rust 运行时管理/事务/恢复/GC、部署脚本与可移动 Profile 装配、守护进程运行证据心跳与聊天维护护栏），通过离线回归与 2026-12-18 本机实机部署验证（旧全局 `0.3.0-rc.2` 切换为私有 `0.3.0-rc.4`、`gen-db3f28b4dda051ac`，`health --json` 健康、心跳运行证据匹配、Telegram/WeCom 在线、`PATH=/usr/bin:/bin` 隔离通过）。在线准备把 DSH 和 Profile 依赖移出维护窗口，停机窗口内按助手版本离线联合切换并原子提交 `run/active.json`。单实例停止后模块连接需要重新建立。

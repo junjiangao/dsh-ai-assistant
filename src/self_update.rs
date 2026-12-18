@@ -113,6 +113,14 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         }
     }
 
+    let home = home_dir(&home_args)?;
+    // Section 3 & 5.1: 未结事务期间不得覆盖正在负责恢复的 CLI。
+    if crate::private_runtime::switch::has_pending_private_txn(&home)
+        || home.join("run/upgrade-transaction/journal.json").is_file()
+    {
+        return Err("实例存在未结升级事务，禁止在恢复完成前执行 self-update 替换 CLI；请先执行 dsh-assistant upgrade --recover".into());
+    }
+
     let bin_dir = match bin_dir {
         Some(dir) => dir,
         None => {
@@ -140,23 +148,19 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
 
     match mode {
-        Mode::Release => update_from_release(&bin_dir, &effective_url),
-        Mode::Source => {
-            let home = home_dir(&home_args)?;
-            update_from_source(
-                explicit_repo,
-                &home,
-                &bin_dir,
-                &effective_url,
-                &effective_ref,
-                repo_url.is_some() || repo_ref.is_some(),
-            )
-        }
+        Mode::Release => update_from_release(&home, &bin_dir, &effective_url),
+        Mode::Source => update_from_source(
+            explicit_repo,
+            &home,
+            &bin_dir,
+            &effective_url,
+            &effective_ref,
+            repo_url.is_some() || repo_ref.is_some(),
+        ),
         Mode::Auto => match try_find_release_asset(&effective_url) {
-            Ok(Some(asset_url)) => install_release_asset(&bin_dir, &asset_url),
+            Ok(Some(asset_url)) => install_release_asset(&home, &bin_dir, &asset_url),
             Ok(None) | Err(_) => {
                 eprintln!("dsh-assistant: 未找到匹配的 GitHub Release 产物，回退到 --from-source");
-                let home = home_dir(&home_args)?;
                 update_from_source(
                     explicit_repo,
                     &home,
@@ -170,14 +174,14 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
     }
 }
 
-fn update_from_release(bin_dir: &Path, repo_url: &str) -> Result<(), String> {
+fn update_from_release(home: &Path, bin_dir: &Path, repo_url: &str) -> Result<(), String> {
     let asset_url = try_find_release_asset(repo_url)?.ok_or_else(|| {
         format!(
             "当前仓库没有匹配本机架构（{}）的 Release 预编译产物，请改用 dsh-assistant self-update --from-source",
             env::consts::ARCH
         )
     })?;
-    install_release_asset(bin_dir, &asset_url)
+    install_release_asset(home, bin_dir, &asset_url)
 }
 
 fn try_find_release_asset(repo_url: &str) -> Result<Option<String>, String> {
@@ -249,7 +253,7 @@ fn select_release_asset(release: &Value, os: &str, arch: &str) -> Option<String>
     None
 }
 
-fn install_release_asset(bin_dir: &Path, asset_url: &str) -> Result<(), String> {
+fn install_release_asset(home: &Path, bin_dir: &Path, asset_url: &str) -> Result<(), String> {
     fs::create_dir_all(bin_dir)
         .map_err(|error| format!("无法创建目标目录 {}：{error}", bin_dir.display()))?;
     let stamp = SystemTime::now()
@@ -290,6 +294,27 @@ fn install_release_asset(bin_dir: &Path, asset_url: &str) -> Result<(), String> 
         return Err(format!(
             "下载产物校验失败（--version 返回：{version_out}）"
         ));
+    }
+
+    // If an active managed generation specifies minCliProtocol, verify candidate CLI supports it.
+    if let Ok(Some(active)) = crate::private_runtime::model::ActivePointer::load(home) {
+        if let Ok(manifest) = active.load_verified_manifest(home) {
+            if let Some(min_proto) = manifest["minCliProtocol"].as_u64() {
+                let proto_out = Command::new(&temp_path)
+                    .args(["__upgrade-admit", "--protocol"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if proto_out < min_proto {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(format!(
+                        "候选 CLI 协议版本（{proto_out}）低于当前活动代要求（minCliProtocol={min_proto}），拒绝替换"
+                    ));
+                }
+            }
+        }
     }
 
     let target = bin_dir.join("dsh-assistant");

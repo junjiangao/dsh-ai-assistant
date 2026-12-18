@@ -2,6 +2,7 @@ mod backup;
 mod channel;
 mod health;
 mod logs;
+mod private_runtime;
 mod restore;
 mod self_update;
 mod uninstall;
@@ -21,7 +22,10 @@ const HELP: &str = "\
 用法：dsh-assistant [--repo <仓库目录>] <命令> [参数]
 
   install [参数]        安装助手和用户服务（支持 --channel stable|dev、--pin <版本>）
-  upgrade [参数]        检查或升级 DSH 和助手（--to <版本> 仅指定本次目标，不锁定）
+  run --home <目录>     校验活动私有运行时后以 exec 移交给官方 DSH（--profile assistant）
+  upgrade [参数]        检查、准备或维护升级 DSH 和助手（--prepare / --maintenance --plan / --rollback / --recover）
+  legacy <子命令>       只读盘点或检查旧实例接管条件（inventory / adopt）
+  gc [参数]             引用计数保留检查与可恢复隔离清理（默认干跑，--apply 移入隔离区）
   channel [子命令]      查看或切换更新通道（status / set stable|dev）
   pin [<版本>|--current] 锁定当前实例版本，跳过后续升级
   unpin                 解除版本锁定，恢复通道追踪
@@ -84,8 +88,12 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("logs") => logs::run(&args[1..]),
         Some("health") => health::run(&args[1..]),
         Some("web") => web::run(&args[1..]).map(|()| 0),
+        Some("run") => private_runtime::resolver::run_command(&args[1..]),
+        Some("legacy") => private_runtime::resolver::run_legacy_cmd(&args[1..]),
+        Some("gc") => private_runtime::gc::run_gc_cmd(&args[1..]),
+        Some("__resolve-runtime") => private_runtime::resolver::resolve_runtime_cli(&args[1..]),
         Some("__upgrade-admit") if args.get(1).is_some_and(|a| a == "--protocol") => {
-            println!("1");
+            println!("{}", private_runtime::model::CLI_PROTOCOL_VERSION);
             Ok(0)
         }
         Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?).map(|allow| if allow { 0 } else { 1 }),
@@ -262,29 +270,169 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .iter()
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
     let is_recover = forwarded.iter().any(|arg| arg == "--recover");
+    let is_prepare = has_flag(&forwarded, "--prepare");
+    let is_rollback = has_flag(&forwarded, "--rollback");
+    let plan_id = flag_value(&forwarded, "--plan").map(|v| v.to_string_lossy().into_owned());
+    let rollback_target_gen =
+        flag_value(&forwarded, "--to-generation").map(|v| v.to_string_lossy().into_owned());
+    let json_output = has_flag(&forwarded, "--json");
     if expected.is_some() && (!sync || !has_flag(&forwarded, "--maintenance") || is_dry_or_help || is_recover) {
         return Err("--expect-target 只用于 --maintenance --sync 执行已确认计划".into());
     }
     let no_upgrade_dsh = forwarded.iter().any(|arg| arg == "--no-upgrade-dsh");
-    let dsh_bin_arg = flag_value(&forwarded, "--dsh-bin")
-        .or_else(|| env::var_os("DSH_BIN").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
+    let cli_dsh_bin_arg = flag_value(&forwarded, "--dsh-bin").map(PathBuf::from);
+    let dsh_bin_arg = cli_dsh_bin_arg
+        .clone()
+        .or_else(|| env::var_os("DSH_BIN").filter(|v| !v.is_empty()).map(PathBuf::from));
 
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         println!("用法：dsh-assistant upgrade [参数]
-  --dry-run --check-target  只读检查目标版本和 DSH 基线
-  --maintenance --sync      本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
-  --channel stable|dev      选择本次更新通道
-  --repo-url <url>          指定同步仓库
-  --ref <ref>               指定 Git 引用（配合 --sync）
-  --to <tag>                受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
-  --recover                 恢复未完成的升级事务");
+  --dry-run --check-target       只读检查目标版本和 DSH 基线
+  --prepare                      在线准备私有运行时与可移动候选 Profile，返回 planId（不停服、不改活动指针）
+  --maintenance --plan <planId>  离线复验并切换已准备的绑定计划
+  --maintenance --sync           本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
+  --rollback [--to-generation <genId>]  新建反向维护事务安全降版到可用旧代
+  --channel stable|dev           选择本次更新通道
+  --repo-url <url>               指定同步仓库
+  --ref <ref>                    指定 Git 引用（配合 --sync）
+  --to <tag>                     受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
+  --recover                      幂等恢复未完成的升级事务");
         let Some(root) = repo_root(explicit_repo, &home)? else { return Ok(0); };
         return upgrade_transaction::run(&root, &forwarded, None, None, None, None);
     }
 
+    // Managed instances reject conflicting --dsh-bin / DSH_BIN overrides (Section 5.1).
+    private_runtime::resolver::check_conflicting_dsh_overrides(&home, cli_dsh_bin_arg.as_deref())?;
+
+    // Private runtime: `upgrade --recover` checks phased private transaction first.
     if is_recover {
+        if has_flag(raw_args, "--prepare")
+            || has_flag(raw_args, "--rollback")
+            || plan_id.is_some()
+            || to_version.is_some()
+            || repo_ref.is_some()
+        {
+            return Err("--recover 不能与其他目标或准备参数同时指定".into());
+        }
+        if home.join("run/upgrade-transaction/private-state.json").is_file() {
+            let res = private_runtime::switch::recover_transaction(&home)?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": res.status,
+                        "transactionId": res.transaction_id,
+                        "effectiveGenerationId": res.effective_generation_id,
+                        "summary": res.summary,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("upgrade: {}（{}）", res.summary, res.status);
+            }
+            return Ok(if matches!(res.status.as_str(), "committed" | "rolled_back" | "clean") { 0 } else { 1 });
+        }
         upgrade_transaction::validate_recovery_args(raw_args)?;
+    }
+
+    // Private runtime: `upgrade --prepare` (P2).
+    if is_prepare {
+        let root = repo_root(explicit_repo, &home)?
+            .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?;
+        require_native_checkout(&root)?;
+        let dirty = is_git_dirty(&root);
+        let commit = upgrade_transaction::app_commit(&root);
+        let bundle = flag_value(&forwarded, "--bundle")
+            .and_then(|v| v.to_str().map(str::to_owned))
+            .unwrap_or_else(|| "full".to_owned());
+        let req = private_runtime::prepare::PrepareRequest {
+            home: home.clone(),
+            source_repo: root,
+            source_kind: if to_version.is_some() {
+                "release".into()
+            } else if sync {
+                "git".into()
+            } else {
+                "local".into()
+            },
+            tag: to_version.clone(),
+            commit,
+            repo_url: repo_url.clone(),
+            tarball_sha256: None,
+            dirty,
+            bundle,
+            no_upgrade_dsh,
+            compatibility_evidence: None,
+            explicit_node: None,
+            explicit_pnpm: None,
+            plan_ttl_secs: None,
+        };
+        let outcome = private_runtime::prepare::prepare_upgrade(&req)?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome.plan).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("upgrade: 已准备计划 {}", outcome.plan_id);
+            println!("upgrade: 目标代      {}", outcome.plan["targetGenerationId"].as_str().unwrap_or("-"));
+            println!("upgrade: DSH 运行时  {}（复用={}）", outcome.plan["runtimeId"].as_str().unwrap_or("-"), outcome.plan["runtimeReused"]);
+            println!("upgrade: 兼容性      {}", outcome.plan["compatibility"]["class"].as_str().unwrap_or("unknown"));
+            println!("upgrade: 下一步      dsh-assistant upgrade --maintenance --plan {} --home {}", outcome.plan_id, home.display());
+        }
+        return Ok(0);
+    }
+
+    // Private runtime: `upgrade --maintenance --plan <planId>` (P3).
+    if let Some(pid) = plan_id.as_deref() {
+        if !has_flag(&forwarded, "--maintenance") {
+            return Err("--plan 必须配合 --maintenance 使用".into());
+        }
+        let opts = private_runtime::switch::SwitchOptions {
+            no_systemd: has_flag(&forwarded, "--no-systemd"),
+            was_running: false,
+            allow_unknown_compat: has_flag(&forwarded, "--allow-unknown-compatibility"),
+        };
+        let res = private_runtime::switch::execute_plan_switch(&home, pid, &opts)?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": res.status,
+                    "transactionId": res.transaction_id,
+                    "effectiveGenerationId": res.effective_generation_id,
+                    "summary": res.summary,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("upgrade: {}（{}）", res.summary, res.status);
+        }
+        return Ok(if res.status == "committed" { 0 } else { 1 });
+    }
+
+    // Private runtime: `upgrade --rollback [--to-generation <genId>]` (P3/P4).
+    if is_rollback {
+        let res = private_runtime::switch::execute_rollback(
+            &home,
+            rollback_target_gen.as_deref(),
+            has_flag(&forwarded, "--no-systemd"),
+        )?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": res.status,
+                    "transactionId": res.transaction_id,
+                    "effectiveGenerationId": res.effective_generation_id,
+                    "summary": res.summary,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("upgrade: {}（{}）", res.summary, res.status);
+        }
+        return Ok(if res.status == "committed" { 0 } else { 1 });
     }
     if dry_run && (sync || to_version.is_some()) {
         // No lock file or download just to reject a blocked IM confirmation.

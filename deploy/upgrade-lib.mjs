@@ -1563,37 +1563,59 @@ export function envFilePath({ envFiles }) {
  *
  * 只看 install.sh 的输入不够：单元可能被 drop-in 覆盖，或者 daemon-reload 没生效。
  * 除了 ExecStart 与两个数据根，还核对：
- *  - \`argv[]\` 仍然是 \`--profile assistant\`（防止 drop-in 把它改去启动别的 profile）；
- *  - \`PATH\` 的最终来源（\`EnvironmentFile\` 会覆盖 \`Environment=\`），源码模式下用它解析 node 并核对同一份。
- * @param {{ unit?: string, dshBin: string, home: string, nodeBin?: string }} input
- * @returns {{ dshBin: string, unitFile: string, pathSource: string, argv: string }}
+ *  - 托管模式：`ExecStart=<abs-dsh-assistant> run --home <home>`；
+ *  - 旧模式：`ExecStart=<dshBin> --profile assistant`（防止 drop-in 把它改去启动别的 profile）；
+ *  - `PATH` 的最终来源（`EnvironmentFile` 会覆盖 `Environment=`），源码模式下用它解析 node 并核对同一份。
+ * @param {{ unit?: string, dshBin?: string, cliBin?: string, home: string, nodeBin?: string }} input
+ * @returns {{ dshBin: string, unitFile: string, pathSource: string, argv: string, mode: 'managed'|'legacy' }}
  */
-export function unitMatchesTarget({ unit = UNIT_NAME, dshBin, home, nodeBin = undefined }) {
+export function unitMatchesTarget({ unit = UNIT_NAME, dshBin = undefined, cliBin = undefined, home, nodeBin = undefined }) {
   const effective = readEffectiveUnit({ unit });
   if (!effective.exists) {
     fail('安装后读不到生效单元 ' + unit + '（FragmentPath 为空）：install.sh 可能没写单元，或 daemon-reload 没执行');
   }
   /** @type {string[]} */
   const problems = [];
-  const wantBin = realpathOrResolve(dshBin);
-  const gotBin = effective.dshBin === '' ? '' : realpathOrResolve(effective.dshBin);
-  if (gotBin !== wantBin) problems.push('ExecStart 实际指向 ' + (gotBin || '（空）') + '，期望 ' + wantBin);
   const wantHome = realpathOrResolve(home);
+  const argv = effective.argv;
+  const isManagedArgv = argv.length >= 4 && argv[1] === 'run' && (argv[2] === '--home' || argv[2]?.startsWith('--home='));
+  /** @type {'managed'|'legacy'} */
+  const mode = cliBin !== undefined || isManagedArgv ? 'managed' : 'legacy';
+
+  let gotBin = effective.dshBin === '' ? '' : realpathOrResolve(effective.dshBin);
+  if (mode === 'managed') {
+    const execPath = argv[0] ? realpathOrResolve(argv[0]) : '';
+    gotBin = execPath;
+    if (cliBin !== undefined) {
+      const wantCli = realpathOrResolve(cliBin);
+      if (execPath !== wantCli) problems.push('ExecStart 实际指向 ' + (execPath || '（空）') + '，期望 ' + wantCli);
+    } else if (!execPath) {
+      problems.push('读不到 ExecStart 可执行文件路径');
+    }
+    const homeArg = argv[2] === '--home' ? (argv[3] ?? '') : (argv[2]?.startsWith('--home=') ? argv[2].slice('--home='.length) : '');
+    if (argv[1] !== 'run' || !homeArg) {
+      problems.push('托管单元 argv 不是 run --home <实例根>：' + argv.join(' '));
+    } else if (realpathOrResolve(homeArg) !== wantHome) {
+      problems.push('ExecStart --home 实际是 ' + realpathOrResolve(homeArg) + '，期望 ' + wantHome);
+    }
+  } else {
+    const wantBin = realpathOrResolve(dshBin ?? fail('缺少 --dsh-bin'));
+    if (gotBin !== wantBin) problems.push('ExecStart 实际指向 ' + (gotBin || '（空）') + '，期望 ' + wantBin);
+    // argv 核对：同一个可执行文件也能被 drop-in 改去启动别的 profile。
+    if (argv.length === 0) {
+      problems.push('读不到 ExecStart 的 argv[]，无法确认启动的是哪个 profile');
+    } else if (argv.length !== 3 || argv[1] !== '--profile' || argv[2] !== PROFILE_NAME) {
+      problems.push('argv 不是 --profile ' + PROFILE_NAME);
+    }
+  }
   for (const [name, value] of [['DSH_HOME', effective.dshHome], ['ASSISTANT_HOME', effective.assistantHome]]) {
     const got = value === '' ? '' : realpathOrResolve(value);
     if (got !== wantHome) problems.push(name + ' 实际是 ' + (got || '（未设置）') + '，期望 ' + wantHome);
   }
   const { envFile } = verifyEnvFileLayout({ envFiles: effective.envFiles });
   if (envFile !== '') {
-    const { conflicts } = verifyEnvFileTargets({ file: envFile, home, dshBin });
+    const { conflicts } = verifyEnvFileTargets({ file: envFile, home, ...(dshBin ? { dshBin } : {}) });
     problems.push(...conflicts.map((conflict) => envFile + ' 中的 ' + conflict));
-  }
-  // argv 核对：同一个可执行文件也能被 drop-in 改去启动别的 profile。
-  const argv = effective.argv;
-  if (argv.length === 0) {
-    problems.push('读不到 ExecStart 的 argv[]，无法确认启动的是哪个 profile');
-  } else if (argv.length !== 3 || argv[1] !== '--profile' || argv[2] !== PROFILE_NAME) {
-    problems.push('argv 不是 --profile ' + PROFILE_NAME);
   }
   // PATH 的最终来源：EnvironmentFile 优先于 Environment=。
   const fromEnv = envFilePath({ envFiles: effective.envFiles });
@@ -1621,7 +1643,7 @@ export function unitMatchesTarget({ unit = UNIT_NAME, dshBin, home, nodeBin = un
       '不要在这里拉起服务；先修好单元（或清掉覆盖它的 drop-in）再重跑本脚本。'
     ].join('\n'));
   }
-  return { dshBin: gotBin, unitFile: effective.fragmentPath, pathSource, argv: argv.join(' ') };
+  return { dshBin: gotBin, unitFile: effective.fragmentPath, pathSource, argv: argv.join(' '), mode };
 }
 
 /**
@@ -1937,11 +1959,99 @@ export function resolveWebAppForBin(dshBin) {
 
 
 /**
- * 心跳是否由本次启动的新进程写出，并且足够新。
- * @param {{ home: string, expectPid: number, sinceMs: number, maxAgeMs?: number }} input
- * @returns {{ state: 'ok'|'stale-pid'|'stale-ts'|'stale-age'|'missing', pid: number, ts: number, ageMs: number }}
+ * 解析受管实例的私有 DSH 运行时（优先调用 Rust CLI 唯一解析器，或直接按同一契约读取 active.json）。
+ * 受管实例（run/active.json 存在）绝不回退到 PATH。
+ * @param {{ home: string, generationId?: string, cliBin?: string }} input
  */
-export function heartbeatStatus({ home, expectPid, sinceMs, maxAgeMs = undefined }) {
+export function resolveManagedRuntime({ home, generationId = undefined, cliBin = undefined }) {
+  const resolvedHome = resolve(home);
+  const activePath = join(resolvedHome, 'run', 'active.json');
+  if (!existsSync(activePath) && !generationId) {
+    return { managed: false };
+  }
+  if (cliBin) {
+    const args = ['__resolve-runtime', '--home', resolvedHome, '--json'];
+    if (generationId) args.push('--generation', generationId);
+    const res = run(cliBin, args);
+    if (!res.ok) {
+      fail('受管实例运行时解析失败（禁止回退到 PATH）：' + (res.err || res.out || 'exit error'));
+    }
+    return JSON.parse(res.out);
+  }
+  const active = readJsonStrict(activePath);
+  const genId = generationId || (typeof active?.generationId === 'string' ? active.generationId : '');
+  if (!genId) fail('run/active.json 缺少有效的 generationId，拒绝回退到 PATH');
+  const manifestPath = join(resolvedHome, 'deployments', genId, 'manifest.json');
+  const manifest = readJsonStrict(manifestPath);
+  const runtimeId = typeof manifest?.runtime?.id === 'string' ? manifest.runtime.id : '';
+  const relEntry = typeof manifest?.runtime?.entry === 'string' ? manifest.runtime.entry : '';
+  if (!runtimeId || !relEntry) fail('部署清单缺少 runtime.id 或 runtime.entry：' + manifestPath);
+  const runtimeDir = join(resolvedHome, 'runtimes', runtimeId);
+  const runtimeMetaPath = join(runtimeDir, 'runtime.json');
+  const runtimeMeta = readJsonStrict(runtimeMetaPath);
+  if (runtimeMeta?.status !== 'verified') {
+    fail('私有运行时未通过校验（status=' + String(runtimeMeta?.status ?? 'unknown') + '）：' + runtimeDir);
+  }
+  const realRuntimeDir = realpathOrUndefined(runtimeDir) ?? fail('私有运行时目录不存在：' + runtimeDir);
+  const entryPath = resolve(realRuntimeDir, relEntry);
+  const realEntry = realpathOrUndefined(entryPath) ?? fail('私有运行时入口不存在：' + entryPath);
+  if (!isInside(realRuntimeDir, realEntry)) {
+    fail('私有运行时入口超出运行时根目录（禁止跨树引用）：' + realEntry);
+  }
+  const nodePath = typeof manifest?.tools?.node === 'string' ? manifest.tools.node : (typeof runtimeMeta?.node === 'string' ? runtimeMeta.node : '');
+  if (!nodePath || !existsSync(nodePath)) {
+    fail('私有运行时声明的 Node 不可用：' + (nodePath || '（空）'));
+  }
+  const artifactId = typeof manifest?.assistant?.artifactId === 'string' ? manifest.assistant.artifactId : '';
+  return {
+    managed: true,
+    generationId: genId,
+    runtimeId,
+    runtimeDir: realRuntimeDir,
+    node: nodePath,
+    entry: realEntry,
+    dshVersion: String(manifest?.runtime?.version ?? runtimeMeta?.version ?? ''),
+    profileDir: join(resolvedHome, 'profiles', PROFILE_NAME),
+    artifactDir: artifactId ? join(resolvedHome, 'releases', artifactId) : ''
+  };
+}
+
+/**
+ * 校验私有 DSH 运行时目录：bin.dsh、dsh-web-app 与 dsh-base 均须在同树且匹配期望版本。
+ * @param {{ runtimeDir: string, expectedVersion?: string }} input
+ */
+export function verifyPrivateRuntimeTree({ runtimeDir, expectedVersion = undefined }) {
+  const realRoot = realpathOrUndefined(runtimeDir) ?? fail('私有运行时目录不存在：' + runtimeDir);
+  const dshPkgDir = join(realRoot, 'node_modules', '@deepseek-ai', 'dsh');
+  const dshPkg = readJson(join(dshPkgDir, 'package.json')) ?? fail('私有运行时缺少 @deepseek-ai/dsh/package.json：' + dshPkgDir);
+  if (dshPkg.name !== DSH_NAME) fail('私有运行时包名错误：' + String(dshPkg.name));
+  if (expectedVersion !== undefined && dshPkg.version !== expectedVersion) {
+    fail('私有运行时 @deepseek-ai/dsh 版本是 ' + String(dshPkg.version) + '，期望 ' + expectedVersion);
+  }
+  const binRel = typeof dshPkg.bin === 'string' ? dshPkg.bin : dshPkg.bin?.dsh;
+  if (typeof binRel !== 'string' || !binRel) fail('@deepseek-ai/dsh 缺少 bin.dsh 声明');
+  const entry = realpathOrUndefined(resolve(dshPkgDir, binRel)) ?? fail('私有运行时 bin.dsh 入口不存在：' + resolve(dshPkgDir, binRel));
+  if (!isInside(realRoot, entry)) fail('私有运行时 bin.dsh 入口超出运行时根目录：' + entry);
+  const webAppDir = join(realRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app');
+  const tree = verifyInstallTree({ webAppDir, expectedVersion: expectedVersion ?? String(dshPkg.version) });
+  if (!isInside(realRoot, tree.webAppReal) || !isInside(realRoot, tree.baseReal)) {
+    fail('私有运行时 Web 或 Base 超出运行时根目录（禁止跨树/全局拼凑）');
+  }
+  return {
+    runtimeDir: realRoot,
+    entry,
+    version: String(dshPkg.version),
+    webAppDir: tree.webAppDir,
+    baseDir: tree.baseDir
+  };
+}
+
+/**
+ * 心跳是否由本次启动的新进程写出，并且足够新；可选核对运行证据中的代际与运行时 ID。
+ * @param {{ home: string, expectPid: number, sinceMs: number, maxAgeMs?: number, expectGeneration?: string, expectRuntimeId?: string }} input
+ * @returns {{ state: 'ok'|'stale-pid'|'stale-ts'|'stale-age'|'stale-generation'|'stale-runtime'|'missing', pid: number, ts: number, ageMs: number }}
+ */
+export function heartbeatStatus({ home, expectPid, sinceMs, maxAgeMs = undefined, expectGeneration = undefined, expectRuntimeId = undefined }) {
   const data = readJson(join(home, 'run', 'heartbeat.json'));
   if (data === undefined) return { state: 'missing', pid: 0, ts: 0, ageMs: 0 };
   const pid = typeof data.pid === 'number' ? data.pid : 0;
@@ -1952,6 +2062,14 @@ export function heartbeatStatus({ home, expectPid, sinceMs, maxAgeMs = undefined
   // 只有"新心跳"还不够：进程写完第一个心跳后卡住时，ts>=since 仍然成立。
   // 所以再要求心跳足够新（不超过 maxAgeMs，一般取 2 个心跳周期）。
   if (maxAgeMs !== undefined && ageMs > maxAgeMs) return { state: 'stale-age', pid, ts, ageMs };
+  if (expectGeneration !== undefined && expectGeneration !== '') {
+    // 必须校验运行实例自证的 generationId（已交叉核对实际加载的运行时与包），
+    // 不能仅凭控制器注入的 launchedGenerationId 判健康（§6.4 / A07）。
+    if (data.runtime?.generationId !== expectGeneration) return { state: 'stale-generation', pid, ts, ageMs };
+  }
+  if (expectRuntimeId !== undefined && expectRuntimeId !== '') {
+    if (data.runtime?.runtimeId !== expectRuntimeId) return { state: 'stale-runtime', pid, ts, ageMs };
+  }
   return { state: 'ok', pid, ts, ageMs };
 }
 
@@ -2217,9 +2335,30 @@ export function main(argv) {
     if (command === 'unit-match') {
       emit(unitMatchesTarget({
         ...(flags.unit === undefined ? {} : { unit: flags.unit }),
-        dshBin: flags['dsh-bin'] ?? fail('缺少 --dsh-bin'),
+        ...(flags['dsh-bin'] === undefined ? {} : { dshBin: flags['dsh-bin'] }),
+        ...(flags['cli-bin'] === undefined ? {} : { cliBin: flags['cli-bin'] }),
         home: flags.home ?? fail('缺少 --home'),
         ...(flags['node-bin'] === undefined ? {} : { nodeBin: flags['node-bin'] })
+      }));
+      return 0;
+    }
+    if (command === 'managed-runtime') {
+      const resolved = resolveManagedRuntime({
+        home: flags.home ?? fail('缺少 --home'),
+        ...(flags.generation === undefined ? {} : { generationId: flags.generation }),
+        ...(flags['cli-bin'] === undefined ? {} : { cliBin: flags['cli-bin'] })
+      });
+      if (flags.json !== undefined) {
+        process.stdout.write(JSON.stringify(resolved) + '\n');
+      } else {
+        emit(resolved);
+      }
+      return 0;
+    }
+    if (command === 'private-runtime-tree') {
+      emit(verifyPrivateRuntimeTree({
+        runtimeDir: flags['runtime-dir'] ?? fail('缺少 --runtime-dir'),
+        ...(flags['expected-version'] === undefined ? {} : { expectedVersion: flags['expected-version'] })
       }));
       return 0;
     }
@@ -2273,7 +2412,9 @@ export function main(argv) {
         home: flags.home ?? fail('缺少 --home'),
         expectPid: Number(flags.pid ?? fail('缺少 --pid')),
         sinceMs: Number(flags.since ?? fail('缺少 --since')),
-        ...(flags['max-age'] === undefined ? {} : { maxAgeMs: Number(flags['max-age']) })
+        ...(flags['max-age'] === undefined ? {} : { maxAgeMs: Number(flags['max-age']) }),
+        ...(flags.generation === undefined ? {} : { expectGeneration: flags.generation }),
+        ...(flags['runtime-id'] === undefined ? {} : { expectRuntimeId: flags['runtime-id'] })
       }));
       return 0;
     }

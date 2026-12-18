@@ -11,11 +11,14 @@
 #   验收失败          —— 已经拉起但自检不过，返回非零并保留现场（受管事务自动回滚）。
 #
 # 用法：
-#   deploy/upgrade.sh [--dry-run] [--maintenance] [--home <dir>] [--dsh-bin <path>]
+#   deploy/upgrade.sh [--dry-run] [--maintenance] [--plan <planId>] [--offline-switch]
+#                     [--home <dir>] [--dsh-bin <path>]
 #                     [--no-upgrade-dsh] [--no-restart] [--no-systemd]
 #
 #   --dry-run        预检并打印计划，跳过安装、Git/registry 联网和 doctor
 #   --maintenance    授权进入维护窗口（服务正在运行却没传它，会在任何写入/停服之前失败）
+#   --plan <planId>  执行已在线准备好的候选计划（来自 staging/<planId>/）
+#   --offline-switch 离线联合切换模式：停机期间禁止任何下载、构建或全局包安装
 #   --home <dir>     助理数据根（默认 ~/.dsh-assistant；与 install.sh 同源）
 #   --dsh-bin        要升级的那一份 dsh（等价于 DSH_BIN；与检测结果矛盾时报错）
 #   --no-upgrade-dsh 禁止自动升级宿主机全局 DSH（本地 DSH 版本与基线不匹配时直接拒绝更新）
@@ -45,6 +48,8 @@ MAINTENANCE=0
 NO_RESTART=0
 NO_SYSTEMD=0
 NO_UPGRADE_DSH=0
+PLAN_ID=""
+OFFLINE_SWITCH=0
 DSH_BIN_ARG="${DSH_BIN:-}"
 # 提交事务时核实出的目标运行时版本（由 "$DSH_TARGET" --version 得到）。
 TARGET_DSH_VERSION=""
@@ -66,6 +71,11 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "--expected-current-dsh 缺少预检版本"
       EXPECTED_CURRENT_DSH="$2"; shift ;;
     --maintenance) MAINTENANCE=1 ;;
+    --plan)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--plan 缺少计划 ID"
+      PLAN_ID="$2"; shift ;;
+    --plan=*) PLAN_ID="${1#--plan=}" ;;
+    --offline-switch) OFFLINE_SWITCH=1 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-systemd) NO_SYSTEMD=1 ;;
     --no-upgrade-dsh) NO_UPGRADE_DSH=1 ;;
@@ -266,6 +276,223 @@ if [ "$UNIT_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$MAINTENANCE" -eq 0 ]
 fi
 if [ "$UNIT_RUNNING" -eq 1 ] && [ "$NO_RESTART" -eq 1 ]; then
   die "--no-restart 只能在服务已停止时使用（当前 $UNIT_NAME 正在运行）"
+fi
+
+# ── 0.5 离线联合切换路径（--plan <planId> / --offline-switch）──────────────────
+# 私有运行时模式下，所有下载、依赖解析和候选构建已在 prepare 阶段完成；
+# 停机窗口内只做复核、同文件系统换位、单元校验、拉起与运行证据验收，绝不联网或调用 pnpm/npm 安装。
+if [ -n "$PLAN_ID" ] || [ "$OFFLINE_SWITCH" -eq 1 ]; then
+  [ -n "$PLAN_ID" ] || die "--offline-switch 需要指定 --plan <planId>"
+  STAGING_DIR="$ASSISTANT_HOME/staging/$PLAN_ID"
+  STAGED_PROFILE="$STAGING_DIR/profile"
+  PLAN_JSON="$STAGING_DIR/plan.json"
+  [ -d "$STAGED_PROFILE" ] && [ -f "$STAGED_PROFILE/package.json" ] \
+    || die "候选计划 $PLAN_ID 缺少已准备的可移动 Profile：$STAGED_PROFILE"
+
+  # 解析由 Rust 提供的唯一运行时契约（禁止回退到 PATH）。
+  RESOLVED_JSON="${DSH_ASSISTANT_RESOLVED_RUNTIME_JSON:-}"
+  if [ -z "$RESOLVED_JSON" ] && [ -n "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ] && [ -x "${DSH_ASSISTANT_UPGRADE_PROBE:-}" ]; then
+    RESOLVED_JSON="$("$DSH_ASSISTANT_UPGRADE_PROBE" __resolve-runtime --home "$ASSISTANT_HOME" --json 2>/dev/null || true)"
+  fi
+  if [ -z "$RESOLVED_JSON" ] && [ -f "$PLAN_JSON" ]; then
+    RESOLVED_JSON="$("$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const home = process.argv[1];
+      const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      const runtimeId = plan.runtimeId || plan.runtime?.id || "";
+      const runtimeDir = plan.runtimeDir || (runtimeId ? path.join(home, "runtimes", runtimeId) : "");
+      const metaPath = runtimeDir ? path.join(runtimeDir, "runtime.json") : "";
+      const meta = metaPath && fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
+      const relEntry = meta.entry || plan.runtime?.entry || "";
+      const entry = relEntry ? path.resolve(runtimeDir, relEntry) : "";
+      process.stdout.write(JSON.stringify({
+        managed: true,
+        generationId: plan.targetGenerationId || plan.toGenerationId || "",
+        runtimeId,
+        runtimeDir,
+        node: meta.node || plan.tools?.node || process.execPath,
+        entry,
+        dshVersion: meta.version || plan.dshBaseline || "",
+        profileDir: path.join(home, "profiles", "assistant"),
+        artifactDir: plan.targetArtifactId ? path.join(home, "releases", plan.targetArtifactId) : ""
+      }));
+    ' "$ASSISTANT_HOME" "$PLAN_JSON")" || die "无法从计划 $PLAN_JSON 解析目标运行时"
+  fi
+  [ -n "$RESOLVED_JSON" ] || die "离线联合切换缺少 Rust 解析的运行时契约（DSH_ASSISTANT_RESOLVED_RUNTIME_JSON）"
+
+  TARGET_GEN_ID="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.generationId||"");' "$RESOLVED_JSON")"
+  TARGET_RUNTIME_ID="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.runtimeId||"");' "$RESOLVED_JSON")"
+  TARGET_RUNTIME_DIR="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.runtimeDir||"");' "$RESOLVED_JSON")"
+  TARGET_ENTRY="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.entry||"");' "$RESOLVED_JSON")"
+  TARGET_DSH_VER="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.dshVersion||"");' "$RESOLVED_JSON")"
+  TARGET_ARTIFACT_DIR="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); process.stdout.write(d.artifactDir||"");' "$RESOLVED_JSON")"
+  [ -n "$TARGET_RUNTIME_DIR" ] && [ -d "$TARGET_RUNTIME_DIR" ] || die "目标私有运行时目录不存在：$TARGET_RUNTIME_DIR"
+  [ -n "$TARGET_ENTRY" ] && [ -e "$TARGET_ENTRY" ] || die "目标私有运行时入口不存在：$TARGET_ENTRY"
+
+  # 校验计划绑定：到期时间、起始代一致性、配置漂移。
+  FROM_GEN_ID="legacy"
+  if [ -f "$PLAN_JSON" ]; then
+    plan_check_out="$("$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const home = process.argv[1];
+      const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      if (plan.home && fs.realpathSync.native(path.resolve(plan.home)) !== fs.realpathSync.native(path.resolve(home))) {
+        console.error("计划绑定的实例根与当前 --home 不一致");
+        process.exit(1);
+      }
+      if (plan.expiresAt) {
+        const exp = Date.parse(plan.expiresAt);
+        if (Number.isFinite(exp) && Date.now() > exp) {
+          console.error("计划已过期（expiresAt=" + plan.expiresAt + "），请重新执行 upgrade --prepare");
+          process.exit(1);
+        }
+      }
+      const activePath = path.join(home, "run", "active.json");
+      const activeGen = fs.existsSync(activePath) ? (JSON.parse(fs.readFileSync(activePath, "utf8")).generationId || "") : "";
+      if (Object.hasOwn(plan, "fromGenerationId") && (plan.fromGenerationId || "") !== activeGen) {
+        console.error("实例当前活动代已变更（计划=" + (plan.fromGenerationId || "无") + "，当前=" + (activeGen || "无") + "），请重新准备");
+        process.exit(1);
+      }
+      process.stdout.write(activeGen || plan.fromGenerationId || "legacy");
+    ' "$ASSISTANT_HOME" "$PLAN_JSON")" || exit 1
+    FROM_GEN_ID="$plan_check_out"
+    case "$FROM_GEN_ID" in
+      ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) die "无效的起始代标识（FROM_GEN_ID=$FROM_GEN_ID），拒绝构造回滚目录" ;;
+    esac
+    if [ "${#FROM_GEN_ID}" -gt 128 ]; then
+      die "无效的起始代标识（长度超限），拒绝构造回滚目录"
+    fi
+
+    # 若计划记录了用户配置指纹，切换前必须复核无漂移。
+    if "$NODE_BIN" -e 'const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); process.exit(p.userConfigFingerprint && typeof p.userConfigFingerprint === "object" ? 0 : 1);' "$PLAN_JSON" 2>/dev/null; then
+      fp_tmp="$STAGING_DIR/.expected-fingerprint.json"
+      "$NODE_BIN" -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); fs.writeFileSync(process.argv[2], JSON.stringify(p.userConfigFingerprint));' "$PLAN_JSON" "$fp_tmp"
+      drift_out="$("$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" --check-drift "$ASSISTANT_HOME" "$fp_tmp" 2>&1)" || {
+        rm -f "$fp_tmp"
+        die "准备后用户配置发生漂移，拒绝切换（请重新 prepare）：$drift_out"
+      }
+      rm -f "$fp_tmp"
+    fi
+  fi
+
+  # 校验候选 Profile 可移动性（无 staging 路径残留、无断链、无 dev link:）。
+  movability_args=(--verify-movable "$STAGED_PROFILE" "$STAGING_DIR")
+  if [ -n "$TARGET_ARTIFACT_DIR" ] && [ -d "$TARGET_ARTIFACT_DIR" ]; then
+    movability_args+=("$TARGET_ARTIFACT_DIR")
+  fi
+  movability_out="$("$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" "${movability_args[@]}" 2>&1)" \
+    || die "候选 Profile 可移动性复核失败：$movability_out"
+
+  # 校验目标私有运行时树完整且无跨树拼凑。
+  lib private-runtime-tree --runtime-dir "$TARGET_RUNTIME_DIR" ${TARGET_DSH_VER:+--expected-version "$TARGET_DSH_VER"} >/dev/null \
+    || die "目标私有运行时树校验失败：$TARGET_RUNTIME_DIR"
+
+  say "upgrade: 离线联合切换计划 $PLAN_ID"
+  say "upgrade: 数据根      $ASSISTANT_HOME"
+  say "upgrade: 起始代      $FROM_GEN_ID"
+  say "upgrade: 目标代      ${TARGET_GEN_ID:-未指定}"
+  say "upgrade: 私有运行时  ${TARGET_RUNTIME_ID:-$TARGET_RUNTIME_DIR}（DSH ${TARGET_DSH_VER:-未知}）"
+  say "upgrade: 候选Profile $STAGED_PROFILE（可移动性已通过）"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "upgrade: [dry-run] 离线联合切换计划复核通过；未停服、未移动文件、未联网"
+    exit 0
+  fi
+
+  # 停服并确认无残留进程。
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
+    managed=no
+    if [ "$SYSTEMD_AVAILABLE" -eq 1 ] && [ "$NO_SYSTEMD" -eq 0 ]; then managed=yes; fi
+    "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$REPO_ROOT" "$ASSISTANT_HOME" "$UNIT_FILE" "$managed" \
+      "$([ "$UNIT_RUNNING" -eq 1 ] && echo yes || echo no)" "$WAIT_SECONDS" || exit 1
+    require_stopped "离线切换回滚点"
+  elif [ "$UNIT_RUNNING" -eq 1 ]; then
+    say "upgrade: 停服务 $UNIT_NAME"
+    systemctl --user stop "$UNIT_NAME" || die "无法停止 $UNIT_NAME"
+    deadline=$(( $(date +%s) + WAIT_SECONDS ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if out="$(lib unit-state --unit "$UNIT_NAME" 2>/dev/null)" \
+        && [ "$(kv "$out" safe)" = "yes" ] && pid_lock_stopped; then
+        break
+      fi
+      sleep 1
+    done
+    require_stopped "离线切换停服后"
+  else
+    require_stopped "离线切换确认停稳"
+  fi
+
+  # 停服后再次复核配置漂移，防止停服窗口前最后时刻被改配。
+  if [ -f "$PLAN_JSON" ] && "$NODE_BIN" -e 'const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); process.exit(p.userConfigFingerprint && typeof p.userConfigFingerprint === "object" ? 0 : 1);' "$PLAN_JSON" 2>/dev/null; then
+    fp_tmp="$STAGING_DIR/.expected-fingerprint.json"
+    "$NODE_BIN" -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); fs.writeFileSync(process.argv[2], JSON.stringify(p.userConfigFingerprint));' "$PLAN_JSON" "$fp_tmp"
+    drift_out="$("$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" --check-drift "$ASSISTANT_HOME" "$fp_tmp" 2>&1)" || {
+      rm -f "$fp_tmp"
+      die "停服后复核发现用户配置漂移，中止切换：$drift_out"
+    }
+    rm -f "$fp_tmp"
+  fi
+
+  # 离线换位：旧 Profile -> rollback/<fromGenId>/profile，候选 -> profiles/assistant。
+  ROLLBACK_GEN_DIR="$ASSISTANT_HOME/rollback/${FROM_GEN_ID:-legacy}"
+  mkdir -p "$ASSISTANT_HOME/profiles" "$ROLLBACK_GEN_DIR"
+  if [ -d "$ASSISTANT_HOME/profiles/assistant" ]; then
+    rm -rf "$ROLLBACK_GEN_DIR/profile"
+    mv -T "$ASSISTANT_HOME/profiles/assistant" "$ROLLBACK_GEN_DIR/profile" \
+      || die "无法将旧 Profile 移入回滚目录 $ROLLBACK_GEN_DIR/profile"
+  fi
+  mv -T "$STAGED_PROFILE" "$ASSISTANT_HOME/profiles/assistant" \
+    || die "无法将候选 Profile 移入正式路径 $ASSISTANT_HOME/profiles/assistant"
+
+  DSH_TARGET="$TARGET_ENTRY"
+  if [ "$NO_RESTART" -eq 1 ] || [ "$NO_SYSTEMD" -eq 1 ] || [ "$UNIT_RUNNING" -eq 0 ]; then
+    if [ "$NATIVE_TRANSACTION" -eq 1 ]; then commit_transaction || exit 1; fi
+    say "upgrade: 离线联合切换完成，服务保持停机（无联网/无构建）"
+    exit 0
+  fi
+
+  STARTED_AT_MS="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"
+  say "upgrade: 拉起 $UNIT_NAME（离线切换后候选验收）"
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
+    "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start || exit 1
+  else
+    systemctl --user start "$UNIT_NAME" \
+      || die "systemctl --user start 失败；排查：journalctl --user -u $UNIT_NAME -n 100 --no-pager"
+  fi
+  deadline=$(( $(date +%s) + WAIT_SECONDS ))
+  MAINPID=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if systemctl --user is-active --quiet "$UNIT_NAME"; then
+      candidate="$(systemctl --user show -p MainPID --value "$UNIT_NAME" 2>/dev/null || true)"
+      if [ -n "$candidate" ] && [ "$candidate" != "0" ]; then MAINPID="$candidate"; break; fi
+    fi
+    sleep 1
+  done
+  [ -n "$MAINPID" ] || die "服务 ${WAIT_SECONDS}s 内没有变成 active/拿到 MainPID"
+
+  HEARTBEAT_MAX_AGE_MS="${UPGRADE_HEARTBEAT_MAX_AGE_MS:-90000}"
+  HEARTBEAT_STATE=""
+  hb_args=(heartbeat --home "$ASSISTANT_HOME" --pid "$MAINPID" --since "$STARTED_AT_MS" --max-age "$HEARTBEAT_MAX_AGE_MS")
+  [ -n "$TARGET_GEN_ID" ] && hb_args+=(--generation "$TARGET_GEN_ID")
+  [ -n "$TARGET_RUNTIME_ID" ] && hb_args+=(--runtime-id "$TARGET_RUNTIME_ID")
+  deadline=$(( $(date +%s) + WAIT_SECONDS ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    HEARTBEAT_STATE="$(lib "${hb_args[@]}" | awk -F'\t' '$1=="state"{print $2}')"
+    if [ "$HEARTBEAT_STATE" = "ok" ]; then break; fi
+    sleep 1
+  done
+  [ "$HEARTBEAT_STATE" = "ok" ] || die "验收失败：心跳或运行代际证据未通过（state=${HEARTBEAT_STATE:-unknown}）"
+
+  say "upgrade: 跑 deploy/bin/doctor.sh 验收（使用已解析私有运行时）"
+  if ! DSH_ASSISTANT_RESOLVED_RUNTIME_JSON="$RESOLVED_JSON" ASSISTANT_HOME="$ASSISTANT_HOME" DSH_HOME="$ASSISTANT_HOME" \
+       ASSISTANT_CONFIG_DIR="$CONFIG_DIR" "$REPO_ROOT/deploy/bin/doctor.sh"; then
+    die "验收失败：doctor.sh 返回非零"
+  fi
+
+  if [ "$NATIVE_TRANSACTION" -eq 1 ]; then commit_transaction || exit 1; fi
+  say "upgrade: 离线联合切换完成（plan=$PLAN_ID，gen=${TARGET_GEN_ID:-未知}，MainPID=$MAINPID）"
+  exit 0
 fi
 # systemd 不读取登录 shell 的初始化。老单元遗漏了 pnpm 的 bin 目录时，兼容
 # pnpm 的两个用户级布局；只使用已安装的可执行文件，不加载 shell 配置或下载工具。

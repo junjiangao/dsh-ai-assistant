@@ -8,12 +8,13 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str =
-    "用法：dsh-assistant backup --output <文件.tar.gz> [--home <数据根>] [--include-env]";
+    "用法：dsh-assistant backup --output <文件.tar.gz> [--home <数据根>] [--include-env] [--offline-bundle]";
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
     let mut home = nonempty_env("ASSISTANT_HOME");
     let mut output = None;
     let mut include_env = false;
+    let mut offline_bundle = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -24,6 +25,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             Some("--home") => home = Some(path_arg(args.next(), "--home")?),
             Some("--output" | "-o") => output = Some(path_arg(args.next(), "--output")?),
             Some("--include-env") => include_env = true,
+            Some("--offline-bundle") => offline_bundle = true,
             _ => return Err(format!("未知备份参数 {}。{HELP}", arg.to_string_lossy())),
         }
     }
@@ -47,7 +49,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     } else {
         None
     };
-    let output = create_backup(&home, &output, config.as_deref())?;
+    let output = create_backup(&home, &output, config.as_deref(), offline_bundle)?;
     println!("备份完成：{}", output.display());
     Ok(())
 }
@@ -69,7 +71,12 @@ fn user_home() -> Result<PathBuf, String> {
     nonempty_env("HOME").ok_or_else(|| "无法读取 HOME，请用 --home 指定数据根".into())
 }
 
-fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Result<PathBuf, String> {
+fn create_backup(
+    home: &Path,
+    output: &Path,
+    config_dir: Option<&Path>,
+    offline_bundle: bool,
+) -> Result<PathBuf, String> {
     let home = home
         .canonicalize()
         .map_err(|error| path_error(home, error))?;
@@ -120,6 +127,19 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         .file
         .try_clone()
         .map_err(|error| path_error(&temporary, error))?;
+    let meta_file = parent.join(format!(".dsh-assistant-meta-{}-{stamp}.json", std::process::id()));
+    let backup_meta = build_backup_metadata(&home, offline_bundle);
+    let _meta_guard = CreatedFile::new(&meta_file).map_err(|error| path_error(&meta_file, error))?;
+    fs::write(
+        &meta_file,
+        serde_json::to_vec_pretty(&backup_meta).map_err(|e| e.to_string())?,
+    )
+    .map_err(|error| path_error(&meta_file, error))?;
+    let meta_name = meta_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("无效的元数据临时文件名")?;
+
     let mut tar = Command::new("tar");
     tar.env_remove("TAR_OPTIONS").env_remove("GZIP").args([
         "--create",
@@ -137,11 +157,20 @@ fn create_backup(home: &Path, output: &Path, config_dir: Option<&Path>) -> Resul
         "--exclude=./assistant-releases",
         "--exclude=./repo",
         "--exclude=./im-gateway",
+        "--exclude=./staging",
+        "--exclude=./quarantine",
+        "--exclude=./rollback",
         "--exclude=./profiles/*/node_modules",
         "--exclude=./sessions/*/session.lock",
-        r"--transform=flags=r;s|^\./|data/|;s|^\.$|data|;s|^env$|config/env|",
     ]);
+    if !offline_bundle {
+        tar.args(["--exclude=./runtimes", "--exclude=./releases"]);
+    }
+    tar.arg(format!(
+        r"--transform=flags=r;s|^\./|data/|;s|^\.$|data|;s|^env$|config/env|;s|^{meta_name}$|backup-meta.json|"
+    ));
     tar.arg("-C").arg(&home).arg(".");
+    tar.arg("-C").arg(&parent).arg(meta_name);
     if let Some(config_dir) = config_dir {
         tar.arg("-C").arg(config_dir).arg("env");
     }
@@ -192,4 +221,26 @@ impl Drop for CreatedFile {
 
 fn path_error(path: &Path, error: io::Error) -> String {
     format!("{}：{error}", path.display())
+}
+
+fn build_backup_metadata(home: &Path, offline_bundle: bool) -> serde_json::Value {
+    use crate::private_runtime::{model::ActivePointer, resolver};
+    let active = ActivePointer::load(home).ok().flatten();
+    let resolved = resolver::resolve_managed_runtime(home, None).ok();
+    serde_json::json!({
+        "schemaVersion": 1,
+        "offlineBundle": offline_bundle,
+        "platform": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "managed": active.is_some(),
+        "generationId": active.as_ref().map(|a| a.generation_id.clone()),
+        "manifestDigest": active.as_ref().map(|a| a.manifest_digest.clone()),
+        "dshVersion": resolved.as_ref().map(|r| r.runtime.version.clone()),
+        "runtimeId": resolved.as_ref().map(|r| r.runtime.runtime_id.clone()),
+        "runtimeLockDigest": resolved.as_ref().map(|r| r.runtime.lock_digest.clone()),
+        "nodeAbi": resolved.as_ref().map(|r| r.runtime.node_abi.clone()),
+        "manifest": resolved.as_ref().map(|r| r.manifest.clone()),
+    })
 }

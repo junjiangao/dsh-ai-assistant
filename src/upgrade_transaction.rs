@@ -22,6 +22,7 @@ const PROFILE: &str = "profiles/assistant";
 const EXDEV: i32 = 18;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
 const F_SETFD: i32 = 2;
 
 extern "C" {
@@ -40,6 +41,12 @@ pub struct UpgradeLock {
 impl UpgradeLock {
     pub fn acquire(home: &Path, wait: bool) -> Result<Self, String> {
         Self::lock(home, wait, true)
+    }
+
+    /// Acquires the instance upgrade lock without clearing FD_CLOEXEC so child processes
+    /// (e.g. node/pnpm probes) never inherit and accidentally hold the lock.
+    pub fn acquire_exclusive(home: &Path) -> Result<Self, String> {
+        Self::lock(home, false, false)
     }
 
     // A resident process must not inherit the installation lock. Otherwise
@@ -140,6 +147,16 @@ impl UpgradeLock {
             .map_err(|error| format!("无法准备候选助手：{error}"))?;
         sync_directory(&releases)?;
         Ok(Candidate { dir, guard: self, intent: Value::Null })
+    }
+}
+
+impl Drop for UpgradeLock {
+    fn drop(&mut self) {
+        if !self.inherited {
+            unsafe {
+                flock(self._lock.as_raw_fd(), LOCK_UN);
+            }
+        }
     }
 }
 
