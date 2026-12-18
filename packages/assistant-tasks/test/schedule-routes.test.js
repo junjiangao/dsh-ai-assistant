@@ -35,7 +35,13 @@ function schedule(t) {
     turn++;
     await settled();
   }
-  return {...host,create,message,record,finish,target};
+  function finishNext() {
+    record.messageId='receipt-2';
+    record.scheduledAt='2026-12-18T04:00:00.000Z';
+    return finish([{...message,id:record.messageId,
+      content:[text(message.content[0].text.replace(scheduledAt,record.scheduledAt))]}]);
+  }
+  return {...host,create,message,record,finish,finishNext,target};
 }
 
 test('只投递已证实的原生调度认领；CHANGE 不触发，new_once 首次投递可切为 session',async t=>{
@@ -52,6 +58,33 @@ test('只投递已证实的原生调度认领；CHANGE 不触发，new_once 首�
   assert.equal(sent[0].options.thread,trigger.thread.id);
   assert.match(sent[0].options.operationId,/receipt-1/);
   assert.equal(sent[0].content,'time');
+});
+
+test('周期推送始终在创建时的话题独立发送，不引用创建消息或跟随新话题',async t=>{
+  const {create,finish,finishNext,sent,trigger,services}=schedule(t);
+  create();
+  await finish();
+  services.im.sessions.trigger=()=>({...trigger,key:'bot|456',thread:{id:'other'}});
+  await finishNext();
+  assert.equal(sent.length,2);
+  for(const {chat,options} of sent) {
+    assert.equal(chat,trigger.chat.key);
+    assert.equal(options.thread,trigger.thread.id);
+    assert.equal(options.quote,undefined);
+  }
+});
+
+test('主聊天定时结果不引用原消息，无法避免继承其他话题时不误投',async t=>{
+  const {create,finish,finishNext,sent,trigger,services}=schedule(t);
+  delete trigger.thread;
+  create();
+  await finish();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].options.quote,undefined);
+  assert.equal(sent[0].options.thread,undefined);
+  services.im.sessions.trigger=()=>({...trigger,thread:{id:'other'}});
+  await finishNext();
+  assert.equal(sent.length,1);
 });
 
 test('混合批次、消息 ID 不一致、已主动发送或原会话授权失效均不补发',async t=>{
@@ -150,6 +183,7 @@ test('普通归档前保留实际工作区和挂载预设，CAS 转到 new_once�
   assert.equal(tasks.isScheduleSession(target),true);
   assert.equal(sent.length,1);
   assert.match(sent[0].content,/独立调度会话/);
+  assert.equal(sent[0].options.quote,undefined);
   services.schedule.view=originalView;
   await finish();
   assert.equal(sent.length,2);

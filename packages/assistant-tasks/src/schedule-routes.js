@@ -135,7 +135,7 @@ export function installScheduleNotifications(ctx,dir) {
     if(!home || closed || results.get(key)!==result || !currentDestination(ctx,home) ||
       ctx.get('assistantNativeIm')?.connectorReady?.(home.trigger)===false)return;
     review();
-    if(await notify(ctx,home,text,key)!=='confirmed') {
+    if(await notify(ctx,home,text,key,{quoteTrigger:false})!=='confirmed') {
       ctx.logger.warn('定时任务回复未确认，请在 DSH 原会话核对；不自动重发。');
       return;
     }
@@ -177,7 +177,7 @@ export function installScheduleNotifications(ctx,dir) {
   async function moveBeforeArchive(id) {
     for(const {key,owner} of await migrateTarget(id)) {
       if(!closed && await notify(ctx,owner.home,'归档前已将定时任务 '+key+' 转到独立调度会话，仍通知本聊天。',
-        'assistant:schedule:archive:'+key+':'+id)!=='confirmed')ctx.logger.warn('调度迁移通知未确认。');
+        'assistant:schedule:archive:'+key+':'+id,{quoteTrigger:false})!=='confirmed')ctx.logger.warn('调度迁移通知未确认。');
     }
   }
   ctx.on('workspace/session-activity',async (/** @type {any} */ {sessionId},/** @type {()=>Promise<any>} */ next)=>{

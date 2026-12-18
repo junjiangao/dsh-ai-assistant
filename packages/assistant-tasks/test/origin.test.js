@@ -14,7 +14,7 @@ test('only the exact native hosted key may carry delayed receipts after a reset'
   const services={
     assistantNativeIm:{canNotify:(id,m)=>id===live && m.chat.source==='native-source' && m.sender.id==='owner' && m.thread?.id==='16'},
     im:{sessions:{get:id=>rows.get(id),forChat:()=>[rows.get(live)],trigger:()=>trigger},
-      history:{get:()=>trigger},async send(chat,_text,opts){sent.push([chat,opts.session,opts.thread]);return {status:'confirmed'};}}
+      history:{get:()=>trigger},async send(chat,_text,opts){sent.push([chat,opts.session,opts.thread,opts.quote]);return {status:'confirmed'};}}
   };
   const ctx={get:key=>services[key]};
   replace('old','route-that-dsh-resets');
@@ -24,7 +24,7 @@ test('only the exact native hosted key may carry delayed receipts after a reset'
   assert.equal(allowed(ctx,old),false);
   assert.equal(currentDestination(ctx,old).sessionId,'new');
   assert.equal(await notify(ctx,old,'结果','id-1'),'confirmed');
-  assert.deepEqual(sent,[['bot|chat','new','16']]);
+  assert.deepEqual(sent,[['bot|chat','new','16',trigger.key]]);
   replace('different','another-native-key');
   assert.equal(await notify(ctx,old,'不应误投','id-2'),'failed');
   assert.equal(sent.length,1);

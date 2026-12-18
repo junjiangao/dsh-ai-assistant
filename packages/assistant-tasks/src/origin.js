@@ -89,8 +89,9 @@ export function currentDestination(ctx,home) {
   return matches[0]?.candidate;
 }
 
-/** @param {any} ctx @param {Home} home @param {string} text @param {string} operationId */
-export async function notify(ctx,home,text,operationId) {
+/** @param {any} ctx @param {Home} home @param {string} text @param {string} operationId
+ * @param {{quoteTrigger?:boolean}} [options] */
+export async function notify(ctx,home,text,operationId,{quoteTrigger=true}={}) {
   const destination=currentDestination(ctx,home);
   if (!destination) {
     ctx.logger?.warn?.('延迟结果未发送：原入口 %s 已无可用会话或授权。', home.trigger.chat.key);
@@ -98,7 +99,7 @@ export async function notify(ctx,home,text,operationId) {
   }
   const im=ctx.get('im'),{sessionId,trigger}=destination;
   const chat=trigger.chat.key,thread=trigger.thread?.id;
-  const quote=trigger.key && im.history.get(trigger.key)?.chat.key===chat ? trigger.key : undefined;
+  const quote=quoteTrigger && trigger.key && im.history.get(trigger.key)?.chat.key===chat ? trigger.key : undefined;
   // With neither thread nor quote DSH inherits the last trigger's thread.
   // Never move a delayed main-timeline result into a newer topic.
   if (!quote && !thread && im.sessions.trigger(sessionId)?.thread) {
