@@ -665,3 +665,68 @@ fn a12_legacy_inventory_is_read_only_and_flags_link_deps() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
+    use std::process::Command;
+    let root = temp_dir("managed-dev");
+    let home = root.join("home");
+    let repo = root.join("remote");
+    fs::create_dir_all(&home).unwrap();
+    let version = "0.4.0-alpha.1";
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    let (rt, _) = seed_verified_runtime(&home, version, &node, &pnpm, "147");
+    let (old, _) = seed_active_generation(&home, &rt, version, &node, &pnpm, "147", "old");
+    seed_fake_repo(&repo, version, "new");
+    fs::create_dir_all(repo.join("deploy/bin")).unwrap();
+    for file in ["deploy/install.sh", "deploy/upgrade.sh", "deploy/bin/doctor.sh"] {
+        fs::write(repo.join(file), "exit 1").unwrap();
+    }
+    for args in [
+        &["init", "-q", "-b", "main"][..], &["add", "."],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "new"],
+    ] {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+    let sha = crate::channel::read_git_commit(&repo, "HEAD").unwrap();
+    let state = crate::channel::ChannelState {
+        channel: "dev".into(), repo_url: repo.display().to_string(),
+        current_version: Some("old-tag".into()), current_commit: Some("old-commit".into()),
+        ..Default::default()
+    };
+    crate::channel::save_state(&home, &state).unwrap();
+    let args = ["--home", home.to_str().unwrap(), "--dry-run", "--sync", "--channel", "dev", "--no-systemd"];
+    assert_eq!(crate::run_upgrade(None, &args.map(Into::into)).unwrap(), 0);
+    assert!(!home.join("staging").exists());
+    let source = |reference| super::source::Source::remote(&home, None, None, reference, None).unwrap();
+    assert_eq!(source(None).inspect().unwrap().commit(), Some(sha.as_str()));
+    assert!(source(Some("missing-ref".into())).checkout().is_err());
+    let args = ["--home", home.to_str().unwrap(), "--prepare", "--channel", "dev",
+        "--repo-url", repo.to_str().unwrap(), "--ref", &sha[..12], "--no-upgrade-dsh"].map(Into::into);
+    assert_eq!(crate::run_upgrade(None, &args).unwrap(), 0);
+    let dir = fs::read_dir(home.join("staging")).unwrap().next().unwrap().unwrap().path();
+    let plan: Value = serde_json::from_slice(&fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan["assistant"]["commit"], sha);
+    assert_eq!(plan["assistant"]["kind"], "git");
+    assert_eq!(plan["runtimeReused"], true);
+    let artifact = release_dir(&home, plan["targetArtifactId"].as_str().unwrap());
+    assert!(fs::read_to_string(artifact.join("deploy/gen-preset.mjs")).unwrap().contains("// new"));
+    assert_eq!(ActivePointer::load(&home).unwrap().unwrap().generation_id, old);
+    assert_eq!(crate::channel::load_state(&home).current_commit, state.current_commit);
+    let result = execute_plan_switch(&home, plan["planId"].as_str().unwrap(), &SwitchOptions {
+        no_systemd: true, was_running: false, allow_unknown_compat: false,
+    }).unwrap();
+    assert_eq!(result.status, "committed");
+    let updated = crate::channel::load_state(&home);
+    assert_eq!(updated.current_commit.as_deref(), Some(sha.as_str()));
+    assert_eq!(updated.current_version, None);
+    let default_args = ["--home", home.to_str().unwrap(), "--prepare"].map(Into::into);
+    assert!(crate::run_upgrade(None, &default_args).unwrap_err().contains("已生效"));
+    assert_eq!(source(Some(sha.clone())).inspect().unwrap().commit(), Some(sha.as_str()));
+    assert!(source(Some("000000000000".into())).inspect().is_err());
+    assert!(dir.join("plan.json").is_file());
+    assert!(resolve_managed_runtime(&home, None).is_ok());
+
+    fs::remove_dir_all(root).unwrap();
+}

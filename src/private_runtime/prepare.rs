@@ -215,7 +215,8 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         .ok_or_else(|| format!("无法从 {} 解析目标 DSH 基线版本", gen_preset.display()))?;
 
     // Determine current active generation & DSH version if managed.
-    let current_resolved = resolve_managed_runtime(&home, None).ok();
+    let current_resolved = super::resolver::is_managed_instance(&home)
+        .then(|| resolve_managed_runtime(&home, None)).transpose()?;
     let from_generation_id = current_resolved
         .as_ref()
         .map(|r| r.generation_id.clone());
@@ -276,7 +277,8 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         home.display(),
         artifact_id,
         runtime.runtime_id,
-        created_at,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos(),
         std::process::id()
     );
     let plan_id = format!("plan-{}-{}", created_at, &sha256_str(&plan_seed)[..10]);
@@ -312,6 +314,12 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         &extra_plugins_digest,
     );
 
+    // 重复准备同一代不能改写已被 active.json 绑定的清单。
+    if from_generation_id.as_deref() == Some(&target_generation_id) {
+        let _ = fs::remove_dir_all(&p_dir);
+        return Err(format!("目标代 {target_generation_id} 已生效，无需重复切换"));
+    }
+
     let compatibility = evaluate_compatibility(
         from_dsh.as_deref(),
         &target_dsh,
@@ -338,6 +346,7 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
             "commit": req.commit,
             "repoUrl": req.repo_url,
             "artifactId": artifact_id,
+            "tarballSha256": req.tarball_sha256,
             "profileInputs": profile_inputs_digest,
             "reproducible": reproducible,
         },
@@ -387,6 +396,7 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         "targetGenerationId": target_generation_id,
         "targetManifestDigest": manifest_digest,
         "targetArtifactId": artifact_id,
+        "assistant": manifest["assistant"],
         "runtimeId": runtime.runtime_id,
         "runtimeReused": runtime_reused,
         "dshVersion": runtime.version,

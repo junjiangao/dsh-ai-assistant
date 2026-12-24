@@ -805,12 +805,10 @@ fn finalize_committed_result(
     // Sync channel.json display fields from the newly committed generation manifest.
     if let Ok(resolved) = resolve_managed_runtime(home, None) {
         let mut ch = channel::load_state(home);
-        if let Some(tag) = resolved.manifest["assistant"]["tag"].as_str() {
-            ch.current_version = Some(tag.to_owned());
-        }
-        if let Some(commit) = resolved.manifest["assistant"]["commit"].as_str() {
-            ch.current_commit = Some(commit.to_owned());
-        }
+        let assistant = &resolved.manifest["assistant"];
+        ch.current_version = assistant["tag"].as_str().map(str::to_owned);
+        ch.current_commit = assistant["commit"].as_str().map(str::to_owned);
+        ch.current_sha256 = assistant["tarballSha256"].as_str().map(str::to_owned);
         let _ = channel::save_state(home, &ch);
     }
 

@@ -85,7 +85,16 @@ dsh-assistant upgrade --prepare
 dsh-assistant upgrade --maintenance --plan <planId>
 ```
 
-也保留单次维护入口 `dsh-assistant upgrade --maintenance --sync`（内部先准备再切换）。自管源码先切到目标提交，再执行 `dsh-assistant --repo <checkout> upgrade --maintenance`。`--to <tag>` 只选本次受管升级目标；仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
+私有运行时实例的 `--prepare` 默认按已配置的通道取源码。dev 在临时目录拉取 Git 提交，stable 使用发布包。预检与准备之间分支可能更新，需要固定目标时，把预检输出的完整 `target.commit` 传给准备命令。
+
+```sh
+dsh-assistant upgrade --dry-run --sync --channel dev
+dsh-assistant upgrade --prepare --channel dev --ref <完整提交> --json
+```
+
+准备后核对 `assistant.kind`、`assistant.commit`、`targetGenerationId` 和 `runtimeId`。准备阶段不会更新 `channel status`，切换成功后再核对生效提交。私有实例从活动代清单校验 DSH，不需要指定全局 `--dsh-bin`。要使用本地源码时，显式执行 `dsh-assistant --repo <checkout> upgrade --prepare`，不要同时传远端选项。
+
+`--to <tag>` 只选本次受管升级目标。仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
 
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。

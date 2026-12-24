@@ -318,7 +318,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
   --rollback [--to-generation <genId>]  新建反向维护事务安全降版到可用旧代
   --channel stable|dev           选择本次更新通道
   --repo-url <url>               指定同步仓库
-  --ref <ref>                    指定 Git 引用（配合 --sync）
+  --ref <ref>                    指定 Git 引用（用于 --prepare 或 --sync）
   --to <tag>                     受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
   --recover                      幂等恢复未完成的升级事务");
         let Some(root) = repo_root(explicit_repo, &home)? else { return Ok(0); };
@@ -359,36 +359,59 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         upgrade_transaction::validate_recovery_args(raw_args)?;
     }
 
-    // Private runtime: `upgrade --prepare` (P2).
-    if is_prepare {
-        let root = repo_root(explicit_repo, &home)?
-            .ok_or_else(|| "请在项目 checkout 中运行，或用 --repo 指定项目路径".to_owned())?;
-        require_native_checkout(&root)?;
-        let dirty = is_git_dirty(&root);
-        let commit = upgrade_transaction::app_commit(&root);
+    let managed = private_runtime::resolver::is_managed_instance(&home);
+    let remote_args = sync || repo_url.is_some() || repo_ref.is_some() || to_version.is_some() || explicit_channel.is_some();
+    if dry_run && (is_rollback || plan_id.is_some()) {
+        return Err("--dry-run 不能与切换或回滚同时执行".into());
+    }
+    if is_prepare || (managed && dry_run && remote_args) {
+        use private_runtime::source::Source;
+        if is_prepare && (dry_run || plan_id.is_some() || is_rollback || has_flag(&forwarded, "--maintenance")) {
+            return Err("--prepare 不能与预检、切换或回滚同时执行".into());
+        }
+        let current = managed.then(|| private_runtime::resolver::resolve_managed_runtime(&home, None)).transpose()?;
+        let source = if explicit_repo.is_some() || (!managed && !remote_args) {
+            if explicit_repo.is_some() && remote_args {
+                return Err("--repo 指定本地源码，不能同时指定远端升级参数".into());
+            }
+            Source::Local(repo_root(explicit_repo, &home)?
+                .ok_or("请在项目 checkout 中运行，或用 --repo 指定项目路径")?)
+        } else {
+            Source::remote(&home, explicit_channel.as_deref(), repo_url, repo_ref, to_version)?
+        };
+        if dry_run {
+            upgrade_transaction::require_clear_transaction(&home)?;
+            let current = current.as_ref().ok_or("缺少活动私有运行时")?;
+            let target = source.inspect()?;
+            if no_upgrade_dsh && current.runtime.version != target.pin {
+                return Err(format!("已指定 --no-upgrade-dsh，目标要求 DSH {}", target.pin));
+            }
+            let running = !has_flag(&forwarded, "--no-systemd") && health::service_running();
+            private_runtime::source::report(current, &target, running);
+            return Ok(0);
+        }
+        let source = source.checkout()?;
         let bundle = flag_value(&forwarded, "--bundle")
             .and_then(|v| v.to_str().map(str::to_owned))
+            .or_else(|| current.as_ref()?.manifest["profile"]["bundle"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "full".to_owned());
         let req = private_runtime::prepare::PrepareRequest {
             home: home.clone(),
-            source_repo: root,
-            source_kind: if to_version.is_some() {
-                "release".into()
-            } else if sync {
-                "git".into()
-            } else {
-                "local".into()
-            },
-            tag: to_version.clone(),
-            commit,
-            repo_url: repo_url.clone(),
-            tarball_sha256: None,
-            dirty,
+            source_repo: source.root,
+            source_kind: source.kind.into(),
+            tag: source.tag,
+            commit: source.commit,
+            repo_url: source.url,
+            tarball_sha256: source.sha256,
+            dirty: source.dirty,
             bundle,
             no_upgrade_dsh,
             compatibility_evidence,
-            explicit_node: None,
-            explicit_pnpm: None,
+            // 受管实例优先沿用已验证的工具链，避免登录 PATH 中的 Node 改变 ABI。
+            explicit_node: current.as_ref().map(|c| c.runtime.node.clone()),
+            explicit_pnpm: current.as_ref()
+                .and_then(|c| c.manifest["tools"]["pnpm"].as_str())
+                .map(PathBuf::from).filter(|path| path.is_absolute() && path.is_file()),
             plan_ttl_secs: None,
         };
         let outcome = private_runtime::prepare::prepare_upgrade(&req)?;
@@ -399,6 +422,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             );
         } else {
             println!("upgrade: 已准备计划 {}", outcome.plan_id);
+            println!("upgrade: 目标助手    {} {}", req.source_kind,
+                req.commit.as_deref().or(req.tag.as_deref()).unwrap_or("-"));
             println!("upgrade: 目标代      {}", outcome.plan["targetGenerationId"].as_str().unwrap_or("-"));
             println!("upgrade: DSH 运行时  {}（复用={}）", outcome.plan["runtimeId"].as_str().unwrap_or("-"), outcome.plan["runtimeReused"]);
             println!("upgrade: 兼容性      {}", outcome.plan["compatibility"]["class"].as_str().unwrap_or("unknown"));

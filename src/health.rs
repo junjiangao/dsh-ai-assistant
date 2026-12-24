@@ -285,6 +285,11 @@ struct ServiceInfo {
     error: Option<String>,
 }
 
+pub(crate) fn service_running() -> bool {
+    let service = query_service();
+    service.available && service.active_state == "active" && service.main_pid > 0
+}
+
 fn query_service() -> ServiceInfo {
     let output = Command::new("systemctl")
         .args([

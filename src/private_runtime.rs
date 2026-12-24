@@ -13,6 +13,7 @@ pub mod model;
 pub mod prepare;
 pub mod resolver;
 pub mod runtime_store;
+pub mod source;
 pub mod switch;
 
 #[cfg(test)]

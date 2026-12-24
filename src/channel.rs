@@ -507,29 +507,61 @@ pub fn install_release_tarball(home: &Path, bundle: &mut ReleaseBundle) -> Resul
         .map_err(|error| format!("无法读取仓库路径 {}：{error}", target.display()))
 }
 
-/// 仅在私有临时仓库读取同一次 fetch 的 commit 和基线，不写入在用仓库或执行远端代码。
-pub fn read_remote_git_target(url: &str, reference: &str) -> Result<(String, String), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?.as_nanos();
-    let dir = env::temp_dir().join(format!("dsh-check-target-{}-{stamp}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&dir)
-        .map_err(|e| format!("无法建立临时预检目录：{e}"))?;
-    let result = (|| {
-        for args in [vec!["init", "--quiet", "--bare"],
-                     vec!["fetch", "--quiet", "--no-tags", "--depth=1", "--", url, reference]] {
-            let status = Command::new("git").arg("-C").arg(&dir).args(args)
-                .env("GIT_TERMINAL_PROMPT", "0").stderr(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("无法读取目标 Git 引用 {reference}；未更改本地助手或 DSH"));
-            }
+/// 预检和准备均在独立目录取目标，禁止替换活动 repo。
+pub(crate) struct SourceStage(pub PathBuf);
+
+impl Drop for SourceStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl SourceStage {
+    pub fn new() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos();
+        let dir = env::temp_dir().join(format!("dsh-check-target-{}-{stamp}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)
+            .map_err(|e| format!("无法建立临时源码目录：{e}"))?;
+        Ok(Self(dir))
+    }
+
+    pub fn fetch(&self, url: &str, reference: &str, checkout: bool) -> Result<String, String> {
+        let git = |args: &[&str]| -> Result<bool, String> {
+            Command::new("git").arg("-C").arg(&self.0).args(args)
+                .env("GIT_TERMINAL_PROMPT", "0").stderr(std::process::Stdio::null())
+                .status().map(|s| s.success()).map_err(|e| e.to_string())
+        };
+        if !git(&["init", "--quiet"])? {
+            return Err("初始化临时 Git 仓库失败".into());
         }
-        let commit = read_git_commit(&dir, "FETCH_HEAD")?;
-        let baseline = read_git_ref_baseline(&dir, &commit)?;
-        Ok((commit, baseline))
-    })();
-    let _ = fs::remove_dir_all(dir);
-    result
+        let fetch = |name: &str| git(&["fetch", "--quiet", "--no-tags", "--depth=1", "--", url, name]);
+        let abbreviated = (7..40).contains(&reference.len()) && reference.bytes().all(|b| b.is_ascii_hexdigit());
+        // Git 服务通常只接受完整对象名。短 SHA 只在默认分支顶端精确匹配时放行。
+        if abbreviated {
+            if !fetch(crate::DEFAULT_REPO_REF)? {
+                return Err("读取默认分支失败，请使用完整 Git 提交".into());
+            }
+        } else if !fetch(reference)? {
+            return Err(format!("无法读取目标 Git 引用 {reference}；未更改本地助手或 DSH"));
+        }
+        let commit = read_git_commit(&self.0, "FETCH_HEAD")?;
+        if abbreviated && !commit.starts_with(&reference.to_ascii_lowercase()) {
+            return Err(format!("短提交 {reference} 不匹配默认分支最新提交，请指定完整 Git 提交"));
+        }
+        if checkout && !git(&["checkout", "--quiet", "--detach", &commit])? {
+            return Err(format!("无法检出目标提交 {commit}"));
+        }
+        Ok(commit)
+    }
+}
+
+pub fn read_remote_git_target(url: &str, reference: &str) -> Result<(String, String), String> {
+    let stage = SourceStage::new()?;
+    let commit = stage.fetch(url, reference, false)?;
+    let baseline = read_git_ref_baseline(&stage.0, &commit)?;
+    Ok((commit, baseline))
 }
 
 pub fn read_git_commit(repo: &Path, reference: &str) -> Result<String, String> {
