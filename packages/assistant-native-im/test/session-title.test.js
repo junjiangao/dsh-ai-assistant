@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import {
-  PROVIDER_ID,
   extractImMessageText,
   fallbackSessionTitle,
   installImSessionTitle,
@@ -204,6 +204,7 @@ test('新建 IM 会话收到首条消息立即写入 fallback，request/header �
   await flush();
 
   const titlesAfterLlm = session.events.filter((e) => e.type === 'session/title');
+  assert.equal(session.events.some(e => e.type === 'session/title-llm-request'), false);
   assert.equal(titlesAfterLlm.length, 2);
   assert.deepEqual(titlesAfterLlm[1].data, {
     title: '定时任务触发',
@@ -215,6 +216,33 @@ test('新建 IM 会话收到首条消息立即写入 fallback，request/header �
   assert.equal(llm.calls[0].reasoningEffort, 'low');
   assert.equal(llm.calls[0].tools, undefined);
   assert.ok(msgEvent.seq >= 0);
+});
+
+test('新 IM 会话首轮生成标题后可通过 DSH V4 历史回读', { skip: !process.env.DSH_SOURCE_DIR }, async t => {
+  const packages = resolve(process.env.DSH_SOURCE_DIR, 'packages');
+  const { KNOWN_SESSION_EVENT_TYPES } = await import(resolve(packages, 'core/session/lib/index.js'));
+  const { restoreReleasedV4Artifact } = await import(resolve(packages, 'session/session-format-v3-to-v4/lib/index.js'));
+  const llm = mockLlm(async function* () {
+    yield { type: 'text-delta', index: 0, text: '周报汇总' };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  });
+  const host = createHost({ llm });
+  t.after(() => host.disposeAll());
+  const session = host.createSession('im-1');
+  session.append('turn/start', { turn: 1 });
+  session.append('user/message', {
+    id: 'm1', role: 'user', source: { kind: 'im', form: 'relay' },
+    content: [{ type: 'text', text: '整理本周周报' }]
+  }).surfaceOp = 'append';
+  session.append('request/header', { header: { config: { provider: 'default', model: 'main' } } });
+  await flush();
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const events = session.events;
+  assert.equal(events.filter(e => e.type === 'session/title').at(-1)?.data.title, '周报汇总');
+  restoreReleasedV4Artifact({
+    header: { version: 4, id: session.id, createdAt: 1, isSeeded: false, delegationDepth: 0 },
+    events, inheritedEventCount: 0
+  }, KNOWN_SESSION_EVENT_TYPES);
 });
 
 test('已有无标题 IM 会话在 agent/created 打开时自动补齐 fallback 并触发 LLM 标题', async () => {
@@ -444,6 +472,8 @@ test('IM 标题使用辅助槽的实际模型与推理等级，解析失败保�
     assert.equal(llm.calls.length,1);
     assert.equal(llm.calls[0].model,'small');
     assert.equal(llm.calls[0].reasoningEffort,'high');
+    assert.equal(session.events.some(e=>e.type==='session/title-llm-request'),false,
+      'V4 禁止标题请求引用 IM 消息，即使模型失败也不能留下无效请求');
     assert.equal(session.events.filter(e=>e.type==='session/title').at(-1).data.title,reject?'本地标题':'辅助标题');
     host.disposeAll();
   }

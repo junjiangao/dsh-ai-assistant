@@ -1,7 +1,6 @@
 import { bindSessionTitleModel } from '@deepseek-ai/dsh-session-title-llm';
 import { randomUUID } from 'node:crypto';
 
-export const PROVIDER_ID = 'assistant-im-session-title';
 export const FALLBACK_MAX_WORDS = 5;
 export const FALLBACK_MAX_BYTES = 40;
 export const MAX_TITLE_BYTES = 80;
@@ -350,11 +349,8 @@ async function generateTitleWithLlm(ctx, session, message, route, signal, config
         })
       );
       combinedSignal.throwIfAborted();
-      session.append('session/title-llm-request', {
-        titleProvider: PROVIDER_ID, messageSeqs: [message.seq], route: target, system, messages,
-        maxTokens: config.maxOutputTokens,
-        ...(call.config.reasoningEffort === undefined ? {} : { reasoningEffort: call.config.reasoningEffort })
-      });
+      // V4 的 session/title-llm-request 必须引用至少一条 source.kind=user 的消息。
+      // IM 消息不能充当该引用。请求只在内存中使用，最终标题由 appendTitle 写入。
       stream = call.stream({
         ...call.config,
         messages,
