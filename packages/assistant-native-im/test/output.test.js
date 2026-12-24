@@ -223,9 +223,6 @@ test('入队只为准确匹配的本地来源开启提示，认领沿用预览�
     const message={source:{kind:'im',form:'relay'},id:h.services.assistantNativeIm.inboxId(session.id,trigger.key)};
     const insert=(target='next-turn',input=message)=>h.handlers.get('session/event')(session,
       {type:'agent/inbox/spliced',data:{target,start:0,inserted:[input]}});
-    row.externalTransport=true;
-    insert();
-    row.externalTransport=false;
     insert('next-turn',{...message,id:'other'});
     assert.deepEqual(calls,[]);
     insert('next-step');
@@ -249,32 +246,6 @@ test('入队只为准确匹配的本地来源开启提示，认领沿用预览�
     insert();
     h.handlers.get('agent/disposed')({agent:{session}});
     assert.deepEqual(calls.at(-1),['cancel',-4]);
-    insert();
-    const changed=bot.begin(2);
-    changed.claim();
-    row.externalTransport=true;
-    await changed.end();
-    assert.deepEqual(calls.at(-1),['cancel',-5]);
-  }
-});
-
-test('external transport never borrows a direct preview client; direct delivery is unchanged',async()=>{
-  for (const [platform,service] of [['telegram','assistantTelegram'],['wecom','assistantWecom'],['discord','assistantDiscord']]) {
-    const h=host(), bot=h.connect(platform), row=h.ctx.imConnector.list()[0];
-    row.satoriId=bot.trigger.chat.bot=h.sources.get(bot.trigger.chat.source).bot=platform+':app';
-    const calls=[];
-    h.services[service]={preview:()=>calls.push('preview'),finish:()=>{calls.push('finish');return {edit:'local'};}};
-    row.externalTransport=true;
-    const external=bot.begin();
-    external.claim(); external.preview(); await external.end();
-    assert.deepEqual(calls,[]);
-    assert.equal(h.sent[0].options.referrer,undefined);
-    assert.equal(h.sent[0].text,'结论');
-    row.externalTransport=false;
-    const direct=bot.begin(1);
-    direct.claim(); direct.preview(); await direct.end();
-    assert.deepEqual(calls,['preview','finish']);
-    assert.deepEqual(h.sent[1].options.referrer,{edit:'local'});
   }
 });
 

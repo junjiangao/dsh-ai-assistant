@@ -1,6 +1,6 @@
 # DSH 接口契约（本项目实际依赖的部分，基线 0.4.0-alpha.1）
 
-> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
+> **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/native-im-architecture.md)和[安装指南](../install.md)为准。
 
 > 当前基线的源码差异见 §24。旧版行号及实测结果保留原版本标注，不代表已在 RC 上复测。
 > 正文源码行号采集自 `0.2.2-rc.1`；升到 `0.2.3-alpha.2` 时复核了 preset 新增行的插件包是否存在、两处构建的行清单是否一致（§11.1）；
@@ -732,3 +732,5 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 当前版本以 [DSH 0.4.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.1) 为准。CLI、Base、Web、IM Bundle 和标题模型库使用同一基线。旧章节记录历史版本。当前加载顺序与预设覆盖见[架构说明](../design/native-im-architecture.md)，数据兼容和恢复步骤见[跨基座迁移](../install.md#跨基座迁移)。
 
 托管会话使用可选的 `record.chat`，话题有自己的聊天键。入口准入在 `im/resolve-chat` 核对，状态与帮助在 `im/publish` 中处理元素树。IM 自动标题通过 `bindSessionTitleModel` 读取辅助槽，每次请求重新解析选项，失败保留本地标题。离线验证使用[真实加载器及存储后端](../../deploy/test/dsh-source.test.js)。
+
+本版本同步移除未合入上游的常驻无损交接实验（`resident-*`、`native-handover`、`externalTransport`）、Web 根会话接管（`adopt-root`）及上游候选补丁；本机维护统一沿用停服升级事务与私有运行时管理。

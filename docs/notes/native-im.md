@@ -77,7 +77,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 - 企业微信明确受理却未返回消息编号时，仍需人工核对。只有桥接服务响应成功或请求超时时，送达情况未知。部分送达或结果未知的分段不会自动重发。确认该段完整收到后，可用 `/delivery resolve <核对码> <段号> received` 标记已收。将 `received` 换成 `discard` 会放弃整笔终稿剩余的补发。两种操作都不会发出文件或终稿。
 - 助手终稿附件单文件上限为 10 MiB，超限请压缩或拆分。文件读取不一致或补发时内容已变化，请确认工作区文件版本并重新提交，系统不会用新内容替换原附件。
 - `/permission` 查询当前会话的 DSH 权限预设和可选名称，`/permission <预设>` 切换当前会话权限预设；已准入且可写的入口可直接切换，只读入口仅允许查询，同时遵守宿主 `im-session-commands` 的 `allow` / `admins` / `passthrough` 策略（如需进一步收紧，可在 `im-session-commands` 中配置 `allow: admins` 与 `admins` 列表）。也可在 Web 中管理。
-- 切换立即影响当前会话的沙箱和审批策略。RC2 的 `danger-full-access` 会关闭审批。以原生命令返回的名称为准，不支持旧版 `temp`、`confirm` 和 `fullaccess` 别名。
+- 切换立即影响当前会话的沙箱和审批策略。DSH 的 `danger-full-access` 会关闭审批。以原生命令返回的名称为准，不支持旧版 `temp`、`confirm` 和 `fullaccess` 别名。
 - 在「设置 → 个人助手 → 消息展示」可以按当前原生聊天/话题修改展示、使用量和输入方式；此处不修改准入、凭据或模型权限。
 - Telegram 直连机器人默认在普通消息进入 DSH 收件箱后贴 👀，并提示正在输入。完成或取消后撤销表情。机器人选项 `reaction: false` 可关闭表情，当前话题用 `/display typing off` 关闭输入提示。回合中的插话不重复提示。👀 只表示受理，不代表用户已读或任务完成。
 - 企微智能机器人默认只发终稿。用 `/display reply status` 和 `/display progress on` 在当前聊天开启排队、处理和工具进度，或将机器人选项 `streaming` 设为 `status`（状态）或 `stream`（含正文预览）。排队提示与后续回复共用原始被动回复窗口。临时预览不跨重启，终稿由 DSH 原生发布确认。

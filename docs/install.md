@@ -112,7 +112,7 @@ dsh-assistant upgrade --maintenance --plan <planId>
 
 受管服务默认设置 `DSH_TELEMETRY_DISABLED=1`，Profile 另行关闭官方 Session Log 上传。助手不默认启用跨会话工具、思考过程翻译、额外连接器或 Codex 子代理。桌面 Profile 单独管理。
 
-若旧 Profile 曾选用 `@deepseek-ai/dsh-cua-bundle`，请先备份 `package.json` 和 `cordis.patch.yml`，再确认是否继续启用电脑操作。从 RC2 起，[加载 Profile 时会迁移旧选项](notes/dsh-api-contract.md#25-030-rc2-再适配)，配置转储也可能写回原文件。只读演练请使用独立副本。
+若旧 Profile 曾选用 `@deepseek-ai/dsh-cua-bundle`，请先备份 `package.json` 和 `cordis.patch.yml`，再确认是否继续启用电脑操作。从 RC2 起，[加载 Profile 时会迁移旧选项](archive/dsh-api-contract.md#25-030-rc2-再适配)，配置转储也可能写回原文件。只读演练请使用独立副本。
 
 ## 备份与恢复
 

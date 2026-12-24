@@ -13,7 +13,7 @@
 
 ## 当前边界与入口
 
-- 以[原始上游能力对照](docs/design/upstream-alignment.md)的使用场景为验收依据，对照[当前原生架构](docs/design/native-im-architecture.md)和[等价核对](docs/design/native-im-parity.md)。核对 DSH 固定标签、实际 Profile 和受影响的调用点；按宿主核心链路默认可用实施，不以真实部署或平台联调为重构前置，不把代码证据写成实测。
+- 以[原始上游能力对照](docs/archive/upstream-alignment.md)的使用场景为验收依据，对照[当前原生架构](docs/design/native-im-architecture.md)和[等价核对](docs/design/native-im-parity.md)。核对 DSH 固定标签、实际 Profile 和受影响的调用点；按宿主核心链路默认可用实施，不以真实部署或平台联调为重构前置，不把代码证据写成实测。
 - 只有 `assistant` Profile。DSH 原生 IM 负责账号、准入、会话、命令与投递。工具权限和审批由 DSH 决定；不增加第二套通道核心、设备配对、授权或自定义审批。明确区分发送者、聊天、工作区和会话的范围，验证同一机器人下不同聊天、话题和发送者由原生托管会话隔离。
 - 修改平台先看[扩展契约](docs/notes/channel-extension-contract.md)和[接入指南](docs/notes/native-im.md)。平台只处理协议；命令通过宿主注册。不得根据最近一次聊天猜测投递目标，部分送达或结果未知时不自动重放。
 - [Profile 装配](deploy/profile-bundles.mjs)和[插件目录](deploy/plugin-catalog.json)决定加载顺序及能力范围。补丁按行 ID 覆盖，`config` 整段替换；一次性和诊断模式不得启动常驻服务。带 carrier 的宿主事件按接口使用 `{ global: true }`，清理通过 `ctx.effect` 注册。

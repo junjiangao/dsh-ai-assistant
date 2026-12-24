@@ -153,9 +153,6 @@ function observeTurns(ctx,publish,findGoal) {
   let sequence = 0;
   /** @type {Map<string,{id:string,claim:(state:Turn)=>void,cancel:()=>void}>} */
   const pending = new Map();
-  /** @param {any} trigger */
-  const external = trigger => ctx.imConnector.list().some((/** @type {any} */ row)=>
-    row.externalTransport===true && row.satoriId===trigger.chat.bot && 'im-connector:'+row.id===trigger.chat.source);
   /** @param {string} id @param {any} message @param {boolean} queued */
   function acknowledge(id,message,queued) {
     const messageId = message.id;
@@ -166,11 +163,11 @@ function observeTurns(ctx,publish,findGoal) {
     const platform = trigger.chat.bot.split(':',1)[0];
     const client = platform==='telegram' ? ctx.get('assistantTelegram') :
       platform==='wecom' ? ctx.get('assistantWecom') : undefined;
-    if (!client?.preview || external(trigger) || !currentSource(ctx,id,trigger,'final')) return;
+    if (!client?.preview || !currentSource(ctx,id,trigger,'final')) return;
     const turn = --sequence;
     /** @type {Turn|undefined} */
     let owner;
-    const canPublish = () => !external(trigger) && currentSource(ctx,id,trigger,'final') &&
+    const canPublish = () => currentSource(ctx,id,trigger,'final') &&
       (!owner || (!owner.mixed && !owner.publications.attempted()));
     /** @param {string} change */
     const show = change => {
@@ -286,7 +283,7 @@ function observeTurns(ctx,publish,findGoal) {
     state.origin ??= input;
     state.current = input;
     if (entry && entry.id===id && pending.has(message.id)) {
-      if (currentSource(ctx,id,input,'final') && !external(input)) entry.claim(state);
+      if (currentSource(ctx,id,input,'final')) entry.claim(state);
       else entry.cancel();
     }
   }, {global:true});
@@ -303,12 +300,10 @@ function observeTurns(ctx,publish,findGoal) {
       const platform = (session.meta?.bot ?? hint?.chat.bot)?.split(':',1)[0];
       const service = platform === 'telegram' ? 'assistantTelegram' : platform === 'wecom' ? 'assistantWecom'
         : platform === 'discord' ? 'assistantDiscord' : undefined;
-      // An external connector has no process-local preview handle. Never
-      // borrow one from a direct account with the same platform/app id.
       const client=service && ctx.get(service);
       const localRenderer=()=> {
         const trigger=turns.get(key)?.origin;
-        if (!client || !trigger || external(trigger)) return;
+        if (!client || !trigger) return;
         return client;
       };
       const canPublish = () => {
