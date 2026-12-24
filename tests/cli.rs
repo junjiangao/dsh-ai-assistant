@@ -3,8 +3,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[path = "cli/native_handover.rs"]
-mod native_handover;
 #[path = "cli/install_intent.rs"]
 mod install_intent;
 
@@ -3009,62 +3007,6 @@ fn retired_intake_cannot_run_as_a_maintenance_install_or_resume_as_local() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("保留恢复点"));
     assert!(f.0.join(journal).exists());
-}
-
-#[test]
-fn native_im_handover_never_recovers_as_maintenance() {
-    let f = Fixture::new("native-handover-recovery");
-    let marker = "assistant data/run/upgrade-transaction/native-handover.json";
-    for checkpoint in [
-        "",
-        r#"{"schema":1,"phase":"claiming"}"#,
-        r#"{"schema":1,"phase":"reconciliation-required"}"#,
-    ] {
-        f.file(marker, checkpoint);
-        for action in ["--recover", "--maintenance"] {
-            let out = f.cli().args(["upgrade", action]).output().unwrap();
-            assert!(!out.status.success());
-            assert!(String::from_utf8_lossy(&out.stderr).contains("原生 IM 交接记录"));
-            assert_eq!(fs::read_to_string(f.0.join(marker)).unwrap(), checkpoint);
-            assert!(!f.0.join("assistant data/run/upgrade-result.json").exists());
-        }
-    }
-}
-
-#[test]
-fn native_im_completed_transport_audit_is_not_an_upgrade_or_recovery_request() {
-    let f = Fixture::new("native-handover-audit");
-    let audit = "assistant data/run/native-handover-last.json";
-    let completed = r#"{"schema":1,"phase":"activated"}"#;
-    f.file(audit, completed);
-    assert_success(f.cli().args(["upgrade", "--recover"]).output().unwrap());
-    assert_eq!(fs::read_to_string(f.0.join(audit)).unwrap(), completed);
-    assert!(!f.0.join("assistant data/run/upgrade-result.json").exists());
-}
-
-#[test]
-fn native_im_start_gate_blocks_only_unresolved_handover() {
-    let f = Fixture::new("native-handover-admit");
-    let home = f.0.join("assistant data");
-    let admission = || {
-        f.cli()
-            .args(["__upgrade-admit", "--home"])
-            .arg(&home)
-            .output()
-            .unwrap()
-            .status
-            .code()
-    };
-
-    f.file("assistant data/run/native-handover-last.json", r#"{"schema":1,"phase":"activated"}"#);
-    assert_eq!(admission(), Some(0));
-    let marker = "assistant data/run/upgrade-transaction/native-handover.json";
-    f.file(marker, r#"{"schema":1,"phase":"reconciliation-required"}"#);
-    assert_eq!(admission(), Some(1));
-    f.file("assistant data/run/upgrade-transaction/state.json", r#"{"phase":"committed","running":true}"#);
-    assert_eq!(admission(), Some(1));
-    fs::remove_file(f.0.join(marker)).unwrap();
-    assert_eq!(admission(), Some(0));
 }
 
 #[test]

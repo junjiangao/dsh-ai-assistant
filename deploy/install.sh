@@ -132,22 +132,6 @@ run() {
   fi
 }
 
-# A local/source install must not rewrite the Profile or units underneath a
-# resident writer. A previously released SQLite lease file is not itself busy;
-# require the native-aware CLI to check its kernel lock before any sync.
-if [ "$DRY_RUN" -eq 0 ]; then
-  for name in native-writer.json native-writer.sqlite upgrade-transaction/native-handover.json; do
-    path="$ASSISTANT_HOME/run/$name"
-    if [ -e "$path" ] || [ -L "$path" ]; then
-      if ! "${DSH_ASSISTANT_UPGRADE_PROBE:-dsh-assistant}" __native-writer-admit --home "$ASSISTANT_HOME" >/dev/null 2>&1; then
-        echo "install: 无法确认原生 IM 写入者已释放，请先核对交接状态及 CLI 版本" >&2
-        exit 1
-      fi
-      break
-    fi
-  done
-fi
-
 # ── 0. 代码来源：默认同步 GitHub 到数据根内的本地缓存 ───────────────────────────
 # 缓存放在数据根里（$DSH_HOME/repo），这样单元里的 ExecStartPre 与后续升级都不依赖
 # 当初在哪份 checkout 里跑的安装；--local/--link 才用调用者自己的那一份。
@@ -598,11 +582,7 @@ const replacements = [
   ["@PNPM_BIN_DIR@", pnpmBinDir],
   ["@SERVICE_PATH_ENV@", servicePathEnv],
   ["@RECOVERY_HOME@", recoveryHome],
-  // Source-only units have no installed gate. Without a capable CLI they
-  // cannot prove even a leftover lease file is vacant.
-  ["@UNGUARDED_WRITER_LIMITS@", guarded === "1" ? "" :
-    ["native-writer.json", "native-writer.sqlite", "upgrade-transaction/native-handover.json"]
-      .map(name => "ConditionPathExists=!" + recoveryHome + "/run/" + name).join("\n")],
+  ["@UNGUARDED_WRITER_LIMITS@", ""],
   ["@RECOVERY_HOME_ARG@", execArg(recoveryHome)],
   ["@RECOVERY_CLI_ARG@", execArg(recoveryCli.replaceAll("%", "%%"))],
   ["@RECOVERY_HOME_ENV@", JSON.stringify("ASSISTANT_HOME=" + recoveryHome)],

@@ -155,7 +155,7 @@ esac`);
   assert.deepEqual(unit.filter(row=>row.startsWith('ExecStart=')),['ExecStart='+dsh+' --profile assistant']);
   for (const line of ['ExecStartPre='+repo+'/deploy/bin/identity-snapshot.sh','WorkingDirectory='+home+'/workspace',
     'Environment=DSH_HOME='+home,'Environment=ASSISTANT_HOME='+home,'Restart=on-failure']) assert.ok(unit.includes(line),line);
-  assert.match(read(join(units,'dsh-assistant.service.d/50-upgrade-gate.conf')),/__native-writer-admit/u);
+  assert.match(read(join(units,'dsh-assistant.service.d/50-upgrade-gate.conf')),/__upgrade-admit/u);
   const dump=execFileSync(dsh,['--profile','assistant','--dump-config'],{...opts,env:{...env,DSH_HOME:home}});
   const rows=yaml.load(dump,{schema:EXPRESSION_SCHEMA});
   const unique=id=>{const matches=rows.filter(row=>row.id===id);assert.equal(matches.length,1,id);return matches[0];};
@@ -184,7 +184,7 @@ esac`);
   refuse('--maintenance','--sync');
   assert.deepEqual(snapshot(),before);
   assert.equal(sha(join(out,tarball.name)),tarball.sha256);
-  for(const file of ['native-writer.json','native-writer.sqlite','upgrade-transaction','upgrade-result.json']) {
+  for(const file of ['upgrade-transaction','upgrade-result.json']) {
     assert.ok(!existsSync(join(home,'run',file)),file);
   }
   console.log('PASS: local release '+commit+' / '+tarball.sha256+'; stock DSH '+pin+

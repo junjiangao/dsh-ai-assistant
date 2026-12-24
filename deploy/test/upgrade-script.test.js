@@ -35,20 +35,6 @@ it('旧 CLI 未传 Release 标记时，提示先更新 CLI，不停服或执行�
   assert.deepEqual(box.logLines(), []);
 });
 
-it('旧 Shell 维护不因 host.pid 缺失而越过未决交接或原生写入者痕迹', () => {
-  for (const item of ['native-writer.json','native-writer.sqlite','upgrade-transaction/native-handover.json']) {
-    const box = sandbox({kind:'pnpm',version:'9.9.9',running:false});
-    mkdirSync(join(box.home,'run','upgrade-transaction'),{recursive:true});
-    rmSync(join(box.home,'run','host.pid'),{force:true});
-    writeFileSync(join(box.home,'run',item),'fixture');
-    const out=box.runExpectFailure(['--home',box.home,'--maintenance'],FAST);
-    assert.equal(out.status,1);
-    assert.match(out.stderr,/原生写入者或交接痕迹/u);
-    assert.deepEqual(box.logLines(),[]);
-    assert.ok(box.run(['--home',box.home,'--dry-run'],FAST).includes('[dry-run]'));
-  }
-});
-
 describe('pnpm 全局：正常升级与顺序', () => {
   it('版本已匹配时跳过 DSH 安装，但重装 profile、拉起并验收', () => {
     const box = sandbox({ kind: 'pnpm', version: '9.9.9', running: true, protocol: 'file' });

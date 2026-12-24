@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { admitted, matches, OWNER } from './routing.js';
-import { adoptionAvailable, adoptionChoice, adoptRoot } from './adopt-root.js';
 import { entryEditor } from './commands-settings.js';
 
 const MAX_BYTES = 4096;
@@ -10,9 +9,8 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 /** Enumerate admitted physical destinations, never arbitrary addresses supplied
  * by a browser. Do not open sessions, read history or reveal users, prompts,
  * account options, workspace paths or the notification destination.
- * An explicit owner POST can inspect the selected entry's sender lanes.
- * @param {any} ctx @param {string} [inspectId] */
-function entries(ctx,inspectId) {
+ * @param {any} ctx */
+function entries(ctx) {
   const inspect = entryEditor(ctx);
   const unique = new Map();
   for (const record of ctx.im.sessions.list({owner:OWNER})) {
@@ -31,12 +29,7 @@ function entries(ctx,inspectId) {
     const revision = digest([id,controls,preview]);
     const view = {id,revision,bot:meta.bot,chatId:chat.ref.parent?.id ?? meta.chatId,
       threadId:chat.ref.type==='thread' ? chat.ref.rootMessageId ?? chat.ref.id : undefined,controls,preview};
-    const lanes=unique.get(id)?.lanes ?? new Map();
-    if (id===inspectId && adoptionAvailable(ctx)) {
-      const choice=adoptionChoice(ctx,message,record);
-      if (choice) lanes.set(choice.id,{row:record,message,choice});
-    }
-    unique.set(id,{view,update:editor.update,lanes});
+    unique.set(id,{view,update:editor.update});
   }
   return unique;
 }
@@ -52,15 +45,6 @@ async function readUpdate(req) {
     chunks.push(part);
   }
   const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (req.method==='POST') {
-    if (typeof data?.id!=='string' || typeof data.revision!=='string' ||
-        Object.keys(data).some(key=>!['id','revision','lane','target','confirmed'].includes(key))) throw Error('format');
-    if (Object.keys(data).length===2) return data;
-    if (typeof data.lane!=='string' || !data.lane || typeof data.target!=='string' ||
-        (data.confirmed!==true && data.confirmed!=='group') ||
-        !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/u.test(data.target) || data.target.startsWith('im-')) throw Error('format');
-    return data;
-  }
   if (typeof data?.id !== 'string' || typeof data.revision !== 'string' ||
       Object.keys(data).some(key => !['id','revision','changes'].includes(key)) ||
       (data.changes !== null && (typeof data.changes !== 'object' || Array.isArray(data.changes)))) {
@@ -85,9 +69,8 @@ export function registerEntrySettings(ctx) {
           response.end(JSON.stringify(value));
         };
         if (peer?.principal?.kind !== 'owner') return send(403,{error:'需要宿主所有者权限。'});
-        const canAdopt=adoptionAvailable(ctx);
-        if (request.method !== 'GET' && request.method !== 'PUT' && !(request.method==='POST' && canAdopt)) {
-          response.setHeader('Allow',canAdopt ? 'GET, PUT, POST' : 'GET, PUT');
+        if (request.method !== 'GET' && request.method !== 'PUT') {
+          response.setHeader('Allow','GET, PUT');
           return send(405,{error:'此方法不可用。'});
         }
         let edit;
@@ -103,23 +86,12 @@ export function registerEntrySettings(ctx) {
           // Re-check live grants and revision after the body is fully received.
           // No await between the read and the atomic settings write.
           if (edit) {
-            const item = entries(ctx,request.method==='POST' ? edit.id : undefined).get(edit.id);
+            const item = entries(ctx).get(edit.id);
             if (!item) return send(404,{error:'入口已不可用，请重新载入。'});
             if (edit.revision !== item.view.revision) return send(409,{error:'入口设置已在别处更新，请重新载入。'});
-            if (request.method==='POST') {
-              if (!edit.lane) return send(200,{lanes:[...item.lanes.values()].map(lane=>lane.choice)});
-              const lane=item.lanes.get(edit.lane);
-              if (!lane || edit.confirmed!==(lane.choice.group ? 'group' : true))
-                return send(409,{error:'入口或群聊确认已失效，请刷新后重新选择。'});
-              const saved=await adoptRoot(ctx,lane,edit.target);
-              if (saved==='uncertain') return send(503,{error:'接入结果未确认。该会话已隔离个人记忆和 Web 委派。请刷新会话入口，核对发送者、角色和当前会话 ID，不要直接重试。'});
-              if (!saved)
-                return send(409,{error:'未确认接入。请重新核对入口、工作区、角色、预设、权限与空闲状态。'});
-              return send(200,{sessionId:edit.target});
-            }
             if (!item.update(edit.changes)) return send(400,{error:'当前入口不支持该设置。'});
           }
-          return send(200,{canAdopt,entries:[...entries(ctx).values()].map(item => item.view)});
+          return send(200,{entries:[...entries(ctx).values()].map(item => item.view)});
         } catch {
           return send(503,{error:'暂时无法确认消息入口设置，请重新载入核对。'});
         }

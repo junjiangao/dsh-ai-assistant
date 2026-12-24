@@ -126,20 +126,6 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "${DSH_ASSISTANT_UPGRADE_TRANSACTION:-}" ] \
   fi
 fi
 
-# 旧的直接 Shell 入口没有 Rust 实例锁，也不能证明原生写入者已
-# 释放。仅对未出现原生交接痕迹的老实例保留此路径；不按 host.pid
-# 缺失猜测两代切换空窗安全。不影响只读预检。
-require_legacy_native_absent() {
-  [ "$DRY_RUN" -eq 0 ] && [ "$NATIVE_TRANSACTION" -eq 0 ] || return 0
-  local item
-  for item in run/native-writer.json run/native-writer.sqlite run/upgrade-transaction/native-handover.json; do
-    if [ -e "$ASSISTANT_HOME/$item" ] || [ -L "$ASSISTANT_HOME/$item" ]; then
-      die "检测到原生写入者或交接痕迹，旧维护入口不能核实归属；未继续写入，请使用 Rust CLI 核对"
-    fi
-  done
-}
-require_legacy_native_absent
-
 # 从 lib 的 key<TAB>value 输出里取一个字段（缺失时给空串）。
 kv() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; found=1} END{if(!found) print ""}'; }
 
@@ -246,7 +232,6 @@ require_pid_lock_stopped() {
 }
 
 require_stopped() {
-  require_legacy_native_absent
   local stage="$1" out state
   if [ "$SYSTEMD_AVAILABLE" -eq 1 ]; then
     if ! out="$(lib unit-state --unit "$UNIT_NAME")"; then
@@ -771,7 +756,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # ── 4. 维护窗口 ──────────────────────────────────────────────────────────────
-require_legacy_native_absent
 if [ "$NATIVE_TRANSACTION" -eq 1 ]; then
   if [ -f "$REPO_ROOT/pnpm-lock.yaml" ] && [ "$PROTOCOL" = "file" ]; then
     assistant_pnpm "$REPO_ROOT" install --frozen-lockfile || die "切换前仓库依赖准备失败"

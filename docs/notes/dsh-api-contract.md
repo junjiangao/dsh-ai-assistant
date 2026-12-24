@@ -712,7 +712,7 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 - [AgentLoop](https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/core/agent-loop/src/index.ts#L168-L207) 忽略旧的声明式 `agents`，不会据其创建 Agent。Assistant 安装预检仍明确提示迁移废弃配置，避免启动成功却未恢复原工作流。创建及恢复仍走宿主 `ctx.agents`。
 - rc.2 的官方 Web Bundle 新增 `cua.patch.yml`，这不是助手增加工具。曾选用独立 `dsh-cua-bundle` 的 Profile，连配置转储时也会触发[上游迁移](https://github.com/deepseek-ai/deepseek-harness/blob/3c8592f5417a5cb74e52832ac656260f3a3b58ee/packages/boot/app-boot/src/migrate-cua.ts#L37-L82)，写回 Profile 配置并保留显式开关；生产 Profile 迁移应在备份后维护，核验请用新临时目录。
 - 飞书/Lark 的 rc.2 Git 源码调整了 Markdown 出站渲染，npm 安装仍按官方 IM Bundle 的 `~4.0.1` 解析适配器；实核的 `4.0.1` 未包含这组源码改动。源码与安装版的验收分别记录，不据此改变助手的入站内容、来源或启用门槛。
-- 固定源码的原生 IM 接管、外部 Connector、停派与回执补丁仍是[候选](../design/upstream-candidates/README.md)，不随官方 RC 生效。普通 Profile 不启用候选交接接口；跨宿主版本不作为同基座切代，`--channel-online` 保持关闭。
+- 当前不启用原生 IM 跨进程交接；跨宿主版本不作为同基座切代，`--channel-online` 保持关闭。
 
 本轮组件证据：
 

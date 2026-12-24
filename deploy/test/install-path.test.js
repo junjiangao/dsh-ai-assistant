@@ -130,10 +130,6 @@ function runInstallInSandbox(options) {
       assert.equal(result.status, 0, result.stderr);
       const unitDir = dirname(unitPath);
       assert.ok(!unitText.includes('@UNGUARDED_WRITER_LIMITS@'));
-      for (const marker of ['native-writer.json','native-writer.sqlite','upgrade-transaction/native-handover.json']) {
-        assert.equal(unitText.includes('ConditionPathExists=!' + assistantHome + '/run/' + marker),
-          Boolean(options.oldCli || options.oldController));
-      }
       if (options.oldCli || options.oldController) {
         assert.ok(!existsSync(join(unitDir, 'dsh-assistant-reconcile.service')));
         assert.ok(!existsSync(join(unitDir, 'dsh-assistant.service.d/50-upgrade-gate.conf')));
@@ -144,7 +140,7 @@ function runInstallInSandbox(options) {
         assert.ok(recover.includes('Environment="ASSISTANT_HOME=' + assistantHome + '"'));
         assert.ok(readFileSync(join(unitDir, 'dsh-assistant-reconcile-boot.service'), 'utf8').includes('After=dsh-assistant.service'));
         const gate = readFileSync(join(unitDir,'dsh-assistant.service.d/50-upgrade-gate.conf'),'utf8');
-        assert.ok(gate.includes('__upgrade-admit') && gate.includes('__native-writer-admit'));
+        assert.ok(gate.includes('__upgrade-admit'));
       }
     }
     const envLine = unitText.split('\n').find((line) => line.startsWith('Environment=PATH=') || line.startsWith('Environment="PATH='));
@@ -168,15 +164,6 @@ function runInstallInSandbox(options) {
 }
 
 describe('deploy/install.sh：systemd 服务 PATH 继承与净化', () => {
-  installTest('旧协议 CLI 不能在原生写入归属未知时安装或替换 Profile', () => {
-    for (const nativeEvidence of ['native-writer.json','native-writer.sqlite','upgrade-transaction/native-handover.json']) {
-      const result = runInstallInSandbox({userPath: [],nativeEvidence});
-      assert.notEqual(result.status,0);
-      assert.match(result.stderr,/原生 IM 写入者/u);
-      assert.equal(result.hasProfile,false);
-      assert.equal(result.unitText,'');
-    }
-  });
   installTest('旧 CLI 仍可以装主单元，不安装无法执行的门控', () => {
     assert.equal(runInstallInSandbox({userPath: [], oldCli: true}).status, 0);
   });

@@ -172,11 +172,9 @@ test('private Telegram service messages update exact topic IDs for admitted user
   assert.equal(state.creates.length,1);
 });
 
-test('settings.section → 消息展示：按需加载 Telegram 私聊话题和可选的 Web 根会话接入，提交当前入口而非任意聊天 ID',async t=>{
+test('settings.section → 消息展示：按需加载 Telegram 私聊话题，提交当前入口而非任意聊天 ID',async t=>{
   const {request,state,im}=await setup(t);
   const requests=[];
-  const edits=[];
-  let canAdopt=false;
   const fetch=async(url,options={})=>{
     if(url==='/assistant-settings/agent') return Response.json({capabilities:{channels:true},
       roles:[{id:'default'}],workspaces:{default:'/mock'},bindings:[
@@ -184,14 +182,9 @@ test('settings.section → 消息展示：按需加载 Telegram 私聊话题和�
         {roleId:'other',channel:'telegram',account:'101',chatId:'41',mode:'default'}
       ]});
     if(url==='/assistant-settings/entries') {
-      if (options.method!=='POST') return Response.json({canAdopt,entries:[
+      return Response.json({entries:[
         {id:'entry',revision:'revision',bot:'telegram:101',chatId:'42',threadId:'5',controls:[]}
       ]});
-      const edit=JSON.parse(options.body);
-      edits.push(edit);
-      return Response.json(edit.target ? {sessionId:edit.target} : {
-        lanes:[{id:'lane',sender:'123',role:'default',previous:'im-original',group:true}]
-      });
     }
     assert.equal(url,'/assistant-settings/telegram-topics');
     const edit=options.body && JSON.parse(options.body);
@@ -254,27 +247,4 @@ test('settings.section → 消息展示：按需加载 Telegram 私聊话题和�
   assert.equal(field('话题名称').props.value,'');
   assert.ok(find(render(topics),el=>el==='讨论 · 话题 ID 91'));
   assert.match(await im('list'),/尚无/u);
-
-  const view=()=>find(render(entry),el=>el.type?.name==='AdoptRoot');
-  assert.equal(view(),undefined);
-  canAdopt=true;
-  find(render(entry),el=>el.type==='button' && el.children.includes('重新载入')).props.onClick();
-  await tick();
-  const adopt=()=>render(view().type,view().props);
-  assert.deepEqual(edits,[]);
-  adopt().props.onToggle({currentTarget:{open:true}});
-  await tick();
-  assert.deepEqual(edits,[{id:'entry',revision:'revision'}]);
-  const control=label=>find(adopt(),el=>el.props?.label===label).props.control;
-  const submit=()=>find(adopt(),el=>el.type==='button' && el.children.includes('接入原会话'));
-  control('选择发送者、角色和当前会话').props.onChange({target:{value:'lane'}});
-  control('Web 根会话 ID').props.onChange({target:{value:' session-existing '}});
-  assert.ok(find(adopt(),el=>typeof el==='string' && el.includes('回复对群内成员可见')));
-  assert.equal(submit().props.disabled,true);
-  find(adopt(),el=>el.props?.type==='checkbox').props.onChange({target:{checked:true}});
-  assert.equal(submit().props.disabled,false);
-  submit().props.onClick();
-  await tick();
-  assert.deepEqual(edits[1],{id:'entry',revision:'revision',lane:'lane',target:'session-existing',confirmed:'group'});
-  assert.ok(find(adopt(),el=>typeof el==='string' && el.includes('已接入原会话 session-existing')));
 });

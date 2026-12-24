@@ -97,10 +97,6 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?).map(|allow| if allow { 0 } else { 1 }),
-        Some("__native-writer-admit") if args.len() == 3 && args[1] == "--home" && !args[2].is_empty() => {
-            upgrade_transaction::admit_native_writer(Path::new(&args[2])).map(|()| 0)
-        }
-        Some("__native-handover") => upgrade_transaction::native_handover::run(&args[1..]).map(|()| 0),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
         Some("__upgrade-commit") => upgrade_transaction::commit(&args[1..]).map(|()| 0),

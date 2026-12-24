@@ -435,7 +435,7 @@ test('an online handover cannot be requested as implicit maintenance or recover 
   f.plan={...plan};
   const journal=f.file('upgrade-transaction');
   mkdirSync(journal,{recursive:true});
-  writeFileSync(join(journal,'native-handover.json'),JSON.stringify({schema:1,phase:'claiming'}));
+  writeFileSync(join(journal,'checkpoint.json'),JSON.stringify({schema:1,phase:'maintenance'}));
   assert.match(await f.run(),/已有待处理升级/);
   assert.equal(f.started,undefined);
   assert.equal(f.calls.some(c=>c.file==='systemd-run'),false);

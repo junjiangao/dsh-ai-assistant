@@ -1,6 +1,6 @@
-//! Real upgrade/sync/recover commands. The isolated deployment script leaves
-//! a cooperative writer marker at a phase boundary; no systemd, external Git,
-//! package installation or real process interruption is used.
+//! Real upgrade/sync/recover commands. The isolated deployment script pauses
+//! at a phase boundary via a temporary manifest mismatch; no systemd, external
+//! Git, package installation or real process interruption is used.
 use super::{assert_success, git_stdout, init_git, read_upgrade_result, write_executable, Fixture};
 use serde_json::Value;
 use std::fs;
@@ -15,7 +15,6 @@ fn upgrade(stop: &str) -> Fixture {
     f.file("assistant data/repo/old-source", "old");
     f.file("assistant data/profiles/assistant/package.json", "previous");
     f.file("assistant data/run/upgrade-result.json", r#"{"effectiveAppCommit":"known-old"}"#);
-    f.file("assistant data/run/native-handover-last.json", r#"{"schema":1,"phase":"activated"}"#);
     f.file("remote/deploy/install.sh", "");
     f.file("remote/deploy/bin/doctor.sh", "");
     f.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.4';\n");
@@ -32,8 +31,11 @@ if [ "$STOP" = runtime ]; then
 fi
 if [ "$STOP" = committed ]; then
   "$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.4
+  printf 'paused' > "$ASSISTANT_HOME/profiles/assistant/package.json"
 fi
-printf '{}' > "$ASSISTANT_HOME/run/native-writer.json"
+if [ "$STOP" = protected ]; then
+  printf 'paused' > "$ASSISTANT_HOME/run/upgrade-transaction/previous-profile/package.json"
+fi
 "#);
     init_git(&f.0.join("remote"));
     write_executable(&f, "bin/dsh", "#!/bin/sh\necho 0.3.0-rc.4\n");
@@ -42,11 +44,10 @@ printf '{}' > "$ASSISTANT_HOME/run/native-writer.json"
         .args(["upgrade", "--maintenance", "--sync", "--no-systemd", "--channel", "dev", "--ref", "master", "--repo-url"])
         .arg(f.0.join("remote")).output().unwrap();
     assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("受管安装意图"));
     if stop == "runtime" {
-        assert!(String::from_utf8_lossy(&output.stderr).contains("受管安装意图"));
         return f;
     }
-    assert!(String::from_utf8_lossy(&output.stderr).contains("原生 IM"));
     let home = f.0.join("assistant data");
     let journal = home.join("run/upgrade-transaction");
     let state = read(&journal.join("state.json"));
@@ -61,8 +62,11 @@ printf '{}' > "$ASSISTANT_HOME/run/native-writer.json"
     assert!(intent.get("writer").is_none());
     assert!(!f.cli().args(["upgrade", "--recover"]).output().unwrap().status.success());
     assert_eq!(read_upgrade_result(&f)["effectiveAppCommit"], "known-old");
-    assert!(home.join("run/native-writer.json").exists());
-    fs::remove_file(home.join("run/native-writer.json")).unwrap();
+    if stop == "committed" {
+        fs::write(home.join("profiles/assistant/package.json"), "new").unwrap();
+    } else if stop == "protected" {
+        fs::write(journal.join("previous-profile/package.json"), "previous").unwrap();
+    }
     f
 }
 

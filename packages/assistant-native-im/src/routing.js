@@ -310,7 +310,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
         target.meta.bot === message.chat.bot && target.meta.senderId === message.sender.id &&
         (target.meta.chatType === 'direct' ? target.meta.chatId === message.chat.ref.parent.id
           : target.meta.chatType === 'thread' && target.meta.parentChatId === message.chat.ref.parent.id);
-      if ((target?.adoptedRoot && !matches(target,message)) || !sameDirect || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
+      if (!sameDirect || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
           target.composition.cwd !== current.composition.cwd || target.meta.sourcePolicy !== current.meta.sourcePolicy)
         return error('只可接回同一私聊本人且角色、工作区一致的会话。');
     } else {
@@ -405,16 +405,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       let row = sessions.of(call.agent.session.id);
       const seen = new Set();
       while (row && !seen.has(row.sessionId)) {
-        if (row.adoptedRoot && row.adoptedRoot.id === row.sessionId) {
-          const mask=row.composition.restrict;
-          if ((mask?.allow && !mask.allow.includes(call.name)) || mask?.deny?.includes(call.name))
-            return '此入口未开放该工具。';
-          if (!call.name.startsWith('im_')) return;
-          const trigger = ctx.get('assistantNativeIm')?.currentTrigger(row.sessionId);
-          if (call.agent.session.id !== row.sessionId || !trigger || !matches(row,trigger) ||
-              receiptScope(trigger) !== row.meta.scopeKey || !admitted(ctx,trigger)?.writable)
-            return '此工具要求当前入口本人实际发起的 IM 回合。';
-        }
         if (readTools.has(call.name) && row.owner === OWNER && threadedPlatform(row.meta.bot) &&
             row.chat && ctx.im.chat(row.chat)?.ref?.type !== 'thread')
           return '未确认当前话题，不能读取其他消息或附件。请使用本次输入中的内容。';
@@ -583,19 +573,5 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       row.meta.sourcePolicy===digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]))?.meta.scopeKey;
   }
 
-  /** Read the currently selected sender lane exactly as select() does, without switching it.
-   * @param {any} message */
-  function adoptionLane(message) {
-    const source=admitted(ctx,message);
-    const row=lane(message)[0];
-    if (!guarded || !row || !source?.writable || row.chat !== message.chat.key ||
-        row.output !== 'assistant-final' || source.dispatch.output !== row.output || row.meta.scopeKey !== receiptScope(message) ||
-        row.meta.scopeKey !== scopeKey(message,row.meta.roleId,row.composition.cwd) ||
-        !isDeepStrictEqual(row.composition.restrict,restrictReaders(message,source.dispatch.restrict)) ||
-        busy(row.sessionId) || hasUnsettled?.(row.sessionId)) return;
-    const role=roles().routing.roles.get(row.meta.roleId);
-    if (role && (!role.presetLocked || role.preset === row.composition.agentPreset)) return row;
-  }
-  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer,adoptionLane,
-    adoptionGuard:()=>guarded,adoptionBusy:(/** @type {string} */ id)=>busy(id) || !!hasUnsettled?.(id)};
+  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer};
 }

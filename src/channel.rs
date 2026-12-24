@@ -73,32 +73,8 @@ impl ReleaseBundle {
     // install_release_tarball records this binding after the archive check.
     fn source_binding(&self, dir: &Path) -> Result<Value, String> {
         let meta = fs::metadata(dir).map_err(|e| e.to_string())?;
-        // Only bytes present in the directory just extracted from the
-        // verified archive can establish this optional image. Neither the
-        // stock CLI entry nor a later copy into the Profile qualifies.
-        let root = dir.canonicalize().map_err(|e| e.to_string())?;
-        let image_file = |name: &str| -> Result<Option<String>, String> {
-            let path = root.join("deploy/resident").join(name);
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-                && path.canonicalize().as_deref().ok() == Some(path.as_path())
-            {
-                return sha256_file(&path).map(Some);
-            }
-            Ok(None)
-        };
         Ok(json!({"dev":meta.dev(), "ino":meta.ino(), "tag":self.version,
-            "commit":self.commit, "sha256":self.tarball_sha256, "pin":self.dsh_baseline,
-            "entrySha256":image_file("entry.mjs")?, "build":image_file("host.mjs")?}))
-    }
-
-    pub(crate) fn resident_image(&self, dir: &Path) -> Result<(Value, &Value), String> {
-        let missing = "已验证归档缺少常驻引导或宿主镜像";
-        let seal = self.extracted.as_ref().ok_or(missing)?;
-        let inputs = self.verified_inputs(dir)?.ok_or(missing)?;
-        let entry = seal["entrySha256"].as_str().ok_or(missing)?;
-        let build = seal["build"].as_str().ok_or(missing)?;
-        Ok((json!({"schema":1,"entrySha256":entry,"build":build,"dsh":self.dsh_baseline,
-            "assistant":format!("release:{}@sha256:{}",self.version,self.tarball_sha256)}), inputs))
+            "commit":self.commit, "sha256":self.tarball_sha256, "pin":self.dsh_baseline}))
     }
 
     pub(crate) fn verified_inputs(&self, dir: &Path) -> Result<Option<&Value>, String> {

@@ -11,12 +11,10 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub mod native_handover;
 mod install_intent;
 pub(crate) mod release_inputs;
 
 const TRANSACTION_ENV: &str = "DSH_ASSISTANT_UPGRADE_TRANSACTION";
-const NATIVE_HANDOVER: &str = "native-handover.json";
 const PROFILE: &str = "profiles/assistant";
 /// Linux/macOS/BSD 的 EXDEV：rename 跨文件系统。冷重建遇到它必须报错，不能退化成"删了再装"。
 const EXDEV: i32 = 18;
@@ -49,12 +47,6 @@ impl UpgradeLock {
         Self::lock(home, false, false)
     }
 
-    // A resident process must not inherit the installation lock. Otherwise
-    // a healthy long-lived supervisor would outlive and block its controller.
-    fn for_handover(home: &Path) -> Result<Self, String> {
-        Self::lock(home, false, false)
-    }
-
     fn lock(home: &Path, wait: bool, inherit: bool) -> Result<Self, String> {
         let run_dir = home.join("run");
         fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
@@ -83,25 +75,18 @@ impl UpgradeLock {
         Ok(Self { home, journal, _lock: lock, inherited: inherit })
     }
 
-    /// host.pid is normally enough, but is vacant between two native owners.
     /// Keep the upgrade lock for the whole backup / restore, without recovery.
     pub fn for_offline_data(home: &Path) -> Result<Self, String> {
-        let guard = Self::acquire(home, false)?;
-        native_handover::require_maintenance(&guard.journal)?;
-        Ok(guard)
+        Self::acquire(home, false)
     }
 
     pub fn for_install(home: &Path) -> Result<Self, String> {
-        admit_native_writer(home)?;
-        // Repeat writer admission under the lock: a handover can complete
-        // between the read-only check and acquire, leaving a live owner.
         let guard = Self::acquire(home, false)?;
         require_clear_transaction(&guard.home)?;
         Ok(guard)
     }
 
     pub fn recover_if_pending(&self, repo: Option<&Path>) -> Result<(), String> {
-        native_handover::require_maintenance(&self.journal)?;
         if !present(&self.journal)? {
             return Ok(());
         }
@@ -209,14 +194,7 @@ fn start_permit(journal: &Path) -> Result<PathBuf, String> {
     Ok(journal.join(format!("allow-start-{}", boot.trim())))
 }
 
-// A separate entry point makes a protocol-1 CLI without native writer
-// checks reject the request instead of silently accepting an unknown flag.
-pub fn admit_native_writer(home: &Path) -> Result<(), String> {
-    native_handover::require_maintenance(&home.join("run/upgrade-transaction"))
-}
-
 pub fn require_clear_transaction(home: &Path) -> Result<(), String> {
-    admit_native_writer(home)?;
     let journal = home.join("run/upgrade-transaction");
     if present(&journal)? && fs::read_dir(&journal)
         .map_err(|e| format!("无法核对待恢复的升级：{e}"))?.next().is_some()
@@ -229,8 +207,7 @@ pub fn require_clear_transaction(home: &Path) -> Result<(), String> {
 // Called by the installed systemd ExecCondition, not by normal health checks.
 pub fn admit(home: &Path) -> Result<bool, String> {
     let journal = home.join("run/upgrade-transaction");
-    // The maintenance journal and boot permit do not prove native store ownership.
-    if native_handover::require_maintenance(&journal).is_err() || present(&journal.join("operator-stop"))? {
+    if present(&journal.join("operator-stop"))? {
         return Ok(false);
     }
     let record = read_journal(&journal)?;
@@ -258,7 +235,6 @@ fn live_start_permit(journal: &Path) -> Result<bool, String> {
 }
 
 fn authorized_start(journal: &Path) -> Result<(), String> {
-    native_handover::require_maintenance(journal)?;
     let home = journal.parent().and_then(Path::parent).ok_or("升级日志目录缺少数据根")?;
     install_intent::verify_start(home, journal, read_journal(journal)?.as_ref())?;
     if present(&journal.join("operator-stop"))? { return Err("升级期间已请求停服，不会自动启动".into()); }
@@ -285,11 +261,7 @@ impl Candidate<'_> {
 
     pub fn bind_install(&mut self, release: Option<&channel::ReleaseBundle>, expected: Option<&Value>) -> Result<(), String> {
         self.intent = Value::Null;
-        let mut intent = install_intent::capture(&self.guard.home, &self.dir.join("repo"), release, expected)?;
-        if release.is_some() && !self.guard.inherited {
-            intent["preparedProfile"] = release_inputs::prepare(self, &intent)?;
-        }
-        self.intent = intent;
+        self.intent = install_intent::capture(&self.guard.home, &self.dir.join("repo"), release, expected)?;
         Ok(())
     }
 }
@@ -395,11 +367,9 @@ pub fn run(
     write_journal_file(&journal, "request", &request)?;
     sync_directory(journal.parent().ok_or("升级日志目录缺少父路径")?)?;
     let arm = if args.iter().any(|arg| arg == "--no-systemd") { Ok(()) } else { arm_recovery(&home) };
-    let outcome = arm.and_then(|()| native_handover::require_maintenance(&journal))
+    let outcome = arm
         .and_then(|()| install_intent::verify(&home, &journal, None))
         .and_then(|()| exit_status(script.env(TRANSACTION_ENV, &journal).status(), "deploy/upgrade.sh"));
-    // A native marker appearing during a script never permits maintenance rollback.
-    native_handover::require_maintenance(&journal)?;
     // 提交标记、冷重建记录、checkpoint 记下的"上次已确立的生效 commit"都要在事务目录
     // 被清掉之前读出来：升级结果里必须能看出 "repo 同步到了哪个 commit" 与
     // "Profile 实际生效的是哪个 commit"。
@@ -1514,11 +1484,9 @@ fn restore(snapshot: &Path, target: &Path, journal: &Path, label: &str) -> Resul
 }
 
 fn journal_path() -> Result<PathBuf, String> {
-    let journal = env::var_os(TRANSACTION_ENV)
+    env::var_os(TRANSACTION_ENV)
         .map(PathBuf::from)
-        .ok_or("不在 Rust 升级事务中")?;
-    native_handover::require_maintenance(&journal)?;
-    Ok(journal)
+        .ok_or_else(|| "不在 Rust 升级事务中".into())
 }
 
 fn read_journal(dir: &Path) -> Result<Option<Value>, String> {
@@ -1616,7 +1584,6 @@ fn remove_generation(releases: &Path, repo: &Path) -> Result<(), String> {
 }
 
 fn remove_journal(dir: &Path) -> Result<(), String> {
-    native_handover::require_maintenance(dir)?;
     let home = dir.parent().and_then(Path::parent).ok_or("升级日志目录缺少数据根")?;
     let record = read_journal(dir)?;
     let request = read_journal_file(dir, "request")?;

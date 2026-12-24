@@ -19,7 +19,7 @@ export function apply(ctx) {
   function webParent(id) {
     const snapshot=roles.workspaces.get(id);
     const sessions=ctx.get('im')?.sessions;
-    return !!snapshot && !snapshot.imRoot && !id.startsWith('im-') && !sessions?.of(id) && !sessions?.wasAdopted?.(id);
+    return !!snapshot && !snapshot.imRoot && !id.startsWith('im-') && !sessions?.of(id);
   }
   const tasks=createTasks({
     ctx,dir,logger:ctx.logger,timeoutMs:()=>roles.settings.read().taskTimeoutMs,

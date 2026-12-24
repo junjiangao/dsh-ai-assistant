@@ -46,7 +46,7 @@ pnpm 10 的共享全局项目和 pnpm 11/12 的独立安装代次都通过 shim 
 
 内部非继承锁的 [Release 暂存](../../src/upgrade_transaction/release_inputs.rs) 仅对同基座、无版本锁的标准 `file:` 组合生成 `profile-input/package.json`：沿用原核心或完整组合，由正式 `profile-bundles.mjs` 指向本次候选并复核，`preparedProfile` 只记录组合、清单与两层用户补丁摘要。它不拷贝用户补丁、不安装依赖、不启动 DSH，也不产生可切换的宿主入口或升级成功回执。可用 `cargo test --locked --offline --bin dsh-assistant -- release_inputs::` 验证真实归档与清单准备；`cargo test --locked --offline --test cli -- release_inputs_follow` 覆盖 `upgrade --to`，部署脚本和 DSH 版本查询使用本地替身。
 
-[原生交接](native-im-handover.md)的未决标记只记录最近核实的阶段和写入者证据。恢复时，代次同名但租约文件、PID 或本次持有凭据不符，只能报告归属不明。即使完全相符，也不证明全部入口已放行或安装生效。交接审计不代替上述安装意图；当前没有连接常驻监督进程并协调安装、开闸与故障恢复的生产协议。
+当前没有连接常驻监督进程并协调跨进程开闸的生产协议，所有维护升级均采用明确停服窗口。
 
 **单锁安装交接试验（仅离线）**：Linux 上运行 `cargo test --locked --offline --bin dsh-assistant -- native_handover::installed --test-threads=1`，需 Node 24、Git 和 sha256sum。Rust 在临时数据根持同一把升级锁准备两份不同的本地 Git 提交和最小 Profile，通过继承管道接收 Node 监督进程的检查点。监督进程不能提供安装路径或指令；Rust 只在持久化本地意图、核实交接阶段和写租约空缺后切换源码指针与 Profile。入口加载前校验 Node 实际读取的 ESM 源码 SHA；开闸和回执时再核对目录身份、提交、清单、入口及写租约。候选在开闸前未就绪则恢复原目录并以新代次重新认领；首条回执丢失保留原代，换指针后回执丢失则不认领新代，开闸回执丢失保留候选，三者都留下阻断标记，不自动重试。
 
@@ -102,7 +102,7 @@ DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/bl
 
 终态只保留已关联的 Rust 状态、`effectiveAssistant`（缺少时可取 `effectiveAppCommit`）、`effectiveGenerationId`（如存在）和 `toDshVersion` 的有效值。原会话的 `/upgrade status` 可查看这次操作生效的版本；即使后续本机操作覆盖全局结果，也不把它混同于这次操作。显示的是事务当时的记录，不是主机当前版本探测，未核实的字段不展示。
 
-原生 IM 没有可验证的[新旧进程交接](native-im-handover.md)，插件重载不能替代升级事务。CLI 对 `--channel-online` 在准备候选和停服之前返回非零，`target-plan` 中为 `executable: false`、`reason: "native_im_handover_unsupported"`，不会改走停机操作。旧在线交接事务需用原版本完成。
+原生 IM 当前没有无损在线交接，插件重载不能替代升级事务。CLI 对 `--channel-online` 在准备候选和停服之前返回非零，`target-plan` 中为 `executable: false`、`reason: "native_im_handover_unsupported"`，不会改走停机操作。
 
 ## 服务健康、日志与生命周期
 

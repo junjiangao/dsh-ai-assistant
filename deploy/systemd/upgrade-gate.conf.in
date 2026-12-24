@@ -1,5 +1,2 @@
 [Service]
-# A live cooperative writer can outlast the transaction directory. Older
-# protocol-1 CLIs do not know __native-writer-admit and must fail closed only
-# when there is native evidence. Keep the maintenance protocol for rollback.
-ExecCondition=/bin/sh -c 'for name in native-writer.json native-writer.sqlite upgrade-transaction/native-handover.json; do p="$$1/run/$$name"; if test -e "$$p" || test -L "$$p"; then "$$2" __native-writer-admit --home "$$1" || exit 1; break; fi; done; test ! -d "$$1/run/upgrade-transaction" || exec "$$2" __upgrade-admit --home "$$1"' upgrade-gate @RECOVERY_HOME_ARG@ @RECOVERY_CLI_ARG@
+ExecCondition=/bin/sh -c 'test ! -d "$$1/run/upgrade-transaction" || exec "$$2" __upgrade-admit --home "$$1"' upgrade-gate @RECOVERY_HOME_ARG@ @RECOVERY_CLI_ARG@

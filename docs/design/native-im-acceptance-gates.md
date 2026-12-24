@@ -26,7 +26,6 @@
 
 [组合试验](../../deploy/test/native-handover-combined.test.js)需指定本次构建的 `DSH_NATIVE_HANDOVER_TEST_RUST`，跳过不算通过。[交接状态](../../src/upgrade_transaction/native_handover.rs)的 `activated` 不等于[安装事务](../../src/upgrade_transaction.rs)的 `committed`。另验安装目标、恢复后的实际版本和原聊天的升级通知，不能拿停机维护替代在线交接。
 
-每次记录：源码与构建标识、Profile 和补丁、覆盖的平台及消息类型、用例与结果、替身和跳过项。只保留脱敏关联信息。当前能力边界见[交接说明](native-im-handover.md)和[功能对照](native-im-parity.md)。
+每次记录：源码与构建标识、Profile 和补丁、覆盖的平台及消息类型、用例与结果、替身和跳过项。只保留脱敏关联信息。当前能力边界见[功能对照](native-im-parity.md)。
 
 [scenarios]: https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/upstream-alignment.md#L27-L40
-[transfer]: https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/reliable-upgrade-and-messaging.md#L19-L25
