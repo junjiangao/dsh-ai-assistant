@@ -163,13 +163,14 @@ export function normalizeUpdate(update, self) {
   const forwarded = forwardFromOf(message);
   const reply = message.reply_to_message;
   const quote = quotedTextOf(message);
+  const parent={id:chatId,type:direct ? 'direct' : 'group',name:message.chat.title};
+  const chat=thread ? {id:chatId+'#'+thread,type:'thread',parent,rootMessageId:thread} : parent;
   return {
-    id, eventId:id, chat:{ id:chatId, type:direct ? 'direct' : 'group', name:message.chat.title },
-    ...(thread ? {thread:{id:thread}} : {}),
+    id, eventId:id, chat,
     sender:{id:String(message.from.id), name:displayNameOf(message.from)},
     text:forwarded ? '转发自 ' + forwarded + '：\n' + text : text, mentionsSelf,
     ...(reply?.message_id ? {quote:{id:telegramMessageId(chatId,reply.message_id), text:quote}} : {}),
     ...(message.date ? {time:message.date * 1000} : {}),
-    referrer:{chat:chatId,message:id,thread}, attachments
+    referrer:{chat:chatId,message:id}, attachments
   };
 }

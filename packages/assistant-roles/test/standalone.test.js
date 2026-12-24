@@ -29,7 +29,7 @@ test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑�
   const cwd=join(dshHome,'workspace'),id='im-abc';
   mkdirSync(join(cwd,'review'),{recursive:true});
   const session={id,header:{cwd,agentPreset:'standard'}},agent={id,session};
-  const record={owner:'dispatcher',sessionId:id,bindings:[{chat:'chat',home:true}],composition:{cwd,agentPreset:'standard'}};
+  const record={owner:'dispatcher',sessionId:id,chat:'chat',composition:{cwd,agentPreset:'standard'}};
   const creates=[],selected=[],disposers=[];
   let command,section;
   const services={
@@ -60,7 +60,7 @@ test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑�
   services.agentPresets.select=async()=>{throw Object.assign(new Error('locked'),{code:'agent-preset/locked'});};
   assert.match((await run(' reset')).text,/锁定.*Web/u);
   assert.match(section.text({session}),/核对后再执行/u);
-  record.bindings.push({chat:'other'});
+  record.chat=undefined;
   assert.equal((await run(' use review')).kind,'error');
   assert.deepEqual(selected,['ops']);
   assert.equal(creates.length,1);

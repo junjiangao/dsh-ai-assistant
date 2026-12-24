@@ -85,7 +85,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
             row.enabled && ['telegram','discord'].includes(row.platform) && row.satoriId===origin.chat.bot);
           const content = supportsButtons ? cardContent(id,prompt,questions) : prompt;
           const reply = await ctx.im.send(origin.chat.key, content, {
-            session:sessionId, quote:origin.key, thread:origin.thread?.id, operationId:'assistant-im-interaction:' + id,
+            session:sessionId, quote:origin.key, operationId:'assistant-im-interaction:' + id,
             ...(signal ? {signal} : {})
           });
           // A side-effect may be visible even if its receipt failed; fail closed unless verified sent.
@@ -95,9 +95,11 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
           if (questions && timedCall && file) {
             const route = {
               key:origin.key,
-              chat:{source:origin.chat.source,key:origin.chat.key,bot:origin.chat.bot,ref:{id:origin.chat.ref.id}},
-              sender:{id:origin.sender.id},
-              ...(origin.thread?.id ? {thread:{id:origin.thread.id}} : {})
+              chat:{source:origin.chat.source,key:origin.chat.key,bot:origin.chat.bot,ref:{id:origin.chat.ref.id,type:origin.chat.ref.type,
+                  ...(origin.chat.ref.parent ? {parent:origin.chat.ref.parent} : {}),
+                  ...(origin.chat.ref.rootMessageId ? {rootMessageId:origin.chat.ref.rootMessageId} : {})},
+                ...(origin.chat.parent ? {parent:origin.chat.parent} : {}),...(origin.chat.rootMessage ? {rootMessage:origin.chat.rootMessage} : {})},
+              sender:{id:origin.sender.id}
             };
             // Store just the origin + answer schema; DSH owns the actual question/late-answer projection.
             const schema = questions.map(q => ({id:q.id,question:'',multiSelect:!!q.multiSelect,
@@ -150,7 +152,7 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     const p=pending.get(id);
     if (!p?.announced || !p.card || event.session!==p.sessionId || event.message?.key!==p.card ||
         event.chat?.source!==p.origin.chat.source || !sameOrigin({
-          chat:event.chat, thread:event.message?.thread ?? event.raw?.referrer?.thread, sender:event.user
+          chat:event.chat, sender:event.user
         },p.origin) || !canNotify(p.sessionId,p.origin)) return;
     const value=choice==='skip' ? skipAnswer(p) :
       p.questions===undefined ? (choice==='1' ? 'allowed-once' : undefined) : parseAnswers(p.questions,choice);
@@ -259,7 +261,7 @@ function cardContent(id,prompt,questions) {
 /** @param {any} message @param {any} origin */
 function sameOrigin(message, origin) {
   return message.chat?.key === origin.chat.key && message.chat?.bot === origin.chat.bot &&
-    message.thread?.id === origin.thread?.id && message.sender?.id === origin.sender.id;
+    message.sender?.id === origin.sender.id;
 }
 
 /** @param {string} id @param {Question[]} questions */

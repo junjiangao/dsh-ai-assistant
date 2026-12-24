@@ -171,6 +171,23 @@ pub struct PrepareOutcome {
     pub report: Value,
 }
 
+/// Rejects evidence written for a different source or target DSH version.
+pub(crate) fn validate_compatibility_evidence(
+    evidence: Option<&Value>,
+    from_dsh: Option<&str>,
+    to_dsh: &str,
+) -> Result<(), String> {
+    let Some(evidence) = evidence else { return Ok(()); };
+    let expected_from = from_dsh.map_or(Value::Null, |version| json!(version));
+    if !evidence.is_object()
+        || evidence.get("fromDsh") != Some(&expected_from)
+        || evidence["toDsh"].as_str() != Some(to_dsh)
+    {
+        return Err("兼容性证据的 fromDsh/toDsh 与当前源版本或目标版本不一致".into());
+    }
+    Ok(())
+}
+
 /// Executes online preparation (P2): creates immutable artifact, private runtime, movable candidate
 /// Profile, generation manifest, and bound `staging/<planId>/plan.json`.
 pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
@@ -214,6 +231,12 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
                         .map(str::to_owned)
                 })
         });
+
+    validate_compatibility_evidence(
+        req.compatibility_evidence.as_ref(),
+        from_dsh.as_deref(),
+        &target_dsh,
+    )?;
 
     // Strict --no-upgrade-dsh gate (Section 5.1): reject even if target DSH is already cached!
     if req.no_upgrade_dsh {

@@ -1,4 +1,4 @@
-# DSH 接口契约（本项目实际依赖的部分，基线 0.3.0-rc.4）
+# DSH 接口契约（本项目实际依赖的部分，基线 0.4.0-alpha.1）
 
 > **历史设计，非当前使用说明。** 下文保留当时的接口、命令和决策背景。当前版本以[原生 DSH 架构](../design/upstream-alignment.md)和[安装指南](../install.md)为准。
 
@@ -723,6 +723,12 @@ Telegram 用 `setMessageReaction`，企业微信暂无等价接口。
 
 ## 26. 0.3.0-rc.4 依赖更新
 
-安装和升级锁定 [DSH RC4](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3)。CLI、Web、Base 和 Profile 的 IM Bundle 使用同一版本。按该标签重新生成两个标准预设后，仅来源版本注释变化。
+历史版本曾锁定 [DSH RC4](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3)。CLI、Web、Base 和 Profile 的 IM Bundle 使用同一版本。按该标签重新生成两个标准预设后，仅来源版本注释变化。
 
 第 25 节的集成验证和上游候选补丁仍对应 RC2，不能据此认定 RC4 已通过候选补丁或真实平台验收。
+
+## 27. 0.4.0-alpha.1 适配
+
+当前版本以 [DSH 0.4.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.1) 为准。CLI、Base、Web、IM Bundle 和标题模型库使用同一基线。旧章节记录历史版本。当前加载顺序与预设覆盖见[架构说明](../design/native-im-architecture.md)，数据兼容和恢复步骤见[跨基座迁移](../install.md#跨基座迁移)。
+
+托管会话使用可选的 `record.chat`，话题有自己的聊天键。入口准入在 `im/resolve-chat` 核对，状态与帮助在 `im/publish` 中处理元素树。IM 自动标题通过 `bindSessionTitleModel` 读取辅助槽，每次请求重新解析选项，失败保留本地标题。离线验证使用[真实加载器及存储后端](../../deploy/test/dsh-source.test.js)。

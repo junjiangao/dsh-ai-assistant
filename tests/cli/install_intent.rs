@@ -155,7 +155,7 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 cp "$ASSISTANT_HOME/run/upgrade-transaction/request.json" "$ASSISTANT_HOME/request-copy.json"
 node "$repo/deploy/profile-bundles.mjs" --repo "$repo" --protocol file --bundle full \
     --manifest "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.3.0-rc.4
+"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-version 0.4.0-alpha.1
 cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-copy.json"
 "#);
     let tag = "v0.1.0-inputs";
@@ -168,7 +168,7 @@ cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-c
         asset("release-manifest.json"),asset(manifest["tarball"]["name"].as_str().unwrap())
     ]});
     f.file("release.json",&release.to_string());
-    write_executable(&f,"bin/dsh","#!/bin/sh\necho 0.3.0-rc.4\n");
+    write_executable(&f,"bin/dsh","#!/bin/sh\necho 0.4.0-alpha.1\n");
     assert_success(f.cli().env("DSH_BIN",f.0.join("bin/dsh"))
         .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",f.0.join("release.json").display()))
         .args(["upgrade","--to",tag,"--maintenance","--no-systemd"]).output().unwrap());
@@ -182,7 +182,7 @@ cp "$ASSISTANT_HOME/run/upgrade-transaction/state.json" "$ASSISTANT_HOME/state-c
         format!("release:{tag}@sha256:{}",manifest["tarball"]["sha256"].as_str().unwrap()));
     let profile = home.join("profiles/assistant");
     let installed = read(&profile.join("package.json"));
-    assert_eq!(installed["dependencies"]["@deepseek-ai/dsh-im-bundle"],"0.3.0-rc.4");
+    assert_eq!(installed["dependencies"]["@deepseek-ai/dsh-im-bundle"],"0.4.0-alpha.1");
     assert_eq!(installed["dependencies"]["@junjiangao/assistant-bundle"],
         format!("file:{}/packages/assistant-bundle",fs::canonicalize(home.join("repo")).unwrap().display()));
     assert_eq!(fs::read_to_string(profile.join("cordis.patch.yml")).unwrap(),"# unchanged\n[]\n");

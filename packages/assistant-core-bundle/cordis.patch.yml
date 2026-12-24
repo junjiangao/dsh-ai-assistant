@@ -50,6 +50,11 @@
 # 随模型调用发给官方 API。个人助理的会话里有身份、记忆与工作区内容，默认不上传；
 # 需要排查官方 API 问题时可在 Web「设置 → 通用 → 在使用官方模型 API 时上传 Session Log」
 # 临时开启：该开关写入 profile 层，加载顺序在本补丁层之后，因此能覆盖这里的默认值。
+# 标题默认沿用对话提供方，只有显式覆盖此行时才改用其他模型。
+- id: auxiliary-model-session-title
+  config:
+    model: primary
+
 - id: session-log-deepseek
   config:
     enabled: false

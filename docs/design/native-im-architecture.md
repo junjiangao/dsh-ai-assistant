@@ -1,6 +1,6 @@
 # 原生 DSH 助手架构
 
-本方案替代 1.1 中的双入口过渡设计。以 [DSH `0.3.0-rc.4`][upstream] 为基线（`22a53e17f6b4c38096bfa655da76c46f2f9887b3`），按宿主核心链路可用设计。以下描述代码和接口，不代表已经发布、部署或用真实账号验收。
+本方案替代 1.1 中的双入口过渡设计。以 [DSH `0.4.0-alpha.1`][upstream] 为基线（`e018ed8b99eca2bef24dcd5299146e4e9ab002c4`），按宿主核心链路可用设计。以下描述代码和接口，不代表已经发布、部署或用真实账号验收。
 
 ## P0：一个 Profile，一条消息路径
 
@@ -32,20 +32,20 @@
 
 现有 DSH IM 没有跨进程无损交接。本机维护和有明确断线提示的同基座聊天维护共用 CLI；不将其称为无损在线升级。可选的跨进程独立入口交接仍未覆盖，不静默改成停服。每次变更基座前复核 Bundle、Connector、命令和投递接口；上游能满足协议及恢复需求后再缩减扩展。
 
-[upstream]: https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4
-[im]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im/README.zh.md
-[connector]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im-connector/README.zh.md
-[bundle]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im-bundle/cordis.patch.yml
-[commands]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im-session-commands/README.zh.md
-[approval]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/interaction/user-approval/README.zh.md
-[questions]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/interaction/user-questions/README.zh.md
-[send]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im/src/send.ts
-[dispatcher]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/im/src/dispatcher.ts
-[tgconfig]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/vendor/im/adapter-telegram/src/config.ts
-[wecom]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/connector/wecom/README.zh.md
-[plugins]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/boot/plugin-manager/README.zh.md
-[preset]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/preset/agent-preset-registry/README.zh.md
-[jobs]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/jobs/jobs/README.zh.md
-[schedule]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/schedule/schedule/README.zh.md
-[stt]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/speech-to-text/README.zh.md
-[retry]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/llm/llm-retry/README.zh.md
+[upstream]: https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.1
+[im]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im/README.zh.md
+[connector]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im-connector/README.zh.md
+[bundle]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im-bundle/cordis.patch.yml
+[commands]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im-session-commands/README.zh.md
+[approval]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/interaction/user-approval/README.zh.md
+[questions]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/interaction/user-questions/README.zh.md
+[send]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im/src/send.ts
+[dispatcher]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im/src/dispatcher.ts
+[tgconfig]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/vendor/im/adapter-telegram/src/config.ts
+[wecom]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/connector/wecom/README.zh.md
+[plugins]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/boot/plugin-manager/README.zh.md
+[preset]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/preset/agent-preset-registry/README.zh.md
+[jobs]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/jobs/jobs/README.zh.md
+[schedule]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/schedule/schedule/README.zh.md
+[stt]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/speech-to-text/README.zh.md
+[retry]: https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/llm/llm-retry/README.zh.md

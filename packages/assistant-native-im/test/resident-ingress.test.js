@@ -137,7 +137,7 @@ test('staging survives process ownership release, is exclusive and bounded, and 
   assert.throws(()=>open(),/locked/u);
   const emit=await start(original,tg);
   const originalFrame={...message('1'),chat:{...chat,extra:'internal'},sender:{id:'42',extra:'internal'},
-    attachments:[{kind:'img',id:'file',extra:'internal'}],referrer:{thread:'1',extra:'internal'}};
+    attachments:[{kind:'img',id:'file',extra:'internal'}],referrer:{chat:'42',message:'42:1',extra:'internal'}};
   await emit(originalFrame);
   await emit({...message('1'),text:'duplicate'});
   await assert.rejects(emit(message('2')),/full/u);
@@ -149,7 +149,7 @@ test('staging survives process ownership release, is exclusive and bounded, and 
   fresh.attach('restore',{account:tg,ready:()=>true,async accept(e){seen.push(e);return ack(tg,e);}});
   fresh.resume('restore');
   await setImmediate();
-  assert.deepEqual(seen,[{...message('1'),attachments:[{kind:'img',id:'file'}],referrer:{thread:'1'}}]);
+  assert.deepEqual(seen,[{...message('1'),attachments:[{kind:'img',id:'file'}],referrer:{chat:'42',message:'42:1'}}]);
   assert.equal(fresh.snapshot().pending,0);
 });
 
@@ -234,10 +234,10 @@ test('real Telegram adapter and Satori: one poller ACKs durable staging before a
     ctx.provide('imConnector',{list:()=>[telegramBot]});
     ctx.on('satori/receive',session=>{
       const {message}=session;
-      seen.push([id,session.bot.id,message.id,message.thread.id,message.content.children[0].attrs.content]);
+      seen.push([id,session.bot.id,message.id,message.chat.rootMessageId,message.content.children[0].attrs.content]);
       const key=tg.bot+'|'+message.id;
       history.set(key,{via:'platform',key,chat:{key:tg.bot+'|'+message.chat.id,source:tg.source,bot:tg.bot,ref:message.chat},
-        thread:message.thread,sender:{id:message.sender.id,self:false}});
+        sender:{id:message.sender.id,self:false}});
     });
     let connector;
     registerNativePlatform({effect:fn=>fn(),imConnector:{registerPlatform(value){connector=value;return ()=>{};}}},{
@@ -267,7 +267,7 @@ test('real Telegram adapter and Satori: one poller ACKs durable staging before a
   assert.equal(ingress.snapshot().pending,1);
   const next=await worker('new');
   assert.deepEqual(seen.at(-1),['new',tg.bot,'42:9','7','/task list']);
-  const receipt=await next.send({chat,thread:'7'},h('message',h('p','结果')));
+  const receipt=await next.send({chat:{id:'42#7',type:'thread',parent:{id:'42',type:'direct'},rootMessageId:'7'}},h('message',h('p','结果')));
   assert.deepEqual(receipt.handle.parts.map(p=>p.id),['42:61']);
   assert.equal(sent[0].threadId,7);
   assert.deepEqual(offsets,[0,9,10]);

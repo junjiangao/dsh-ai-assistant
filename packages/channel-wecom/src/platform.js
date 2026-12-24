@@ -75,7 +75,7 @@ export function buildWecom({ appId, secret, options, emit, status, previews }, {
       } catch { throw new Error('企业微信附件读取失败'); }
     },
     /**
-     * @param {{chat:{id:string,type:string},thread?:unknown,referrer?:{wecomEdit?:string}}} target
+     * @param {{chat:{id:string,type:string,ref?:{id:string,type:string}},referrer?:{wecomEdit?:string}}} target
      * @param {{text?:string,file?:{path:string,name?:string,kind:string},quote?:unknown,signal?:AbortSignal}} payload
      */
     async send(target, { text = '', file, signal }) {
@@ -83,7 +83,7 @@ export function buildWecom({ appId, secret, options, emit, status, previews }, {
       const group = target.chat.type === 'group';
       // Application API "touser" supports broadcast and recipient lists;
       // a single Satori destination must not expand into either.
-      if (!chatId || target.thread || (target.chat.type !== 'direct' && !(group && bot))
+      if (!chatId || target.chat.type==='thread' || (target.chat.type !== 'direct' && !(group && bot))
         || (!bot && (chatId.includes('|') || chatId === '@all'))) {
         throw Object.assign(new Error('企业微信不支持此目标'), { published: 'no' });
       }

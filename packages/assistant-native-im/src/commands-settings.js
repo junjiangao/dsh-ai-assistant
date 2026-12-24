@@ -18,8 +18,8 @@ const base = {
 /** Per physical entrance, not per session. The connector id and actual bot
  * both matter: an app can be deleted and registered under a new source.
  * @param {any} message */
-function location({chat,thread}) {
-  return JSON.stringify([chat.source,chat.bot,chat.key,thread?.id ?? null]);
+function location({chat}) {
+  return JSON.stringify([chat.source,chat.bot,chat.key]);
 }
 
 /** @typedef {{version:1, entries:Record<string,Record<string,string>>, notify?:{mode:'here'|'off',sessionId?:string,trigger?:any}}} Settings */
@@ -157,6 +157,13 @@ export function effectiveDisplay(ctx,message,defaults={}) {
 }
 
 /** @param {any} ctx @param {any} message @param {string} name @param {string} raw */
+/** @param {any} ctx @param {any} chat */
+export function isDirectChat(ctx,chat) {
+  if (chat?.ref?.type === 'direct') return true;
+  return chat?.ref?.type === 'thread' && Boolean(chat.parent) && ctx.im?.chat?.(chat.parent)?.ref?.type === 'direct';
+}
+
+/** @param {any} ctx @param {any} message @param {string} name @param {string} raw */
 export function entryCommand(ctx,message,name,raw) {
   const input = name === 'input';
   const telegram = message.chat.bot.startsWith('telegram:');
@@ -172,7 +179,7 @@ export function entryCommand(ctx,message,name,raw) {
   const [first='status',second,extra] = raw.split(/\s+/u).filter(Boolean);
   const status = first === 'status' && !second;
   if (!status) {
-    if (message.chat.ref.type !== 'direct' &&
+    if (!isDirectChat(ctx,message.chat) &&
         !(source?.users?.length === 1 && source.users[0] === message.sender.id) && !isImAdmin(ctx,message)) {
       return '群聊共享入口只允许来源唯一授权用户或 DSH 指定管理员修改。';
     }
@@ -229,10 +236,12 @@ function destination(ctx,state) {
     if (saved && record.sessionId !== state.notify?.sessionId) continue;
     const trigger = saved ?? ctx.im.sessions.trigger(record.sessionId);
     if (!trigger || !service.matches(record,trigger)) continue;
-    if (!saved && (!platform || !chat || trigger.chat.ref.id !== chat || trigger.thread?.id !== (thread || undefined) ||
+    const threadId = trigger.chat.ref.rootMessageId ?? trigger.chat.ref.id;
+    const parentId = trigger.chat.ref.parent?.id ?? (trigger.chat.parent ? ctx.im.chat?.(trigger.chat.parent)?.ref?.id : undefined);
+    if (!saved && (!platform || !chat || (thread ? trigger.chat.ref.type !== 'thread' || threadId !== thread || parentId !== chat
+          : trigger.chat.ref.id !== chat || trigger.chat.ref.type === 'thread') ||
         !(account && account !== 'default' ? trigger.chat.bot === platform + ':' + account : trigger.chat.bot.startsWith(platform + ':')))) continue;
-    if (!record.bindings.some((/** @type {any} */ binding) => binding.home && binding.writable &&
-        binding.chat === trigger.chat.key && binding.thread === trigger.thread?.id)) continue;
+    if (record.chat !== trigger.chat.key) continue;
     if (service.canNotify(record.sessionId,trigger)) matches.push({sessionId:record.sessionId,trigger});
   }
   return matches.length === 1 ? matches[0] : undefined;
@@ -246,9 +255,7 @@ export async function notifyDefault(ctx,text,operationId) {
   const target = destination(ctx,read(ctx));
   if (!target) return 'failed';
   const {sessionId,trigger} = target;
-  const thread = trigger.thread?.id;
-  if (!thread && ctx.im.sessions.trigger(sessionId)?.thread) return 'failed';
-  const outcome = await ctx.im.send(trigger.chat.key,text,{session:sessionId,thread,operationId:'assistant:notify:'+operationId});
+  const outcome = await ctx.im.send(trigger.chat.key,text,{session:sessionId,operationId:'assistant:notify:'+operationId});
   return outcome.status;
 }
 
@@ -257,9 +264,12 @@ export function notifyCommand(ctx,message,raw,sessionId) {
   if (!isImAdmin(ctx,message)) return '部署默认通知需要 DSH im-session-commands 的 allow: admins 和明确的管理员。';
   const state = read(ctx);
   if (raw === 'here') {
-    const {chat,thread,sender,key} = message;
+    const {chat,sender,key} = message;
     state.notify = {mode:'here',sessionId,trigger:{key,sender:{id:sender.id},chat:{source:chat.source,bot:chat.bot,key:chat.key,
-      ref:{id:chat.ref.id,type:chat.ref.type}},...(thread ? {thread:{id:thread.id}} : {})}};
+      ref:{id:chat.ref.id,type:chat.ref.type,
+        ...(chat.ref.parent ? {parent:chat.ref.parent} : {}),
+        ...(chat.ref.rootMessageId ? {rootMessageId:chat.ref.rootMessageId} : {})},...(chat.parent ? {parent:chat.parent} : {}),
+      ...(chat.rootMessage ? {rootMessage:chat.rootMessage} : {})}}};
     if (!destination(ctx,state)) return '无法确认唯一、可写的当前入口，默认通知未变更。';
   } else if (raw === 'off') state.notify = {mode:'off'};
   else if (raw === 'auto') delete state.notify;
@@ -267,7 +277,8 @@ export function notifyCommand(ctx,message,raw,sessionId) {
   if (raw && raw !== 'status') save(ctx,state);
   const target = destination(ctx,state)?.trigger;
   const source = state.notify?.mode ?? 'DSH_ASSISTANT_NOTIFY_ROUTE';
-  const label = target ? [target.chat.bot,target.chat.ref.id,target.thread?.id].filter(Boolean).join(' / ') :
+  const parent = target?.chat.parent ? ctx.im.chat(target.chat.parent) : undefined;
+  const label = target ? [target.chat.bot,...(parent ? [parent.ref.id] : []),target.chat.ref.id].filter(Boolean).join(' / ') :
     state.notify?.mode === 'off' ? '已关闭' : '没有唯一可用的目标';
   return '部署默认通知 · ' + label + '（' + source + '）。不代收任务或定时提醒。';
 }

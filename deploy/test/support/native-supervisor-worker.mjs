@@ -37,7 +37,7 @@ export async function boot({directory,generation,mode}) {
       }}]}
   };
   return {
-    assistant:'commit:'+'a'.repeat(40),dsh:'0.3.0-rc.4',build:'c'.repeat(64),
+    assistant:'commit:'+'a'.repeat(40),dsh:'0.4.0-alpha.1',build:'c'.repeat(64),
     ctx,revision:id=>id==='0'?'revision-0':undefined,
     get held(){return held;},get connectorHeld(){return connectorHeld;},barrier:true,externalTransport:true,
     async probe(){

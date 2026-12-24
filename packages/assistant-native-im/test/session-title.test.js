@@ -9,7 +9,7 @@ import {
   normalizeSessionTitle
 } from '../src/session-title.js';
 
-function createHost({ llm, managedIds = ['im-1'], withSessionTitleService = true } = {}) {
+function createHost({ llm, slot, managedIds = ['im-1'], withSessionTitleService = true } = {}) {
   const listeners = new Map();
   const warnings = [];
   const cleanups = [];
@@ -96,7 +96,7 @@ function createHost({ llm, managedIds = ['im-1'], withSessionTitleService = true
     }
   };
 
-  installImSessionTitle(ctx);
+  installImSessionTitle(ctx, {slot});
 
   return {
     ctx,
@@ -423,4 +423,28 @@ test('同 tick 收到首条消息后立即手动重命名时，延迟 fallback �
   assert.equal(titles.length, 1);
   assert.equal(titles[0].data.title, '立刻手动命名');
   assert.equal(host.warnings.length, 0);
+});
+
+test('IM 标题使用辅助槽的实际模型与推理等级，解析失败保留本地标题', async () => {
+  const llm = mockLlm(async function* () {
+    yield {type:'text-delta', index:0, text:'辅助标题'};
+    yield {type:'finish', reason:{kind:'stop'}};
+  });
+  for (const reject of [false, true]) {
+    const host = createHost({llm, slot:{async resolve(primary, signal) {
+      assert.equal(primary.model,'main');
+      signal.throwIfAborted();
+      if (reject) throw new Error('unavailable');
+      return {route:{provider:'other',model:'small'},configure:c=>({...c,reasoningEffort:'high'})};
+    }}});
+    const session = host.createSession('im-1');
+    session.append('user/message',{source:{kind:'im'},content:[{type:'text',text:'本地标题'}]});
+    session.append('request/header',{header:{config:{provider:'default',model:'main'}}});
+    await flush();
+    assert.equal(llm.calls.length,1);
+    assert.equal(llm.calls[0].model,'small');
+    assert.equal(llm.calls[0].reasoningEffort,'high');
+    assert.equal(session.events.filter(e=>e.type==='session/title').at(-1).data.title,reject?'本地标题':'辅助标题');
+    host.disposeAll();
+  }
 });

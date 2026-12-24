@@ -9,7 +9,7 @@ import { handover } from '../native-handover.mjs';
 import { createNativeSupervisor } from '../native-supervisor.mjs';
 import { openRustHandoverCheckpoint } from '../rust-handover-checkpoint.mjs';
 
-const dsh='0.3.0-rc.4', build='c'.repeat(64);
+const dsh='0.4.0-alpha.1', build='c'.repeat(64);
 const from={generation:'old',dsh,build,assistant:'commit:'+'a'.repeat(40)};
 const to={generation:'new',dsh,build,assistant:'release:v1@sha256:'+'b'.repeat(64)};
 const account={bot:'telegram:1',source:'im-connector:0',revision:'revision-0'};

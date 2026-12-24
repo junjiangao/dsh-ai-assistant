@@ -19,10 +19,12 @@ export function topicCommand(ctx, connections) {
     const allowed = () => api && connections.get(message.chat.bot) === api &&
       im.commandTrigger(agent.id)?.key === message.key && im.canNotify(agent.id,message);
     if (!api || message.command?.name !== 'topic' || !allowed()) return {kind:'error',text:'请在已授权的 Telegram 私聊中操作。'};
-    if (message.chat.ref.type !== 'direct') return {kind:'error',text:'群话题请在 Telegram 群管理界面创建，再绑定角色。'};
+    const isThread = message.chat.ref.type === 'thread';
+    const direct = message.chat.ref.type === 'direct' || (isThread && message.chat.ref.parent?.type === 'direct');
+    if (!direct) return {kind:'error',text:'群话题请在 Telegram 群管理界面创建，再绑定角色。'};
     const args = message.command.rawInput.trim();
-    const thread = message.thread?.id;
-    const chatId = message.chat.ref.id;
+    const thread = isThread ? message.chat.ref.rootMessageId : undefined;
+    const chatId = isThread ? message.chat.ref.parent.id : message.chat.ref.id;
     const owner = message.sender.id;
     if (!args || args === 'status') {
       const me = await api.getMe();
@@ -52,17 +54,25 @@ export function privateTopicTargets(ctx,connections) {
   const choices = new Map();
   const native = ctx.get('assistantNativeIm');
   if (!native || !ctx.get('assistantRuntime')) return choices;
-  for (const record of ctx.get('im').sessions.list({owner:OWNER})) {
-    const {meta,bindings} = record;
-    if (record.owner !== OWNER || record.parent || meta?.preparing || meta?.chatType !== 'direct' ||
-        bindings.length !== 1 || !bindings[0].home || !bindings[0].writable) continue;
-    const {bot,source,chatId,senderId} = meta;
-    const {chat,thread} = bindings[0];
+  const im = ctx.get('im');
+  for (const record of im.sessions.list({owner:OWNER})) {
+    const {meta,chat} = record;
+    if (record.owner !== OWNER || record.parent || meta?.preparing || !chat) continue;
+    const imChat = im.chat?.(chat);
+    const isThread = meta.chatType === 'thread';
+    const isDirect = meta.chatType === 'direct' || (isThread &&
+      (imChat?.ref?.parent?.type === 'direct' || im.chat?.(imChat?.parent)?.ref?.type === 'direct'));
+    if (!isDirect) continue;
+    const {bot,source,senderId} = meta;
+    const chatId = isThread ? (meta.parentChatId ?? imChat?.ref?.parent?.id) : meta.chatId;
     const api = connections.get(bot);
-    if (!api || !/^telegram:[1-9]\d*$/u.test(bot) || chat !== bot+'|'+chatId ||
+    if (!api || !/^telegram:[1-9]\d*$/u.test(bot) || !chatId ||
         chatId !== senderId || !/^[1-9]\d*$/u.test(chatId) || !Number.isSafeInteger(Number(chatId))) continue;
-    const trigger = {chat:{bot,source,key:chat,ref:{id:chatId,type:'direct'}},sender:{id:senderId},
-      ...(thread ? {thread:{id:thread}} : {})};
+    if (!isThread && chat !== bot+'|'+chatId) continue;
+    const ref = imChat?.ref ?? (isThread
+      ? {id:meta.chatId,type:'thread',parent:{id:chatId,type:'direct'},rootMessageId:meta.rootMessageId}
+      : {id:chatId,type:'direct'});
+    const trigger={chat:imChat ?? {bot,source,key:chat,ref},sender:{id:senderId}};
     if (!native.canNotify(record.sessionId,trigger)) continue;
     const id = createHash('sha256').update(JSON.stringify([source,bot,chatId,senderId])).digest('hex');
     choices.set(id,{bot,chatId,api,store:privateTopics(ctx,bot,chatId,senderId)});

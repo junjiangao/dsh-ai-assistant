@@ -6,8 +6,8 @@ use super::model::{
     ActivePointer, CLI_PROTOCOL_VERSION, SCHEMA_VERSION,
 };
 use super::prepare::{
-    check_space_budget, compute_user_config_fingerprint, prepare_upgrade, verify_plan_binding,
-    verify_profile_movability, PrepareRequest,
+    check_space_budget, compute_user_config_fingerprint, prepare_upgrade, validate_compatibility_evidence,
+    verify_plan_binding, verify_profile_movability, PrepareRequest,
 };
 use super::resolver::{
     check_conflicting_dsh_overrides, legacy_inventory, resolve_managed_runtime,
@@ -24,6 +24,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn compatibility_evidence_must_match_both_dsh_versions() {
+    let evidence = json!({
+        "fromDsh": "0.3.0-rc.4",
+        "toDsh": "0.4.0-alpha.1",
+        "workspaceRegistry": "reversible"
+    });
+    assert!(validate_compatibility_evidence(
+        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.1"
+    ).is_ok());
+    assert!(validate_compatibility_evidence(
+        Some(&evidence), Some("0.3.0-rc.3"), "0.4.0-alpha.1"
+    ).is_err());
+    assert!(validate_compatibility_evidence(
+        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.2"
+    ).is_err());
+    assert!(validate_compatibility_evidence(Some(&evidence), None, "0.4.0-alpha.1").is_err());
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);

@@ -40,10 +40,11 @@ test('原生指令启动一次，失败只重发明确未达的消息，不重�
   assert.equal(task.delivery,'rejected');
   assert.equal(sent[0].chat,trigger.chat.key);
   assert.equal(sent[0].options.session,parent.id);
-  assert.equal(sent[0].options.thread,'topic');
+  assert.equal(sent[0].chat,trigger.chat.key);
+  assert.equal(sent[0].options.thread,undefined);
   assert.doesNotMatch(sent[0].content,/secret/);
   assert.match(await run(' status '+task.id),/done/);
-  for(const other of [{sender:{id:'other'}},{thread:{id:'other'}}])
+  for(const other of [{sender:{id:'other'}},{chat:{...trigger.chat,key:'bot|x|other'}}])
     assert.doesNotMatch(await run(' status '+task.id,{...trigger,...other}),/done/);
   const web=await commands.task.handler({agent:parent,rawInput:' status '+task.id});
   assert.doesNotMatch(web.text,/done/);
@@ -170,7 +171,9 @@ test('同一入口切换会话可以回读工作区和状态，不能从新父�
   await run(' start qa check');
   await settled();
   const [task]=tasks.recent();
-  const after={sessionId:'im-new',key:'lane-new',meta:{scopeKey:'scope'}};
+  const after={sessionId:'im-new',key:'lane-new',chat:trigger.chat.key,owner:'assistant-native-im',
+    meta:{scopeKey:'scope',source:trigger.chat.source,bot:trigger.chat.bot,chatId:trigger.chat.ref.id,
+      senderId:trigger.sender.id,chatType:trigger.chat.ref.type}};
   services.im.sessions.get=id=>[before,after].find(r=>r.sessionId===id);
   services.im.sessions.forChat=()=>[before,after];
   native.canNotify=()=>true;

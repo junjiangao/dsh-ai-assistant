@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createNativeSupervisor} from '../native-supervisor.mjs';
 
-const pin={dsh:'0.3.0-rc.4',build:'c'.repeat(64)};
+const pin={dsh:'0.4.0-alpha.1',build:'c'.repeat(64)};
 const old={...pin,assistant:'commit:'+'a'.repeat(40)};
 const next={...pin,assistant:'release:v1@sha256:'+'b'.repeat(64)};
 const from={...old,generation:'old'}, to={...next,generation:'new'};

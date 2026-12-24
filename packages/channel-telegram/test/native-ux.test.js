@@ -12,9 +12,10 @@ import { menuCommands } from '../src/command-menus.js';
 
 const config = {appId:'101',secret:'101:fixture',status(){},emit:async()=>{}};
 function trigger(id='42',thread='9') {
-  const bot='telegram:101',ref={id,type:id[0]==='-'?'group':'direct'};
-  return {key:bot+'|'+id+':17',chat:{bot,ref,key:bot+'|'+id},sender:{id:'42'},
-    thread:thread?{id:thread}:undefined,referrer:{chat:id,thread,message:id+':17'}};
+  const bot='telegram:101',baseType=id[0]==='-'?'group':'direct';
+  const ref=thread ? {id:id+'#'+thread,type:'thread',parent:{id,type:baseType},rootMessageId:thread} : {id,type:baseType};
+  return {key:bot+'|'+id+':17',chat:{bot,ref,key:bot+'|'+ref.id,...(thread ? {parent:bot+'|'+id} : {})},sender:{id:'42'},
+    referrer:{chat:id,message:id+':17'}};
 }
 function fixture(overrides={},options={},display={}) {
   const calls=[];
@@ -34,7 +35,7 @@ function fixture(overrides={},options={},display={}) {
     change:'delta',canPublish,activity:{segments,startedAt:Date.now()-2000}});
   const finish=message=>previews.finish(message,2,'s1');
   const cancel=message=>previews.cancel(message,2,'s1');
-  const send=(message,referrer,text)=>transport.send({chat:message.chat.ref,thread:message.thread?.id,referrer},
+  const send=(message,referrer,text)=>transport.send({chat:message.chat.ref,referrer},
     {text,quote:message.referrer.message});
   return {api,previews,detach,calls,transport,preview,finish,cancel,send};
 }
@@ -307,7 +308,7 @@ test('trigger and reply anchors apply to each physical Telegram topic without ch
   try {
     await ready.promise;
     assert.deepEqual(input.map(e=>[e.id,e.sender.id,e.mentionsSelf]),[['-12:1','42',true],['-12:4','42',true]]);
-    for (const event of input) await bot.send({chat:event.chat,thread:event.thread.id},{text:'a'.repeat(4100),quote:event.id});
+    for (const event of input) await bot.send({chat:event.chat},{text:'a'.repeat(4100),quote:event.id});
     assert.deepEqual(output.map(r=>[r.threadId,r.replyTo]),[[3,'1'],[3,'1'],[5,undefined],[5,undefined]]);
   } finally {await bot.stop();}
 });
@@ -399,7 +400,7 @@ test('Telegram album waits at the original offset for native intake, preserves m
     assert.deepEqual(seen[1].aliases,['42:32']);
     assert.deepEqual(seen[1].attachments.map(item=>item.id),['first','second']);
     assert.equal(seen[1].text,'图片说明');
-    assert.equal(seen[2].thread.id,'10');
+    assert.equal(seen[2].chat.rootMessageId,'10');
     assert.equal(seen[2].attachments.length,1);
     assert.equal(seen[3].id,'42:34');
     assert.match(seen[3].text,/追加附件/u);

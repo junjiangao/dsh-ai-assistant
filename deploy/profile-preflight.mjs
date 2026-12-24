@@ -9,13 +9,14 @@ import { listExtraPlugins, normalizeProfileBundles } from './profile-bundles.mjs
 import { isInside, readBaseline, resolvePackageDir } from './upgrade-lib.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-// DSH 0.3：只校验直接参与 Profile 组合的声明；不执行 !!js、不改写用户补丁或会话。
+// DSH 0.4：只校验直接参与 Profile 组合的声明；不执行 !!js、不改写用户补丁或会话。
 const oldHosts = [
   'environment', 'environment-local', 'environment-ssh', 'environment-ssh-config',
   'tool-environment', 'client-ui-environment'
 ];
-const retiredRows = new Set([...oldHosts, 'rewind', 'channel-core', 'assistant-ops-bridge']);
-const retiredPackages = new Set([...oldHosts, 'fs-env', 'client-ui-rewind']
+const removedTools = ['workflow', 'workflow-ptc', 'ui-workflow-run', 'tool-workflow', 'tool-ralph', 'agent-tool-presentation'];
+const retiredRows = new Set([...removedTools, ...oldHosts, 'rewind', 'channel-core', 'assistant-ops-bridge']);
+const retiredPackages = new Set([...removedTools, 'experimental-ralph-bundle', ...oldHosts, 'fs-env', 'client-ui-rewind']
   .map(id => '@deepseek-ai/dsh-' + id));
 retiredPackages.add('@junjiangao/channel-core');
 retiredPackages.add('@junjiangao/assistant-ops-bridge');
@@ -167,6 +168,21 @@ export function checkProfileRows(profile, home) {
       return;
     }
     if (retiredPackages.has(name) || (!name && retiredRows.has(id))) migrationError(name || id);
+    if (typeof id === 'string' && id.startsWith('preset-') && Array.isArray(config?.plugins)) {
+      for (const plugin of config.plugins) {
+        const key = typeof plugin === 'string' ? plugin : plugin?.id;
+        if (plugin?.disabled === true) continue;
+        if (removedTools.includes(key) || retiredPackages.has(plugin?.name))
+          migrationError(id + '.config.plugins.' + (key ?? plugin.name));
+        if (plugin?.group && Array.isArray(plugin.config)) plugin.config.forEach(checkRow);
+      }
+    }
+    const fields = id === 'session-title-llm' ? ['provider', 'model']
+      : id === 'timeline-experimental' ? ['reportReasoningEffort']
+      : id === 'translator' ? ['deepseekTimeoutMs', 'deepseekMaxOutputTokens'] : [];
+    for (const field of fields) if (config && Object.hasOwn(config, field)) migrationError(id + '.config.' + field);
+    if (['translator', 'cot-translation'].includes(id) && ['deepseek-account', 'deepseek-official'].includes(config?.provider))
+      migrationError(id + '.config.provider');
     if ((name === '@deepseek-ai/dsh-agent-loop' || (!name && id === 'agent-loop'))
         && config && Object.hasOwn(config, 'agents')) migrationError('agent-loop.config.agents');
   }

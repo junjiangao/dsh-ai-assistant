@@ -1,3 +1,4 @@
+import { bindSessionTitleModel } from '@deepseek-ai/dsh-session-title-llm';
 import { randomUUID } from 'node:crypto';
 
 export const PROVIDER_ID = 'assistant-im-session-title';
@@ -309,7 +310,7 @@ async function assembleStream(stream, signal) {
  * @param {{seq:any, text:string}} message
  * @param {{provider:string, model:string}} route
  * @param {AbortSignal} signal
- * @param {{maxInputBytes:number, maxOutputTokens:number, timeoutMs:number}} config
+ * @param {{maxInputBytes:number, maxOutputTokens:number, timeoutMs:number, slot?:any}} config
  */
 async function generateTitleWithLlm(ctx, session, message, route, signal, config) {
   const llm = ctx.get?.('llm');
@@ -335,17 +336,25 @@ async function generateTitleWithLlm(ctx, session, message, route, signal, config
 
   try {
     combinedSignal.throwIfAborted();
+    const selected = await config.slot?.resolve(route, combinedSignal);
+    combinedSignal.throwIfAborted();
+    const target = selected?.route ?? route;
     let stream;
     if (typeof llm.prepareCall === 'function') {
       const call = await llm.prepareCall(
-        { provider: route.provider, model: route.model, maxTokens: config.maxOutputTokens },
+        { provider: target.provider, model: target.model, maxTokens: config.maxOutputTokens },
         combinedSignal,
-        (/** @type {any} */ controls, /** @type {any} */ modelInfo) => {
+        selected?.configure ?? ((/** @type {any} */ controls, /** @type {any} */ modelInfo) => {
           const effort = modelInfo?.reasoning?.efforts?.[0]?.id;
           return effort === undefined ? controls : { ...controls, reasoningEffort: effort };
-        }
+        })
       );
       combinedSignal.throwIfAborted();
+      session.append('session/title-llm-request', {
+        titleProvider: PROVIDER_ID, messageSeqs: [message.seq], route: target, system, messages,
+        maxTokens: config.maxOutputTokens,
+        ...(call.config.reasoningEffort === undefined ? {} : { reasoningEffort: call.config.reasoningEffort })
+      });
       stream = call.stream({
         ...call.config,
         messages,
@@ -354,7 +363,7 @@ async function generateTitleWithLlm(ctx, session, message, route, signal, config
         purpose: 'session-title',
         signal: combinedSignal
       });
-    } else if (typeof llm.stream === 'function') {
+    } else if (!selected && typeof llm.stream === 'function') {
       stream = llm.stream({
         provider: route.provider,
         model: route.model,
@@ -379,10 +388,11 @@ async function generateTitleWithLlm(ctx, session, message, route, signal, config
  * messages arrive with `source.kind === 'im'` (not covered by DSH's built-in
  * `session-title` service which only observes `source.kind === 'user'`).
  * @param {any} ctx
- * @param {{maxInputBytes?:number, maxOutputTokens?:number, timeoutMs?:number}} [options]
+ * @param {{maxInputBytes?:number, maxOutputTokens?:number, timeoutMs?:number, slot?:any}} [options]
  */
 export function installImSessionTitle(ctx, options = {}) {
   const config = {
+    slot: options.slot ?? (ctx.fiber ? bindSessionTitleModel(ctx) : undefined),
     maxInputBytes: options.maxInputBytes ?? DEFAULT_MAX_INPUT_BYTES,
     maxOutputTokens: options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS

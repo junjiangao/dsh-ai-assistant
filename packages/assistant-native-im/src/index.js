@@ -100,20 +100,12 @@ function currentSource(ctx, sessionId, trigger, mode) {
   const {source, key} = trigger.chat;
   const live = ctx.im.sessions.get(sessionId);
   if (live?.sessionId !== sessionId) return false;
-  // A delayed result keeps its recorded topic. A newer open binding for the
-  // same chat may still publish into that topic: DSH accepts the explicit
-  // thread on an open binding, and we never fall back to another topic.
-  const openBinding = mode === 'notify' && live?.owner === OWNER &&
-    live.bindings.some((/** @type {any} */ binding) =>
-      binding.chat === key && binding.writable && binding.thread === undefined);
-  if (!matches(live,trigger) && !openBinding &&
-      (live?.owner !== 'dispatcher' || live.key !== 'im:dispatcher:' + source)) return false;
+  if (live.owner !== 'dispatcher' && !matches(live, trigger)) return false;
   const current = admitted(ctx,trigger);
   if (!current) return false;
   if (mode !== 'read' && !current.writable) return false;
   if (mode === 'final' && (live.output !== OUTPUT || current.dispatch.output !== OUTPUT)) return false;
-  return live.bindings.some((/** @type {any} */ binding) => binding.chat === key &&
-      (binding.thread === undefined || binding.thread === trigger.thread?.id) && (mode === 'read' || binding.writable));
+  return true;
 }
 
 /**
@@ -132,9 +124,9 @@ function claimedMessage(ctx,id,message) {
   if (trigger && inboxId(id,trigger.key) === message.id)
     return trigger.via === 'platform' && trigger.sender.self === false ? trigger : undefined;
   const record = sessions.get(id);
-  if (record?.owner !== OWNER || record.sessionId !== id || record.bindings.length !== 1 ||
+  if (record?.owner !== OWNER || record.sessionId !== id || record.chat === undefined ||
       !history?.before || !sessions.deliveredTo) return;
-  const [stored] = history.before(record.bindings[0].chat,Number.MAX_SAFE_INTEGER,1,
+  const [stored] = history.before(record.chat,Number.MAX_SAFE_INTEGER,1,
     (/** @type {any} */ row) => row.via === 'platform' && row.sender.self === false &&
       matches(record,row) && inboxId(id,row.key) === message.id);
   if (stored && sessions.deliveredTo(record.key,stored.key) === id) return stored;
@@ -143,7 +135,7 @@ function claimedMessage(ctx,id,message) {
 /** @param {any} first @param {any} next */
 function sameOrigin(first,next) {
   return first.chat.source === next.chat.source && first.chat.bot === next.chat.bot &&
-    first.chat.key === next.chat.key && first.thread?.id === next.thread?.id && first.sender.id === next.sender.id;
+    first.chat.key === next.chat.key && first.sender.id === next.sender.id;
 }
 
 /** A live claim is valid for tools only until turn/end. A selected renderer
@@ -237,8 +229,7 @@ function observeTurns(ctx,publish,findGoal) {
       // to a writable home when restarting with no in-memory trigger.
       const state = {turn:data.turn,publications:observePublications(),files:new Set(),events:[{type,data:{turn:data.turn}}]};
       active.set(session.id, state);
-      if (record.output === OUTPUT && record.bindings.some((/** @type {any} */ binding) =>
-        binding.writable && (trigger ? binding.chat === trigger.chat.key : binding.home))) turns.set(key,state);
+      if (record.output === OUTPUT && record.chat && (!trigger || record.chat === trigger.chat.key)) turns.set(key,state);
       return;
     }
     if (type === 'turn/end') active.delete(session.id);
@@ -357,10 +348,6 @@ function observeTurns(ctx,publish,findGoal) {
             // destination and the native receipt-aware sender, never a retry path.
             const anchor = ctx.get('assistantNativeIm')?.effectiveDisplay?.(trigger,{})?.anchor;
             const quote = anchor !== 'off' && ctx.im.history.get(trigger.key)?.chat.key === io.chat ? trigger.key : undefined;
-            // An unquoted, unthreaded native send inherits the last trigger's
-            // thread (send.ts:587–591), not its message key.
-            if (!quote && !trigger.thread?.id && ctx.im.sessions.trigger(id)?.thread)
-              return await renderer?.cancel?.(trigger,previewTurn,id);
             const outcome=await publish({sessionId:id,turn,trigger,text,files,quote,referrer:preview});
             if(outcome!=='confirmed')ctx.logger.warn('原生 IM 终稿未确认：%s (%s)，请核对原会话，不自动重发。',key,outcome);
           } finally { turns.delete(key); }

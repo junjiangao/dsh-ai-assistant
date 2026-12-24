@@ -17,10 +17,10 @@ for (const account of accounts) {
   const transport=build({ctx,...account,
     status:value=>line(['status',account.bot,value]),
     async emit(frame) {
-      line(['received',account.bot,frame.id,frame.thread?.id]);
+      line(['received',account.bot,frame.id,frame.chat.rootMessageId]);
       if (hold) await new Promise(resolve=>heldIntake.set(frame.id,resolve));
       const key=account.bot+'|'+frame.id;
-      history.set(key,{via:'platform',key,sender:{...frame.sender,self:false},thread:frame.thread,
+      history.set(key,{via:'platform',key,sender:{...frame.sender,self:false},
         chat:{source:account.source,key:account.bot+'|'+frame.chat.id,bot:account.bot,ref:frame.chat}});
       receipts.set(account.bot+'|'+(frame.eventId??frame.id),{receivedAt:Date.now(),message:key});
     }
@@ -37,7 +37,7 @@ for await (const raw of createInterface({input:process.stdin})) {
     if (cmd==='exit') {process.exit(0);}
     if (cmd==='ready') ready=arg;
     if (cmd==='close') for (const link of links) await link.stop();
-    const value=cmd==='send' ? await links[0].send({chat:{id:'chat',type:'group'},thread:{id:'topic'}},arg) : true;
+    const value=cmd==='send' ? await links[0].send({chat:{id:'chat#topic',type:'thread',parent:{id:'chat',type:'group'},rootMessageId:'topic'}},arg) : true;
     line(['response',id,value]);
   } catch (error) {line(['error',id,error.published,error.parts]);}
 }

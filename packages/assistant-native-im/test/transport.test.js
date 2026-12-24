@@ -38,15 +38,15 @@ test('platform ingress waits for the native Satori acceptance and preserves topi
       entered=true;
       assert.equal(session.bot.id,'sample:bot1');
       assert.equal(session.message.id,'platform-message');
-      assert.deepEqual(session.message.thread,{id:'thread1'});
+      assert.deepEqual(session.message.chat,{id:'room#thread1',type:'thread',parent:{id:'room',type:'group'},rootMessageId:'thread1'});
       assert.equal(session.message.mentions.self,true);
       assert.match(JSON.stringify(session.message.content),/satori:sample\/bot1\/assistant-assets\/[a-f0-9-]{36}/u);
       assert.ok(!JSON.stringify(session.message.content).includes('voice/1'));
       await held;
     });
     assert.equal(connector.satoriId('bot1'),'sample:bot1');
-    const p=transport.emit({id:'platform-message',chat:{id:'room',type:'group'},sender:{id:'somebody'},
-      thread:{id:'thread1'},text:'Hello',mentionsSelf:true,attachments:[{id:'voice/1',kind:'audio'}]}).then(()=>{done=true;});
+    const p=transport.emit({id:'platform-message',chat:{id:'room#thread1',type:'thread',parent:{id:'room',type:'group'},rootMessageId:'thread1'},sender:{id:'somebody'},
+      text:'Hello',mentionsSelf:true,attachments:[{id:'voice/1',kind:'audio'}]}).then(()=>{done=true;});
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(entered,true);
     assert.equal(done,false);
@@ -59,13 +59,13 @@ test('native publication keeps physical platform receipts and reports a partial 
   let fail=false,calls=0;
   const {bot}=await fixture(async (target,payload)=>{
     calls++;
-    assert.equal(target.thread,'thread1');
+    assert.equal(target.chat.rootMessageId,'thread1');
     assert.equal(payload.text,'hello');
     if(fail) throw Object.assign(Error('fixture failure'),{published:'unknown',parts:[{id:'confirmed-only'}]});
     return [{id:'first'},{id:'next'}];
   });
   try {
-    const target={chat:{id:'a',type:'group'},thread:'thread1'};
+    const target={chat:{id:'a#thread1',type:'thread',parent:{id:'a',type:'group'},rootMessageId:'thread1'}};
     const content=h('message',h('p','hello'));
     const result=await bot.send(target,content);
     assert.deepEqual(result.handle.parts.map(x=>x.id),['first','next']);
@@ -105,14 +105,13 @@ test('opt-in Satori action round-trips as a native button, never as a text comma
     const seen=[];
     ctx.on('interaction/button',session=>{seen.push(session);});
     await transport.emit({eventId:'callback:7',button:{id:'opaque1',data:'option-2',chat,user:{id:'42'},
-      message:{id:'question-7',chat},time:Date.now(),referrer:{thread:'9'}}});
+      message:{id:'question-7',chat},time:Date.now()}});
     assert.equal(seen.length,1);
     assert.equal(seen[0].message,undefined);
     assert.equal(seen[0].button.bot,bot);
     assert.equal(seen[0].button.id,'opaque1');
     assert.equal(seen[0].button.message.id,'question-7');
     assert.equal(seen[0].button.user.id,'42');
-    assert.equal(seen[0].button.referrer.thread,'9');
   } finally {await bot.dispose();}
 });
 

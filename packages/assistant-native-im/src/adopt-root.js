@@ -33,7 +33,9 @@ export function adoptionChoice(ctx,message,row) {
   if (native.adoptionLane(message)!==row || !native.connectorReady(message) || !settled(ctx,row.sessionId)) return;
   const {meta}=row;
   const id=digest([row.key,row.sessionId,row.generation,meta.scopeKey,meta.focus,meta.sourcePolicy,row.composition]);
-  return {id,sender:meta.senderId,role:meta.roleId,previous:row.sessionId,group:meta.chatType!=='direct'};
+  const direct = meta.chatType === 'direct' || (meta.chatType === 'thread' &&
+    (message.chat.ref.parent?.type === 'direct' || ctx.im.chat?.(message.chat.parent)?.ref?.type === 'direct'));
+  return {id,sender:meta.senderId,role:meta.roleId,previous:row.sessionId,group:!direct};
 }
 
 /** A Web root keeps its existing DSH permission and history. Do not grant any

@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import ts from 'typescript';
 import yaml from 'js-yaml';
 import { pin, release } from './official-adapter.mjs';
 
@@ -33,7 +34,7 @@ for (const id of ['im-connector','im-connector-lark','im-connector-qq']) {
 }
 const deps = realpathSync(runtime);
 const imports = new Map();
-for (const [name,version] of Object.entries({'@deepseek-ai/cordis':'4.2.0','@deepseek-ai/schemastery':'3.20.0',
+for (const [name,version] of Object.entries({'@deepseek-ai/cordis':'4.2.2-alpha.3','@deepseek-ai/schemastery':'3.20.2-alpha.3',
   '@deepseek-ai/dsh-credentials':pkg.version,'@deepseek-ai/dsh-brand':pkg.version,
   '@deepseek-ai/dsh-storage-domain':pkg.version,zod:'4.6.6'})) {
   const manifest = JSON.parse(readFileSync(join(deps,name,'package.json'),'utf8'));
@@ -58,7 +59,9 @@ registerHooks({
   },
   load(url,ctx,next) {
     if (url.startsWith('pinned:/')) return {shortCircuit:true,format:'module',
-      source:stripTypeScriptTypes(blob(url.slice('pinned:/'.length)),{mode:'transform'})};
+      source:ts.transpileModule(blob(url.slice('pinned:/'.length)),{
+        compilerOptions:{target:ts.ScriptTarget.ES2024,module:ts.ModuleKind.ESNext},
+      }).outputText};
     if (!url.startsWith('fixture:')) return next(url,ctx);
     const platform = url.slice('fixture:'.length);
     return {shortCircuit:true,format:'module',source:`

@@ -84,7 +84,7 @@ export function maintenancePlan(output) {
  *   compatibility?: string | { class: string } | null,
  *   crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
  * }} Plan */
-/** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string}}, thread?:{id:string}}}} Origin */
+/** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string,type?:string},parent?:string,rootMessage?:string}}}} Origin */
 /** @typedef {{status:string,effectiveAssistant?:string,effectiveGenerationId?:string,toDshVersion?:string}} Outcome */
 /** @typedef {{schema:1, id:string, origin:Origin, pending?:string, missing?:string, missingAt?:number, final?:string, outcome?:Outcome}} Notice */
 /** @typedef {{code:string,expires:number,plan?:Plan,card?:{key:string,token:string,origin:Origin}}} Pending */
@@ -122,15 +122,15 @@ const execute = (file, args, timeout) => new Promise(resolve => {
 
 /** @param {string} sessionId @param {any} message @returns {Origin} */
 function capture(sessionId,message) {
-  const {key,bot,source,ref} = message.chat;
-  return {sessionId,trigger:{key:message.key, sender:{id:message.sender.id}, chat:{key,bot,source,ref:{id:ref.id}},
-    ...(message.thread ? {thread:{id:message.thread.id}} : {})}};
+  const {key,bot,source,ref,parent,rootMessage} = message.chat;
+  return {sessionId,trigger:{key:message.key, sender:{id:message.sender.id}, chat:{key,bot,source,
+    ref:{id:ref.id,...(ref.type ? {type:ref.type} : {})},...(parent ? {parent} : {}),...(rootMessage ? {rootMessage} : {})}}};
 }
 
 /** @param {Origin} origin */
 function route({sessionId,trigger}) {
-  const {chat,sender,thread} = trigger;
-  return JSON.stringify([sessionId,chat.source,chat.bot,chat.key,chat.ref.id,thread?.id,sender.id]);
+  const {chat,sender} = trigger;
+  return JSON.stringify([sessionId,chat.source,chat.bot,chat.key,chat.ref.id,chat.ref.type,chat.parent,chat.rootMessage,sender.id]);
 }
 
 /** Re-check DSH's live operator policy, current binding and the original message.
@@ -157,7 +157,7 @@ function connected(ctx,{trigger}) {
 /** @param {any} ctx @param {Origin} origin @param {string} text @param {string} operationId */
 async function publish(ctx,{sessionId,trigger},text,operationId) {
   const receipt = await ctx.get('im').send(trigger.chat.key,text,{
-    session:sessionId,thread:trigger.thread?.id,quote:trigger.key,operationId
+    session:sessionId,quote:trigger.key,operationId
   });
   return receipt.status === 'confirmed' ? 'confirmed' : 'unconfirmed';
 }
@@ -241,7 +241,8 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     const chat = message?.chat;
     return !!message?.key && (!expectedKey || message.key === expectedKey) && message.via === 'self' && message.sender?.self === true &&
       chat?.source === trigger.chat.source && chat.bot === trigger.chat.bot && chat.key === trigger.chat.key &&
-      chat.ref?.id === trigger.chat.ref.id && message.thread?.id === trigger.thread?.id;
+      chat.ref?.id === trigger.chat.ref.id && chat.ref?.type === trigger.chat.ref.type &&
+      chat.parent === trigger.chat.parent && chat.rootMessage === trigger.chat.rootMessage;
   }
 
   /** RC.1 session-commands replies have no session attribution. Keep their
@@ -264,7 +265,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     ]);
     const im = ctx.get('im');
     const result = await im.send(trigger.chat.key,card,{session:sessionId,quote:trigger.key,
-      thread:trigger.thread?.id,operationId:'assistant-upgrade:controls:'+trigger.key,signal});
+      operationId:'assistant-upgrade:controls:'+trigger.key,signal});
     if (result.status === 'confirmed' && ownCard(result.message,origin) &&
         ownCard(im.history.get(result.message.key),origin,result.message.key)) {
       entry.card = {key:result.message.key,token,origin};
@@ -278,8 +279,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     const parsed = /^assistant-upgrade:(run|cancel):([a-f0-9]{24})$/u.exec(event.id ?? '');
     if (closed || !parsed || !event.session || !event.user?.id || !event.message?.key || !event.chat?.ref?.id) return;
     const [,action,token] = parsed;
-    const key = route({sessionId:event.session,trigger:{key:event.message.key,chat:event.chat,
-      sender:event.user,thread:event.message.thread}});
+    const key = route({sessionId:event.session,trigger:{key:event.message.key,chat:event.chat,sender:event.user}});
     const entry = plans.get(key), card = entry?.card;
     if (!entry?.plan || !card || card.token !== token || card.key !== event.message.key ||
         event.bot?.id !== card.origin.trigger.chat.bot || !ownCard(event.message,card.origin) ||

@@ -64,7 +64,7 @@ fn archive_prepares_file_profile_without_install_or_promotion() {
         let intent = &stage.intent;
         assert_eq!(intent["release"]["sha256"], bundle.tarball_sha256);
         assert_eq!(intent["release"]["tag"], bundle.version);
-        assert_eq!(intent["dshPin"], "0.3.0-rc.4");
+        assert_eq!(intent["dshPin"], "0.4.0-alpha.1");
         let files = &intent["profileInputs"]["files"];
         for path in ["packages/assistant-native-im/src/index.js","packages/assistant-native-im/src/transport.js",
             "packages/assistant-startup/src/index.js"] {
@@ -77,7 +77,7 @@ fn archive_prepares_file_profile_without_install_or_promotion() {
         assert_eq!(preview["profilePatchSha256"], patch(&home.join(PROFILE)).unwrap().unwrap());
         assert_eq!(preview["instancePatchSha256"], patch(home).unwrap().unwrap());
         let next = manifest(&profile).unwrap();
-        assert_eq!(next["dependencies"][IM], "0.3.0-rc.4");
+        assert_eq!(next["dependencies"][IM], "0.4.0-alpha.1");
         assert_eq!(next["dependencies"][CORE],format!("file:{}/packages/assistant-core-bundle",repo.display()));
         assert_eq!(next["dependencies"][FULL].is_string(),flavor == "full");
         assert_eq!(install_intent::manifest(&home.join(PROFILE)).unwrap(), before);

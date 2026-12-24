@@ -76,9 +76,11 @@ export function buildTelegram({ appId, secret, options = {}, ctx, logger, previe
           } else {
             const input = inputs.get(update);
             if (input) {
-              const {event} = input;
-              const trigger = event.chat.type === 'group'
-                ? display?.(event.chat.id,event.thread?.id).trigger ?? options.groupTrigger ?? 'mention' : undefined;
+              const event=/** @type {any} */ (input.event);
+              const parent=event.chat.type==='thread' ? event.chat.parent : event.chat;
+              const topic=event.chat.type==='thread' ? event.chat.rootMessageId : undefined;
+              const trigger = parent?.type === 'group'
+                ? display?.(parent.id,topic).trigger ?? options.groupTrigger ?? 'mention' : undefined;
               // A group may explicitly address all of its messages to this bot.
               // Satori and DSH still check the actual sender and chat allowlists.
               if (trigger === 'all' || trigger === 'legacy') event.mentionsSelf = true;
@@ -104,10 +106,11 @@ export function buildTelegram({ appId, secret, options = {}, ctx, logger, previe
     }
   }
 
-  /** @param {{chat:{id:string,type:string},thread?:string|true,referrer?:any}} target
+  /** @param {{chat:{id:string,type:string,parent?:{id:string,type:string},rootMessageId?:string},referrer?:any}} target
    * @param {{text?:string,quote?:string,buttons?:import('./buttons.js').Action[],album?:{path:string,kind:string,name?:string,caption?:string}[],file?:{path:string,name?:string,kind:string},signal?:AbortSignal}} input */
   async function deliver(target, {text = '',quote,file,buttons,album,signal}) {
-    const chatId = Number(target.chat.id);
+    const chat=target.chat;
+    const chatId=Number(chat.type==='thread' ? chat.parent?.id : chat.id);
     if (!Number.isSafeInteger(chatId) || !chatId) throw refused('Telegram 聊天 ID 无效');
     const replyTo = quote?.startsWith(chatId + ':') ? quote.slice(String(chatId).length + 1) : undefined;
     if (quote !== undefined && (!replyTo || !/^[1-9]\d*$/u.test(replyTo) || !Number.isSafeInteger(Number(replyTo)))) {
@@ -115,16 +118,17 @@ export function buildTelegram({ appId, secret, options = {}, ctx, logger, previe
     }
     // rc.1 im_reply and im_send_file forward the quoted message's
     // referrer even when no explicit thread is set. Keep every chunk there.
-    const thread = typeof target.thread === 'string' ? target.thread : target.referrer?.thread;
-    const threadId = threadForSend(thread, target.chat.type === 'direct');
+    const thread=chat.type==='thread' ? chat.rootMessageId : undefined;
+    const isDirect = chat.type === 'direct' || (chat.type === 'thread' && chat.parent?.type === 'direct');
+    const threadId = threadForSend(thread, isDirect);
     if (thread && !threadId && thread !== '1') throw refused('Telegram 话题 ID 无效');
     /** @type {{id:string,referrer?:{chat:string,message:string,thread?:string}}[]} */
     const parts = [];
-    const anchor = display?.(target.chat.id,thread).anchor;
+    const anchor=display?.(String(chatId),thread).anchor;
     const token = target.referrer?.telegramEdit;
     const edit = token && previews?.consume(api,token,chatId,thread);
     if (token && (!edit || file || album)) throw refused('Telegram 预览引用已失效');
-    const caption = file && !buttons?.length && text.length <= 1024 ? text : undefined;
+    const caption=file && !buttons?.length && text.length<=1024 ? text : undefined;
     const chunks = text && !caption ? splitMarkdown(text, 4096) : [];
     /** @param {{path:string,kind:string,name?:string,caption?:string}} item */
     async function sendFile(item) {
@@ -147,7 +151,7 @@ export function buildTelegram({ appId, secret, options = {}, ctx, logger, previe
     try {
       for (const chunk of chunks) {
         signal?.throwIfAborted();
-        const controls = buttons?.length && parts.length === chunks.length-1 ? actions.prepare(buttons,chatId,thread) : undefined;
+        const controls=buttons?.length && parts.length===chunks.length-1 ? actions.prepare(buttons,chatId,thread) : undefined;
         const route = {chatId,threadId,replyTo:anchor==='off' || (parts.length && anchor!=='all') ? undefined : replyTo,keyboard:controls?.keyboard};
         const messageId = !parts.length ? edit?.messageId : undefined;
         const sent = await publishText(api,route,chunk,options.markdown !== false,messageId);
@@ -269,7 +273,8 @@ export function buildTelegram({ appId, secret, options = {}, ctx, logger, previe
     /** @param {Parameters<typeof deliver>[0]} target @param {Parameters<typeof deliver>[1]} input */
     async send(target,input) {
       try {
-        const parts = await budget.run(target.chat.id,'send',()=>deliver(target,input));
+        const budgetChat = target.chat.type === 'thread' && target.chat.parent?.id ? target.chat.parent.id : target.chat.id;
+        const parts = await budget.run(budgetChat,'send',()=>deliver(target,input));
         if (!parts) throw refused('Telegram 消息未发送');
         return parts;
       } catch (error) {

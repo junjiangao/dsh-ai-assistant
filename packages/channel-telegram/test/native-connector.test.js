@@ -48,14 +48,15 @@ test('real Satori + offline Bot API: native intake, menu, progress, final edit r
     assert.equal(messages.length,1);
     const [message]=messages;
     assert.equal(message.content.children[0].attrs.content,'/task list');
-    assert.equal(message.thread.id,'8');
+    assert.equal(message.chat.type,'thread');
+    assert.equal(message.chat.rootMessageId,'8');
     assert.equal(message.mentions.self,true);
     const preview=services.get('assistantTelegram');
-    const trigger={key:'telegram:101|'+message.id,chat:{bot:'telegram:101',key:'telegram:101|-300',ref:message.chat},
-      referrer:message.referrer,thread:message.thread};
+    const trigger={key:'telegram:101|'+message.id,chat:{bot:'telegram:101',key:'telegram:101|-300#8',ref:message.chat,parent:'telegram:101|-300'},
+      referrer:message.referrer};
     await preview.preview({trigger,sessionId:'s1',turn:4,canPublish:()=>true,activity:{startedAt:Date.now()-2000,segments:[{kind:'text',text:'进度'}]}});
     const referrer=await preview.finish(trigger,4,'s1');
-    const target={chat:message.chat,thread:'8'};
+    const target={chat:message.chat};
     const result=await bot.send({...target,referrer},h('message',h('quote',{id:message.id}),h('p','**终稿**')));
     assert.deepEqual(result.handle.parts.map(p=>p.id),['-300:63']);
     const final=calls.find(call=>call.method==='editMessageText').params;
@@ -110,7 +111,7 @@ test('Satori groups media, retains partial receipts and splits only a definitely
   const bot=new connector.adapter(ctx,cfg);
   await bot.start();
   try {
-    const target={chat:{id:'42',type:'direct'},thread:'1'};
+    const target={chat:{id:'42#1',type:'thread',parent:{id:'42',type:'direct'},rootMessageId:'1'}};
     const content=h('message',h('quote',{id:'42:9'}),h('p','图一'),
       h('img',{src:'data:image/png;base64,YQ==',name:'same.png'}),
       h('p','图二'),h('img',{src:'data:image/png;base64,Yg==',name:'same.png'}));

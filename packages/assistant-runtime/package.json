@@ -11,6 +11,7 @@
     "./mode": "./src/mode.js",
     "./proxy": "./src/proxy.js",
     "./workspace": "./src/workspace.js",
+    "./im-origin": "./src/im-origin.js",
     "./state-files": "./src/state-files.js",
     "./audit": "./src/audit.js",
     "./im-admin": "./src/im-admin.js",

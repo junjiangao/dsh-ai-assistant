@@ -131,3 +131,18 @@ test('工作区锁文件覆盖拆包后的每个内部依赖声明',()=>{
    }
  }
 });
+
+test('0.4 预检识别旧预设和辅助模型配置，保留禁用行', t => {
+  const dir=mkdtempSync(join(tmpdir(),'assistant-alpha-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const write = text=>writeFileSync(join(dir,'cordis.patch.yml'),text);
+  for (const row of ['preset-standard, config: {plugins: [{id: tool-workflow}]}',
+    'preset-standard, config: {plugins: [{id: delegation, group: true, config: [{id: workflow-ptc}]}]}',
+    'session-title-llm, config: {provider: local}', 'timeline-experimental, config: {reportReasoningEffort: low}',
+    'translator, config: {provider: deepseek-official}']) {
+    write('- {id: '+row+'}');
+    assert.throws(()=>checkProfileRows(dir),/旧版声明/u);
+  }
+  write('- {id: workflow, disabled: true}\n- {id: auxiliary-model-session-title, config: {model: primary}}');
+  checkProfileRows(dir);
+});

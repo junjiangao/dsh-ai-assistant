@@ -6,8 +6,8 @@ import test from 'node:test';
 import { installImDeliveryStatus } from '../src/delivery-status.js';
 import { splitMarkdown } from '../../channel-telegram/src/markdown.js';
 
-const trigger = {key:'telegram:42|1:8',chat:{source:'source-a',bot:'telegram:42',key:'telegram:42|1',ref:{id:'1'}},
-  thread:{id:'9'},sender:{id:'7'},addressed:true};
+const trigger = {key:'telegram:42|1:8',chat:{source:'source-a',bot:'telegram:42',key:'telegram:42|1#9',ref:{id:'9',type:'thread'},parent:'telegram:42|1'},
+  sender:{id:'7'},addressed:true};
 const input = {sessionId:'session-1',turn:1,trigger,text:'终稿',quote:trigger.key};
 function fixture(home,outcomes,{segment=false,anchor='first',workspace}={}) {
   let handle, active=true;
@@ -45,7 +45,6 @@ test('known no-send may be resent manually after restart using a new native oper
   await next.command('retry');
   await next.command('retry');
   assert.equal(next.sends.length,1);
-  assert.equal(next.sends[0].options.thread,'9');
   assert.equal(next.sends[0].chat,trigger.chat.key);
   assert.notEqual(next.sends[0].options.operationId,prev.sends[0].options.operationId);
   assert.match(next.replies.at(-1),/已送达/u);
@@ -58,7 +57,7 @@ test('unknown and partial deliveries are never resent and can only be reconciled
     await f.command('status');
     const id=f.replies.at(-1).match(/([0-9a-f]{12})/u)[1];
     await f.command('retry');
-    await f.command('resolve '+id+' 1 received','other',{...trigger,thread:{id:'10'}});
+    await f.command('resolve '+id+' 1 received','other',{...trigger,chat:{...trigger.chat,key:'telegram:42|1#10',ref:{id:'10',type:'thread'}}});
     assert.match(f.replies.at(-1),/没有匹配/u);
     await f.command('resolve '+id+' 1 received');
     assert.match(f.replies.at(-1),/人工核对已收到/u);
@@ -81,7 +80,7 @@ test('Telegram 长终稿明确拒绝后从失败段继续，只结算一次同�
   await recovered.command('retry');
   assert.equal(recovered.sends.length,1);
   assert.equal(recovered.sends[0].text,segments[1]);
-  assert.equal(recovered.sends[0].options.thread,'9');
+  assert.equal(recovered.sends[0].chat,trigger.chat.key);
   assert.notEqual(recovered.sends[0].options.operationId,f.sends[1].options.operationId);
   assert.match(recovered.replies.at(-1),/已送达/u);
 });
@@ -122,7 +121,7 @@ test('已声明的工作区交付物沿原生 IM 独立发送；失败后不读�
   assert.equal(await f.publish({...input,files:[path]}),'partial');
   assert.equal(f.sends.length,2);
   assert.equal(f.sends[1].text.children[0].attrs.name,'notes.md');
-  assert.equal(f.sends[1].options.thread,'9');
+  assert.equal(f.sends[1].chat,trigger.chat.key);
   assert.equal(f.sends[1].text.children[0].attrs.src,'data:application/octet-stream;base64,b3JpZ2luYWw=');
   const next=fixture(home,['confirmed'],{workspace:workspace('altered!')});
   await next.command('retry');

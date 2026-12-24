@@ -35,9 +35,8 @@ export function apply(ctx,rawConfig={}) {
    * @param {string} id */
   function dispatcher(id) {
     const im=ctx.get('im'),record=im?.sessions.get(id);
-    if(record?.owner!=='dispatcher' || record.bindings.length!==1)return;
-    const [binding]=record.bindings;
-    if(binding.home && im.sessions.forChat(binding.chat).some((/** @type {any} */ row)=>row.sessionId===id))return record;
+    if(record?.owner!=='dispatcher' || typeof record.chat!=='string')return;
+    if(im.sessions.forChat(record.chat).some((/** @type {any} */ row)=>row.sessionId===id && row.chat===record.chat))return record;
   }
 
   /** @param {any} request @param {import('./agent-routing.js').AgentRole} [role] */

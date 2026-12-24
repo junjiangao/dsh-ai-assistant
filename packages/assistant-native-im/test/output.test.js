@@ -36,15 +36,15 @@ function host() {
   };
   apply(ctx);
   function connect(id, policy = 'assistant-final') {
-    const bot = 'bot:' + id, source = 'im-connector:' + id, chat = bot + '|home';
+    const bot = 'bot:' + id, source = 'im-connector:' + id, chat = bot + '|home#topic';
     bots.push({id, satoriId:bot, enabled:true});
     sources.set(source, {bot, writable:true, users:[], chats:[], dispatch:{output:policy}});
     const record = {
       key:'im:dispatcher:' + source, sessionId:'s-' + id, owner:'dispatcher', composition:{cwd:'/work/' + id},
-      output:policy, bindings:[{chat,writable:true,home:true}]
+      output:policy, chat
     };
     sessions.set(record.sessionId, record);
-    const trigger = {key:bot + '|message', via:'platform', chat:{key:chat,bot,source,ref:{id:'home'}}, sender:{id:'user',self:false}, thread:{id:'topic'}};
+    const trigger = {key:bot + '|message', via:'platform', chat:{key:chat,bot,source,parent:bot+'|home',ref:{id:'topic',type:'thread',parent:{id:'home'}}}, sender:{id:'user',self:false}};
     triggers.set(record.sessionId, trigger);
     const agent = {session:{id:record.sessionId}};
     return {
@@ -97,10 +97,10 @@ test('仅向各自原会话发送可见终稿，一次原生 operationId，未�
   await second.end('结果二');
   await second.replay();
   assert.deepEqual(h.sent, ['a','b'].map((id,index) => ({
-    chat:'bot:' + id + '|home', text:index ? '结果二' : '结果一',
+    chat:'bot:' + id + '|home#topic', text:index ? '结果二' : '结果一',
     options:{session:'s-' + id, operationId:'assistant-final:' + createHash('sha256')
       .update(JSON.stringify(['s-' + id,0,'bot:' + id + '|message'])).digest('hex') + ':0',
-      quote:'bot:' + id + '|message', thread:'topic'}
+      quote:'bot:' + id + '|message'}
   })));
   assert.equal(h.warnings.length, 1);
   assert.equal(h.warnings[0].at(-1), 'uncertain');
@@ -162,10 +162,8 @@ test('分区会话原地投递，严格复核用户与话题；预览不绕过�
     source.bot = trigger.chat.bot = name;
     record.owner = 'assistant-native-im';
     record.key = 'assistant-native-im:key';
-    record.meta = {source:trigger.chat.source,bot:name,senderId:trigger.sender.id,chatId:trigger.chat.ref.id,
-      roleId:'ops',name:'运维',persona:'先核实'};
-    record.bindings[0].thread = trigger.thread.id;
-    record.bindings[0].home = false;
+    record.meta = {source:trigger.chat.source,bot:name,senderId:trigger.sender.id,chatId:trigger.chat.ref.id,chatType:trigger.chat.ref.type,
+      parentChatId:trigger.chat.ref.parent?.id,roleId:'ops',name:'运维',persona:'先核实'};
     const calls = [];
     h.services.assistantRoles = {workspaces:{record:(...args)=>calls.push(args)}};
     await bot.link();
@@ -173,7 +171,7 @@ test('分区会话原地投递，严格复核用户与话题；预览不绕过�
     assert.equal(calls[0][1].persona,'先核实');
     assert.equal(h.canNotify(record.sessionId,trigger),true);
     assert.equal(h.canNotify(record.sessionId,{...trigger,sender:{id:'another'}}),false);
-    assert.equal(h.canNotify(record.sessionId,{...trigger,thread:undefined}),false);
+    assert.equal(h.canNotify(record.sessionId,{...trigger,chat:{...trigger.chat,key:name+'|home',ref:{id:'home'}}}),false);
     const referrer = {edit:'preview'};
     h.services[service] = {
       preview({activity,change,canPublish}) { assert.equal(canPublish(),true);calls.push([change,activity.turn]); },
@@ -190,7 +188,7 @@ test('分区会话原地投递，严格复核用户与话题；预览不绕过�
     assert.deepEqual(calls.slice(1),[['segment',0],['finish',0,record.sessionId]]);
     assert.deepEqual(h.sent[0].options.referrer,referrer);
     assert.equal(h.sent[0].options.quote,undefined);
-    assert.equal(h.sent[0].options.thread,'topic');
+    assert.equal(h.sent[0].chat,trigger.chat.key);
     const noLongerAdmitted = bot.begin(1);
     noLongerAdmitted.claim();
     source.users = ['another'];

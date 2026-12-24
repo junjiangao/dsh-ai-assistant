@@ -10,12 +10,12 @@ import { registerEntrySettings } from '../src/settings-web.js';
 function host(t) {
   const dshHome=mkdtempSync(join(tmpdir(),'native-settings-'));
   t.after(()=>rmSync(dshHome,{recursive:true,force:true}));
-  const bots=[],sources=new Map(),records=[];
+  const bots=[],sources=new Map(),records=[],chats=new Map();
   let route;
   const webServer={protocol:'http:',register(entry){route=entry;return ()=>{route=undefined;};}};
   const connector={list:()=>bots};
   const ctx={
-    imConnector:connector,im:{sources,sessions:{list:({owner})=>records.filter(row=>row.owner===owner)}},
+    imConnector:connector,im:{sources,chat:key=>chats.get(key),sessions:{list:({owner})=>records.filter(row=>row.owner===owner)}},
     get:key=>({imConnector:connector,assistantRuntime:{dshHome}})[key],
     inject(keys,apply){
       assert.deepEqual(keys,['webServer']);
@@ -29,15 +29,16 @@ function host(t) {
 
   function add(platform='telegram',account='1',thread='topic1',sender='private-sender') {
     const id=platform+'-'+account,bot=platform+':'+account,source='im-connector:'+id;
-    const chat={key:bot+'|room',source,bot,ref:{id:'room',type:'direct'}};
+    const chat={key:bot+'|room#'+thread,source,bot,parent:bot+'|room',ref:{id:'room#'+thread,type:'thread',parent:{id:'room',type:'group'},rootMessageId:thread}};
     if (!sources.has(source)) {
       bots.push({id,platform,enabled:true,satoriId:bot,options:{mode:'bot',proxy:'private-address'}});
-      sources.set(source,{bot,users:['private-sender'],chats:['room'],writable:true,
+      sources.set(source,{bot,users:['private-sender'],chats:[],writable:true,
         dispatch:{output:'assistant-final',delivery:'followup',prompt:'private-instructions'}});
     }
-    records.push({owner:'assistant-native-im',sessionId:'private-session',bindings:[{home:true,writable:true,thread,chat:chat.key}],
-      meta:{bot,source,senderId:sender,chatId:'room',chatType:'direct',persona:'private-persona'}});
-    return {chat,thread:{id:thread},sender:{id:sender}};
+    chats.set(chat.key,chat);
+    records.push({owner:'assistant-native-im',sessionId:'private-session',chat:chat.key,
+      meta:{bot,source,senderId:sender,chatId:chat.ref.id,chatType:'thread',parentChatId:'room',rootMessageId:thread,persona:'private-persona'}});
+    return {chat,sender:{id:sender}};
   }
 
   async function request(update,options={}) {
@@ -82,11 +83,12 @@ test('DSH owner sees only current admitted physical entries, not duplicate sessi
   add('telegram','1','topic2');
   add('telegram','1','retired','former-sender');
   add('telegram','1','unbound');
-  records.at(-1).bindings=[];
+  delete records.at(-1).chat;
   add('telegram','2');
   bots.at(-1).enabled=false;
   const {status,body}=await request();
   assert.equal(status,200);
+  assert.equal(body.entries[0].chatId,'room');
   assert.deepEqual(body.entries.map(row=>row.threadId),['topic1','topic2']);
   assert.doesNotMatch(JSON.stringify(body),/private-|persona|trigger|notify/);
   assert.equal((await request(undefined,{principal:'guest'})).status,403);

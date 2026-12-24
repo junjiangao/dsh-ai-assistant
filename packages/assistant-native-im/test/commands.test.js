@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Status } from '@deepseek-ai/cordis-plugin-im-core';
+import { Status, h } from '@deepseek-ai/cordis-plugin-im-core';
+
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { effectiveDisplay, inputMode, installImCommands, notifyDefault, renderTurn } from '../src/commands.js';
+
+function contentText(content) {
+  if (typeof content === 'string') return content;
+  if (!content || typeof content !== 'object') return '';
+  if (content.type === 'text') return content.attrs?.content ?? '';
+  return content.children?.map(contentText).join('') ?? '';
+}
 
 function host(t) {
   const dshHome = mkdtempSync(join(tmpdir(),'assistant-im-commands-'));
@@ -15,10 +23,11 @@ function host(t) {
   const deploy = {provider:'alpha',model:'one',reasoningEffort:'low'};
   const bot = {platform:'telegram',id:'a',satoriId:'telegram:A',enabled:true,options:{}};
   const source = {bot:bot.satoriId,users:['u'],writable:true,dispatch:{delivery:'followup'}};
-  const chat = {key:bot.satoriId+'|123',ref:{id:'123',type:'direct'},source:'im-connector:a',bot:bot.satoriId};
+  const parent={key:bot.satoriId+'|123',ref:{id:'123',type:'direct'},source:'im-connector:a',bot:bot.satoriId};
+  const chat = {key:bot.satoriId+'|thread:8',ref:{id:'8',type:'thread'},parent:parent.key,rootMessage:bot.satoriId+'|root',source:parent.source,bot:parent.bot};
   const record = {sessionId:'im-opaque',generation:0,key:'lane-a',owner:'assistant-native-im',composition:{cwd:'/work/secret',model:'one',agentPreset:'standard'},
-    bindings:[{chat:chat.key,home:true,writable:true,thread:'8'}],meta:{roleId:'ops'}};
-  const base = {chat,thread:{id:'8'},sender:{id:'u',self:false},via:'platform',addressed:true};
+    chat:chat.key,output:'assistant-final',meta:{roleId:'ops',source:parent.source,bot:parent.bot,senderId:'u',chatId:parent.ref.id,chatType:parent.ref.type,topicId:chat.ref.id}};
+  const base = {chat,sender:{id:'u',self:false},via:'platform',addressed:true};
   const admin = {allow:'admins',admins:['telegram:A|u']};
   let command, seq = 100, selected = {...deploy}, preset = 'standard';
   const rows = [];
@@ -30,10 +39,11 @@ function host(t) {
     async runMaintenance(task){return task(new AbortController().signal);}};
   const im = {
     sources:{get:()=>source},
-    sessions:{get:id=>id === session.id ? record : undefined,list:()=>[record],forChat:key=>key===chat.key ? [record] : [],
+    sessions:{get:id=>id === session.id ? record : undefined,list:()=>[record],forChat:key=>key===record.chat ? [record] : [],setChat:async(id,key)=>{record.chat=key;return record;},
       ensure:async spec=>Object.assign(record,spec),
       deliveredTo:(lane,key)=>lane===record.key ? admitted.get(key) : undefined, trigger:()=>base},
     history:{before:(key,seq,count,keep)=>history.filter(item=>item.chat.key===key && item.seq<seq && keep(item)).slice(-count)},
+    chat:key=>key===parent.key?parent:key===chat.key?chat:undefined,
     async send(chat,text,options){sent.push({chat,text,options});return {status:'confirmed'};}
   };
   const services = {
@@ -42,7 +52,7 @@ function host(t) {
       return ()=>commands.delete(definition.name);}},
     assistantNativeIm:{
       commandTrigger:id=>id === agent.id ? command : undefined,
-      matches:(row,m)=>row===record && m.chat.key===chat.key && m.chat.source===chat.source && m.sender.id==='u' && m.thread?.id==='8',
+      matches:(row,m)=>row===record && m.chat.key===record.chat && m.chat.source===chat.source && m.sender.id==='u',
       canNotify:()=>source.writable,submit:async (...args)=>deliveries.push(args)
     },
     loader:{entries:()=>[{options:{name:'@deepseek-ai/dsh-im-session-commands'},fiber:{state:2,effectiveConfig:admin}}]},
@@ -67,8 +77,10 @@ function host(t) {
   installImCommands(ctx);
   function prepare(line,additions={}) {
     const [,name,rawInput] = /^\/(\w+)(.*)$/su.exec(line);
-    command={...base,key:'m-'+(++seq),seq,text:line,command:{name,rawInput},
-      content:{type:'message',children:[{type:'text',attrs:{content:line}}]},...additions};
+    const topic=additions.thread?.id;
+    const target=topic ? {...chat,key:bot.satoriId+'|thread:'+topic,ref:{id:topic,type:'thread'}} : chat;
+    command={...base,chat:target,key:'m-'+(++seq),seq,text:line,command:{name,rawInput},
+      content:{type:'message',children:[{type:'text',attrs:{content:line}}]},...Object.fromEntries(Object.entries(additions).filter(([key])=>key!=='thread'))};
     return command;
   }
   async function call(line,additions) {
@@ -148,16 +160,16 @@ test('native /status replies keep DSH receipts and note a newer live model only 
   await call('/model two');
   const message=prepare('/status');
   const original='会话：'+record.sessionId+'\n模型：one';
-  const draft={chat:message.chat.key,original,content:original,options:{operationId:'session-commands:reply:'+message.key}};
-  const send=events.get('im/before-send');
+  const draft={chat:message.chat.key,original,content:h('message',h('p',original)),options:{operationId:'session-commands:reply:'+message.key}};
+  const send=events.get('im/publish');
   let next=0;
   await send(draft,async()=>next++);
-  assert.match(draft.content,/当前会话模型 · two/);
-  assert.match(draft.content,/连接 · 重连中.*未结算终稿 · 2/su);
+  assert.match(contentText(draft.content),/当前会话模型 · two/);
+  assert.match(contentText(draft.content),/连接 · 重连中.*未结算终稿 · 2/su);
   assert.deepEqual(queried,['a']);
-  const other={...draft,content:original,options:{operationId:'session-commands:reply:other'}};
+  const other={...draft,content:h('message',h('p',original)),options:{operationId:'session-commands:reply:other'}};
   await send(other,async()=>next++);
-  assert.equal(other.content,original);
+  assert.equal(contentText(other.content),original);
   assert.equal(next,2);
 });
 
@@ -184,7 +196,7 @@ test('queue/steer strip mode only on a delivery copy, preserving original attach
 test('retry requires an admitted native message of the current actor, topic, source and session generation',async t=>{
   const {call,deliveries,admitted,history,base,agent}=host(t);
   const prior={...base,key:'m1',seq:1,text:'原始请求',content:{type:'message',children:[]}};
-  const other=[{sender:{id:'other'}},{thread:{id:'9'}},{chat:{...base.chat,source:'im-connector:other'}},
+  const other=[{sender:{id:'other'}},{chat:{...base.chat,key:'telegram:A|thread:9',ref:{id:'9',type:'thread'}}},{chat:{...base.chat,source:'im-connector:other'}},
     {command:{name:'notify'}},{via:'self'},{addressed:false}];
   history.push(prior,...other.map((change,i)=>({...prior,seq:i+2,key:'x'+i,...change})));
   for(const item of history)admitted.set(item.key,agent.id);
@@ -207,7 +219,7 @@ test('entry settings survive a new context but not another topic, bot or source,
   await call('/input steer');
   assert.equal(inputMode({...ctx},base),'steer');
   assert.equal(effectiveDisplay({...ctx},base).steps,'detailed');
-  for(const change of [{thread:{id:'9'}},{chat:{...base.chat,source:'im-connector:b'}},{chat:{...base.chat,bot:'telegram:B'}}]){
+  for(const change of [{chat:{...base.chat,key:'telegram:A|thread:9',ref:{id:'9',type:'thread'}}},{chat:{...base.chat,source:'im-connector:b'}},{chat:{...base.chat,bot:'telegram:B'}}]){
     assert.equal(inputMode(ctx,{...base,...change}),undefined);
     assert.equal(effectiveDisplay(ctx,{...base,...change}).steps,'standard');
   }
@@ -220,13 +232,13 @@ test('entry settings survive a new context but not another topic, bot or source,
   bot.options={streaming:'off',showThinking:false,groupTrigger:'mention'};
   assert.match(await call('/display'),/• reply · final（默认）\n• progress · off（默认）/);
   assert.match(await call('/display reply stream'),/reply · stream（入口覆盖）/);
-  assert.equal(effectiveDisplay(ctx,{...base,thread:{id:'9'}}).reply,'final');
+  assert.equal(effectiveDisplay(ctx,{...base,chat:{...base.chat,key:'telegram:A|thread:9',ref:{id:'9',type:'thread'}}}).reply,'final');
   assert.match(await call('/display reset reply'),/reply · final（默认）/);
 });
 
 test('shared settings honor source grants, damaged state is never overwritten',async t=>{
-  const {source,admin,base,call,file}=host(t);
-  base.chat.ref.type='group';
+  const {source,admin,ctx,call,file,base}=host(t);
+  ctx.im.chat(base.chat.parent).ref.type='group';
   source.users=['u','v'];
   admin.allow='all';
   assert.match(await call('/input queue'),/只允许/);
@@ -246,10 +258,10 @@ test('notify here/off/auto require native admin and recheck write grant, never u
   admin.allow='all';
   assert.match(await call('/notify here'),/管理员/);
   admin.allow='admins';
-  assert.match(await call('/notify here',{text:'private body'}),/telegram:A.*123.*8/);
+  assert.match(await call('/notify here',{text:'private body'}),/telegram:A.*123/);
   assert.doesNotMatch(readFileSync(file,'utf8'),/private body/);
   assert.equal(await notifyDefault(ctx,'explicit','operation1'),'confirmed');
-  assert.equal(sent[0].options.thread,base.thread.id);
+  assert.equal(sent[0].options.thread,undefined);
   source.writable=false;
   assert.equal(await notifyDefault(ctx,'explicit','operation2'),'failed');
   source.writable=true;
@@ -296,9 +308,10 @@ test('fallback order is separate from an actually observed fallback for this pri
 });
 
 test('WeCom bot display reflects source defaults and current preview capability, then applies entry overrides',async t=>{
-  const {call,base,bot,services}=host(t);
+  const {call,base,bot,record,services}=host(t);
   Object.assign(bot,{platform:'wecom',satoriId:'wecom:A',options:{mode:'bot',streaming:'status',showThinking:false}});
-  Object.assign(base.chat,{bot:bot.satoriId,key:'wecom:A|123'});
+  Object.assign(base.chat,{bot:bot.satoriId,key:'wecom:A|123',ref:{id:'123',type:'direct'},parent:undefined});
+  record.chat=base.chat.key;
   services.assistantWecom={capable:()=>true};
   assert.match(await call('/display'),/• reply · status（默认）\n• progress · off（默认）/);
   delete bot.options.mode;
@@ -362,9 +375,9 @@ test('原生命令收据保留归属，/help display 返回具体用法且不展
   const original='/assistant-new — internal\n/display — setup';
   const outgoing={chat:message.chat.key,content:original,original,
     options:{operationId:'session-commands:reply:'+message.key}};
-  await h.events.get('im/before-send')(outgoing,async()=>{});
-  assert.match(outgoing.content,/reply final\|stream\|status/u);
-  assert.doesNotMatch(outgoing.content,/assistant-new/u);
+  await h.events.get('im/publish')(outgoing,async()=>{});
+  assert.match(contentText(outgoing.content),/reply final\|stream\|status/u);
+  assert.doesNotMatch(contentText(outgoing.content),/assistant-new/u);
 });
 
 test('帮助只补充宿主未列出的交互命令，权限详情说明原生预设',async t=>{
@@ -374,8 +387,8 @@ test('帮助只补充宿主未列出的交互命令，权限详情说明原生�
     const original='/answer — 回答\n/skip\n/permission — permission preset';
     const outgoing={chat:message.chat.key,original,content:original,
       options:{operationId:'session-commands:reply:'+message.key}};
-    await h.events.get('im/before-send')(outgoing,async()=>{});
-    return outgoing.content;
+    await h.events.get('im/publish')(outgoing,async()=>{});
+    return contentText(outgoing.content);
   }
   const text=await help('/help');
   assert.match(text,/【模型与权限】[\s\S]*\/permission/u);

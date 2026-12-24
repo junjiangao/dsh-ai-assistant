@@ -14,16 +14,18 @@ function encode(frame,qq) {
   const string=value=>typeof value==='string' ? value : undefined;
   /** @param {unknown} value */
   const strings=value=>Array.isArray(value) ? value.filter(item=>typeof item==='string') : undefined;
-  const {id,chat,sender,thread,quote,referrer:ref,attachments}=frame;
+  const {id,chat,sender,quote,referrer:ref,attachments}=frame;
   const route=ref?.groupRouting;
   return JSON.stringify({
     id,eventId:string(frame.eventId),text:string(frame.text),aliases:strings(frame.aliases),
     time:Number.isSafeInteger(frame.time) ? frame.time : undefined,
     mentionsSelf:typeof frame.mentionsSelf==='boolean' ? frame.mentionsSelf : undefined,
-    chat:{id:chat.id,type:chat.type,name:string(chat.name)},sender:{id:sender.id,name:string(sender.name)},
-    thread:thread && {id:thread.id},quote:quote?.id && {id:string(quote.id),text:string(quote.text)},
+    chat:{id:chat.id,type:chat.type,name:string(chat.name),
+      ...(chat.parent ? {parent:{id:chat.parent.id,type:chat.parent.type,name:string(chat.parent.name)}} : {}),
+      ...(chat.rootMessageId ? {rootMessageId:chat.rootMessageId} : {})},
+    sender:{id:sender.id,name:string(sender.name)},quote:quote?.id && {id:string(quote.id),text:string(quote.text)},
     referrer:qq ? {qqPassiveV1:string(ref?.qqPassiveV1)} : ref && {
-      chat:string(ref.chat),message:string(ref.message),thread:string(ref.thread),
+      chat:string(ref.chat),message:string(ref.message),
       groupRouting:route && {messageId:string(route.messageId),mentions:strings(route.mentions)},
       transcribedAudio:Array.isArray(ref.transcribedAudio) ? ref.transcribedAudio.filter(Number.isSafeInteger) : undefined
     },
@@ -99,8 +101,9 @@ export function openBuffer({directory,accounts,retentionMs,maxFrames=256,maxByte
     append({source,bot,revision},frame) {
       const event=frame.eventId ?? frame.id;
       if (![event,frame.id,frame.chat?.id,frame.sender?.id].every(value=>typeof value==='string' && value) ||
-          !['group','direct'].includes(frame.chat.type) || frame.unstableId ||
-          (frame.thread && (typeof frame.thread.id!=='string' || !frame.thread.id)) ||
+          !['group','direct','thread'].includes(frame.chat.type) || frame.unstableId ||
+          (frame.chat.type==='thread' && (!frame.chat.parent || !['direct','group','topic'].includes(frame.chat.parent.type) ||
+            typeof frame.chat.rootMessageId!=='string' || !frame.chat.rootMessageId)) ||
           (!frame.text?.trim() && !frame.attachments?.length) ||
           frame.attachments?.some((/** @type {any} */ item)=>typeof item.id!=='string' || !item.id ||
             !['img','audio','video','file'].includes(item.kind))) {

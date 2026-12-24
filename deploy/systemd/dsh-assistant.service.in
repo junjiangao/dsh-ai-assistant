@@ -51,6 +51,7 @@ Environment=@SERVICE_PATH_ENV@
 @PNPM_HOME_LINE@
 # 受管 daemon：启用进程内看门狗（默认关闭，只有这里显式打开；DSH_ASSISTANT_WATCHDOG=0 可临时关掉）。
 Environment=DSH_ASSISTANT_WATCHDOG=1
+Environment=DSH_TELEMETRY_DISABLED=1
 EnvironmentFile=@CONFIG_DIR@/env
 # 基础进程约束：禁止提权并隔离 /tmp；文件写入策略由 DSH 配置决定。
 # 不启用 RestrictSUIDSGID=yes：NoNewPrivileges=yes 已阻止提权，而 RestrictSUIDSGID 的 seccomp 规则

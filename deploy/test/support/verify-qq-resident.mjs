@@ -1,6 +1,5 @@
 // Offline: node deploy/test/support/verify-qq-resident.mjs --source <DSH checkout> --runtime <DSH node_modules>
-// Optional --adapter <unpacked cordis-plugin-im-adapter-qq@4.0.1> runs its released JS instead of vendor TS.
-// Connector, fixtures and default adapter come from immutable RC Git objects.
+// Connector, fixtures and adapter source come from immutable DSH Git objects.
 // The default suite mocks HTTP, sockets and worker IM receipt/history.
 // verify-host.mjs --qq-resident adds two Loader processes using the real
 // candidate IM, JSON store and Connector, not the Rust lock or full Profile.
@@ -8,7 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,14 +15,13 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
-import { pin, release, releasedAdapter } from './official-adapter.mjs';
-import { Context, Satori } from '@deepseek-ai/cordis-plugin-im-core';
+import { adapterRelease, pin, release } from './official-adapter.mjs';
 import { bindQQTrialChild, bindResidentChild } from '../../../packages/assistant-native-im/src/resident-ipc.js';
 import { handover } from '../../native-handover.mjs';
 import { createQQIngressTrial, residentBuild } from '../../../packages/assistant-native-im/src/resident-ingress.js';
 
-const {values:{source,runtime,adapter:published,host}}=parseArgs({options:{
-  source:{type:'string'},runtime:{type:'string'},adapter:{type:'string'},host:{type:'string'}
+const {values:{source,runtime,host}}=parseArgs({options:{
+  source:{type:'string'},runtime:{type:'string'},host:{type:'string'}
 }});
 assert(source && runtime,'Pass --source <DSH checkout> --runtime <DSH node_modules>');
 const env={PATH:process.env.PATH,GIT_NO_LAZY_FETCH:'1',GIT_NO_REPLACE_OBJECTS:'1',
@@ -38,18 +36,21 @@ assert.equal(typeof admitted,'function');
 const blob=path=>git('cat-file','blob',pin+':'+path);
 const adapter='vendor/im/adapter-qq/';
 const connector='packages/experimental/im-connector-qq/';
-assert.equal(JSON.parse(blob(adapter+'package.json')).version,'4.0.1');
+assert.equal(JSON.parse(blob(adapter+'package.json')).version,adapterRelease);
 assert.equal(JSON.parse(blob(connector+'package.json')).version,release);
-const packageEntry=releasedAdapter('qq',published);
 const imports=new Map();
-for (const [name,version] of Object.entries({'@deepseek-ai/cordis':'4.2.0','@deepseek-ai/schemastery':'3.20.0',
-  '@deepseek-ai/cordis-plugin-im-core':'5.0.1','@deepseek-ai/satori-element':'4.0.1',zod:'4.6.6'})) {
-  const root=name==='zod'?runtime:join(import.meta.dirname,'../../../node_modules');
+const workspaceNodeModules=join(import.meta.dirname,'../../../node_modules');
+for (const [name,version] of Object.entries({'@deepseek-ai/cordis':'4.2.2-alpha.3','@deepseek-ai/schemastery':'3.20.2-alpha.3',
+  '@deepseek-ai/cordis-plugin-im-core':'5.0.3-alpha.3','@deepseek-ai/satori-element':'4.0.3-alpha.3',zod:'4.6.6'})) {
+  const root=name==='zod' || !existsSync(join(workspaceNodeModules,name,'package.json')) ? runtime : workspaceNodeModules;
   const pkg=JSON.parse(readFileSync(join(root,name,'package.json'),'utf8'));
   assert.equal(pkg.name,name);
   assert.equal(pkg.version,version,name);
-  imports.set(name,name==='zod'?pathToFileURL(join(root,name,pkg.exports['.'].import)).href:import.meta.resolve(name));
+  const entry=pkg.exports?.['.'];
+  const rel=typeof entry==='string' ? entry : (entry?.import ?? entry?.default ?? pkg.main);
+  imports.set(name,pathToFileURL(join(root,name,rel)).href);
 }
+const { Context, Satori }=await import(imports.get('@deepseek-ai/cordis-plugin-im-core'));
 assert.equal(ts.version,'5.9.3');
 const prefix='pinned-qq:/';
 const sdk=prefix+adapter+'src/index.ts';
@@ -65,7 +66,6 @@ registerHooks({
   },
   load(url,ctx,next) {
     if (!url.startsWith(prefix)) return next(url,ctx);
-    if (packageEntry && url===sdk) return {shortCircuit:true,format:'module',source:packageEntry};
     // QQBot uses @Inject. Let the pinned TS compiler emit the decorator.
     const name=url.slice(prefix.length);
     const result=ts.transpileModule(blob(name),{fileName:name,reportDiagnostics:true,compilerOptions:{

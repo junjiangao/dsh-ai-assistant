@@ -25,20 +25,21 @@ function installedDsh() {
 
 describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => {
   it('源码布局（兄弟目录叫 base）也能通过 --check', t => {
-    const dsh = installedDsh();
-    if (dsh === undefined) {
+    const web = process.env.DSH_WEB_APP_DIR;
+    const dsh = web ? undefined : installedDsh();
+    if (!web && dsh === undefined) {
       t.skip('本机没有全局 dsh，跳过（该用例需要一份真实安装树）');
       return;
     }
-    const probeWeb = spawnSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' });
+    const probeWeb = web ? {status:0,stdout:web} : spawnSync(process.execPath, [join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--print-web-app', '--dsh-bin', dsh], { encoding: 'utf8' });
     if (probeWeb.status !== 0) {
       t.skip('本机 dsh 安装树不含同树 dsh-web-app（如 AppImage 启动器），跳过');
       return;
     }
     const checked = execFileSync(process.execPath, [
-      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check', '--dsh-bin', dsh
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check', ...(web ? ['--web-app',web] : ['--dsh-bin',dsh])
     ], {encoding:'utf8',env:{...process.env,DSH_WEB_APP_DIR:join(REPO_ROOT,'not-the-selected-tree')}});
-    assert.match(checked,/dsh-web-app@0\.3\.0-rc\.4.*核对均通过/u);
+    assert.match(checked,/dsh-web-app@0\.4\.0-alpha\.1.*核对均通过/u);
     const webapp = probeWeb.stdout.trim().split('\n').at(-1) ?? '';
     if (!existsSync(join(webapp, 'cordis.patch.yml'))) {
       t.skip('本机安装树里没有 dsh-web-app 的 cordis.patch.yml，跳过');
@@ -54,7 +55,9 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
       const bundle = join(root, 'packages', 'bundle');
       mkdirSync(bundle, { recursive: true });
       // dereference：--print-web-app 给的是安装树里的嵌套路径，直接 cp 会复制成符号链接。
-      cpSync(webapp, join(bundle, 'web-app'), { recursive: true, dereference: true });
+      mkdirSync(join(bundle,'web-app'),{recursive:true});
+      for (const layer of ['package.json','cordis.patch.yml','cua.patch.yml','presets'])
+        cpSync(join(webapp,layer),join(bundle,'web-app',layer),{recursive:true,dereference:true});
       mkdirSync(join(bundle, 'base'), { recursive: true });
       cpSync(join(base, 'cordis.patch.yml'), join(bundle, 'base', 'cordis.patch.yml'));
       // 同树校验要看包清单：目录名可以叫 base，包名必须是 @deepseek-ai/dsh-base。
@@ -63,7 +66,7 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
         join(REPO_ROOT, 'deploy', 'gen-preset.mjs'), '--check', '--web-app', join(bundle, 'web-app')
       ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       assert.match(output, /核对均通过/u);
-      // Both files are in the RC4 Web manifest, not in the old fixed list.
+      // Both files are in the Web manifest, not in the old fixed list.
       for (const layer of ['cua.patch.yml','presets/chat.patch.yml']) {
         const file=join(bundle,'web-app',layer);
         renameSync(file,file+'.saved');
@@ -102,7 +105,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
   for (const [dir,name] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
     for (const [path,pkg] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
       writeFileSync(join(path,'package.json'),JSON.stringify({
-        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.3.0-rc.4'
+        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.4.0-alpha.1'
       }));
     }
     for (const args of [['--check'],['--strict'],[]]) {
@@ -110,7 +113,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
         join(REPO_ROOT,'deploy/gen-preset.mjs'),...args,'--web-app',web
       ],{encoding:'utf8'});
       assert.equal(result.status,1);
-      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.3.0-rc.4'),result.stderr);
+      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.4.0-alpha.1'),result.stderr);
     }
   }
 });

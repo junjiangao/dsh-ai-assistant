@@ -11,14 +11,15 @@ function host() {
   const source = {id:chat.source,bot:chat.bot,writable:true,users:['42'],dispatch:{cwd:'/work',agentPreset:'standard'}};
   const policy = {allow:'all',passthrough:['model','think','sessions','resume']};
   const sessions = {
-    forChat:key=>[...rows.values()].filter(row=>row.bindings[0]?.chat===key),
+    list:({owner}={})=>[...rows.values()].filter(row=>!owner || row.owner===owner),
+    forChat:key=>[...rows.values()].filter(row=>row.chat===key),
     get:id=>[...rows.values()].find(row=>row.sessionId===id),
     async ensure(spec) {
       const row = {...spec,sessionId:rows.get(spec.key)?.sessionId ?? 's-'+(rows.size+1),generation:0};
       rows.set(spec.key,row);
       return row;
     },
-    async bind(id,bindings) {return sessions.ensure({...sessions.get(id),bindings});},
+    async setChat(id,chat) {return sessions.ensure({...sessions.get(id),chat});},
     async agent(id) {
       if (!agents.has(id)) {
         let selected = {provider:'test',model:'m1'};
@@ -50,19 +51,19 @@ function host() {
       if (opts?.prepend) events.get(name).unshift(fn); else events.get(name).push(fn);
     },
     imConnector:{list:()=>[{enabled:true,satoriId:chat.bot,id:'bot',platform:'telegram'}]},
-    im:{sessions,history,sources:new Map([[source.id,source]]),outputs:{register(){}},
+    im:{chat:key=>key===chat.key?chat:undefined,sessions,history,sources:new Map([[source.id,source]]),outputs:{register(){}},
       async send(key,content,options) {
         assert.equal(key,chat.key);
-        assert.equal(options.thread,'8');
+        assert.equal(options.thread,undefined);
         assert.equal(history.get(options.quote).sender.id,'42');
-        const message = {key:'card-'+sent.length,via:'self',sender:{self:true},chat,thread:{id:'8'}};
+        const message = {key:'card-'+sent.length,via:'self',sender:{self:true},chat};
         history.set(message.key,message);
         sent.push({content,message,options});
         return {status:ctx.status ?? 'confirmed',message};
       }}
   };
   ctx.on('im/message',async ({message})=>{
-    const homes = sessions.forChat(chat.key).filter(row=>row.bindings[0].home);
+    const homes = sessions.forChat(chat.key);
     assert.equal(homes.length,1);
     const agent = await sessions.agent(homes[0].sessionId);
     const {name,rawInput} = message.command;
@@ -71,7 +72,7 @@ function host() {
   apply(ctx);
   async function run(line) {
     const [,name,rawInput] = /^\/(\S+)(.*)$/u.exec(line);
-    const message = {key:'input-'+history.size,chat,sender:{id:'42'},thread:{id:'8'},via:'platform',
+    const message = {key:'input-'+history.size,chat,sender:{id:'42'},via:'platform',
       command:{name,rawInput},addressed:true};
     history.set(message.key,message);
     let index = 0;

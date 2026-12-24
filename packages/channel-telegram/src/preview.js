@@ -5,7 +5,7 @@ import { threadForAction, threadForSend } from './normalize.js';
 
 /** @typedef {ReturnType<typeof import('./transport.js').createHttpTransport>} Api */
 /** @typedef {{streaming?:'auto'|'edit'|'off',reaction?:boolean,showThinking?:boolean,groupTrigger?:'mention'|'all'|'off'|'legacy',proxy?:string,markdown?:boolean,commandMenuCleanup?:string}} TelegramOptions */
-/** @typedef {{key:string,chat:{bot:string,key:string,ref:{type:string,id:string}},thread?:{id:string},referrer?:{message?:string}}} Trigger */
+/** @typedef {{key:string,chat:{bot:string,key:string,ref:{type:string,id:string,parent?:{id:string,type:string},rootMessageId?:string}},referrer?:{message?:string}}} Trigger */
 /** @typedef {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly import('@junjiangao/assistant-native-im/progress').Segment[],startedAt?:number},change:string,canPublish:()=>boolean}} PreviewUpdate */
 /** @typedef {{reply:string,progress?:string,replies?:string,typing?:string,steps?:string,anchor?:string}} Display */
 /** @typedef {{api:Api,options:TelegramOptions,budget:ReturnType<typeof createTelegramBudget>,reactions:Set<()=>Promise<void>>}} Connection */
@@ -15,7 +15,9 @@ import { threadForAction, threadForSend } from './normalize.js';
 /** @param {Trigger} trigger */
 function originalId(trigger) {
   const id = trigger.referrer?.message;
-  const prefix = trigger.chat.ref.id + ':';
+  const parent=trigger.chat.ref.type==='thread' ? trigger.chat.ref.parent : trigger.chat.ref;
+  if (!parent) return;
+  const prefix=parent.id+':';
   if (!id?.startsWith(prefix)) return;
   const n = id.slice(prefix.length);
   if (/^[1-9]\d*$/u.test(n) && Number.isSafeInteger(Number(n))) return n;
@@ -71,7 +73,8 @@ export function createPreviews(settings = (_, defaults) => defaults) {
   /** @param {Preview} state @param {string} text */
   async function update(state, text) {
     const {bot:{api}, trigger, chatId, thread, display} = state;
-    const threadId = threadForSend(thread, trigger.chat.ref.type === 'direct');
+    const isDirect = trigger.chat.ref.type === 'direct' || (trigger.chat.ref.type === 'thread' && trigger.chat.ref.parent?.type === 'direct');
+    const threadId = threadForSend(thread, isDirect);
     if (state.draft) {
       try {
         const result = await api.sendMessageDraft({chatId, threadId, draftId:state.draft, text});
@@ -101,12 +104,14 @@ export function createPreviews(settings = (_, defaults) => defaults) {
     const key = keyOf(trigger, turn, sessionId);
     let state = turns.get(key);
     if (!state) {
-      const chatId = Number(trigger.chat.ref.id);
-      const thread = trigger.thread?.id;
+      const parent=trigger.chat.ref.type==='thread' ? trigger.chat.ref.parent : trigger.chat.ref;
+      if (!parent) return;
+      const chatId=Number(parent.id);
+      const thread=trigger.chat.ref.type==='thread' ? trigger.chat.ref.rootMessageId : undefined;
       if (!Number.isSafeInteger(chatId) || !chatId || (thread && !(Number(threadForAction(thread)) > 0))) return;
       const display = settings(trigger, {reply:bot.options.streaming === 'off' ? 'final' : 'stream',
         progress:bot.options.showThinking === false ? 'off' : 'on'});
-      const draft = trigger.chat.ref.type === 'direct' && bot.options.streaming !== 'edit' ? randomInt(1, 0x7fffffff) : undefined;
+      const draft = parent.type === 'direct' && bot.options.streaming !== 'edit' ? randomInt(1, 0x7fffffff) : undefined;
       state = {bot, chatId, thread, trigger, display, draft, canPublish};
       turns.set(key,state);
       if (display.typing !== 'off') {
@@ -161,7 +166,7 @@ export function createPreviews(settings = (_, defaults) => defaults) {
     const telegramEdit = randomUUID();
     edits.set(telegramEdit,{key,bot:state.bot,trigger,chatId:state.chatId,thread:state.thread,messageId:state.messageId});
     if (edits.size > 1024) edits.delete(edits.keys().next().value ?? '');
-    return {...trigger.referrer,thread:state.thread,telegramEdit};
+    return {...trigger.referrer,telegramEdit};
   }
 
   return {

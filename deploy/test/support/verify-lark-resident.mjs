@@ -1,7 +1,6 @@
 // node deploy/test/support/verify-lark-resident.mjs --source <pinned DSH checkout> --runtime <DSH node_modules>
-// Optional --adapter <unpacked cordis-plugin-im-adapter-lark@4.0.1> runs the released JS instead of vendor TS.
-// The npm 4.0.1 package predates the RC2 CommonMark fixes in modes/{card-markdown,card,post,shared}.ts.
-// Neither receive trial exercises those outbound renderers or claims installed rendering parity.
+// The pinned DSH adapter source is executed with local HTTP and socket fixtures.
+// This receive trial does not claim installed-profile or real-platform parity.
 // Physical side: real Connector, LarkBot, WsClient, Satori. HTTP and socket are local fixtures.
 // Worker: Satori FakeAdapter, real ImMediaStore, JSON round trip (not a process),
 // fixture Connector and attachments. Positive image reads run the receipt-patched ImService
@@ -16,9 +15,9 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
-import { pin, release, releasedAdapter } from './official-adapter.mjs';
+import { adapterRelease, pin, release } from './official-adapter.mjs';
 
-const {values:{source,runtime,adapter:published,core}} = parseArgs({options:{source:{type:'string'},runtime:{type:'string'},adapter:{type:'string'},core:{type:'string'}}});
+const {values:{source,runtime,core}} = parseArgs({options:{source:{type:'string'},runtime:{type:'string'},core:{type:'string'}}});
 assert(source && runtime,'Pass --source <DSH checkout> --runtime <DSH node_modules>');
 const env={PATH:process.env.PATH,GIT_NO_LAZY_FETCH:'1',GIT_NO_REPLACE_OBJECTS:'1',
   GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'};
@@ -29,15 +28,14 @@ const lark='packages/experimental/im-connector-lark/src/', sdk='vendor/im/adapte
 const deps=realpathSync(runtime), im=realpathSync(core ?? resolve(import.meta.dirname,'../../../node_modules/@deepseek-ai'));
 const url=path=>pathToFileURL(path).href;
 const version=dir=>JSON.parse(readFileSync(join(dir,'package.json'),'utf8')).version;
-const packageEntry=releasedAdapter('lark',published);
-assert.equal(JSON.parse(blob(sdk+'package.json')).version,'4.0.1');
+assert.equal(JSON.parse(blob(sdk+'package.json')).version,adapterRelease);
 assert.equal(JSON.parse(blob('packages/experimental/im-connector-lark/package.json')).version,release);
 const codec=version(join(deps,'protobufjs'));
-assert.equal(codec,'8.8.1','Expected the RC2 Lark protobufjs lock');
-console.log('DSH',pin,'protobufjs',codec,'adapter',packageEntry?'npm':'vendor');
-assert.equal(version(join(im,'cordis-plugin-im-core')),'5.0.1');
-assert.equal(version(join(im,'cordis')),'4.2.0');
-assert.equal(version(join(im,'schemastery')),'3.20.0');
+assert.equal(codec,'8.8.1','Expected the pinned Lark protobufjs lock');
+console.log('DSH',pin,'protobufjs',codec,'adapter','pinned source');
+assert.equal(version(join(im,'cordis-plugin-im-core')),'5.0.3-alpha.3');
+assert.equal(version(join(im,'cordis')),'4.2.2-alpha.3');
+assert.equal(version(join(im,'schemastery')),'3.20.2-alpha.3');
 for (const name of ['brand','credentials','storage-domain','attachment','fs','llm','session','tools']) assert.equal(version(join(deps,'@deepseek-ai/dsh-'+name)),release);
 assert.equal(version(join(deps,'zod')),'4.6.6');
 assert.equal(ts.version,'5.9.3');
@@ -65,7 +63,7 @@ const imports=new Map([
 // The text and image intake never renders cards, markdown or output.
 const unused='data:text/javascript,'+encodeURIComponent(`
   const unused=()=>{throw Error('outside the receive trial')};
-  export const fromMarkdown=unused, toMarkdown=unused, gfmToMarkdown=()=>({});
+  export const fromMarkdown=unused, fromMarkdownWithMeta=unused, settledMarkdown=unused, toMarkdown=unused, gfmToMarkdown=()=>({});
 `);
 for (const name of ['@deepseek-ai/cordis-plugin-im-markdown','@deepseek-ai/cordis-plugin-http','mdast-util-gfm','mdast-util-to-markdown']) imports.set(name,unused);
 registerHooks({
@@ -79,7 +77,6 @@ registerHooks({
   load(id,ctx,next) {
     if (!id.startsWith('src:/')) return next(id,ctx);
     const file=id.slice('src:/'.length);
-    if (packageEntry && file===sdk+'src/index.ts') return {shortCircuit:true,format:'module',source:packageEntry};
     const code=file===lark+'resident.ts' ? candidate : file===entry ? imSource : blob(file);
     return {shortCircuit:true,format:'module',source:ts.transpileModule(code,{
       compilerOptions:{target:ts.ScriptTarget.ES2024,module:ts.ModuleKind.ESNext},

@@ -59,7 +59,7 @@ function openIngress(options,qq) {
   const workers=new Map();
   /** @type {Set<string>} */
   const online=new Set(), pumping=new Set();
-  /** @type {Map<string,{type:string,thread?:string,actions:Set<string>,seen:Set<string>,expires:number}>} */
+  /** @type {Map<string,{chat:any,actions:Set<string>,seen:Set<string>,expires:number}>} */
   const cards=new Map();
   let cardEpoch=0;
   /** @type {Set<Promise<unknown>>} */
@@ -159,8 +159,9 @@ function openIngress(options,qq) {
       if (!forwarding || paused || fenced || !endpoint || !ready(endpoint) || !card || card.expires<=Date.now()) return false;
       if (interactions) {
         try {frame=buttonFrame(account.bot,frame);} catch {return false;}
-        if (!card.actions.has(frame.button.id) || card.type!==frame.button.chat.type ||
-            card.thread!==frame.button.referrer?.thread || card.seen.size>=64 || card.seen.has(frame.eventId)) return false;
+        if (!card.actions.has(frame.button.id) || card.chat.id!==frame.button.chat.id ||
+            card.chat.type!==frame.button.chat.type || card.chat.rootMessageId!==frame.button.chat.rootMessageId ||
+            card.seen.size>=64 || card.seen.has(frame.eventId)) return false;
         // Reserve before crossing IPC. A lost callback response is not replayable.
         card.seen.add(frame.eventId);
       }
@@ -265,8 +266,8 @@ function openIngress(options,qq) {
                 (!media && (input.file || input.album)))) throw unavailable();
             if (interactions) {
               if (input.buttons?.length && (paused || epoch!==cardEpoch)) throw unavailable();
-              const {topic}=replyFields(bot,target.chat.id,target.thread,target.referrer,input);
-              target={chat:target.chat,...(topic===undefined ? {} : {thread:topic})};
+              replyFields(bot,target.chat,target.referrer,input);
+              target={chat:target.chat,...(target.referrer ? {referrer:target.referrer} : {})};
             }
             if (media && (input.file || input.album)) {
               if (bot.startsWith('wecom:') && client.residentFileUpload!==true) throw unavailable();
@@ -284,8 +285,7 @@ function openIngress(options,qq) {
             if (!paused && epoch===cardEpoch && input.buttons?.length && Array.isArray(parts)) {
               // Both protocol adapters put controls on the final text chunk.
               for (const part of interactions ? parts.slice(-1) : parts) if (part?.id) {
-                cards.set(JSON.stringify([bot,target.chat.id,part.id]),{type:target.chat.type,
-                  thread:bot.startsWith('telegram:') ? target.thread : undefined,
+                cards.set(JSON.stringify([bot,target.chat.id,part.id]),{chat:target.chat,
                   actions:new Set(input.buttons.map((/** @type {any} */ b)=>b.id)),seen:new Set(),
                   expires:Date.now()+(interactions ? 15*60000 : 3600000)});
                 if (cards.size>1024) cards.delete(cards.keys().next().value ?? '');
@@ -426,7 +426,8 @@ export function residentBuild(ingress,generation,ready) {
             if (stored?.via==='platform' && stored.sender.self===false && imConnector && admitted({im,imConnector},stored) &&
                 stored.key===key && stored.chat.bot===bot &&
                 stored.chat.source===source && stored.chat.key===bot+'|'+frame.chat.id && stored.chat.ref.id===frame.chat.id &&
-                stored.chat.ref.type===frame.chat.type && stored.thread?.id===frame.thread?.id &&
+                stored.chat.ref.type===frame.chat.type && stored.chat.ref.rootMessageId===frame.chat.rootMessageId &&
+                stored.chat.ref.parent?.id===frame.chat.parent?.id &&
                 stored.sender.id===frame.sender.id) return {source,bot,eventId,...(bot.startsWith('qq:') ? {message:key} : {})};
           },
           ready:()=>ready(account) && typeof ctx.get('im')?.getReceivedEvent==='function' &&

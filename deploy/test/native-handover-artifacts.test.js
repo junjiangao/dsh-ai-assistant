@@ -47,7 +47,7 @@ export async function boot(input) {
   return host;
 }
 `,{flag:'wx',mode:0o400});
-    return {module,build,dsh:'0.3.0-rc.4',assistant:'release:v1-local@sha256:'+digest(module)};
+    return {module,build,dsh:'0.4.0-alpha.1',assistant:'release:v1-local@sha256:'+digest(module)};
   }
   const old=write('previous','text=>text.toLowerCase()');
   const next=write('candidate','text=>text.toUpperCase()');

@@ -58,7 +58,7 @@ test('Discord refreshes attachment links on read and uploads staged files as mul
   });
   const bot=buildDiscord(config,{rest,fetch:async()=>new Response('content')});
   assert.equal(await (await bot.readResource('21.4.5')).text(),'content');
-  assert.deepEqual(await bot.send({chat:{id:'21'}},{text:'完成',file:{path,name:'note.txt'}}),[{id:'333'}]);
+  assert.deepEqual(await bot.send({chat:{id:'21',ref:{id:'21',type:'direct'}}},{text:'完成',file:{path,name:'note.txt'}}),[{id:'333'}]);
 });
 
 test('Discord late failure retains prior platform ids for native PartialSendError',async()=>{

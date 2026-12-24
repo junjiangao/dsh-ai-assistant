@@ -14,7 +14,7 @@ const official = [
   {platform:'lark',appId:'app2',satoriId:'lark:app2',options:{platform:'lark'},product:'lark'},
   {platform:'qq',appId:'123',satoriId:'qq:123',options:{},product:'qq'},
 ];
-const from = {generation:'old',dsh:'0.3.0-rc.4',build:'c'.repeat(64),assistant:'commit:'+'a'.repeat(40)};
+const from = {generation:'old',dsh:'0.4.0-alpha.1',build:'c'.repeat(64),assistant:'commit:'+'a'.repeat(40)};
 const to = {...from,generation:'next',assistant:'commit:'+'b'.repeat(40)};
 const resident = {bot:'telegram:123',source:'im-connector:bot-1',revision:'v1'};
 

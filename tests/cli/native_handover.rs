@@ -28,7 +28,7 @@ impl Transfer {
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let replies = BufReader::new(cli.stdout.take().unwrap());
         let deploy = |generation: &str, c: &str| json!({
-            "generation":generation, "dsh":"0.3.0-rc.4", "build":"a".repeat(64),
+            "generation":generation, "dsh":"0.4.0-alpha.1", "build":"a".repeat(64),
             "assistant":format!("commit:{}", c.repeat(40))
         });
         let plan = json!({"schema":1, "old":deploy("old","a"), "next":deploy("next","b"),

@@ -10,12 +10,12 @@ export const text=value=>({type:'text',text:value});
 export function setup(t,{im=true,connector}={}) {
   const dshHome=mkdtempSync(join(tmpdir(),'dsh-tasks-'));
   const events={},commands={},tools={},starts=[],sent=[],statuses=[];
-  const sessionId='im-parent',trigger={key:'bot|123',chat:{key:'bot|x',source:'bot-source',ref:{id:'x'},bot:'bot'},
-    sender:{id:'owner'},thread:{id:'topic'},command:{name:'task'}};
+  const sessionId='im-parent',trigger={key:'bot|123',chat:{key:'bot|x|topic',source:'bot-source',ref:{id:'x',type:'thread'},
+    parent:'bot|x',rootMessage:'bot|root',bot:'bot'},sender:{id:'owner'},command:{name:'task'}};
   const native={currentTrigger:id=>id===sessionId ? trigger : undefined,
     canNotify:(id,message)=>id===sessionId && message?.chat.source==='bot-source'};
   const parent={id:sessionId,session:{id:sessionId,header:{cwd:dshHome}}};
-  const dispatcher={sessionId,composition:{cwd:dshHome}};
+  const dispatcher={sessionId,chat:trigger.chat.key,composition:{cwd:dshHome}};
   const services={
     assistantRuntime:{mode:'daemon',dshHome,daemon:{registerParticipant(){}}},
     assistantRoles:{routing:{enabled:true,roles:new Map([['qa',{id:'qa',preset:'standard',cwd:dshHome}]])},

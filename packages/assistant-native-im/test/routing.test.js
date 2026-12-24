@@ -13,7 +13,7 @@ function host(options = {}, native = false) {
   const intents = new Map(), deliveries = [], replies = [], stopped = [], bots = [], listeners = [];
   const commands = new Map(), sections = new Map();
   const bindings = [];
-  const events = new Map(), history = new Map(), triggers = new Map(), sent = [], mounted = [];
+  const events = new Map(), history = new Map(), triggers = new Map(), sent = [], mounted = [], chats = new Map();
   let renderer;
   const roles = new Map([
     ['default',{id:'default'}],['ops',{id:'ops',cwd:'/ops',persona:'先核对',preset:'review'}],
@@ -21,7 +21,9 @@ function host(options = {}, native = false) {
   ]);
   let serial = 0;
   const sessions = {
-    forChat:chat => [...records.values()].filter(row => row.bindings.some(b => b.chat === chat)),
+    forChat:chat => [...records.values()].filter(row => row.chat === chat),
+    list:filter=>[...records.values()].filter(row=>!filter?.owner || row.owner===filter.owner),
+    async setChat(id,chat) { const row=sessions.get(id); row.chat=chat; return row; },
     get:key => records.get(key) ?? [...records.values()].find(row => row.sessionId === key),
     of:id => sessions.get(id),
     trigger:id => triggers.get(id),
@@ -32,7 +34,6 @@ function host(options = {}, native = false) {
       records.set(row.key,row);
       return row;
     },
-    async bind(id,bindings) { await sessions.ensure({...sessions.get(id),bindings}); },
     async agent(id) {
       const {composition} = sessions.get(id);
       if (composition.agentPreset === 'missing' || ctx.failOpen) throw new Error('未能打开会话');
@@ -65,7 +66,7 @@ function host(options = {}, native = false) {
     commands:{register:spec=>commands.set(spec.name,spec)}, systemPrompt:{section:spec=>sections.set(spec.name,spec)}
   };
   const ctx = {
-    im:{sessions,sources,
+    im:{sessions,sources,chat:key=>chats.get(key),
       history:{get:key=>history.get(key), before:(chat,seq,limit,keep)=>[...history.values()]
         .filter(m=>m.chat.key===chat && m.seq<seq && keep(m)).slice(-limit)},
       outputs:{register:r=>{renderer=r;}},
@@ -92,10 +93,8 @@ function host(options = {}, native = false) {
     const handler = commands.get(command?.name)?.handler;
     if (!handler) return next();
     const candidates = sessions.forChat(message.chat.key);
-    const inside = message.thread ? candidates.filter(row=>row.bindings[0].thread===message.thread.id) : [];
-    const homes = (inside.length ? inside : candidates).filter(row=>row.bindings[0].home);
-    assert.equal(homes.length,1);
-    const agent = await sessions.agent(homes[0].sessionId);
+    assert.equal(candidates.length,1);
+    const agent = await sessions.agent(candidates[0].sessionId);
     assert.equal(router.commandTrigger(agent.id).key,message.key);
     const result = await handler({agent,rawInput:command.rawInput,signal:new AbortController().signal});
     return {kind:'handled',by:'commands',sessions:[agent.id],result};
@@ -107,11 +106,15 @@ function host(options = {}, native = false) {
   function input({app='a',chat='room',thread,user='owner',name,args='',type='direct',addressed=true}={}) {
     const bot = 'telegram:'+app;
     const text = name ? '/'+name+' '+args : '请核对';
+    const messageChat={key:bot+'|'+(thread ? chat+'#thread-'+thread : chat),bot,source:'im-connector:'+app,
+      ref:thread ? {id:chat+'#thread-'+thread,type:'thread',parent:{id:chat,type},rootMessageId:thread} : {id:chat,type},
+      ...(thread ? {parent:bot+'|'+chat,rootMessage:bot+'|'+chat+'|root'} : {})};
+    chats.set(messageChat.key,messageChat);
     const message = {
       via:'platform',seq:serial+1,text,content:{type:'message',children:[{type:'text',attrs:{content:text}}]},
       key:bot+'|message-'+(++serial),sender:{id:user,self:false},addressed,
-      chat:{key:bot+'|'+chat,bot,source:'im-connector:'+app,ref:{id:chat,type}},
-      ...(thread ? {thread:{id:thread}} : {}), ...(name ? {command:{name,rawInput:' '+args}} : {})
+      chat:messageChat,
+      ...(name ? {command:{name,rawInput:' '+args}} : {})
     };
     return message;
   }
@@ -131,11 +134,10 @@ function host(options = {}, native = false) {
   // from im/message, never copy an expected trigger into the rendered output.
   function begin(id,turn) {
     const session = sessions.get(id), agent = agents.get(id), trigger = sessions.trigger(id);
-    const target = session.bindings.find(b => b.writable && (trigger ? b.chat===trigger.chat.key : b.home));
-    assert.ok(target);
+    assert.ok(session.chat);
     const event = (type,data={}) => events.get('session/event')(agent.session,{type,data:{turn,...data}});
     event('turn/start');
-    const output = renderer.begin({session,trigger,turn},{chat:target.chat});
+    const output = renderer.begin({session,trigger,turn},{chat:session.chat});
     const claim = message => events.get('agent/inbox/claimed')({agent,turn,message});
     return {
       claim,
@@ -167,7 +169,7 @@ test('原生 IM 按机器人、聊天、话题、发送者分区；命令与重�
   assert.equal(new Set(ids).size,6);
   const record = h.sessions.get(ids[2]);
   assert.equal(record.owner,OWNER);
-  assert.equal(record.bindings.length,1);
+  assert.equal(record.chat,'telegram:b|room');
   assert.deepEqual(record.composition.restrict,{deny:['not-granted','im_read','im_history','im_read_image','im_read_file']});
   assert.equal(h.sections.get('assistant:im-guidance').text({session:{id:record.sessionId}}),'使用原生工具');
   assert.equal(h.router.commandTrigger(initial),undefined);
@@ -323,12 +325,13 @@ test('RC1 的无话题绑定不允许跨话题读取；平台明确 General 时�
     text:'@assistant 在吗',entities:[{type:'mention',offset:0,length:10}]
   }},{id:'101',username:'assistant'});
   const general = normalized(true), plain = normalized(false);
-  assert.equal(general.thread.id,'1');
-  assert.equal(plain.thread,undefined);
-  const send = async event => (await h.send({chat:event.chat.id,type:event.chat.type,thread:event.thread?.id})).sessions[0];
+  assert.equal(general.chat.type,'thread');
+  assert.equal(general.chat.rootMessageId,'1');
+  assert.equal(plain.chat.type,'group');
+  const send = async event => (await h.send({chat:event.chat.parent?.id ?? event.chat.id,type:event.chat.parent?.type ?? event.chat.type,thread:event.chat.rootMessageId})).sessions[0];
   const timelineId = await send(plain);
   const timeline = h.sessions.get(timelineId);
-  assert.equal(timeline.bindings[0].thread,undefined);
+  assert.equal(timeline.chat,'telegram:a|-200');
   assert.deepEqual(timeline.composition.restrict.allow,configured.allow);
   assert.deepEqual(timeline.composition.restrict.deny,['other','im_read','im_history','im_read_image','im_read_file']);
   assert.equal(h.deliveries[0].media,true);
@@ -336,7 +339,7 @@ test('RC1 的无话题绑定不允许跨话题读取；平台明确 General 时�
   const generalId = await send(general);
   assert.notEqual(generalId,timelineId);
   const actual = h.sessions.get(generalId);
-  assert.equal(actual.bindings[0].thread,'1');
+  assert.equal(actual.chat,'telegram:a|-200#thread-1');
   assert.deepEqual(actual.composition.restrict,configured);
   const check = (sessionId,name)=>h.services.verify({agent:{session:{id:sessionId}},name});
   for (const tool of ['im_read','im_history','im_read_image','im_read_file']) {
@@ -348,7 +351,7 @@ test('RC1 的无话题绑定不允许跨话题读取；平台明确 General 时�
   const direct = (await h.send()).sessions[0];
   assert.match(check(direct,'im_history'),/未确认当前话题/u);
   assert.equal((await h.run('topic',direct,{thread:'42'})).kind,'success');
-  assert.equal(h.sessions.get(direct).bindings[0].thread,'42');
+  assert.equal(h.sessions.get(direct).chat,'telegram:a|room#thread-42');
   assert.equal(check(direct,'im_history'),undefined);
   assert.equal((await h.send({thread:'42'})).sessions[0],direct);
 });
@@ -399,7 +402,7 @@ test('带需求的 /plan 仅改写给宿主授权命令的入口名，原输入�
   const message=h.input({name:'plan',args:'审核',thread:'9'});
   h.commands.set('assistant-plan-input',{handler:({agent,rawInput})=>{
     assert.equal(h.router.commandTrigger(agent.id).command.name,'plan');
-    assert.equal(h.router.commandTrigger(agent.id).thread.id,'9');
+    assert.equal(h.router.commandTrigger(agent.id).chat.ref.rootMessageId,'9');
     assert.equal(rawInput,' 审核');
     return {kind:'success'};
   }});
@@ -436,8 +439,8 @@ test('同一机器人两个聊天、同一聊天两个话题交错输入：会�
     assert.equal(h.router.currentTrigger(id).key,message.key);
     await turn.end('完成 '+i);
     const {chat,text,options} = h.sent.at(-1);
-    assert.deepEqual([chat,text,options.session,options.quote,options.thread],
-      [message.chat.key,'完成 '+i,id,message.key,message.thread.id]);
+    assert.deepEqual([chat,text,options.session,options.quote],
+      [message.chat.key,'完成 '+i,id,message.key]);
     assert.deepEqual((await h.send(entries[i])).sessions,[id]);
   }
   assert.equal(h.sent.length,3);
@@ -459,7 +462,7 @@ function voiceHost() {
   f.ctx.im.media={async readFile(chat,id,_signal,allow) {
     const row=[...f.history.values()].find(item=>item.chat.key===chat && id==='#'+item.seq+'.1');
     assert.ok(row && allow(row));
-    reads.push([row.thread.id,id]);
+    reads.push([row.chat.ref.rootMessageId,id]);
     return {ref:{message:row.key,kind:'audio'},data:wave};
   }};
   f.ctx.im.config={maxInputBytes:2048,media:{maxItems:9}};
@@ -484,7 +487,7 @@ function voiceHost() {
     assert.equal(audio.kind,'audio');
     const content=element('message',...(frame.text ? [element.text(frame.text)] : []),
       element(audio.kind,{src:'satori:telegram/a/assistant-assets/'+audio.id,mime:audio.mime}));
-    const row={...message,key:message.chat.bot+'|'+frame.id,thread:frame.thread,text:frame.text,content,referrer:frame.referrer};
+    const row={...message,key:message.chat.bot+'|'+frame.id,text:frame.text,content,referrer:frame.referrer};
     assert.ok(Buffer.byteLength(JSON.stringify(row))+512<=f.ctx.im.config.maxInputBytes);
     return row;
   };
@@ -516,8 +519,8 @@ test('Telegram 原话题语音经过真实转写与 IM 插件，排队附件、�
     assert.equal(f.router.currentTrigger(ids[i]).key,message.key);
     await turn.end('结论'+i);
     const {chat,text,options}=f.sent.at(-1);
-    assert.deepEqual([chat,text,options.session,options.thread,options.quote],
-      [message.chat.key,'结论'+i,ids[i],message.thread.id,message.key]);
+    assert.deepEqual([chat,text,options.session,options.quote],
+      [message.chat.key,'结论'+i,ids[i],message.key]);
   }
   await f.receive(inputs[0]);
   assert.equal(f.reads.length,2);
@@ -526,7 +529,7 @@ test('Telegram 原话题语音经过真实转写与 IM 插件，排队附件、�
 
 test('原生输入字节预算：保留能放下的完整转写；过长时原语音只交一次，原入口获知原因',async()=>{
   const f=voiceHost();
-  const transcript='转写'.repeat(120);
+  const transcript='转写'.repeat(90);
   f.transcripts.push(transcript);
   await f.receive(f.voice('11'));
   const first=f.deliveries[0];
@@ -605,8 +608,8 @@ test('同入口 /steer 续接回合，审批跟随已认领输入；连续 /queu
   third.im(c);
   assert.equal(h.router.currentTrigger(id).key,c.key);
   await third.end('第三项');
-  assert.deepEqual(h.sent.slice(1).map(({text,options})=>[text,options.quote,options.thread]),
-    [['含补充的结果',a.key,'7'],['第二项',b.key,'7'],['第三项',c.key,'7']]);
+  assert.deepEqual(h.sent.slice(1).map(({chat,text,options})=>[chat,text,options.quote]),
+    [['telegram:a|room#thread-7','含补充的结果',a.key],['telegram:a|room#thread-7','第二项',b.key],['telegram:a|room#thread-7','第三项',c.key]]);
   assert.deepEqual(h.deliveries.map(({mode})=>mode),['steer','steer','followup','followup']);
 });
 
@@ -656,8 +659,8 @@ test('从 IM 发起的 DSH 目标只回传同一版本实际入账的后续轮�
   assert.equal(h.router.currentTrigger(id).key,request.key);
   await run.end('原话题目标进展');
   assert.equal(h.sent.length,1);
+  assert.equal(h.sent[0].chat,'telegram:a|room#thread-19');
   assert.equal(h.sent[0].options.quote,request.key);
-  assert.equal(h.sent[0].options.thread,'19');
   // A normal Web edit/continue has no scoped IM command frame.
   view.revision++;
   change(h.agents.get(id),'edit');
@@ -782,7 +785,7 @@ test('Web owner 选择精确发送人和话题，实际 /sessions 与下一条�
   assert.equal(f.audience().admitted,true);
   await im.end('原话题回复');
   assert.equal(f.sent.length,1);
-  assert.equal(f.sent[0].options.thread,'7');
+  assert.equal(f.sent[0].chat,'telegram:a|room#thread-7');
   assert.equal(f.sent[0].options.session,target);
   services.im=undefined;
   assert.equal(f.audience().unavailable,true);

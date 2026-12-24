@@ -25,7 +25,7 @@ pnpm --version
 
 ## 从源码安装
 
-在当前仓库根目录运行。当前源码锁定 [DSH RC4](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3)，仍是预发布版。不要用会移动的 `latest` 或 `next` 代替精确版本。安装器会在 `<实例根>/runtimes/<runtimeId>/` 安装精确版本的官方 DSH，核对同一安装树的 `dsh-web-app`、`dsh-base`，在 Profile 内单独安装同版本的 `dsh-im-bundle`，并把用户单元配置为通过 `dsh-assistant run --home <实例根>` 启动（受管实例禁止回退到 `PATH`）。
+在当前仓库根目录运行。当前源码锁定 [DSH 0.4.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/tree/e018ed8b99eca2bef24dcd5299146e4e9ab002c4)，仍是预发布版。不要用会移动的 `latest` 或 `next` 代替精确版本。安装器会在 `<实例根>/runtimes/<runtimeId>/` 安装精确版本的官方 DSH，核对同一安装树的 `dsh-web-app`、`dsh-base`，在 Profile 内单独安装同版本的 `dsh-im-bundle`，并把用户单元配置为通过 `dsh-assistant run --home <实例根>` 启动（受管实例禁止回退到 `PATH`）。
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -94,9 +94,23 @@ dsh-assistant upgrade --maintenance --plan <planId>
 
 ## 跨基座迁移
 
-从 `0.3.0-rc.2` 到 `0.3.0-rc.4` 属于跨基座变更，不能由聊天确认升级。请先完成旧版未决事务，备份后从本机安排维护。私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH，在线准备阶段完成下载与隔离预检，停机窗口内只做离线切换并原子替换 `run/active.json`。数据兼容性按方向分类（`bidirectional` / `reversible` / `irreversible` / `unknown`）；新版接触真实数据前记录可能写入，未知或不可逆迁移禁止自动降级并停在可诊断状态（`needs_attention`）。
+从 0.2 或 0.3 系列到 `0.4.0-alpha.1` 属于跨基座变更，不能由聊天确认升级。请先完成旧版未决事务，备份后从本机安排维护。私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH，在线准备阶段完成下载与隔离预检，停机窗口内只做离线切换并原子替换 `run/active.json`。数据兼容性按方向分类（`bidirectional` / `reversible` / `irreversible` / `unknown`）；新版接触真实数据前记录可能写入，未知或不可逆迁移禁止自动降级并停在可诊断状态（`needs_attention`）。
 
-检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。预检不是任意自定义插件的兼容性证明。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。预检不是任意自定义插件的兼容性证明。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.1/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+
+### 0.4 停机演练
+
+1. 记录旧运行时、Profile 和数据目录。先停机，备份整个实例及外部配置文件，确认能在隔离目录还原。演练副本不要连接生产机器人，不允许两个实例消费同一账号。下面的命令只处理 JSON 存储快照，SQLite 或自定义后端需单独验证。
+2. 先运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages`。工作区 v2 和计划任务 v1、v2 由 DSH 兼容读取，工作区启动时可能重写。工具只报告这些版本，不替上游改写。没有 `im_sessions` 或已经是 v2 时不会生成新文件。
+3. 对旧 IM v1，只有能与聊天表核对的单一可写、非话题助手记录可以生成候选文件。运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to/candidate.json`。确认统计后，只在另一份演练副本中将候选文件放到 `storages/im_sessions.json`。旧话题、多重绑定、投递和重置记录、结果不明的回执需逐项核对。保留旧版及快照，禁止只改版本号、丢弃回执或将话题改投父聊天。
+4. 用新版本在隔离副本核对会话列表、角色、工作区、计划任务、记忆可见性、机器人准入与未决通知，再用旧运行时和未改写的整份快照演练恢复。旧版不能直接打开新版写过的数据。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`，需要同版本已构建的 DSH 仓库和开发依赖。
+5. 只有实际完成维护评审后，才可在本机使用 `dsh-assistant upgrade --prepare --compatibility-evidence /path/to/evidence.json`。JSON 顶层的 `fromDsh`、`toDsh` 必须精确匹配源和目标版本，`evidence` 数组记录无凭据的验证依据。按 [REQUIRED_DATA_DOMAINS](../src/private_runtime/model.rs) 将各域分类直接写作顶层字段。缺项或未知会阻断跨版激活。只有全部域均为 `bidirectional` 才允许接触数据后自动回滚。证据文件是维护者的本地声明，命令不会替你执行数据转换或验证声明的真实性。
+
+### Profile 调整
+
+移除旧 Workflow、Ralph 和预设内嵌的相关行。标准预设由助手按 ID 覆盖一次，用户层若覆盖 `config.plugins` 需要重新对照新快照。标题的 `provider` 和 `model` 改为 `auxiliary-model-session-title.config.model` 下的一对字段。默认 `primary` 沿用对话模型，显式选 `auxiliary` 才使用共享辅助配置。将时间线的 `reportReasoningEffort` 移到 `auxiliary-model-timeline-report.config.reasoningEffort`。翻译如有旧配置，请按[辅助模型指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/docs/upgrade-guide/v0.4.0-alpha.1/auxiliary-models/guide.zh.md)迁移。
+
+受管服务默认设置 `DSH_TELEMETRY_DISABLED=1`，Profile 另行关闭官方 Session Log 上传。助手不默认启用跨会话工具、思考过程翻译、额外连接器或 Codex 子代理。桌面 Profile 单独管理。
 
 若旧 Profile 曾选用 `@deepseek-ai/dsh-cua-bundle`，请先备份 `package.json` 和 `cordis.patch.yml`，再确认是否继续启用电脑操作。从 RC2 起，[加载 Profile 时会迁移旧选项](notes/dsh-api-contract.md#25-030-rc2-再适配)，配置转储也可能写回原文件。只读演练请使用独立副本。
 

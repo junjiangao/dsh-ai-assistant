@@ -5,6 +5,7 @@ import { describeRole } from '@junjiangao/assistant-runtime/role-types';
 import { readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
 import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
+import { ImError } from '@deepseek-ai/dsh-im';
 import { installPickers } from './pickers.js';
 
 export const OWNER = 'assistant-native-im';
@@ -18,7 +19,7 @@ const threadedPlatform = bot => bot.startsWith('telegram:') || bot.startsWith('l
 /** Preserve the connector's entire mask and remove only the four inherited readers.
  * @param {any} message @param {any} restriction */
 function restrictReaders(message,restriction) {
-  if (message.thread?.id || !threadedPlatform(message.chat.bot)) return restriction;
+  if (message.chat.ref.type === 'thread' || !threadedPlatform(message.chat.bot)) return restriction;
   return {...restriction,deny:[...new Set([...(restriction?.deny ?? []),...readTools])]};
 }
 
@@ -37,7 +38,8 @@ export function admitted(ctx, message) {
   const current = ctx.im.sources.get(source);
   if (!current?.dispatch || current.bot !== bot || !message.sender.id ||
       (current.users?.length && !current.users.includes(message.sender.id)) ||
-      (current.chats?.length && !current.chats.includes(ref.id))) return;
+      (current.chats?.length && !current.chats.includes(ref.id) &&
+        !(ref.type === 'thread' && ref.parent?.id && current.chats.includes(ref.parent.id)))) return;
   if (ctx.imConnector.list().some((/** @type {any} */ entry) =>
     entry.enabled && entry.satoriId === bot && source === 'im-connector:' + entry.id)) return current;
 }
@@ -48,19 +50,21 @@ function sameChat(record, message) {
   return record?.owner === OWNER && !record.parent && meta?.source === message.chat.source &&
     meta.bot === message.chat.bot && meta.senderId === message.sender.id && meta.chatId === message.chat.ref.id &&
     (!message.chat.ref.type || meta.chatType === message.chat.ref.type) &&
-    record.bindings.length === 1 && record.bindings[0].chat === message.chat.key;
+    meta.parentChatId === message.chat.ref.parent?.id && meta.rootMessageId === message.chat.ref.rootMessageId &&
+    record.chat === message.chat.key;
 }
 
 /** Also accepts a saved task destination (no text or chat type).
  * @param {any} record @param {any} message */
 export function matches(record, message) {
-  return sameChat(record,message) && record.bindings[0].thread === message.thread?.id;
+  return sameChat(record,message);
 }
 
 /** Stable across a new session, not across topic transfer, role or workspace change.
  * @param {any} message @param {string} roleId @param {string} cwd */
 function scopeKey(message,roleId,cwd) {
-  return digest([message.chat.source,message.chat.bot,message.sender.id,message.chat.key,message.thread?.id,roleId,cwd]);
+  return digest([message.chat.source,message.chat.bot,message.sender.id,message.chat.key,message.chat.ref.parent?.id,
+    message.chat.ref.rootMessageId,roleId,cwd]);
 }
 
 /** @param {string} text */
@@ -121,8 +125,16 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
 
   /** @param {any} message @returns {any[]} */
   function lane(message) {
-    return sessions.forChat(message.chat.key).filter((/** @type {any} */ row) =>
-      matches(row,message) && !row.meta.preparing).sort((/** @type {any} */ a, /** @type {any} */ b) => b.meta.focus - a.meta.focus);
+    const all = sessions.list?.({owner:OWNER}) ?? sessions.forChat(message.chat.key);
+    return all.filter((/** @type {any} */ row) => {
+      if (row.owner !== OWNER || row.parent || row.meta?.preparing) return false;
+      if (row.chat !== undefined && row.chat !== message.chat.key) return false;
+      const meta = row.meta;
+      return meta.source === message.chat.source && meta.bot === message.chat.bot &&
+        meta.senderId === message.sender.id && meta.chatId === message.chat.ref.id &&
+        (!message.chat.ref.type || meta.chatType === message.chat.ref.type) &&
+        meta.parentChatId === message.chat.ref.parent?.id && meta.rootMessageId === message.chat.ref.rootMessageId;
+    }).sort((/** @type {any} */ a, /** @type {any} */ b) => b.meta.focus - a.meta.focus);
   }
 
   // The action contains an opaque nonce, never a command. Execute only the
@@ -145,13 +157,14 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   function bindingFor(message) {
     const {bot,ref} = message.chat;
     const at = bot.indexOf(':');
-    return roles().routing.match({channel:bot.slice(0,at), account:bot.slice(at+1), chatId:ref.id, threadId:message.thread?.id});
+    const thread = ref.type === 'thread';
+    return roles().routing.match({channel:bot.slice(0,at), account:bot.slice(at+1),
+      chatId:thread ? ref.parent?.id : ref.id, threadId:thread ? ref.rootMessageId : undefined});
   }
 
   /** @param {any} message @param {any} source */
   function binding(message, source) {
-    return {chat:message.chat.key, home:true, writable:source.writable,
-      ...(message.thread ? {thread:message.thread.id} : {})};
+    return {chat:message.chat.key, home:true, writable:source.writable};
   }
 
   // The hosted composition is the cold-start plan. For a live session the
@@ -194,12 +207,12 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const focus = (previous?.meta.focus ?? 0) + 1;
     const preferences = {focus,selectedAt:Date.now(),selection:manual ?? null};
     if (reuse) {
-      if (!changing && isDeepStrictEqual(current.bindings,[home]) && current.output === dispatch.output) return current;
+      if (!changing && current.chat === message.chat.key && current.output === dispatch.output) return current;
       if (changing) {
         await sessions.agent(current.sessionId);
         if (!isDeepStrictEqual(admitted(ctx,message),source)) return;
       }
-      return await sessions.ensure({...current, bindings:[home], output:dispatch.output,
+      return await sessions.ensure({...current, chat:message.chat.key, output:dispatch.output,
         meta:changing ? {...current.meta,...preferences} : current.meta});
     }
     const inherited = compatible && (request.fresh || expire) && !request.preset
@@ -210,17 +223,18 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       ...(restrict ? {restrict} : {})
     };
     const {source:sourceId,bot,ref} = message.chat;
-    const key = OWNER + ':' + digest([sourceId,bot,message.chat.key,message.thread?.id,message.sender.id,roleId,composition,
+    const key = OWNER + ':' + digest([sourceId,bot,message.chat.key,message.chat.ref.type === 'thread' ? message.chat.ref.id : undefined,message.sender.id,roleId,composition,
       message.key,request.fresh === true ? 'new' : 'input']);
-    const meta = {source:sourceId,bot,chatId:ref.id,chatType:ref.type,senderId:message.sender.id,roleId,
+    const meta = {source:sourceId,bot,chatId:ref.id,chatType:ref.type,parentChatId:ref.parent?.id,
+      rootMessageId:ref.rootMessageId,senderId:message.sender.id,roleId,
       sourcePolicy,scopeKey:scopeKey(message,roleId,cwd),
       ...(role.persona ? {persona:role.persona} : {}), ...(role.name ? {name:role.name} : {}), ...preferences};
-    const spec = {key,owner:OWNER,composition,output:dispatch.output,bindings:[home],meta};
+    const spec = {key,owner:OWNER,composition,output:dispatch.output,chat:message.chat.key,meta};
     // A failed model/preset/workspace must not become the selected session, and
     // a failed automatic rollover must not block an otherwise usable route.
     try {
       if (role.model) await createSessionModel(ctx).validate(role.model);
-      const trial = await sessions.ensure({...spec,bindings:[],meta:{...meta,preparing:true}});
+      const trial = await sessions.ensure({...spec,chat:undefined,meta:{...meta,preparing:true}});
       const agent = await sessions.agent(trial.sessionId);
       if (role.presetLocked && await selectedPreset(trial) !== role.preset)
         throw Object.assign(new Error('角色预设与宿主实际挂载不符。'),{code:'role/preset'});
@@ -262,10 +276,19 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   /** @param {any} row */
   const listKey = row => row.meta.scopeKey;
 
-  /** @param {any} message @param {any} current */
+  /** 命令执行期间其他会话可能临时解除聊天关联，仍须逐项核对入口和角色。
+   * @param {any} message @param {any} current @returns {any[]} */
   function visible(message,current) {
-    return lane(message).filter(row => row.meta.roleId === current.meta.roleId &&
-      row.composition.cwd === current.composition.cwd && isDeepStrictEqual(row.composition.restrict,current.composition.restrict));
+    /** @type {any[]} */
+    const records = sessions.list({owner:OWNER});
+    return records.filter(row => !row.meta?.preparing && !row.parent && row.owner===OWNER &&
+      (row.chat===undefined || row.chat===message.chat.key) &&
+      row.meta?.source===message.chat.source && row.meta.bot===message.chat.bot &&
+      row.meta.senderId===message.sender.id && row.meta.chatId===message.chat.ref.id &&
+      row.meta.chatType===message.chat.ref.type && row.meta.scopeKey===current.meta.scopeKey &&
+      row.meta.roleId===current.meta.roleId && row.composition.cwd===current.composition.cwd &&
+      isDeepStrictEqual(row.composition.restrict,current.composition.restrict))
+      .sort((a,b)=>b.meta.focus-a.meta.focus);
   }
 
   /** @param {string} id @param {string} reference @param {{fromTopic?:boolean}} [options] */
@@ -280,10 +303,14 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const ref = indexed ? list?.ids[Number(reference)-1] : reference;
     let target;
     if (fromTopic) {
-      if (!message.chat.bot.startsWith('telegram:') || message.chat.ref.type !== 'direct' || !message.thread?.id || indexed)
+      if (!message.chat.bot.startsWith('telegram:') || message.chat.ref.type !== 'thread' || message.chat.ref.parent?.type !== 'direct' || indexed)
         return error('仅支持从 Telegram 私聊话题使用完整会话 ID 接回。');
       target = sessions.get(reference);
-      if ((target?.adoptedRoot && !matches(target,message)) || !sameChat(target,message) || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
+      const sameDirect = target?.owner === OWNER && !target.parent && target.meta?.source === message.chat.source &&
+        target.meta.bot === message.chat.bot && target.meta.senderId === message.sender.id &&
+        (target.meta.chatType === 'direct' ? target.meta.chatId === message.chat.ref.parent.id
+          : target.meta.chatType === 'thread' && target.meta.parentChatId === message.chat.ref.parent.id);
+      if ((target?.adoptedRoot && !matches(target,message)) || !sameDirect || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
           target.composition.cwd !== current.composition.cwd || target.meta.sourcePolicy !== current.meta.sourcePolicy)
         return error('只可接回同一私聊本人且角色、工作区一致的会话。');
     } else {
@@ -303,8 +330,11 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       return error('会话或入口状态已变化，请重新查询。');
     const {restrict:_oldMask,...base} = live.composition;
     const composition = {...base,...(current.composition.restrict ? {restrict:current.composition.restrict} : {})};
-    await sessions.ensure({...live,bindings:current.bindings,output:current.output,composition,
-      meta:{...live.meta,scopeKey:current.meta.scopeKey,sourcePolicy:current.meta.sourcePolicy,
+    await sessions.ensure({...live,chat:current.chat,output:current.output,composition,
+      meta:{...live.meta,
+        ...(fromTopic ? {chatId:current.meta.chatId,chatType:current.meta.chatType,
+          parentChatId:current.meta.parentChatId,rootMessageId:current.meta.rootMessageId} : {}),
+        scopeKey:current.meta.scopeKey,sourcePolicy:current.meta.sourcePolicy,
         focus:current.meta.focus+1,selectedAt:Date.now(),selection:current.meta.selection}});
     return success('已接回会话 ' + target.sessionId + '，下一条消息会进入该会话。');
   }
@@ -386,7 +416,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
             return '此工具要求当前入口本人实际发起的 IM 回合。';
         }
         if (readTools.has(call.name) && row.owner === OWNER && threadedPlatform(row.meta.bot) &&
-            row.bindings.some((/** @type {any} */ b) => !b.thread))
+            row.chat && ctx.im.chat(row.chat)?.ref?.type !== 'thread')
           return '未确认当前话题，不能读取其他消息或附件。请使用本次输入中的内容。';
         seen.add(row.sessionId);
         row = row.parent && sessions.get(row.parent);
@@ -415,7 +445,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   /** @param {any} record @param {any} message */
   function commandAllowed(record,message) {
     const live = sessions.get(record.sessionId);
-    return matches(live,message) && admitted(ctx,message) && live.bindings[0].home;
+    return matches(live,message) && admitted(ctx,message) && live.chat === message.chat.key;
   }
 
   // rc.1 command passthrough picks the first home and its built-in /new and
@@ -427,11 +457,8 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     // RC1 commands.ts:328–330,359–365 searches only the given thread
     // when at least one record (our selected one) binds it. Do not hide
     // unrelated homes: a queued turn there may open during this command.
-    const thread = message.thread?.id;
-    const others = sessions.forChat(message.chat.key).filter((/** @type {any} */ row) =>
-      row.sessionId !== record.sessionId &&
-      (thread === undefined || row.bindings.some((/** @type {any} */ b) => b.thread === thread)) &&
-      row.bindings.some((/** @type {any} */ b) => b.chat === message.chat.key && b.home));
+    const thread = message.chat.ref.type === 'thread' ? message.chat.ref.id : undefined;
+    const others = sessions.forChat(message.chat.key).filter((/** @type {any} */ row) => row.sessionId !== record.sessionId);
     if (others.some((/** @type {any} */ row) => row.owner !== OWNER)) return {kind:'ignored',reason:'ambiguous IM home'};
     const command = message.command;
     const withPlanContent=command.name==='plan' && (command.rawInput.trim() || message.content?.children?.some(
@@ -442,9 +469,9 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const changed = [];
     try {
       for (const row of others) {
-        const muted = [{...row.bindings[0],home:false}];
-        await sessions.bind(row.sessionId,muted);
-        changed.push({row,muted});
+        const chat = row.chat;
+        await sessions.setChat(row.sessionId,undefined);
+        changed.push({row,chat});
       }
       if (!commandAllowed(record,message)) return {kind:'ignored',reason:'changed IM home'};
       if (alias) message.command = {...command,name:alias};
@@ -455,17 +482,40 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       // A trigger is not restored across process restarts. In that case
       // outputs.ts:410 needs the original home to open the queued renderer;
       // the Web entry selector also reads it. Do not undo a real rebind.
-      for (const {row,muted} of changed) {
+      for (const {row,chat} of changed) {
         const current = sessions.get(row.sessionId);
         if (current?.sessionId !== row.sessionId || current.key !== row.key ||
-            !isDeepStrictEqual(current.bindings,muted)) continue;
-        try { await sessions.bind(row.sessionId,row.bindings); }
+            current.chat !== undefined) continue;
+        try { await sessions.setChat(row.sessionId,chat); }
         catch { ctx.logger.warn('原生 IM 会话 %s 主绑定未能恢复，请在原入口核对。',row.sessionId); }
       }
     }
   }
 
   // A declined passthrough must not reach the source-wide dispatcher.
+  ctx.on('im/resolve-chat', async (/** @type {any} */ request, /** @type {()=>Promise<any>} */ next) => {
+    if (request.session?.owner !== OWNER) return next();
+    const deny = () => { throw new ImError('access','此原生 IM 会话不能访问该聊天。'); };
+    const row = sessions.get(request.session.sessionId);
+    if (!row || row.sessionId !== request.session.sessionId || row.key !== request.session.key || !row.chat ||
+        (request.trigger && (!matches(row,request.trigger) || !admitted(ctx,request.trigger))))
+      return deny();
+    const chat = await next();
+    const current = sessions.get(request.session.sessionId);
+    const source = ctx.im.sources.get(row.meta.source);
+    const ref = chat.ref;
+    const allowedChat = source?.chats?.length === 0 || !source?.chats?.length || source.chats.includes(ref.id) ||
+      ref.type === 'thread' && !!ref.parent?.id && source?.chats?.includes(ref.parent.id);
+    const allowedSender = !source?.users?.length || source.users.includes(row.meta.senderId);
+    if (current?.sessionId !== row.sessionId || current.key !== row.key || current.chat !== row.chat ||
+        chat.key !== row.chat || chat.source !== row.meta.source || chat.bot !== row.meta.bot ||
+        source?.bot !== chat.bot || !source.dispatch || !allowedChat || !allowedSender ||
+        (request.kind !== 'read' && !source.writable))
+      return deny();
+    if (request.trigger && (!matches(current,request.trigger) || !admitted(ctx,request.trigger)))
+      throw new ImError('access','此原生 IM 会话不能访问该聊天。');
+    return chat;
+  }, {global:true, prepend:true});
   ctx.on('im/message', (/** @type {any} */ event, /** @type {()=>any} */ next) =>
     commands.getStore()?.open ? {kind:'ignored',reason:'unhandled IM command'} : next(), {global:true});
   ctx.on('im/message', async (/** @type {any} */ event, /** @type {()=>any} */ next) => {
@@ -538,7 +588,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   function adoptionLane(message) {
     const source=admitted(ctx,message);
     const row=lane(message)[0];
-    if (!guarded || !row || !source?.writable || !row.bindings[0]?.home || !row.bindings[0].writable ||
+    if (!guarded || !row || !source?.writable || row.chat !== message.chat.key ||
         row.output !== 'assistant-final' || source.dispatch.output !== row.output || row.meta.scopeKey !== receiptScope(message) ||
         row.meta.scopeKey !== scopeKey(message,row.meta.roleId,row.composition.cwd) ||
         !isDeepStrictEqual(row.composition.restrict,restrictReaders(message,source.dispatch.restrict)) ||

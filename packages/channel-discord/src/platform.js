@@ -30,8 +30,12 @@ export function normalizeMessage(msg,self) {
   }
   if (!text && !attachments.length) return;
   const time = Date.parse(msg.timestamp);
+  const threaded=!direct && (msg.thread_metadata || msg.thread_id);
+  const parent={id:msg.parent_id || msg.guild_id || msg.channel_id,type:direct ? 'direct' : 'group'};
+  const chat=threaded ? {id:msg.channel_id,type:'thread',parent,rootMessageId:msg.thread_metadata?.root_message_id || msg.id}
+    : {id:msg.channel_id,type:direct ? 'direct' : 'group'};
   return {
-    id:msg.id, chat:{id:msg.channel_id,type:direct ? 'direct' : 'group'},
+    id:msg.id, chat,
     sender:{id:msg.author.id,name:msg.member?.nick ?? msg.author.global_name ?? msg.author.username},
     text, attachments, mentionsSelf:true,
     ...(Number.isFinite(time) ? {time} : {}),
@@ -116,13 +120,12 @@ export function buildDiscord({appId,secret,emit,status,typing,canInteract}, io =
       if (!result.ok) throw Error('Discord 附件读取失败');
       return result;
     },
-    /** @param {{chat:{id:string},thread?:string|true}} target
+    /** @param {{chat:{id:string,type?:string,parent?:{id:string,type:string},rootMessageId?:string}}} target
      * @param {{text?:string,quote?:string,buttons?:import('./buttons.js').Action[],file?:{path:string,name?:string},signal?:AbortSignal}} input */
     async send(target, {text = '',quote,buttons,file,signal}) {
-      const channel = target.chat.id;
-      if (!isId(channel) || (target.thread && target.thread !== true && target.thread !== channel)) {
-        throw refused('Discord 线程请直接使用线程频道 ID');
-      }
+      const thread=target.chat.type==='thread';
+      const channel=target.chat.id;
+      if (!isId(channel) || (thread && (!isId(target.chat.parent?.id) || !isId(target.chat.rootMessageId)))) throw refused('Discord 线程聊天 ID 无效');
       const chunks = splitText(text);
       if (!chunks.length && file) chunks.push('');
       if (!chunks.length) throw refused('Discord 不接受空消息');
@@ -130,7 +133,7 @@ export function buildDiscord({appId,secret,emit,status,typing,canInteract}, io =
       try {
         for (const [index,content] of chunks.entries()) {
           signal?.throwIfAborted();
-          const card = buttons && index === chunks.length - 1 ? cards.prepare(channel,buttons) : undefined;
+          const card=buttons && index===chunks.length-1 ? cards.prepare(target.chat,buttons) : undefined;
           const payload = {
             ...(card?.components.length ? {components:card.components} : {}),
             content,allowed_mentions:{parse:[],replied_user:false},flags:4,

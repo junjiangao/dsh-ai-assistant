@@ -22,7 +22,7 @@ ctx.on('satori/receive',({bot,message,event})=>{
   const key=bot.id+'|'+message.id;
   const source=accounts.find(a=>a.bot===bot.id).source;
   history.set(key,{via:'platform',key,chat:{key:bot.id+'|'+message.chat.id,bot:bot.id,source,ref:message.chat},
-    thread:message.thread,referrer:message.referrer,sender:{id:message.sender.id,self:false}});
+    referrer:message.referrer,sender:{id:message.sender.id,self:false}});
   receipts.set(bot.id+'|'+event.id,{receivedAt:Date.now(),message:key});
   line(['received',bot.id,message.id,message.content.children.find(item=>item.attrs.src)?.attrs.src]);
 });
@@ -45,14 +45,14 @@ const hooks=new Map(),sessions=new Map(),cards=new Map();
 let seq=0;
 installImInteractions({
   on(name,fn){hooks.set(name,fn);},effect(){},imConnector:{list:()=>rows},
-  im:{async send(chat,content,{session,thread,quote}) {
+  im:{async send(chat,content,{session,quote}) {
     const origin=history.get(quote);
-    if (origin?.chat.key!==chat || origin?.thread?.id!==thread) throw Error('Wrong scope');
+    if (origin?.chat.key!==chat) throw Error('Wrong scope');
     const bot=bots.find(b=>b.id===origin.chat.bot);
-    const target={chat:origin.chat.ref,thread,referrer:origin.referrer};
+    const target={chat:origin.chat.ref,referrer:origin.referrer};
     const envelope=h('quote',{id:quote.slice(bot.id.length+1)});
     const result=await bot.send(target,h('message',envelope,...(content.children ?? [content])));
-    const message={key:bot.id+'|'+result.handle.parts[0].id,chat:origin.chat,thread:origin.thread,seq:++seq};
+    const message={key:bot.id+'|'+result.handle.parts[0].id,chat:origin.chat,seq:++seq};
     for (const part of result.handle.parts) cards.set(bot.id+'|'+part.id,{message,session});
     setImmediate(()=>line(['announced',session]));
     return {status:'confirmed',message};
@@ -97,7 +97,7 @@ for await (const raw of createInterface({input:process.stdin})) {
       line(['response',id,result.status,result.headers.get('content-type'),await result.text()]);
       continue;
     }
-    const target={chat:{id:'42',type:'direct'},...(bot.platform==='telegram' ? {thread:'7'} : {}),...arg.target};
+    const target={chat:bot.platform==='telegram' ? {id:'42#7',type:'thread',parent:{id:'42',type:'direct'},rootMessageId:'7'} : {id:'42',type:'direct'},...arg.target};
     if (cmd==='raw') {
       await bot.transport.send(target,arg.input);
       line(['response',id,true]);

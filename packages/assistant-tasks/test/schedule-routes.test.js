@@ -55,7 +55,7 @@ test('只投递已证实的原生调度认领；CHANGE 不触发，new_once 首�
   assert.equal(sent.length,1);
   assert.equal(sent[0].chat,trigger.chat.key);
   assert.equal(sent[0].options.session,parent.id);
-  assert.equal(sent[0].options.thread,trigger.thread.id);
+  assert.equal(sent[0].options.thread,undefined);
   assert.match(sent[0].options.operationId,/receipt-1/);
   assert.equal(sent[0].content,'time');
 });
@@ -64,27 +64,28 @@ test('周期推送始终在创建时的话题独立发送，不引用创建消�
   const {create,finish,finishNext,sent,trigger,services}=schedule(t);
   create();
   await finish();
-  services.im.sessions.trigger=()=>({...trigger,key:'bot|456',thread:{id:'other'}});
+  services.im.sessions.trigger=()=>({...trigger,key:'bot|456',chat:{...trigger.chat,key:'bot|x|other'}});
   await finishNext();
   assert.equal(sent.length,2);
   for(const {chat,options} of sent) {
     assert.equal(chat,trigger.chat.key);
-    assert.equal(options.thread,trigger.thread.id);
+    assert.equal(options.thread,undefined);
     assert.equal(options.quote,undefined);
   }
 });
 
-test('主聊天定时结果不引用原消息，无法避免继承其他话题时不误投',async t=>{
+test('主聊天定时结果使用创建时的独立聊天键，不继承后续话题',async t=>{
   const {create,finish,finishNext,sent,trigger,services}=schedule(t);
-  delete trigger.thread;
+  trigger.chat={...trigger.chat,key:'bot|x',ref:{id:'x'}};
+  services.im.sessions.get('im-parent').chat=trigger.chat.key;
   create();
   await finish();
   assert.equal(sent.length,1);
   assert.equal(sent[0].options.quote,undefined);
   assert.equal(sent[0].options.thread,undefined);
-  services.im.sessions.trigger=()=>({...trigger,thread:{id:'other'}});
+  services.im.sessions.trigger=()=>({...trigger,chat:{...trigger.chat,key:'bot|x|other'}});
   await finishNext();
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,2);
 });
 
 test('混合批次、消息 ID 不一致、已主动发送或原会话授权失效均不补发',async t=>{

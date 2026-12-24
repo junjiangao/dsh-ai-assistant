@@ -271,6 +271,33 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
     let is_recover = forwarded.iter().any(|arg| arg == "--recover");
     let is_prepare = has_flag(&forwarded, "--prepare");
+    let evidence_count = forwarded
+        .iter()
+        .filter(|arg| {
+            *arg == "--compatibility-evidence"
+                || arg.to_str().is_some_and(|s| s.starts_with("--compatibility-evidence="))
+        })
+        .count();
+    if evidence_count > 1 {
+        return Err("不能重复指定 --compatibility-evidence".into());
+    }
+    if evidence_count > 0 && !is_prepare {
+        return Err("--compatibility-evidence 只能配合 --prepare 使用".into());
+    }
+    let compatibility_evidence = if evidence_count == 0 {
+        None
+    } else {
+        let path = flag_value(&forwarded, "--compatibility-evidence")
+            .ok_or("--compatibility-evidence 需要 JSON 文件路径")?;
+        let bytes = fs::read(&path).map_err(|error| {
+            format!("无法读取兼容性证据 {}：{error}", Path::new(&path).display())
+        })?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("兼容性证据 JSON 超过 1 MiB".into());
+        }
+        Some(serde_json::from_slice(&bytes)
+            .map_err(|error| format!("兼容性证据 JSON 无效：{error}"))?)
+    };
     let is_rollback = has_flag(&forwarded, "--rollback");
     let plan_id = flag_value(&forwarded, "--plan").map(|v| v.to_string_lossy().into_owned());
     let rollback_target_gen =
@@ -289,6 +316,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         println!("用法：dsh-assistant upgrade [参数]
   --dry-run --check-target       只读检查目标版本和 DSH 基线
   --prepare                      在线准备私有运行时与可移动候选 Profile，返回 planId（不停服、不改活动指针）
+  --compatibility-evidence <json> 提供本地维护的跨 DSH 数据域证据（JSON 须含 fromDsh/toDsh，仅 --prepare）
   --maintenance --plan <planId>  离线复验并切换已准备的绑定计划
   --maintenance --sync           本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
   --rollback [--to-generation <genId>]  新建反向维护事务安全降版到可用旧代
@@ -362,7 +390,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             dirty,
             bundle,
             no_upgrade_dsh,
-            compatibility_evidence: None,
+            compatibility_evidence,
             explicit_node: None,
             explicit_pnpm: None,
             plan_ttl_secs: None,

@@ -9,22 +9,24 @@ const telegramId=(/** @type {string} */ chat,/** @type {any} */ value)=>typeof v
 
 /** Project DSH's Target.referrer into placement, never a transport handle.
  * DSH has already checked that the quoted history row belongs to this chat.
- * @param {string} bot @param {string} chat @param {string|undefined} topic
+ * @param {string} bot @param {any} chat
  * @param {any} ref @param {any} input */
-export function replyFields(bot,chat,topic,ref,input) {
+export function replyFields(bot,chat,ref,input) {
+  let topic;
+  if (chat?.type==='thread') {
+    if (!chat.parent || !['direct','group','topic'].includes(chat.parent.type) || !chat.rootMessageId || !chat.id) throw refuse();
+    topic=chat.rootMessageId;
+  } else if (!['direct','group','topic'].includes(chat?.type) || typeof chat.id!=='string' || !chat.id) throw refuse();
+  const chatId=chat.type==='thread' ? chat.parent.id : chat.id;
   const {quote,buttons}=input;
   const tg=bot.startsWith('telegram:'), discord=bot.startsWith('discord:');
   if (quote!==undefined && (typeof quote!=='string' || !quote.length || quote.length>512 ||
-      (tg && !telegramId(chat,quote)) || (discord && !decimal(quote)))) throw refuse();
+      (tg && !telegramId(chatId,quote)) || (discord && !decimal(quote)))) throw refuse();
   if (ref!==undefined) {
     if (!ref || typeof ref!=='object' || Array.isArray(ref)) throw refuse();
     if (tg || discord) {
-      if (Object.keys(ref).some(k=>!['chat','message','thread'].includes(k)) ||
-          ref.chat!==chat || !(tg ? telegramId(chat,ref.message) : decimal(ref.message))) throw refuse();
-      if (ref.thread!==undefined) {
-        if (!tg || !decimal(ref.thread) || (topic!==undefined && topic!==ref.thread)) throw refuse();
-        topic=ref.thread;
-      }
+      if (Object.keys(ref).some(k=>!['chat','message'].includes(k)) ||
+          ref.chat!==chatId || !(tg ? telegramId(chatId,ref.message) : decimal(ref.message))) throw refuse();
     } else if (Object.keys(ref).some(k=>!['transcribedAudio','groupRouting'].includes(k))) throw refuse();
   }
   if (tg && topic!==undefined && !decimal(topic)) throw refuse();
@@ -48,16 +50,16 @@ export function buttonFrame(bot,frame) {
   const {eventId,button}=frame;
   const {id,chat,user,message,time,referrer}=button;
   const tg=bot.startsWith('telegram:');
+  const parentId=chat?.type==='thread' ? chat.parent?.id : chat?.id;
   if ((!tg && !bot.startsWith('discord:')) || typeof eventId!=='string' || !/^callback:[\w-]{1,128}$/u.test(eventId) ||
       typeof id!=='string' || !action.test(id) || button.data!==undefined || !decimal(user?.id) ||
-      !Number.isSafeInteger(time) || !['direct','group'].includes(chat?.type) ||
-      typeof chat.id!=='string' || !/^-?[1-9]\d{0,19}$/u.test(chat.id) ||
+      !Number.isSafeInteger(time) || !['direct','group','thread'].includes(chat?.type) ||
+      typeof chat.id!=='string' || !chat.id || typeof parentId!=='string' || !/^-?[1-9]\d{0,19}$/u.test(parentId) ||
       message?.chat?.id!==chat.id || message.chat.type!==chat.type ||
-      !(tg ? telegramId(chat.id,message.id) : decimal(message.id))) throw refuse();
-  const thread=referrer?.thread;
-  if (tg && (referrer?.chat!==chat.id || referrer.message!==message.id ||
-      (thread!==undefined && !decimal(thread)))) throw refuse();
-  const target={id:chat.id,type:chat.type};
-  return {eventId,button:{id,chat:target,user:{id:user.id},message:{id:message.id,chat:target},time,
-    ...(tg ? {referrer:{chat:chat.id,message:message.id,thread}} : {})}};
+      !(chat.type==='thread' ? chat.parent && ['direct','group','topic'].includes(chat.parent.type) &&
+        typeof chat.rootMessageId==='string' && (!tg || decimal(chat.rootMessageId)) : true) ||
+      !(tg ? telegramId(parentId,message.id) : decimal(message.id))) throw refuse();
+  if (tg && (referrer?.chat!==parentId || referrer.message!==message.id || referrer.thread!==undefined)) throw refuse();
+  return {eventId,button:{id,chat,user:{id:user.id},message:{id:message.id,chat},time,
+    ...(tg ? {referrer:{chat:parentId,message:message.id}} : {})}};
 }

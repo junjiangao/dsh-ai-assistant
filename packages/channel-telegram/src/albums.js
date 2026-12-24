@@ -45,7 +45,7 @@ export function albumIntake(known) {
         batch.set(update,{event});
         continue;
       }
-      const key = JSON.stringify([event.chat.id,event.thread?.id,event.sender.id,id]);
+    const key=JSON.stringify([event.chat.id,event.sender.id,id]);
       if (known(event.id)) {remember(key);continue;}
       const first = groups.get(key);
       if (first) {

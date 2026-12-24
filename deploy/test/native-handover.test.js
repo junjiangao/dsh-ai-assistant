@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createResidentIngress, residentBuild } from '../../packages/assistant-native-im/src/resident-ingress.js';
 import { handover } from '../native-handover.mjs';
 
-const dsh = '0.3.0-rc.4', build = 'c'.repeat(64);
+const dsh = '0.4.0-alpha.1', build = 'c'.repeat(64);
 const from = {generation:'old',dsh,build,assistant:'commit:'+'a'.repeat(40)};
 const to = {generation:'new',dsh,build,assistant:'release:v1@sha256:'+'b'.repeat(64)};
 
@@ -23,7 +23,7 @@ async function fixture(t, options={}) {
   const ingress = createResidentIngress({directory,accounts,retentionMs:60000,...options});
   t.after(async()=>{await ingress.close();rmSync(directory,{recursive:true,force:true});});
   const f = {ingress,marker,journal,calls:[],received:[],sent:[],links:new Map(),hooks:[],starts:[],stops:[]};
-  f.emit = (i,id)=>f.hooks[i].emit({id,chat:{id:'chat',type:'group'},thread:{id:'topic'},sender:{id:'user'},text:'question'});
+  f.emit = (i,id)=>f.hooks[i].emit({id,chat:{id:'chat',type:'group',rootMessageId:'topic'},sender:{id:'user'},text:'question'});
   for (const [i,account] of accounts.entries()) {
     await ingress.start(account,hooks=>{
       f.hooks.push(hooks);
@@ -58,7 +58,7 @@ async function fixture(t, options={}) {
       const endpoint=build({ctx,...account,
         status:value=>status.set(String(i),generation==='new' && f.noOnline===i ? 2 : value==='online'?1:4),
         async emit(frame) {
-          f.received.push([generation,account.bot,frame.id,frame.thread.id]);
+          f.received.push([generation,account.bot,frame.id,frame.chat.rootMessageId]);
           await f.accept?.();
           const key=account.bot+'|'+frame.id;
           if (f.ignored) {
@@ -66,7 +66,7 @@ async function fixture(t, options={}) {
             return;
           }
           receipts.set(account.bot+'|'+(frame.eventId ?? frame.id),{receivedAt:Date.now(),message:key});
-          history.set(key,{key,via:'platform',sender:{...frame.sender,self:false},thread:frame.thread,
+          history.set(key,{key,via:'platform',sender:{...frame.sender,self:false},
             chat:{source:account.source,key:account.bot+'|'+frame.chat.id,bot:account.bot,ref:frame.chat}});
         }});
       await endpoint.start();
@@ -145,7 +145,7 @@ test('same pin: wait for already dispatched intake, still send while draining, t
   await f.emit(0,'while-draining');
   assert.equal(f.ingress.snapshot().pending,4);
   const old=f.links.get('old');
-  assert.deepEqual(await old.send({chat:{id:'chat'},thread:'topic'},{text:'finishing'}),[{id:'ack'}]);
+  assert.deepEqual(await old.send({chat:{id:'chat',rootMessageId:'topic'}},{text:'finishing'}),[{id:'ack'}]);
   turn.resolve();
   const result=await switching;
   assert.deepEqual(result,{status:'activated',generation:'new',assistant:to.assistant});

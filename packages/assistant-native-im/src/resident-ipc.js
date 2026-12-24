@@ -24,8 +24,8 @@ const locator = (/** @type {unknown} */ value)=>typeof value==='string' && value
 const identifier = (/** @type {unknown} */ value)=>typeof value==='string' && token(value) &&
   !/[\\/\u0000-\u001f\u007f]/u.test(value) && value.trim().length>0;
 const parts = (/** @type {any} */ value)=>Array.isArray(value) ? value.filter(x=>identifier(x?.id)).slice(0,64)
-  .map(({id,aliases,thread})=>({id,...(Array.isArray(aliases)?{aliases:aliases.filter(identifier).slice(0,64)}:{}),
-    ...(identifier(thread)?{thread}:{} )})) : [];
+  .map(({id,aliases,chat,referrer})=>({id,...(Array.isArray(aliases)?{aliases:aliases.filter(identifier).slice(0,64)}:{}),
+    ...(chat ? {chat} : {}),...(referrer ? {referrer} : {})})) : [];
 
 /** Bounded, inherited child_process IPC, not an independently reachable
  * service. A lost reply is unknown; neither side retransmits requests.
@@ -134,21 +134,22 @@ function peer(channel,generation,receive,onClose,timeoutMs) {
  * @param {boolean} media @param {boolean} interactions @param {boolean} [decode] */
 function transferSend(bot,target,input,media,interactions,decode=false) {
   const hasMedia=input?.file!==undefined || input?.album!==undefined;
-  if (!identifier(target?.chat?.id) || !input || (typeof input.text!=='string' && !(hasMedia && input.text===undefined)) ||
+  const chat=target?.chat;
+  if (!identifier(chat?.id) || !input || (typeof input.text!=='string' && !(hasMedia && input.text===undefined)) ||
       (hasMedia && !media) || target.preview!==undefined || input.preview!==undefined ||
       (!interactions && ((input.buttons!==undefined && (!Array.isArray(input.buttons) || input.buttons.length)) ||
         target.referrer!==undefined || input.quote!==undefined)) ||
       Object.keys(input).some(k=>!['text','file','album','buttons','signal','quote','preview'].includes(k)) ||
-      Object.keys(target).some(k=>!['chat','thread','preview','referrer'].includes(k))) throw failure('no');
-  const {id,type}=target.chat;
-  if (!['group','direct'].includes(type)) throw failure('no');
-  const thread=target.thread;
-  const topic=typeof thread==='string' ? thread : thread?.id;
-  if (thread!==undefined && (!identifier(topic) || (media && (bot.startsWith('wecom:') ||
-      (bot.startsWith('discord:') && topic!==id))))) throw failure('no');
-  const reply=interactions ? replyFields(bot,id,topic,target.referrer,input) : {topic,fields:{}};
-  // The actual Telegram sender reads a string topic, not an inbound ThreadRef.
-  return {target:{chat:{id,type},...(reply.topic===undefined?{}:{thread:media || typeof thread==='string'?reply.topic:{id:reply.topic}})},
+      Object.keys(target).some(k=>!['chat','preview','referrer'].includes(k)) ||
+      Object.keys(chat).some(k=>!['id','type','name','parent','rootMessageId'].includes(k))) throw failure('no');
+  const {id,type}=chat;
+  const threaded=type==='thread';
+  if (!['group','direct','topic','thread'].includes(type) ||
+      (threaded && (!chat.parent || !['direct','group','topic'].includes(chat.parent.type) || !identifier(chat.parent.id) ||
+        !identifier(chat.rootMessageId))) || (type!=='thread' && (chat.parent!==undefined || chat.rootMessageId!==undefined)) ||
+      (media && (bot.startsWith('wecom:') && threaded))) throw failure('no');
+  const reply=interactions ? replyFields(bot,chat,target.referrer,input) : {fields:{}};
+  return {target:{chat,...(target.referrer ? {referrer:target.referrer} : {})},
     input:{text:input.text ?? '',...reply.fields,...(hasMedia ? transferMedia(bot,input,decode) : {})}};
 }
 

@@ -16,12 +16,11 @@ function entries(ctx,inspectId) {
   const inspect = entryEditor(ctx);
   const unique = new Map();
   for (const record of ctx.im.sessions.list({owner:OWNER})) {
-    const {meta,bindings} = record;
-    const binding = bindings[0];
-    if (!meta || meta.preparing || !binding?.home || !meta.chatId || !meta.senderId ||
-        binding.chat !== meta.bot + '|' + meta.chatId) continue;
-    const message = {chat:{key:binding.chat,bot:meta.bot,source:meta.source,ref:{id:meta.chatId,type:meta.chatType}},
-      sender:{id:meta.senderId},...(binding.thread ? {thread:{id:binding.thread}} : {})};
+    const {meta} = record;
+    if (!meta || meta.preparing || !record.chat || !meta.senderId) continue;
+    const chat = ctx.im.chat(record.chat);
+    if (!chat || chat.key !== record.chat) continue;
+    const message = {chat,sender:{id:meta.senderId}};
     if (!matches(record,message)) continue;
     const source = admitted(ctx,message);
     if (!source) continue;
@@ -30,7 +29,8 @@ function entries(ctx,inspectId) {
     const {controls,preview} = editor;
     const id = digest(editor.key);
     const revision = digest([id,controls,preview]);
-    const view = {id,revision,bot:meta.bot,chatId:meta.chatId,threadId:binding.thread,controls,preview};
+    const view = {id,revision,bot:meta.bot,chatId:chat.ref.parent?.id ?? meta.chatId,
+      threadId:chat.ref.type==='thread' ? chat.ref.rootMessageId ?? chat.ref.id : undefined,controls,preview};
     const lanes=unique.get(id)?.lanes ?? new Map();
     if (id===inspectId && adoptionAvailable(ctx)) {
       const choice=adoptionChoice(ctx,message,record);

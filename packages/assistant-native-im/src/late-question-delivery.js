@@ -82,8 +82,7 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
        ctx.im.sources.get(origin.chat.source)?.dispatch?.output!=='assistant-final' ||
        !canNotify(sessionId,origin))return;
     const quote=ctx.im.history.get(origin.key)?.chat.key===origin.chat.key ? origin.key : undefined;
-    if(!quote && !origin.thread?.id && ctx.im.sessions.trigger(sessionId)?.thread)return;
-    void publish({sessionId,turn:state.turn,trigger:origin,text:state.text,quote})
+        void publish({sessionId,turn:state.turn,trigger:origin,text:state.text,quote})
       .catch(()=>ctx.logger.warn('迟到答复的终稿未确认；请在原会话核对，未自动重发。'));
   },{global:true});
 
@@ -113,10 +112,11 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
     const [messageId]=ids;
     if(proofs.has(messageId))return true;
     for(const [id,item] of proofs)if(item.expires<=Date.now() || proofs.size>=200)proofs.delete(id);
-    const {chat,sender,thread,key}=origin;
+    const {chat,sender,key}=origin;
     proofs.set(messageId,{sessionId,callId,messageId,expires,origin:{
-      key,chat:{key:chat.key,source:chat.source,bot:chat.bot,ref:{id:chat.ref.id}},sender:{id:sender.id},
-      ...(thread?.id ? {thread:{id:thread.id}} : {})
+      key,chat:{key:chat.key,source:chat.source,bot:chat.bot,ref:{id:chat.ref.id,type:chat.ref.type,
+        ...(chat.ref.parent ? {parent:chat.ref.parent} : {}),...(chat.ref.rootMessageId ? {rootMessageId:chat.ref.rootMessageId} : {})},
+        ...(chat.parent ? {parent:chat.parent} : {}),...(chat.rootMessage ? {rootMessage:chat.rootMessage} : {})},sender:{id:sender.id}
     }});
     save();
     return true;

@@ -18,6 +18,7 @@ export function canonicalWorkspacePath(path) {
   }
 }
 
+
 /**
  * 工作区标题：只有默认工作区目录才叫 `Assistant`；其他目录有角色名用角色名，否则用目录名。
  *
@@ -52,9 +53,18 @@ export function defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir }) {
  * @returns {Promise<boolean>} 是否真的挂上（没有注册表、没找到条目、已挂过都返回 false）
  */
 export async function attachSessionWorkspace({ registry, sessionId, cwd, warn }) {
-  if (registry?.resolveByPath === undefined || typeof sessionId !== 'string' || sessionId === '') return false;
+  if ((registry?.resolveByPath === undefined && registry?.findByMainDirectory === undefined) ||
+      typeof sessionId !== 'string' || sessionId === '') return false;
   try {
-    const workspace = await registry.resolveByPath(cwd);
+    let workspace;
+    if (typeof registry.findByMainDirectory === 'function') {
+      const matches = await registry.findByMainDirectory(cwd);
+      if (matches.length > 1) {
+        warn?.('工作区目录 ' + cwd + ' 对应多个条目，未自动选择');
+        return false;
+      }
+      workspace = matches[0];
+    } else workspace = await registry.resolveByPath(cwd);
     if (workspace?.attachSession === undefined) return false;
     await workspace.attachSession(sessionId);
     return true;
@@ -161,18 +171,22 @@ export async function createSessionInWorkspace({ controller, registry, cwd, titl
  * @returns {Promise<{ created: boolean, workspace?: any }>}
  */
 export async function ensureWorkspace({ registry, workspaceDir, title = ASSISTANT_WORKSPACE_TITLE }) {
-  let existing;
-  if (typeof registry?.resolveByPath === 'function') {
-    existing = await registry.resolveByPath(workspaceDir);
+  let candidates;
+  if (typeof registry?.findByMainDirectory === 'function') {
+    candidates = await registry.findByMainDirectory(workspaceDir);
+  } else if (typeof registry?.resolveByPath === 'function') {
+    const existing = await registry.resolveByPath(workspaceDir);
+    candidates = existing === undefined ? [] : [existing];
   } else if (typeof registry?.list === 'function') {
     // 仅兼容未提供原生路径查询的旧注册表；当前宿主不逐项 realpath。
     const wanted = canonicalWorkspacePath(workspaceDir);
-    existing = registry.list().find((/** @type {any} */ workspace) =>
+    candidates = registry.list().filter((/** @type {any} */ workspace) =>
       typeof workspace?.path === 'string' && canonicalWorkspacePath(workspace.path) === wanted);
   } else {
     return { created: false };
   }
-  if (existing !== undefined) return { created: false, workspace: existing };
+  if (candidates.length > 1) throw new Error('同一目录对应多个工作区，需显式指定 workspaceId');
+  if (candidates.length === 1) return { created: false, workspace: candidates[0] };
   if (typeof registry.create !== 'function') return { created: false };
   const workspace = await registry.create(workspaceDir, title);
   return { created: true, workspace };

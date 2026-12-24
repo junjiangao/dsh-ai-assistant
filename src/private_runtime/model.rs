@@ -167,8 +167,8 @@ impl CompatibilityClass {
     pub fn combine(self, other: Self) -> Self {
         use CompatibilityClass::*;
         match (self, other) {
-            (Irreversible, _) | (_, Irreversible) => Irreversible,
             (Unknown, _) | (_, Unknown) => Unknown,
+            (Irreversible, _) | (_, Irreversible) => Irreversible,
             (Reversible, _) | (_, Reversible) => Reversible,
             (Bidirectional, Bidirectional) => Bidirectional,
         }
@@ -180,9 +180,17 @@ pub const REQUIRED_DATA_DOMAINS: &[&str] = &[
     "profileRewrite",
     "credentials",
     "sessions",
+    // DSH 0.4.0-alpha.1 changes the workspace and schedule schemas and
+    // replaces the IM session binding model. Keep each domain explicit so a
+    // release cannot claim rollback safety from the DSH version alone.
+    "workspaceRegistry",
+    "imSessions",
+    "imMessages",
+    "imReceipts",
     "imCursors",
     "scheduleHistory",
     "assistantTasksMemory",
+    "assistantDeliveryState",
 ];
 
 /// Evaluates directional compatibility across all required data domains.
@@ -367,17 +375,52 @@ mod tests {
         assert_eq!(cross["allowsAutomaticRollbackAfterDataTouch"], false);
         assert_eq!(cross["allowsActivation"], false);
 
-        let partial = json!({
+        let mut partial = serde_json::Map::new();
+        for &domain in REQUIRED_DATA_DOMAINS {
+            partial.insert(domain.to_owned(), json!("bidirectional"));
+        }
+        partial.insert("sessions".to_owned(), json!("irreversible"));
+        let irrev = evaluate_compatibility(
+            Some("0.3.0-rc.2"),
+            "0.3.0-rc.4",
+            Some(&Value::Object(partial)),
+        );
+        assert_eq!(irrev["class"], "irreversible");
+        assert_eq!(irrev["allowsAutomaticRollbackAfterDataTouch"], false);
+        assert_eq!(irrev["allowsActivation"], true);
+    }
+
+    #[test]
+    fn dsh_04_domains_require_explicit_rollback_evidence() {
+        let incomplete = json!({
             "profileRewrite": "bidirectional",
             "credentials": "bidirectional",
-            "sessions": "irreversible",
+            "sessions": "bidirectional",
             "imCursors": "bidirectional",
             "scheduleHistory": "bidirectional",
             "assistantTasksMemory": "bidirectional"
         });
-        let irrev = evaluate_compatibility(Some("0.3.0-rc.2"), "0.3.0-rc.4", Some(&partial));
-        assert_eq!(irrev["class"], "irreversible");
-        assert_eq!(irrev["allowsAutomaticRollbackAfterDataTouch"], false);
-        assert_eq!(irrev["allowsActivation"], true);
+        let result = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.1", Some(&incomplete));
+        assert_eq!(result["class"], "unknown");
+        assert_eq!(result["allowsActivation"], false);
+        assert_eq!(result["domains"]["workspaceRegistry"], "unknown");
+        assert_eq!(result["domains"]["imSessions"], "unknown");
+
+        let mut mixed = incomplete.clone();
+        mixed["sessions"] = json!("irreversible");
+        let blocked = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.1", Some(&mixed));
+        assert_eq!(blocked["allowsActivation"], false);
+
+        let mut complete = serde_json::Map::new();
+        for &domain in REQUIRED_DATA_DOMAINS {
+            complete.insert(domain.to_owned(), json!("bidirectional"));
+        }
+        let accepted = evaluate_compatibility(
+            Some("0.3.0-rc.4"),
+            "0.4.0-alpha.1",
+            Some(&Value::Object(complete)),
+        );
+        assert_eq!(accepted["class"], "bidirectional");
+        assert_eq!(accepted["allowsActivation"], true);
     }
 }

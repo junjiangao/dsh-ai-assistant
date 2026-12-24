@@ -6,8 +6,8 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { installImInteractions, parseAnswers } from '../src/interactions.js';
 
-const origin = {key:'telegram:5|1:8',chat:{source:'source-a',bot:'telegram:5',key:'telegram:5|1',ref:{id:'1'}},
-  thread:{id:'9'},sender:{id:'7'},addressed:true};
+const origin = {key:'telegram:5|1:8',chat:{source:'source-a',bot:'telegram:5',key:'telegram:5|1#9',ref:{id:'9',type:'thread'},parent:'telegram:5|1'},
+  sender:{id:'7'},addressed:true};
 const agent = {session:{id:'session-1'}};
 function fixture(home,late) {
   const listeners = new Map(), prompts = [], replies = [];
@@ -35,9 +35,9 @@ test('native approvals return the upstream one-shot outcome to the exact admitte
   const pending = f.ask('approval/request',{agent,toolName:'write_file',reason:'保存本轮输出'},()=> 'unavailable');
   await setImmediate();
   const code = idIn(f.prompts[0].text);
+  assert.equal(f.prompts[0].chat,origin.chat.key);
   assert.equal(f.prompts[0].options.session,agent.session.id);
-  assert.equal(f.prompts[0].options.thread,'9');
-  await f.command('answer',code + ' 1',{...origin,thread:{id:'10'}});
+  await f.command('answer',code + ' 1',{...origin,chat:{...origin.chat,key:'telegram:5|1#10',ref:{id:'10',type:'thread'}}});
   assert.match(f.replies.at(-1),/没有匹配/u);
   await f.command('answer',code + ' 同意');
   assert.match(f.replies.at(-1),/原选项/u);

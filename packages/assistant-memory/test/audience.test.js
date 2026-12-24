@@ -42,7 +42,7 @@ test('私聊按机器人、来源、发送者、话题和角色分区；不确�
     assert.equal(read('im-b').content,'');
   }
   const {record}=bind('im-b');
-  record.bindings.push({chat:'bot|second'});
+  record.chat='bot|second';
   assert.throws(()=>read('im-b'),/作用域/u);
   assert.equal(host.sections[0].text({session:{id:'im-b'}}),'');
 });

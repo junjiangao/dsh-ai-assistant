@@ -24,7 +24,7 @@ const [entry,im,cli,pnpm,store,cache]=process.argv.slice(2).map(p=>realpathSync(
 const root=realpathSync(join(import.meta.dirname,'../../..'));
 assert.equal(process.platform,'linux');
 assert.ok(!/^\/(?:tmp|var\/tmp|run\/user)\//u.test(root),'use a persistent path as required by install.sh');
-const pin='0.3.0-rc.4', version='v0.0.1';
+const pin='0.4.0-alpha.1', version='v0.0.1';
 const core='@junjiangao/assistant-core-bundle', full='@junjiangao/assistant-bundle', official='@deepseek-ai/dsh-im-bundle';
 const base='@deepseek-ai/dsh-base', web='@deepseek-ai/dsh-web-app';
 for (const [name,path] of [['@deepseek-ai/dsh',join(dirname(entry),'../package.json')],[official,join(im,'package.json')],
@@ -61,7 +61,7 @@ try {
   run(process.execPath,join(source,'deploy/build-release.mjs'),'--version',version,'--out-dir',out,'--cli-asset',join(tmp,asset));
   const manifest=json(join(out,'release-manifest.json')), {tarball}=manifest;
   assert.equal(tarball.name,'dsh-ai-assistant-'+version+'.tar.gz');
-  assert.deepEqual([manifest.commit,manifest.version,manifest.dshBaseline,manifest.dshChannel],[commit,version,pin,'next']);
+  assert.deepEqual([manifest.commit,manifest.version,manifest.dshBaseline,manifest.dshChannel],[commit,version,pin,'alpha']);
   assert.equal(tarball.sha256,sha(join(out,tarball.name)));
   assert.equal(manifest.cliAssets[0].sha256,sha(cli));
   const assistant=join(bin,'dsh-assistant');

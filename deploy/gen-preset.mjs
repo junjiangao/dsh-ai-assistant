@@ -39,7 +39,7 @@ const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', '
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
 
 /** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
-const BASELINE_VERSION = '0.3.0-rc.4';
+const BASELINE_VERSION = '0.4.0-alpha.1';
 
 /** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
 const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
@@ -461,7 +461,12 @@ function transform(source) {
   }
 
   if (hits !== 3) throw new Error('生成器只命中 ' + hits + ' 处修改（期望 3 处）');
-  return lines.join('\n');
+  // Web 已插入标准预设，助手只覆盖该行。再次 insert 会注册两个相同 ID。
+  const start = lines.indexOf('    - id: preset-standard');
+  if (lines[start - 1] !== '- insert:' || lines[start + 2] !== '      config:' ||
+      lines.slice(start + 3).some(line => line.trim() && !line.startsWith('        ') && !line.trimStart().startsWith('#')))
+    throw new Error('上游标准预设布局已变化，请核对覆盖范围');
+  return ['- id: preset-standard', '  config:', ...lines.slice(start + 3)].join('\n');
 }
 
 /**
@@ -471,8 +476,7 @@ function transform(source) {
  */
 function validateGenerated(text) {
   const entries = /** @type {any[]} */ (yaml.load(text, { schema: EXPRESSION_SCHEMA }));
-  const insert = entries.flatMap((entry) => entry.insert ?? []);
-  const preset = insert.find((entry) => entry.id === 'preset-standard');
+  const preset = entries.find((entry) => entry.id === 'preset-standard');
   if (preset === undefined) throw new Error('生成结果里没有 preset-standard 行');
   const plugins = preset.config?.plugins;
   if (!Array.isArray(plugins)) throw new Error('preset-standard 缺少 config.plugins');

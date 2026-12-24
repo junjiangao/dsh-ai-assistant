@@ -9,7 +9,7 @@ import { isId } from './rest.js';
  * @param {(event:any)=>Promise<unknown>} emit
  * @param {(chat:string,message:string)=>boolean} [canInteract] */
 export function createButtons(appId, rest, emit, canInteract) {
-  /** @type {Map<string,{actions:Map<string,Action>,channel:string,expires:number}>} */
+  /** @type {Map<string,{actions:Map<string,Action>,chat:any,expires:number}>} */
   const cards = new Map();
   /** Gateway Resume can replay one interaction. Deduplicate the event ID,
    * not a whole card: the IM host still decides which user's choice counts.
@@ -17,8 +17,8 @@ export function createButtons(appId, rest, emit, canInteract) {
   const received = new Set();
   return {
     clear() { cards.clear(); received.clear(); },
-    /** @param {string} channel @param {Action[]} buttons */
-    prepare(channel, buttons) {
+    /** @param {any} chat @param {Action[]} buttons */
+    prepare(chat,buttons) {
       /** @type {Map<string,Action>} */
       const actions = new Map();
       const components = [];
@@ -38,7 +38,7 @@ export function createButtons(appId, rest, emit, canInteract) {
         /** @param {string} id */
         confirm(id) {
           if (!actions.size) return;
-          cards.set(id,{actions,channel,expires:Date.now()+3600000});
+          cards.set(id,{actions,chat,expires:Date.now()+3600000});
           if (cards.size > 1024) cards.delete(cards.keys().next().value ?? '');
         }
       };
@@ -54,7 +54,7 @@ export function createButtons(appId, rest, emit, canInteract) {
       const card = cards.get(messageId);
       const action = card?.actions.get(input.data.custom_id);
       const callback = '/interactions/'+input.id+'/'+encodeURIComponent(input.token)+'/callback';
-      if (!card || card.expires <= Date.now() || canInteract?.(card.channel,messageId)===false) {
+      if (!card || card.expires <= Date.now() || canInteract?.(card.chat.id,messageId)===false) {
         cards.delete(messageId);
         // A stale card cannot be resolved after expiry/restart. Explain that
         // only to the clicker, without publishing anything to the channel.
@@ -62,12 +62,12 @@ export function createButtons(appId, rest, emit, canInteract) {
           .catch(() => {});
         return;
       }
-      if (!action || card.channel !== input.channel_id) return;
+      if (!action || card.chat.id!==input.channel_id) return;
       // Type 6 acknowledges the interaction, not approval or delivery.
       // Never forward its credential to an event or log.
       await rest('POST',callback,{type:6},false,signal).catch(() => {});
       if (signal.aborted) return;
-      const chat = {id:card.channel,type:input.guild_id ? 'group' : 'direct'};
+      const chat = card.chat.type ? card.chat : {...card.chat, type: input.guild_id ? 'group' : 'direct'};
       await emit({
         eventId:'callback:'+input.id,
         button:{id:action.id, data:action.data, user:{id:user.id}, chat, message:{id:messageId, chat}, time:Date.now()}

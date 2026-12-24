@@ -10,7 +10,7 @@ function ownCard(message,origin) {
   return message?.key && message.via === 'self' && message.sender?.self &&
     message.chat?.bot === origin.chat.bot && message.chat.source === origin.chat.source &&
     message.chat.key === origin.chat.key && message.chat.ref?.id === origin.chat.ref.id &&
-    message.thread?.id === origin.thread?.id;
+    message.chat.parent === origin.chat.parent;
 }
 
 /** rc.1 session-commands replies are text, without an attribution for im/button.
@@ -30,7 +30,7 @@ export function installPickers(ctx,commandTrigger,current,execute) {
   async function publish({id,message,name},content,operationId) {
     if (signal.aborted || !ctx.get('assistantNativeIm')?.canNotify(id,message) ||
         !allowsImPassthrough(ctx,message,name)) return;
-    return await ctx.im.send(message.chat.key,content,{session:id,thread:message.thread?.id,
+    return await ctx.im.send(message.chat.key,content,{session:id,
       quote:message.key,operationId:'assistant-picker:'+operationId,signal});
   }
 
@@ -91,8 +91,8 @@ export function installPickers(ctx,commandTrigger,current,execute) {
       if (!['resume','model','think'].includes(name) || !input?.chat.bot.startsWith('telegram:') ||
           input.command?.name !== (name==='resume'?'sessions':name) ||
           !values.length || !ctx.get('assistantNativeIm')?.actionCard) return;
-      const {key,chat,sender,thread,command} = input;
-      const message = {key,chat,sender,thread,command};
+      const {key,chat,sender,command} = input;
+      const message = {key,chat,sender,command};
       const row = current(message);
       if (row?.sessionId !== id) return;
       const {key:lane,generation,meta:{scopeKey,focus}} = row;

@@ -1,6 +1,7 @@
+import { h } from '@deepseek-ai/cordis-plugin-im-core';
 import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { isImAdmin } from '@junjiangao/assistant-runtime/im-admin';
-import { connector, effectiveDisplay, entryCommand, inputMode, notifyCommand } from './commands-settings.js';
+import { connector, effectiveDisplay, entryCommand, inputMode, isDirectChat, notifyCommand } from './commands-settings.js';
 import { connectorSnapshot } from './connector-health.js';
 import { connectorLabel } from '@junjiangao/assistant-runtime/state-files';
 import { usageText } from './commands-usage.js';
@@ -268,7 +269,7 @@ function identity(ctx,agent,record,message,raw) {
   const input = inputMode(ctx,message) ?? ctx.im.sources.get(message.chat.source)?.dispatch?.delivery ?? 'steer';
   const display = effectiveDisplay(ctx,message);
   const idItems = [
-    '入口 · ' + [message.chat.bot,message.chat.ref.id,message.thread?.id].filter(Boolean).join(' / '),
+    '入口 · ' + [message.chat.bot,message.chat.ref.id].filter(Boolean).join(' / '),
     '操作者 · ' + message.sender.id,
     '角色 · ' + (record.meta?.roleId ?? '未记录')
   ];
@@ -286,7 +287,7 @@ function identity(ctx,agent,record,message,raw) {
   ];
   const envItems = [];
   if (raw === 'full') {
-    if (message.chat.ref.type === 'direct' && isImAdmin(ctx,message)) {
+    if (isDirectChat(ctx,message.chat) && isImAdmin(ctx,message)) {
       envItems.push('工作区 · ' + record.composition.cwd, '进程运行 · ' + Math.floor(process.uptime()) + ' 秒');
     } else envItems.push('完整路径和进程信息仅在 DSH 管理员私聊显示。');
   }
@@ -330,7 +331,7 @@ async function submit(ctx,agent,record,message,name,raw) {
     if (busy(agent)) return '会话有运行中或待处理的消息，请在空闲后重试。';
     [previous] = ctx.im.history.before(message.chat.key,message.seq,1,(/** @type {any} */ candidate) =>
       candidate.via === 'platform' && candidate.addressed && !candidate.sender.self &&
-      candidate.sender.id === message.sender.id && candidate.thread?.id === message.thread?.id &&
+      candidate.sender.id === message.sender.id &&
       candidate.chat.source === message.chat.source && candidate.chat.bot === message.chat.bot &&
       candidate.chat.key === message.chat.key &&
       (!candidate.command || ['queue','steer'].includes(candidate.command.name)) &&
@@ -398,14 +399,21 @@ async function run(ctx,name,{agent,rawInput,signal}) {
   }
 }
 
+/** @param {any} content */
+function contentText(content) {
+  if (typeof content === 'string') return content;
+  if (!content || typeof content !== 'object') return '';
+  if (content.type === 'text') return typeof content.attrs?.content === 'string' ? content.attrs.content : '';
+  return Array.isArray(content.children) ? content.children.map(contentText).join('') : '';
+}
+
 /** rc.1's built-in /status reports composition.model, not a later session
  * selection and /help does not handle an item. Extend only DSH's own
  * accepted command receipt. Never
  * rewrite a denial, a replay, or another publication to the same chat.
  * @param {any} ctx @param {any} outgoing */
 function extendStatus(ctx,outgoing) {
-  if (outgoing.drop || outgoing.content !== outgoing.original || typeof outgoing.original !== 'string' ||
-      !outgoing.options.operationId?.startsWith('session-commands:reply:')) return;
+  if (!outgoing.options.operationId?.startsWith('session-commands:reply:')) return;
   const service = ctx.get('assistantNativeIm');
   for (const record of ctx.im.sessions.forChat(outgoing.chat)) {
     const id = record.sessionId;
@@ -424,18 +432,18 @@ function extendStatus(ctx,outgoing) {
       };
       const detail=Object.hasOwn(extra,key) ? '【/' + key + ' 用法】\n' + extra[/** @type {keyof typeof extra} */ (key)] :
         Object.hasOwn(descriptions,key) && !key.startsWith('assistant-') ? '【/' + key + ' 用法】\n/' + key + '：' + descriptions[/** @type {keyof typeof descriptions} */ (key)] : undefined;
-      outgoing.content=detail ?? formatHelp(outgoing.original);
+      outgoing.content=h('message',h('p',detail ?? formatHelp(contentText(outgoing.content))));
       return;
     }
-    if (message.command?.name !== 'status' || !outgoing.original.includes(id)) continue;
+    if (message.command?.name !== 'status' || !contentText(outgoing.content).includes(id)) continue;
     const agent = ctx.get('agents')?.get(id);
     if (!agent) return;
     const live = agent.model.current();
-    const parts = [outgoing.original.trimEnd()];
+    const parts = [contentText(outgoing.content).trimEnd()];
     if (live && live.model !== record.composition.model) {
       parts.push('提示：上方模型为初始配置，当前会话模型 · ' + live.model);
     }
-    const full=message.command.rawInput.trim()==='full' && message.chat.ref.type==='direct' && isImAdmin(ctx,message);
+    const full=message.command.rawInput.trim()==='full' && isDirectChat(ctx,message.chat) && isImAdmin(ctx,message);
     parts.push(identity(ctx,agent,record,message,full ? 'full' : ''));
     const bot=connector(ctx,message);
     if (bot) {
@@ -444,14 +452,14 @@ function extendStatus(ctx,outgoing) {
     }
     const pending=service.pendingDeliveryCount?.(id);
     if (pending) parts.push(section('待处理投递',['未结算终稿 · ' + pending + '（发送 /delivery status 查看）']));
-    outgoing.content = blocks(parts);
+    outgoing.content = h('message',h('p',blocks(parts)));
     return;
   }
 }
 
 /** @param {any} ctx */
 export function installImCommands(ctx) {
-  ctx.on('im/before-send',(/** @type {any} */ outgoing,/** @type {()=>Promise<void>} */ next) => {
+  ctx.on('im/publish',(/** @type {any} */ outgoing,/** @type {()=>Promise<any>} */ next) => {
     extendStatus(ctx,outgoing);
     return next();
   },{global:true});

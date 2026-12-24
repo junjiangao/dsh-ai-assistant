@@ -18,12 +18,14 @@ async function setup(t) {
   const bot='telegram:101', source='im-connector:one';
   const connector={id:'one',satoriId:bot,enabled:true};
   const grant={bot,users:['41','42'],writable:true,dispatch:{output:'assistant-final'}};
-  const records=new Map();
+  const records=new Map(), chats=new Map();
   function add(chatId,thread,chatType='direct') {
     const sessionId='s'+records.size;
-    records.set(sessionId,{owner:'assistant-native-im',sessionId,
-      bindings:[{chat:bot+'|'+chatId,thread,writable:true,home:true}],
-      meta:{bot,source,chatId,chatType,senderId:chatId,persona:'private-persona'}});
+    const key=bot+'|'+(thread ? chatId+'#'+thread : chatId);
+    const ref=thread ? {id:chatId+'#'+thread,type:'thread',parent:{id:chatId,type:chatType},rootMessageId:thread} : {id:chatId,type:chatType};
+    chats.set(key,{key,bot,source,ref,...(thread ? {parent:bot+'|'+chatId} : {})});
+    records.set(sessionId,{owner:'assistant-native-im',sessionId,chat:key,
+      meta:{bot,source,chatId:ref.id,chatType:ref.type,...(thread ? {parentChatId:chatId,rootMessageId:thread} : {}),senderId:chatId,persona:'private-persona'}});
   }
   add('42');add('42','5');add('41');add('43');add('-17',undefined,'group');
   const state={capability:true,creates:[],probes:0};
@@ -52,6 +54,7 @@ async function setup(t) {
   let platform,route,command,trigger;
   const ctx={
     im:{sources:new Map([[source,grant]]),outputs:{register(){return ()=>{};}},
+      chat:key=>chats.get(key),
       sessions:{get:id=>records.get(id),list:({owner})=>[...records.values()].filter(row=>row.owner===owner)}},
     imConnector:{list:()=>[connector],registerPlatform(spec){platform=spec;return ()=>{};}},
     assistantRuntime:{dshHome},get:key=>ctx[key],provide(key,value){ctx[key]=value;},

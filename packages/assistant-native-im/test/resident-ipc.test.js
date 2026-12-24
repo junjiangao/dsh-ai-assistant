@@ -40,12 +40,12 @@ async function fixture(t,payloadMode='text-only',directory=mkdtempSync(join(tmpd
       residentFileUpload:i===2 || i===4, // account 7 models a bridge
       async readResource(id) {return f.read?.(i,id);},
       async send(target,input) {
-        sends.push([i,target.chat.id,target.thread?.id ?? target.thread,input.text]);
+        sends.push([i,target.chat.id,target.chat.rootMessageId,input.text]);
         return f.override ? await f.override(i,input) : [{id:'confirmed'}];
       }
     };
   });
-  f.emit=(i,id,fields={})=>hooks[i].emit({id,eventId:'event:'+id,chat:{id:'chat',type:'group'},thread:{id:'topic'},
+  f.emit=(i,id,fields={})=>hooks[i].emit({id,eventId:'event:'+id,chat:{id:'chat#topic',type:'thread',parent:{id:'chat',type:'group'},rootMessageId:'topic'},
     sender:{id:'one'},text:'example',...fields});
   f.worker=async generation=>{
     const path=payloadMode==='text-only' ? './fixtures/resident-worker.mjs' : './fixtures/resident-media-worker.mjs';
@@ -107,7 +107,7 @@ test('different OS workers reuse the same resident account sessions; held frames
     assert.deepEqual(next.messages.filter(m=>m[0]==='received').map(m=>m.slice(1,3)).sort(),
       [['discord:4','held-3'],['telegram:1','held-0'],['telegram:2','held-1'],['wecom:3','held-2']]);
     assert.equal((await old.send('send',{text:'late'}))[0],'no');
-    assert.deepEqual(f.sends,[[0,'chat','topic','confirmed']]);
+    assert.deepEqual(f.sends,[[0,'chat#topic','topic','confirmed']]);
     assert.deepEqual(f.calls,[['start',0],['start',1],['start',2],['start',3]]);
   });
 
@@ -174,7 +174,7 @@ test('two accounts per platform publish prepared bytes over IPC; partial physica
       assert.deepEqual([account,sent,body,mode],[index,name,name,0o600]);
       assert.equal(existsSync(path),false);
     }
-    assert.deepEqual(f.sends.map(v=>v.slice(0,3)),[0,1,2,3,4,5].map(i=>[i,'42',i<2?'7':undefined]));
+    assert.deepEqual(f.sends.map(v=>v.slice(0,3)),[0,1,2,3,4,5].map(i=>[i,i<2?'42#7':'42',i<2?'7':undefined]));
     const album={index:0,album:['a.png','b.png']};
     assert.deepEqual(await worker.send('file',album),[['0:0','0:1']]);
     assert.deepEqual(staged.slice(-2).map(v=>v[3]),album.album);
@@ -199,7 +199,7 @@ test('sealed Telegram and Discord media survive a worker change on one resident;
     };
     await f.ingress.resumeVerified('first',()=>true);
     await f.emit(0,'42:8',{chat:{id:'42',type:'direct'},attachments:[{id:'tg_abcd',kind:'img',name:'one.png'}]});
-    await f.emit(3,'11',{chat:{id:'42',type:'group'},thread:undefined,attachments:[{id:'42.11.15',kind:'audio'}]});
+    await f.emit(3,'11',{chat:{id:'42',type:'group'},attachments:[{id:'42.11.15',kind:'audio'}]});
     await t.waitFor(()=>assert.equal(f.ingress.snapshot().pending,0));
     assert.equal(f.ingress.snapshot().uncertain,0);
     const getHandle=bot=>{
@@ -301,7 +301,7 @@ test('opt-in live worker carries only this prompt’s Telegram and Discord contr
     const tgChat={id:-42,type:'supergroup',is_forum:true};
     update({update_id:1,message:{chat:tgChat,message_id:5,message_thread_id:7,from:{id:17},text:'/run@FixtureBot'}});
     await dispatch('MESSAGE_CREATE',{type:0,id:'45',author:{id:'17'},channel_id:'42',content:'问题'});
-    const wc={chat:{id:'alice',type:'direct'},thread:undefined,sender:{id:'alice'}};
+    const wc={chat:{id:'alice',type:'direct'},sender:{id:'alice'}};
     await f.emit(2,'wc-in',wc);
     await t.waitFor(()=>assert.equal(old.messages.filter(m=>m[0]==='received').length,3));
     const ask=async(cmd,index,origin)=>{
@@ -363,12 +363,12 @@ test('opt-in interactions retain quoted attachment placement but not transient p
       {index:0,input:{text:'尚在输出'},target:{referrer:{telegramEdit:'transient'}}},
       {index:2,input:{text:'尚在输出'},target:{referrer:{wecomEdit:'transient'}}},
       {index:1,input:{text:'preview',preview:true}},
-      {index:0,input:{text:'旧话题',quote:'42:5'},target:{referrer:{chat:'42',message:'42:5',thread:'8'}}}
+      {index:0,input:{text:'旧话题',quote:'42:5'},target:{referrer:{chat:'42',message:'42:5',thread:'9'}}}
     ]) assert.equal((await worker.send('raw',args))[0],'no');
     assert.equal((await worker.send('card',{index:0,name:'attachment.txt'}))[0],'no');
     assert.deepEqual(f.sends,[]);
     assert.deepEqual(await worker.send('file',{index:0,name:'report.txt',quote:'42:5',
-      target:{thread:undefined,referrer:{chat:'42',message:'42:5',thread:'7'}}}),[['42:20']]);
+      target:{chat:{id:'42#7',type:'thread',parent:{id:'42',type:'direct'},rootMessageId:'7'},referrer:{chat:'42',message:'42:5'}}}),[['42:20']]);
     assert.equal(inputs[0].quote,'42:5');
     assert.equal(f.sends[0][2],'7');
     assert.equal(existsSync(inputs[0].file.path),false);
@@ -389,9 +389,9 @@ test('a card receipt spanning a pause cannot re-arm the old controls, even on sa
     await f.ingress.resumeVerified('active',()=>true);
     finish.resolve();
     assert.deepEqual(await first,[true]);
-    const chat={id:'42',type:'direct'};
+    const chat={id:'42#7',type:'thread',parent:{id:'42',type:'direct'},rootMessageId:'7'};
     const click=message=>f.emit(0,'action',{eventId:'callback:100',button:{
-      id,chat,time:Date.now(),user:{id:'17'},message:{chat,id:message},referrer:{chat:chat.id,message,thread:'7'}
+      id,chat,time:Date.now(),user:{id:'17'},message:{chat,id:message},referrer:{chat:'42',message}
     }});
     assert.equal(await click('42:20'),false);
     f.override=async()=>[{id:'42:21'}];

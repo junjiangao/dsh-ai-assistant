@@ -99,7 +99,6 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
           session:current, operationId:'assistant-final:' + entry.id + (index ? ':' + index : '') + ':' + part.attempt,
           ...((index===0 || entry.allQuotes) && entry.quote && ctx.im.history.get(entry.quote)?.chat.key===entry.origin.chat.key
             ? {quote:entry.quote} : {}),
-          ...(entry.origin.thread?.id ? {thread:entry.origin.thread.id} : {}),
           ...(index===0 && !part.artifact && referrer!==undefined ? {referrer} : {})
         };
         /** @type {Part['status']} */ let state = 'uncertain';
@@ -136,8 +135,7 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const scope=ctx.get?.('assistantNativeIm')?.receiptScope?.(message);
     const items = [...receipts.values()].reverse().filter(r => source?.writable === true && (!r.scopeKey || scope===r.scopeKey) &&
       source.id === r.origin.chat.source && message.chat.key === r.origin.chat.key &&
-      message.chat.bot === r.origin.chat.bot && message.thread?.id === r.origin.thread?.id &&
-      message.sender?.id === r.origin.sender.id && destination(r)!==undefined);
+      message.chat.bot === r.origin.chat.bot && message.sender?.id === r.origin.sender.id && destination(r)!==undefined);
     const reply = async (/** @type {string} */ text) => { await event.reply(text); return HANDLED; };
     const matching = id && /^[0-9a-f]{12,64}$/u.test(id) ? items.filter(row => row.id.startsWith(id)) : [];
     const r = id === undefined ? items.find(row=>!row.discarded && row.parts.some(part=>!done.has(part.status))) ?? items[0]
@@ -219,9 +217,21 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const previous=receipts.get(id);
     if (previous) return status(previous);
     if (active.size>=maxReceipts) return 'failed';
+    const {chat:c} = trigger;
     const origin = {
-      key:trigger.key, chat:{key:trigger.chat.key,bot:trigger.chat.bot,source:trigger.chat.source,ref:{id:trigger.chat.ref.id}},
-      sender:{id:trigger.sender.id}, ...(trigger.thread?.id ? {thread:{id:trigger.thread.id}} : {})
+      key:trigger.key,
+      chat:{
+        key:c.key, bot:c.bot, source:c.source,
+        ref:{
+          id:c.ref.id,
+          ...(c.ref.type ? {type:c.ref.type} : {}),
+          ...(c.ref.parent ? {parent:{id:c.ref.parent.id,...(c.ref.parent.type ? {type:c.ref.parent.type} : {})}} : {}),
+          ...(c.ref.rootMessageId ? {rootMessageId:c.ref.rootMessageId} : {})
+        },
+        ...(c.parent ? {parent:c.parent} : {}),
+        ...(c.rootMessage ? {rootMessage:c.rootMessage} : {})
+      },
+      sender:{id:trigger.sender.id}
     };
     const record=ctx.im.sessions?.get(sessionId);
     // Use the adapter's existing Markdown-aware splitter, not an independent

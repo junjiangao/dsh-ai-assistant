@@ -34,7 +34,7 @@ test('Telegram only ACKs after durable DSH intake and retains the same topic and
     assert.deepEqual(events[0],events[1]);
     assert.equal(events[0].eventId,'-200:17');
     assert.equal(events[0].id,'-200:17');
-    assert.equal(events[0].thread.id,'9');
+    assert.equal(events[0].chat.rootMessageId,'9');
     assert.equal(events[0].text,'/status');
     assert.equal(events[0].mentionsSelf,true);
   } finally { await bot.stop(); }
@@ -46,11 +46,11 @@ test('Telegram direct messages and General keep native reply references and lazy
     ...update.message,text:'',message_thread_id:undefined,voice:{file_id:'note',mime_type:'audio/ogg'},
     reply_to_message:{message_id:16,from:{id:101},text:'问题'}
   }},self);
-  assert.equal(event.thread.id,'1');
+  assert.equal(event.chat.rootMessageId,'1');
   assert.equal(event.quote.id,'-200:16');
   assert.equal(event.attachments[0].kind,'audio');
   assert.equal(event.mentionsSelf,true);
-  const direct = normalizeUpdate({message:{...update.message,chat:{type:'private',id:42}}},self);
+  const direct = normalizeUpdate({message:{...update.message,message_thread_id:undefined,chat:{type:'private',id:42}}},self);
   assert.equal(direct.chat.type,'direct');
   assert.equal(direct.mentionsSelf,true);
   const calls=[];
@@ -60,7 +60,7 @@ test('Telegram direct messages and General keep native reply references and lazy
   };
   const bot = buildTelegram(config,{transport});
   assert.equal((await bot.readResource('note')).body.toString(),'voice');
-  const result = await bot.send({chat:event.chat,thread:true,referrer:event.referrer},
+  const result = await bot.send({chat:event.chat,referrer:event.referrer},
     {text:'结果',quote:event.id,file:{kind:'file',path:'staged.pdf',name:'report.pdf'}});
   assert.deepEqual(result,[{id:'-200:23'}]);
   assert.equal(calls[1].threadId,undefined);
@@ -74,7 +74,7 @@ test('Telegram returns confirmed physical parts and does not re-send an unconfir
     calls.push(input);
     return calls.length === 1 ? {message_id:71} : {};
   }}});
-  await assert.rejects(bot.send({chat:{id:'-200',type:'group'},thread:'9'},{text:'内容'.repeat(3000),quote:'-200:17'}),
+  await assert.rejects(bot.send({chat:{id:'-200#9',type:'thread',parent:{id:'-200',type:'group'},rootMessageId:'9'}},{text:'内容'.repeat(3000),quote:'-200:17'}),
     error=>error.published==='unknown' && error.parts[0].id==='-200:71');
   assert.equal(calls.length,2);
   assert.equal(calls[0].threadId,9);

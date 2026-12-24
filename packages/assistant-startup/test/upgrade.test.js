@@ -31,7 +31,7 @@ function fixture(t) {
         sent.push({chat,text,options});
         f.onSend?.();
         if (!text.buttons) return {status:f.receipt};
-        const message={key:'bot|card-'+sent.length,chat:f.message.chat,thread:f.message.thread,via:'self',sender:{self:true}};
+        const message={key:'bot|card-'+sent.length,chat:f.message.chat,via:'self',sender:{self:true}};
         history.set(message.key,message);
         f.click=index=>({id:text.buttons[index].id,session:options.session,bot:{id:'bot'},chat:message.chat,
           user:{id:'operator'},message});
@@ -55,8 +55,9 @@ function fixture(t) {
   f.start();
   f.command = async input=>{
     const rawInput = input ? ' '+input : '';
-    const message = {key:'bot|'+history.size,chat:{key:'bot|chat',ref:{id:'chat'},source:'im-connector:entry',bot:'bot'},
-      sender:{id:f.sender},thread:f.thread ? {id:f.thread} : undefined,addressed:true,command:{name:'upgrade',rawInput}};
+    const chat={key:'bot|chat'+(f.thread ? '|thread:'+f.thread : ''),ref:{id:f.thread ?? 'chat',...(f.thread ? {type:'thread'} : {type:'direct'})},
+      source:'im-connector:entry',bot:'bot',...(f.thread ? {parent:'bot|chat',rootMessage:'bot|root:'+f.thread} : {})};
+    const message = {key:'bot|'+history.size,chat,sender:{id:f.sender},addressed:true,command:{name:'upgrade',rawInput}};
     f.message=message;
     history.set(message.key,message);
     const result=await f.manager.handler({agent:{id:f.session},rawInput,signal:new AbortController().signal});
@@ -192,8 +193,8 @@ test('same-baseline maintenance uses one fixed CLI plan, confirms warning before
   assert.match(await f.command('status'),/没有关联/u);
   await f.manager.report();
   assert.equal(f.sent.length,2);
-  assert.deepEqual(f.sent[1],{chat:'bot|chat',text:'维护升级已提交。',options:{session:'lane',
-    thread:'topic',quote:origin.trigger.key,operationId:'assistant-upgrade:'+id+':final'}});
+  assert.deepEqual(f.sent[1],{chat:'bot|chat|thread:topic',text:'维护升级已提交。',options:{session:'lane',
+    quote:origin.trigger.key,operationId:'assistant-upgrade:'+id+':final'}});
   f.start();
   await f.manager.report();
   assert.equal(f.sent.length,2);
@@ -254,7 +255,7 @@ test('native Telegram card uses the checked plan, own message and original sessi
   const card=f.sent[0];
   assert.equal(card.options.session,'lane');
   assert.equal(card.options.quote,f.message.key);
-  assert.equal(card.options.thread,'topic');
+  assert.equal(card.options.thread,undefined);
   assert.equal(card.options.operationId,'assistant-upgrade:controls:'+f.message.key);
   assert.match(card.text.text,/目标 v2026.12.07.1.*\n.*停机维护/u);
   assert.deepEqual(card.text.buttons.map(b=>b.label),['确认停机升级','取消']);
@@ -276,7 +277,7 @@ test('a Telegram confirmation card cannot settle after authority, attribution, s
   const click=f.click(0);
   for (const change of [
     {session:undefined},{session:'other'},{user:{id:'second'}},
-    {message:{...click.message,key:'other-card'}},{message:{...click.message,thread:{id:'other'}}},
+    {message:{...click.message,key:'other-card'}},{chat:{...click.chat,key:'bot|chat|thread:other',ref:{id:'other',type:'thread'}}},
     {chat:{...click.chat,source:'im-connector:other'}},{bot:{id:'other'}}
   ]) await f.manager.button({...click,...change});
   f.policy.passthrough=[];
@@ -356,7 +357,7 @@ test('a missing result is an advisory, not the final receipt; a later exact resu
   await f.manager.report();
   const final=f.sent.at(-1);
   assert.equal(final.options.quote,origin.trigger.key);
-  assert.equal(final.options.thread,'topic');
+  assert.equal(final.options.thread,undefined);
   assert.equal(final.options.operationId,'assistant-upgrade:'+id+':final');
   assert.match(final.text,/已回滚/u);
   f.start(); await f.manager.report();

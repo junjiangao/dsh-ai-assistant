@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, h, normalize, splitDirectives } from '@deepseek-ai/cordis-plugin-im-core';
+import { Adapter, ElementRegistry, PartialSendError, PlatformError, Status, createThreadChat, h, normalize, splitDirectives } from '@deepseek-ai/cordis-plugin-im-core';
 import z from '@deepseek-ai/schemastery';
 import { resourceReferences } from './resource-reference.js';
 import { ACCEPTED_WITHOUT_ID } from './receipt-codes.js';
@@ -11,12 +11,14 @@ export { z };
 
 const media = {img:'image', file:'file', audio:'audio', video:'video'};
 
-/** Convert physical transport receipts to native Satori receipts, without inventing ids. @param {any} value */
-function partsOf(value) {
+/** Convert physical transport receipts to native Satori receipts, without inventing ids.
+ * @param {any} value @param {any} [chat] */
+function partsOf(value, chat) {
   const values = Array.isArray(value) ? value : [value];
   return values.filter(part => typeof part?.id === 'string' && part.id.trim())
     .map(part => ({id:part.id, kind:'message', time:Date.now(),
-      ...(part.aliases?.length ? {aliases:part.aliases} : {}), ...(part.thread ? {thread:part.thread} : {}),
+      ...((part.chat ?? chat) ? {chat:part.chat ?? chat} : {}),
+      ...(part.aliases?.length ? {aliases:part.aliases} : {}),
       ...(part.referrer === undefined ? {} : {referrer:part.referrer})}));
 }
 
@@ -93,6 +95,12 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
   class NativeTransport extends Adapter {
     modes = {platform:textMode};
     modeOrder = ['platform'];
+    /** @param {any} parent @param {string} rootMessageId @param {string} [name] */
+    threadChat(parent,rootMessageId,name) {
+      if (platform!=='telegram' || !['direct','group'].includes(parent?.type) ||
+          !/^[1-9]\d{0,19}$/u.test(rootMessageId)) return;
+      return createThreadChat(parent,rootMessageId,name);
+    }
     /** @type {Map<string,string>} */
     resources = new Map();
     /** @type {Set<Promise<unknown>>} */
@@ -180,7 +188,7 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
         }
         return this.receive(this.session({type:'interaction/button',id:input.eventId,timestamp:button.time,button,referrer:button.referrer}));
       }
-      const {id,chat,thread,sender,time,referrer,quote} = input;
+      const {id,chat,sender,time,referrer,quote} = input;
       if (!id || !chat?.id || !sender?.id) throw new PlatformError('invalid','Event missing platform identity',{published:'no'});
       // rc.1 parseCommand reads the first direct text child. normalize()
       // would wrap it in a paragraph and turn /stop etc. into model input.
@@ -199,7 +207,7 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
       if (!elements.length) return;
       const quoted = typeof quote === 'string' ? {id:quote}
         : quote?.text ? {id:quote.id,content:h('message',h.text(quote.text))} : quote;
-      const message = {id,chat,sender,thread,referrer, ...(quoted ? {quote:quoted} : {}),
+      const message = {id,chat,sender,referrer, ...(quoted ? {quote:quoted} : {}),
         ...(albums && input.aliases?.length ? {aliases:input.aliases} : {}),
         content:h('message', ...elements), time:time ?? Date.now(),
         mentions:{self:input.mentionsSelf === true, all:false, users:[]}};
@@ -241,7 +249,7 @@ export function registerNativePlatform(ctx, {platform, buttons = false, albums =
           ...(platform==='qq' && this.transport.preparedBytes===true ?
             {operation:sendContext.options?.idempotencyKey} : {}),
           ...(payload.album ? {album:files} : {file:files[0]}),
-          ...(payload.buttons ? {buttons:payload.buttons} : {}), signal:sendContext.options?.signal}));
+          ...(payload.buttons ? {buttons:payload.buttons} : {}), signal:sendContext.options?.signal}),target.chat);
         if (!receipts.length) throw new PlatformError('fatal','Platform did not confirm publication');
         const [first,...rest]=receipts;
         // The native adapter hook returns one part. Preserve extra physical parts for the native sender below.
