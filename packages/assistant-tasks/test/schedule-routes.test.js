@@ -228,6 +228,30 @@ test('宿主重置会话前把活动 session 目标转到独立调度会话，�
   services.schedule.view=originalView;
 });
 
+test('迁移定时任务时存在工作区则优先传 workspaceId，不退回未分组 cwd',async t=>{
+  const {create,services,events,parent,target}=schedule(t);
+  create({kind:'session',sessionId:parent.id});
+  const originalView=services.schedule.view;
+  const item={...originalView(),status:'active',target:{kind:'session',sessionId:parent.id},updatedAt:'2026-12-01T01:00:00Z'};
+  services.schedule.view=()=>item;
+  services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
+  services.agentPresets={presetForSession:()=> 'composed'};
+  services.workspaceRegistry={
+    list:()=>[{id:'ws-alpha',sessionIds:[parent.id]}],
+    findByMainDirectory:async()=>[{id:'ws-other'}]
+  };
+  const calls=[];
+  services.schedule.edit=async request=>{
+    calls.push(request);
+    item.target={kind:'new_once',sessionId:target};
+    return item;
+  };
+  await events['workspace/session-activity']({sessionId:parent.id},async()=>[]);
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].patch.target,{kind:'new_once',create:{workspaceId:'ws-alpha',agentPreset:'composed'}});
+  services.schedule.view=originalView;
+});
+
 test('独立调度保留原角色人格和实际目录，但登记角色不能让它成为 Web 委派入口',async t=>{
   const {create,services,events,parent,target,message,tools,tasks}=schedule(t);
   const snapshots=new Map([[parent.id,{roleId:'qa',cwd:'/project',persona:'复核交付'}]]);

@@ -178,10 +178,14 @@ export async function ensureWorkspace({ registry, workspaceDir, title = ASSISTAN
     const existing = await registry.resolveByPath(workspaceDir);
     candidates = existing === undefined ? [] : [existing];
   } else if (typeof registry?.list === 'function') {
-    // 仅兼容未提供原生路径查询的旧注册表；当前宿主不逐项 realpath。
+    // 仅兼容未提供原生路径查询的旧注册表；0.4 工作区目录经 environments.mainDirectory 读取。
     const wanted = canonicalWorkspacePath(workspaceDir);
-    candidates = registry.list().filter((/** @type {any} */ workspace) =>
-      typeof workspace?.path === 'string' && canonicalWorkspacePath(workspace.path) === wanted);
+    candidates = registry.list().filter((/** @type {any} */ workspace) => {
+      const dir = typeof registry.environments?.mainDirectory === 'function'
+        ? registry.environments.mainDirectory(workspace?.defaultEnvironmentId)
+        : workspace?.path;
+      return typeof dir === 'string' && canonicalWorkspacePath(dir) === wanted;
+    });
   } else {
     return { created: false };
   }

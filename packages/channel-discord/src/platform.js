@@ -32,7 +32,7 @@ export function normalizeMessage(msg,self) {
   const time = Date.parse(msg.timestamp);
   const threaded=!direct && (msg.thread_metadata || msg.thread_id);
   const parent={id:msg.parent_id || msg.guild_id || msg.channel_id,type:direct ? 'direct' : 'group'};
-  const chat=threaded ? {id:msg.channel_id,type:'thread',parent,rootMessageId:msg.thread_metadata?.root_message_id || msg.id}
+  const chat=threaded ? {id:msg.channel_id,type:'thread',parent,rootMessageId:msg.thread_metadata?.root_message_id || msg.channel_id}
     : {id:msg.channel_id,type:direct ? 'direct' : 'group'};
   return {
     id:msg.id, chat,

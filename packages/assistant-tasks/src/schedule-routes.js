@@ -61,8 +61,16 @@ export function installScheduleNotifications(ctx,dir) {
       const plan=ctx.get('im')?.sessions.get(id)?.composition;
       const cwd=meta.cwd ?? plan?.cwd,agentPreset=meta.agentPreset ?? plan?.agentPreset;
       if(!cwd || !agentPreset || closed || !currentDestination(ctx,owner.home))continue;
+      const registry=ctx.get('workspaceRegistry');
+      let workspaceId=registry?.list?.()?.find((/** @type {any} */ ws)=>
+        Array.isArray(ws?.sessionIds) && ws.sessionIds.some((/** @type {any} */ sid)=>String(sid)===id))?.id;
+      if(!workspaceId && typeof registry?.findByMainDirectory==='function') {
+        const matches=await registry.findByMainDirectory(cwd);
+        if(matches?.length===1 && typeof matches[0]?.id==='string')workspaceId=matches[0].id;
+      }
+      const create=workspaceId ? {workspaceId,agentPreset} : {cwd,agentPreset};
       const next=await schedule.edit({id:key,action:'update',expectedUpdatedAt:task.updatedAt ?? null,
-        patch:{target:{kind:'new_once',create:{cwd,agentPreset}}}});
+        patch:{target:{kind:'new_once',create}}});
       if(next?.target?.kind!=='new_once' || !next.target.sessionId)continue;
       if(owner.targetId!==owner.home.sessionId) (owner.detachedIds ??= []).push(id);
       owner.targetId=next.target.sessionId;

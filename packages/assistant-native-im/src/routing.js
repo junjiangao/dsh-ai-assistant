@@ -162,11 +162,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       chatId:thread ? ref.parent?.id : ref.id, threadId:thread ? ref.rootMessageId : undefined});
   }
 
-  /** @param {any} message @param {any} source */
-  function binding(message, source) {
-    return {chat:message.chat.key, home:true, writable:source.writable};
-  }
-
   // The hosted composition is the cold-start plan. For a live session the
   // mounted preset wins, then DSH's committed projection, then the plan.
   /** @param {any} row */
@@ -203,7 +198,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       isDeepStrictEqual(current.composition.restrict,restrict) &&
       (!role.presetLocked || await selectedPreset(current) === role.preset);
     const reuse = compatible && !request.fresh && !expire;
-    const home = binding(message,source);
     const focus = (previous?.meta.focus ?? 0) + 1;
     const preferences = {focus,selectedAt:Date.now(),selection:manual ?? null};
     if (reuse) {
@@ -438,16 +432,8 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     return matches(live,message) && admitted(ctx,message) && live.chat === message.chat.key;
   }
 
-  // rc.1 command passthrough picks the first home and its built-in /new and
-  // /stop operate on the whole chat. Present one unambiguous home only for
-  // the command, retaining all other write targets. DSH targets a trigger's
-  // binding even without home; tools fall back to bindings[0] (tools.ts:333).
   /** @param {any} record @param {any} message @param {() => Promise<any>} next */
   async function forward(record,message,next) {
-    // RC1 commands.ts:328–330,359–365 searches only the given thread
-    // when at least one record (our selected one) binds it. Do not hide
-    // unrelated homes: a queued turn there may open during this command.
-    const thread = message.chat.ref.type === 'thread' ? message.chat.ref.id : undefined;
     const others = sessions.forChat(message.chat.key).filter((/** @type {any} */ row) => row.sessionId !== record.sessionId);
     if (others.some((/** @type {any} */ row) => row.owner !== OWNER)) return {kind:'ignored',reason:'ambiguous IM home'};
     const command = message.command;

@@ -28,10 +28,17 @@ test('Discord passes a thread and DM to the same native listener; output stays i
     await dispatch('MESSAGE_CREATE',{type:0,id:'61',channel_id:'200',content:'你好',author:{id:'42'}});
     await dispatch('MESSAGE_CREATE',{type:0,id:'62',channel_id:'300',guild_id:'400',content:'<@101> /status',
       mentions:[{id:'101'}],author:{id:'42'}});
+    await dispatch('MESSAGE_CREATE',{type:0,id:'63',channel_id:'301',parent_id:'300',guild_id:'400',thread_id:'301',
+      content:'<@101> 第一条',mentions:[{id:'101'}],author:{id:'42'}});
+    await dispatch('MESSAGE_CREATE',{type:0,id:'64',channel_id:'301',parent_id:'300',guild_id:'400',thread_id:'301',
+      content:'<@101> 第二条',mentions:[{id:'101'}],author:{id:'42'}});
     assert.equal(events[0].chat.type,'direct');
     assert.equal(events[1].chat.id,'300');
     assert.equal(events[1].text,'/status');
     assert.equal(events[1].mentionsSelf,true);
+    assert.equal(events[2].chat.type,'thread');
+    assert.equal(events[2].chat.rootMessageId,'301');
+    assert.deepEqual(events[3].chat,events[2].chat);
     const text='进度🚀'.repeat(1500);
     const parts=await bot.send({chat:events[1].chat},{text,quote:'62'});
     assert.deepEqual(parts,[{id:'1001'},{id:'1002'},{id:'1003'}]);
