@@ -1,7 +1,7 @@
 import { belongsTo } from './tasks.js';
 import { describeTask } from './outcomes.js';
-/** @param {{tasks:ReturnType<import('./tasks.js').createTasks>,roles:any,reviewCount:(home:import('./origin.js').Home|undefined)=>number,originFor:(command:any)=>import('./tasks.js').Origin|undefined}} options */
-export function createTaskCommand({tasks,roles,originFor,reviewCount}) {
+/** @param {{tasks:ReturnType<import('./tasks.js').createTasks>,roles:any,reviewIssues:(home:import('./origin.js').Home|undefined)=>Map<string,string>,originFor:(command:any)=>import('./tasks.js').Origin|undefined}} options */
+export function createTaskCommand({tasks,roles,originFor,reviewIssues}) {
   const agentRouting=roles.routing;
   /** @param {any} command */
   return async function taskCommand(command) {
@@ -12,8 +12,8 @@ export function createTaskCommand({tasks,roles,originFor,reviewCount}) {
     const owned = enabled ? tasks.list(origin) : [];
     if (action === 'list' || action === undefined) {
       const rows=owned.slice(-10).reverse().map(task => describeTask(task, tasks.activeJobCount(task)));
-      const count=reviewCount(origin.home);
-      if(count)rows.unshift('本入口有 '+count+' 个定时任务的投递待核对，请检查调度目标和入口归属。');
+      const issues=reviewIssues(origin.home),count=issues.size;
+      if(count)rows.unshift('本入口有 '+count+' 个定时任务的投递待核对。'+[...new Set(issues.values())].join('、'));
       return rows.join('\n') || (enabled ? '当前话题没有后台任务。' : '当前未配置后台委派。');
     }
     if (!enabled) return '当前未配置后台委派。';

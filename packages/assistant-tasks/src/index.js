@@ -67,7 +67,7 @@ export function apply(ctx) {
     }
     if(webParent(id))return {sessionId:id};
   }
-  const command=createTaskCommand({tasks,roles,reviewCount:schedules.reviewCount,
+  const command=createTaskCommand({tasks,roles,reviewIssues:schedules.reviewIssues,
     originFor:({agent})=>origin(agent.id,commandInput.getStore())});
   ctx.inject(['commands'],(/** @type {any} */ child)=>child.effect(()=>child.get('commands').register({
     name:'task',description:'委派角色任务、查看状态、补充说明或取消任务',

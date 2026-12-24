@@ -4,12 +4,12 @@ import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
 import { scheduleReceipt } from '@junjiangao/assistant-runtime/schedule-source';
 import { visibleText,stopNotice } from '@junjiangao/assistant-runtime/turn';
 import { readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
-import { captureHome,currentDestination,notify,sameEntrance,sameHome } from './origin.js';
+import { captureHome,currentDestination,notify,sameEntrance,sameHome,upgradeScheduleHome } from './origin.js';
 
 /** @typedef {import('./origin.js').Home} Home */
 /** @typedef {NonNullable<ReturnType<typeof scheduleReceipt>>} Receipt */
-/** @typedef {{home:Home,targetId?:string,detachedIds?:string[]}} Creator */
-/** @typedef {{id:string,claims:Receipt[],text?:string,status:'waiting'|'review'|'confirmed'}} Result */
+/** @typedef {{home:Home,originVersion?:number,targetId?:string,previousTargets?:string[],detachedIds?:string[]}} Creator */
+/** @typedef {{id:string,claims:Receipt[],text?:string,reason?:string,status:'waiting'|'review'|'confirmed'}} Result */
 /** @typedef {{claims:Receipt[],mixed?:boolean,sent?:boolean,text?:string,create:Set<string>}} Turn */
 
 /**
@@ -33,6 +33,62 @@ export function installScheduleNotifications(ctx,dir) {
   const results=new Map(existsSync(resultsPath) ? JSON.parse(readFileSync(resultsPath,'utf8')) : []);
   const pending=new Set();
   let closed=false,dirty=false,draining=false;
+  /** @type {Map<string,string>} */
+  const targetIssues=new Map();
+
+  // 旧来源没有版本号。仅保存唯一且当前可写的转换结果，原创建会话仍用于核验历史。
+  function restoreOrigins() {
+    let changed=false;
+    for(const owner of creators.values()) {
+      if(owner.originVersion!==undefined)continue;
+      try {
+        const next=upgradeScheduleHome(ctx,owner.home);
+        if(!next)continue;
+        owner.home=next;
+        owner.originVersion=2;
+        changed=true;
+      } catch {ctx.logger.warn('定时任务来源暂时无法核实，保留原记录。');}
+    }
+    if(changed)writeJsonAtomicSync(path,[...creators]);
+  }
+
+  // 检查持久化记录，不激活闲置 Agent。已归档或已删除的上下文不能无提示重建。
+  async function inspectTargets() {
+    const schedule=ctx.get('schedule'),store=ctx.get('sessionPersistence');
+    if(!schedule?.view)return;
+    for(const [key,owner] of creators) {
+      if(closed)return;
+      const id=owner.targetId;
+      if(!id)continue;
+      let issue;
+      try {
+        const task=await schedule.view({id:key});
+        if(task.status==='active' && task.target?.kind==='session' && task.target.sessionId===id &&
+            task.involvedSessionIds?.includes(owner.home.sessionId)) {
+          if(ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(id))issue='执行会话已归档';
+          else if(store?.stat && !ctx.get('agents')?.get(id) && await store.stat(id)===undefined)
+            issue='执行会话不存在';
+          else if(id===owner.home.sessionId && owner.home.lane && !task.executionActive) {
+            // 服务中断可能错过原生 reset。只有同一 lane 已明确换代才补做迁移。
+            const sessions=ctx.get('im')?.sessions;
+            const replacement=sessions?.get(owner.home.lane);
+            if(replacement?.key===owner.home.lane && replacement.generation>0 &&
+                replacement.sessionId!==id && !sessions.get(id) &&
+                currentDestination(ctx,owner.home)?.sessionId===replacement.sessionId) {
+              const moved=await migrateTarget(id,key);
+              if(!moved.length)issue='执行会话已重置，迁移待核对';
+            }
+          }
+        }
+      } catch {issue='执行目标暂时无法核实';}
+      if(closed || owner.targetId!==id)continue;
+      if(issue) {
+        targetIssues.set(key,issue);
+        ctx.logger.warn('定时任务 %s：%s，请核对执行目标。',key,issue);
+      } else targetIssues.delete(key);
+    }
+  }
+
   function saveResults() {
     while(results.size>200) {
       const rows=[...results];
@@ -45,35 +101,34 @@ export function installScheduleNotifications(ctx,dir) {
 
   /** Move active session targets off a session DSH is about to archive or
    * replace, keeping the creator's home trigger (chat, sender, topic) intact.
-   * @param {string} id
+   * @param {string} id @param {string} [only]
    * @returns {Promise<Array<{key:string,owner:Creator}>>} */
-  async function migrateTarget(id) {
+  async function migrateTarget(id,only) {
     const schedule=ctx.get('schedule');
     /** @type {Array<{key:string,owner:Creator}>} */
     const migrated=[];
     if(!schedule?.edit)return migrated;
     for(const [key,owner] of creators) {
-      if(owner.targetId!==id || closed || !currentDestination(ctx,owner.home))continue;
+      if(owner.targetId!==id || closed || (only && only!==key))continue;
       const task=await schedule.view({id:key});
       if(task.status!=='active' || task.executionActive || task.target?.kind!=='session' ||
         task.target.sessionId!==id || !task.involvedSessionIds?.includes(owner.home.sessionId))continue;
       const meta=await readSessionMetadata(ctx,id);
       const plan=ctx.get('im')?.sessions.get(id)?.composition;
       const cwd=meta.cwd ?? plan?.cwd,agentPreset=meta.agentPreset ?? plan?.agentPreset;
-      if(!cwd || !agentPreset || closed || !currentDestination(ctx,owner.home))continue;
+      if(!agentPreset || closed || owner.targetId!==id)continue;
       const registry=ctx.get('workspaceRegistry');
-      let workspaceId=registry?.list?.()?.find((/** @type {any} */ ws)=>
-        Array.isArray(ws?.sessionIds) && ws.sessionIds.some((/** @type {any} */ sid)=>String(sid)===id))?.id;
-      if(!workspaceId && typeof registry?.findByMainDirectory==='function') {
-        const matches=await registry.findByMainDirectory(cwd);
-        if(matches?.length===1 && typeof matches[0]?.id==='string')workspaceId=matches[0].id;
-      }
+      const workspaceId=registry?.resolveBySession?.(id)?.id;
+      if(!workspaceId && !cwd)continue;
       const create=workspaceId ? {workspaceId,agentPreset} : {cwd,agentPreset};
       const next=await schedule.edit({id:key,action:'update',expectedUpdatedAt:task.updatedAt ?? null,
         patch:{target:{kind:'new_once',create}}});
       if(next?.target?.kind!=='new_once' || !next.target.sessionId)continue;
+      // 在原目标上已完成、尚未开始发送的回合仍须核对其原始历史回执。
+      (owner.previousTargets ??= []).push(id);
       if(owner.targetId!==owner.home.sessionId) (owner.detachedIds ??= []).push(id);
       owner.targetId=next.target.sessionId;
+      targetIssues.delete(key);
       isolated.add(next.target.sessionId);
       writeJsonAtomicSync(path,[...creators]);
       migrated.push({key,owner});
@@ -93,7 +148,8 @@ export function installScheduleNotifications(ctx,dir) {
       !['session','new','new_once'].includes(target?.kind) ||
       target.kind==='session' && target.sessionId!==id ||
       target.kind==='new_once' && !target.sessionId)return;
-    creators.set(task.id,{home,targetId:target.sessionId});
+    const originVersion=ctx.get('im')?.sessions.get(id)?.meta?.scopeVersion;
+    creators.set(task.id,{home,targetId:target.sessionId,originVersion});
     if(target.kind==='new_once')isolated.add(target.sessionId);
     writeJsonAtomicSync(path,[...creators]);
   }
@@ -110,7 +166,7 @@ export function installScheduleNotifications(ctx,dir) {
     if(results.has(key))return;
     const proven=!state.mixed && claims.every(r=>r.messageId && r.occurrences.length) && ids.every(key=>{
       const row=creators.get(key);
-      return row && sameHome(owner.home,row.home) && (row.targetId ? row.targetId===id : ids.length===1);
+      return row && (owner===row || sameHome(owner.home,row.home)) && (row.targetId ? row.targetId===id : ids.length===1);
     });
     results.set(key,proven ? {id,claims,text,status:'waiting'} : {id,claims,status:'review'});
     saveResults();
@@ -122,38 +178,44 @@ export function installScheduleNotifications(ctx,dir) {
     const {claims,id,text}=result;
     const schedule=ctx.get('schedule');
     if(!schedule || !text)return;
-    const review=()=>{result.status='review';delete result.text;saveResults();};
+    const review=(reason='调度记录不一致')=>{
+      result.status='review';result.reason=reason;delete result.text;saveResults();
+    };
+    result.reason='等待调度记录';
     let home;
     for(const receipt of claims) {
       if(!receipt.messageId || !receipt.occurrences.length)return;
       for(const {scheduleId,occurrenceAt} of receipt.occurrences) {
         const owner=creators.get(scheduleId);
-        if(!owner || (home && !sameHome(home,owner.home)))return;
+        if(!owner || (home && home!==owner.home && !sameHome(home,owner.home)))return;
         home=owner.home;
         const [task,history]=await Promise.all([
           schedule.view({id:scheduleId}),schedule.history({id:scheduleId,limit:100})
         ]);
         if(!task.involvedSessionIds?.includes(home.sessionId) ||
-          (owner.targetId ? owner.targetId!==id || task.target?.sessionId!==id : task.target?.kind!=='new'))return review();
+          (owner.targetId ? task.target?.sessionId!==owner.targetId ||
+            (owner.targetId!==id && !owner.previousTargets?.includes(id)) : task.target?.kind!=='new'))return review();
         const proof=history.records?.find((/** @type {any} */ row)=>row.messageId===receipt.messageId);
         if(!proof)return;
         if(proof.targetSessionId!==id || proof.scheduledAt!==occurrenceAt)return review();
       }
     }
-    if(!home || closed || results.get(key)!==result || !currentDestination(ctx,home) ||
-      ctx.get('assistantNativeIm')?.connectorReady?.(home.trigger)===false)return;
-    review();
+    if(!home || closed || results.get(key)!==result)return;
+    if(!currentDestination(ctx,home)){result.reason='等待原聊天绑定或授权';return;}
+    if(ctx.get('assistantNativeIm')?.connectorReady?.(home.trigger)===false){
+      result.reason='等待机器人上线';return;
+    }
+    review('发送回执待核对');
     if(await notify(ctx,home,text,key,{quoteTrigger:false})!=='confirmed') {
       ctx.logger.warn('定时任务回复未确认，请在 DSH 原会话核对；不自动重发。');
       return;
     }
     result.status='confirmed';
+    delete result.reason;
     saveResults();
   }
 
-  // rc.1 ScheduleRuntime.send calls followup before it flushes or writes
-  // history. A fast turn can finish first. Recheck on a real host change,
-  // never by rerunning the work or by inferring a route from a chat default.
+  // 回合可能早于调度历史落盘结束。收到变更后只核对未发结果，不重新执行任务。
   function wake() {
     if(closed)return;
     dirty=true;
@@ -170,14 +232,29 @@ export function installScheduleNotifications(ctx,dir) {
     })().finally(()=>{draining=false;pending.delete(work);if(dirty && !closed)wake();});
     pending.add(work);
   }
-  ctx.on('schedule/changed',wake,{global:true});
-  ctx.on('im/session/created',wake,{global:true});
-  ctx.inject(['assistantNativeIm','imConnector'],(/** @type {any} */ child)=>child.effect(()=>{
-    const stop=child.get('imConnector').observe(wake);
+  function bound() {
+    if(closed)return;
+    try {restoreOrigins();} catch {ctx.logger.warn('定时任务来源转换未能保存，请核对磁盘。');}
     wake();
+  }
+  ctx.on('assistant-native-im/bound',bound,{global:true});
+  ctx.on('schedule/changed',wake,{global:true});
+  ctx.on('im/session/created',(/** @type {any} */ row)=>{
+    if(!row?.meta?.preparing)bound();
+  },{global:true});
+  ctx.inject(['assistantNativeIm','imConnector'],(/** @type {any} */ child)=>child.effect(()=>{
+    const stop=child.get('imConnector').observe(bound);
+    bound();
     return stop;
   },'assistant-tasks: schedule publication readiness'));
-  void (async()=>{await ctx.get('loader')?.await?.();wake();})().catch(()=>ctx.logger.warn('调度投递启动检查失败。'));
+  void (async()=>{
+    await ctx.get('loader')?.await?.();
+    if(closed)return;
+    bound();
+    const check=inspectTargets();
+    pending.add(check);
+    try {await check;} finally {pending.delete(check);}
+  })().catch(()=>ctx.logger.warn('调度投递启动检查失败。'));
 
   // Normal archive asks the activity waterfall before DSH refuses live
   // schedule targets. Explicit stopActivity skips this event and remains a stop.
@@ -275,16 +352,25 @@ export function installScheduleNotifications(ctx,dir) {
   return {
     hasSession:(/** @type {string} */ id)=>isolated.has(id),
     /** @param {Home|undefined} home */
-    reviewCount(home) {
-      if(!home)return 0;
-      const ids=new Set();
+    reviewIssues(home) {
+      const issues=new Map();
+      if(!home)return issues;
+      for(const [key,issue] of targetIssues) {
+        const owner=creators.get(key);
+        if(owner && (sameHome(owner.home,home) || sameEntrance(owner.home,home)))issues.set(key,issue);
+      }
       for(const row of results.values()) if(row.status!=='confirmed') {
         for(const key of row.claims.flatMap(r=>r.scheduleIds)) {
           const owner=creators.get(key);
-          if(owner && (sameHome(owner.home,home) || sameEntrance(owner.home,home)))ids.add(key);
+          if(owner && (sameHome(owner.home,home) || sameEntrance(owner.home,home)) && !issues.has(key))
+            issues.set(key,row.reason ?? (row.status==='waiting' ? '等待投递' : '调度或发送记录待核对'));
         }
       }
-      return ids.size;
+      return issues;
+    },
+    /** @param {Home|undefined} home */
+    reviewCount(home) {
+      return this.reviewIssues(home).size;
     },
     async stop(){closed=true;turns.clear();await Promise.allSettled([...pending]);}
   };

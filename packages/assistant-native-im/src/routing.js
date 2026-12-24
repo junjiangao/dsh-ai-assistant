@@ -67,6 +67,41 @@ function scopeKey(message,roleId,cwd) {
     message.chat.ref.rootMessageId,roleId,cwd]);
 }
 
+/**
+ * 只用于定时任务的旧来源转换。用候选会话的角色和目录重算旧作用域，
+ * 同时核对宿主聊天表及当前作用域。调用者还须核对写权限和候选唯一性。
+ * @param {any} ctx @param {any} home
+ * @returns {Array<{sessionId:string,message:any}>}
+ */
+export function scheduleOriginCandidates(ctx,home) {
+  const {trigger,scope}=home;
+  const {chat:old,sender,thread}=trigger;
+  if (!scope || !old?.ref?.id || !sender?.id || (thread!==undefined && !thread?.id)) return [];
+  const rows=thread ? ctx.im.sessions.list({owner:OWNER}) : ctx.im.sessions.forChat(old.key);
+  const candidates=[];
+  for (const row of rows) {
+    if (!row.chat || row.meta?.preparing || row.owner!==OWNER || row.parent) continue;
+    const chat=ctx.im.chat(row.chat);
+    if (!chat || chat.source!==old.source || chat.bot!==old.bot) continue;
+    if (thread) {
+      if (chat.ref.type!=='thread' || chat.parent!==old.key ||
+          chat.ref.parent?.id!==old.ref.id || chat.ref.rootMessageId!==thread.id) continue;
+    } else if (chat.key!==old.key || chat.ref.id!==old.ref.id ||
+        (old.ref.type && old.ref.type!==chat.ref.type) ||
+        (old.parent && old.parent!==chat.parent) || (old.rootMessage && old.rootMessage!==chat.rootMessage) ||
+        (old.ref.parent && old.ref.parent.id!==chat.ref.parent?.id) ||
+        (old.ref.rootMessageId && old.ref.rootMessageId!==chat.ref.rootMessageId)) continue;
+    const message={key:trigger.key,sender,chat};
+    const role=row.meta?.roleId,cwd=row.composition?.cwd;
+    if (!role || !cwd || !matches(row,message)) continue;
+    const current=scopeKey(message,role,cwd);
+    const prior=digest([old.source,old.bot,sender.id,old.key,thread?.id,role,cwd]);
+    if (row.meta.scopeKey!==current || (scope!==prior && (thread || scope!==current))) continue;
+    candidates.push({sessionId:row.sessionId,message});
+  }
+  return candidates;
+}
+
 /** @param {string} text */
 const escape = text => text.replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 /** @param {any} chat */
@@ -103,8 +138,18 @@ function voiceDelivery(ctx,trigger,original,annotated,mode) {
 export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode, hasPending,hasUnsettled, groupDecision} = {}) {
   if (!Number.isSafeInteger(sessionIdleTimeoutMs) || sessionIdleTimeoutMs < 0) throw new TypeError('sessionIdleTimeoutMs 必须是非负整数');
   const sessions = ctx.im.sessions;
+  // 首次 ensure 仅建立准备中的记录。正式绑定后再唤醒延迟通知。
+  async function bindChat(/** @type {any} */ spec) {
+    const row=await sessions.ensure(spec);
+    if (row.chat && !row.meta?.preparing) {
+      const command=commands.getStore();
+      if (command?.open) command.bound=row.sessionId;
+      else ctx.emit?.('assistant-native-im/bound',row.sessionId);
+    }
+    return row;
+  }
   const roles = () => ctx.get('assistantRoles');
-  /** @type {AsyncLocalStorage<{id:string,message:any,open:boolean,valid?:()=>boolean}>} */
+  /** @type {AsyncLocalStorage<{id:string,message:any,open:boolean,bound?:string,valid?:()=>boolean}>} */
   const commands = new AsyncLocalStorage();
   /** @type {Map<string,{until:number,ids:string[]}>} */
   const recent = new Map();
@@ -206,7 +251,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
         await sessions.agent(current.sessionId);
         if (!isDeepStrictEqual(admitted(ctx,message),source)) return;
       }
-      return await sessions.ensure({...current, chat:message.chat.key, output:dispatch.output,
+      return await bindChat({...current, chat:message.chat.key, output:dispatch.output,
         meta:changing ? {...current.meta,...preferences} : current.meta});
     }
     const inherited = compatible && (request.fresh || expire) && !request.preset
@@ -221,7 +266,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       message.key,request.fresh === true ? 'new' : 'input']);
     const meta = {source:sourceId,bot,chatId:ref.id,chatType:ref.type,parentChatId:ref.parent?.id,
       rootMessageId:ref.rootMessageId,senderId:message.sender.id,roleId,
-      sourcePolicy,scopeKey:scopeKey(message,roleId,cwd),
+      sourcePolicy,scopeKey:scopeKey(message,roleId,cwd),scopeVersion:2,
       ...(role.persona ? {persona:role.persona} : {}), ...(role.name ? {name:role.name} : {}), ...preferences};
     const spec = {key,owner:OWNER,composition,output:dispatch.output,chat:message.chat.key,meta};
     // A failed model/preset/workspace must not become the selected session, and
@@ -235,7 +280,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       if (role.model?.reasoningEffort) await createSessionModel(ctx).select(agent,role.model);
       if (!isDeepStrictEqual(admitted(ctx,message),source)) return;
       if (expire && (busy(current.sessionId) || hasUnsettled?.(current.sessionId))) return current;
-      return await sessions.ensure(spec);
+      return await bindChat(spec);
     } catch (failure) {
       if (!expire || !compatible) throw failure;
       ctx.logger.warn('原生 IM 闲置换新失败，保留原会话 %s。',current.sessionId);
@@ -324,7 +369,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       return error('会话或入口状态已变化，请重新查询。');
     const {restrict:_oldMask,...base} = live.composition;
     const composition = {...base,...(current.composition.restrict ? {restrict:current.composition.restrict} : {})};
-    await sessions.ensure({...live,chat:current.chat,output:current.output,composition,
+    await bindChat({...live,chat:current.chat,output:current.output,composition,
       meta:{...live.meta,
         ...(fromTopic ? {chatId:current.meta.chatId,chatType:current.meta.chatType,
           parentChatId:current.meta.parentChatId,rootMessageId:current.meta.rootMessageId} : {}),
@@ -441,7 +486,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       (/** @type {any} */ item)=>['image','img','audio','video','file'].includes(item.type)));
     const alias = withPlanContent ? 'assistant-plan-input' :
       command.name==='start' && message.chat.bot.startsWith('telegram:') ? 'help' : aliases.get(command.name);
-    const frame = {id:record.sessionId,message:{...message},open:true};
+    const frame = {id:record.sessionId,message:{...message},open:true,bound:undefined};
     const changed = [];
     try {
       for (const row of others) {
@@ -465,6 +510,8 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
         try { await sessions.setChat(row.sessionId,chat); }
         catch { ctx.logger.warn('原生 IM 会话 %s 主绑定未能恢复，请在原入口核对。',row.sessionId); }
       }
+      // 临时解绑期间不能把仅剩的一个候选误判为唯一入口。
+      if (frame.bound || changed.length) ctx.emit?.('assistant-native-im/bound',frame.bound ?? record.sessionId);
     }
   }
 
@@ -559,5 +606,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       row.meta.sourcePolicy===digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]))?.meta.scopeKey;
   }
 
-  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer};
+  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer,
+    scheduleOriginCandidates:(/** @type {any} */ home)=>scheduleOriginCandidates(ctx,home)};
 }

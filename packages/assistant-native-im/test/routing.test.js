@@ -1,3 +1,4 @@
+import { captureHome,currentDestination,upgradeScheduleHome } from '../../assistant-tasks/src/origin.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
@@ -689,4 +690,58 @@ test('Telegram 首次 /start 走原生帮助；未结算终稿只挡闲置自动
   h.sessions.get(id).meta.selectedAt=1;
   pending=false;
   assert.notEqual((await h.send()).sessions[0],id);
+});
+
+test('真实入口校验：新建和闲置换新保留话题身份，正式绑定后才唤醒回投',async()=>{
+  const h=host({},true);
+  h.services.im=h.ctx.im;
+  const bound=[];
+  h.ctx.emit=(name,id)=>{
+    if(name!=='assistant-native-im/bound')return;
+    const row=h.sessions.get(id);
+    assert.ok(row.chat && !row.meta.preparing);
+    bound.push(id);
+  };
+  const message=h.input({thread:'17'});
+  const [id]=(await h.receive(message)).sessions;
+  const home=captureHome(h.ctx,id,message);
+  assert.deepEqual(home.trigger.chat.ref,message.chat.ref);
+  assert.equal(currentDestination(h.ctx,home).sessionId,id);
+  const old=h.sessions.get(id);
+  old.lastActiveAt=old.meta.selectedAt=0;
+  const [next]=(await h.send({thread:'17'})).sessions;
+  assert.notEqual(id,next);
+  assert.deepEqual(bound,[id,next]);
+  await h.sessions.setChat(id,undefined);
+  assert.equal(currentDestination(h.ctx,home).sessionId,next);
+  await h.send({thread:'18'});
+  assert.equal(currentDestination(h.ctx,home).sessionId,next);
+});
+
+test('旧定时来源按原角色、工作目录和完整话题转换，拒绝错配及多候选',async()=>{
+  for(const thread of [undefined,'17']) {
+    const h=host({},true);
+    h.services.im=h.ctx.im;
+    const msg=h.input({thread});
+    const [id]=(await h.receive(msg)).sessions;
+    const oldKey='telegram:a|room';
+    const old={sessionId:'original',lane:'old-lane',trigger:{key:'old',sender:{id:'owner'},
+      chat:{bot:msg.chat.bot,source:msg.chat.source,key:oldKey,ref:{id:'room'}},
+      ...(thread ? {thread:{id:thread}} : {})}};
+    const prior=(role,cwd)=>createHash('sha256').update(JSON.stringify([
+      msg.chat.source,msg.chat.bot,'owner',oldKey,thread,role,cwd])).digest('hex');
+    const home={...old,scope:prior('default','/work')};
+    assert.equal(currentDestination(h.ctx,home),undefined);
+    assert.equal(upgradeScheduleHome(h.ctx,{...home,scope:prior('ops','/work')}),undefined);
+    assert.equal(upgradeScheduleHome(h.ctx,{...home,scope:prior('default','/other')}),undefined);
+    const next=upgradeScheduleHome(h.ctx,home);
+    assert.equal(next.sessionId,'original');
+    assert.equal(next.trigger.chat.key,msg.chat.key);
+    assert.equal(currentDestination(h.ctx,next).sessionId,id);
+    h.sources.get(msg.chat.source).writable=false;
+    assert.equal(upgradeScheduleHome(h.ctx,home),undefined);
+    h.sources.get(msg.chat.source).writable=true;
+    await h.run('new','',{thread});
+    assert.equal(upgradeScheduleHome(h.ctx,home),undefined);
+  }
 });

@@ -1,3 +1,6 @@
+import {readFileSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {matches,scheduleOriginCandidates} from '../../assistant-native-im/src/routing.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
@@ -167,6 +170,7 @@ test('普通归档前保留实际工作区和挂载预设，CAS 转到 new_once�
   const originalView=services.schedule.view;
   const item={...originalView(),status:'active',target:{kind:'session',sessionId:parent.id},updatedAt:'2026-12-01T01:00:00Z'};
   services.schedule.view=()=>item;
+  services.workspaceRegistry={resolveBySession:()=>undefined,findByMainDirectory:()=>assert.fail('不能按路径猜测工作区')};
   services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
   services.agentPresets={presetForSession:()=> 'composed'};
   const calls=[];
@@ -218,7 +222,8 @@ test('宿主重置会话前把活动 session 目标转到独立调度会话，�
     item.target={kind:'new_once',sessionId:target};
     return item;
   };
-  events['im/session/reset']({sessionId:parent.id},'session-commands:/new');
+  services.assistantNativeIm.canNotify=()=>false;
+  events['im/session/reset']({sessionId:parent.id},'原生重置');
   await settled();
   assert.equal(calls.length,1);
   assert.equal(calls[0].expectedUpdatedAt,item.updatedAt);
@@ -237,7 +242,7 @@ test('迁移定时任务时存在工作区则优先传 workspaceId，不退回�
   services.sessions={get:()=>({header:{cwd:'/work/original',agentPreset:'initial'}})};
   services.agentPresets={presetForSession:()=> 'composed'};
   services.workspaceRegistry={
-    list:()=>[{id:'ws-alpha',sessionIds:[parent.id]}],
+    resolveBySession:id=>id===parent.id ? {id:'ws-alpha'} : undefined,
     findByMainDirectory:async()=>[{id:'ws-other'}]
   };
   const calls=[];
@@ -265,4 +270,141 @@ test('独立调度保留原角色人格和实际目录，但登记角色不能�
   assert.equal(tasks.isScheduleSession(target),true);
   assert.throws(()=>tools.assistant_delegate.execute({role:'qa',prompt:'inspect'},
     {agent:{id:target},callId:'not-web'}),/已绑定/);
+});
+
+test('准备中的会话不能接收结果，正式绑定后只补投一次',async t=>{
+  const {create,finish,services,events,native,sent,parent,run}=schedule(t);
+  create();
+  const row=services.im.sessions.get(parent.id);
+  const chat=row.chat;
+  row.chat=undefined;
+  await finish();
+  events['im/session/created'](row);
+  await settled();
+  assert.equal(sent.length,0);
+  row.chat=chat;
+  assert.match(await run(' list'),/等待原聊天绑定/);
+  const canNotify=native.canNotify;
+  native.canNotify=()=>false;
+  events['assistant-native-im/bound'](parent.id);
+  await settled();
+  assert.equal(sent.length,0);
+  native.canNotify=canNotify;
+  events['assistant-native-im/bound'](parent.id);
+  events['assistant-native-im/bound'](parent.id);
+  await settled();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].options.session,parent.id);
+});
+
+test('启动检查区分已归档、已删除和未加载的执行会话，不改动原任务',async t=>{
+  const {create,services,target,ctx,tasks,trigger,parent}=schedule(t);
+  create();
+  await tasks.stop();
+  const view=services.schedule.view;
+  services.schedule.view=()=>({...view(),status:'active'});
+  services.schedule.edit=()=>assert.fail('不能重建已删除或归档的上下文');
+  const home={sessionId:parent.id,trigger};
+  for(const [archived,stored,reason] of [[true,true,'执行会话已归档'],[false,false,'执行会话不存在'],[false,true,undefined]]) {
+    services.workspaceRegistry={archivedSessionIds:archived ? [target] : []};
+    services.sessionPersistence={stat:async id=>stored && id===target ? {header:{}} : undefined};
+    const restarted=installScheduleNotifications(ctx,join(services.assistantRuntime.dshHome,'assistant'));
+    await settled();
+    assert.equal(restarted.reviewIssues(home).get('schedule-one'),reason);
+    await restarted.stop();
+  }
+});
+
+test('升级后无需新的用户输入，历史仍核对原创建者，旧话题结果只送到唯一新绑定一次',async t=>{
+  const {create,finish,services,ctx,tasks,native,sent,parent}=schedule(t);
+  native.connectorReady=()=>false;
+  create();
+  await finish();
+  await tasks.stop();
+  const dir=join(services.assistantRuntime.dshHome,'assistant');
+  const file=join(dir,'schedule-origins.json');
+  const entries=JSON.parse(readFileSync(file,'utf8'));
+  const hash=parts=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  const source='src',bot='bot',senderId='owner',roleId='default',cwd='/work';
+  entries[0][1].home={sessionId:parent.id,lane:'old',scope:hash([source,bot,senderId,'bot|x','17',roleId,cwd]),
+    trigger:{key:'old-msg',sender:{id:senderId},chat:{source,bot,key:'bot|x',ref:{id:'x'}},thread:{id:'17'}}};
+  writeFileSync(file,JSON.stringify(entries));
+  const chat={source,bot,key:'bot|x#17',parent:'bot|x',ref:{id:'x#17',type:'thread',parent:{id:'x',type:'direct'},rootMessageId:'17'}};
+  const row={key:'new',sessionId:'replacement',owner:'assistant-native-im',chat:chat.key,composition:{cwd},
+    meta:{source,bot,senderId,roleId,chatId:chat.ref.id,chatType:'thread',parentChatId:'x',rootMessageId:'17',
+      scopeKey:hash([source,bot,senderId,chat.key,'x','17',roleId,cwd])}};
+  services.im.sessions={list:()=>[row],forChat:key=>key===chat.key ? [row] : [],
+    get:id=>id===row.key || id===row.sessionId ? row : undefined};
+  services.im.chat=key=>key===chat.key ? chat : undefined;
+  native.canNotify=(id,msg)=>id===row.sessionId && matches(row,msg);
+  native.scheduleOriginCandidates=home=>scheduleOriginCandidates({im:services.im},home);
+  native.connectorReady=()=>true;
+  for(let i=0;i<2;i++){
+    const restored=installScheduleNotifications(ctx,dir);
+    await settled();
+    await restored.stop();
+    const saved=JSON.parse(readFileSync(file,'utf8'))[0][1];
+    assert.equal(saved.home.sessionId,parent.id);
+    assert.equal(saved.home.scope,row.meta.scopeKey);
+    assert.equal(saved.originVersion,2);
+    assert.equal(saved.home.trigger.thread,undefined);
+    assert.equal(saved.home.trigger.chat.ref.rootMessageId,'17');
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].chat,chat.key);
+    assert.equal(sent[0].options.session,row.sessionId);
+  }
+});
+
+test('重启补偿错过的同一路由原生重置，普通换新不迁移执行目标',async t=>{
+  const {create,services,parent,ctx,tasks,target}=schedule(t);
+  const old=services.im.sessions.get(parent.id);
+  old.key='lane';
+  create({kind:'session',sessionId:parent.id});
+  await tasks.stop();
+  const replacement={...old,sessionId:'replacement',generation:0};
+  services.im.sessions.get=id=>[replacement.key,replacement.sessionId].includes(id) ? replacement : undefined;
+  services.im.sessions.forChat=()=>[replacement];
+  services.assistantNativeIm.canNotify=id=>id===replacement.sessionId;
+  services.sessions={get:()=>({header:{cwd:'/work',agentPreset:'standard'}})};
+  services.sessionPersistence={stat:async()=>({header:{}})};
+  services.schedule.view=()=>({status:'active',target:{kind:'session',sessionId:parent.id},
+    involvedSessionIds:[parent.id],updatedAt:'revision'});
+  const calls=[];
+  services.schedule.edit=async request=>{
+    calls.push(request);
+    return {target:{kind:'new_once',sessionId:target}};
+  };
+  for(const generation of [0,1]){
+    replacement.generation=generation;
+    const restored=installScheduleNotifications(ctx,join(services.assistantRuntime.dshHome,'assistant'));
+    await settled();
+    await restored.stop();
+    assert.equal(calls.length,generation);
+  }
+  assert.equal(calls[0].expectedUpdatedAt,'revision');
+  assert.equal(calls[0].patch.target.kind,'new_once');
+});
+
+test('执行目标迁移不丢失旧目标上已完成的待发结果，回执仍按旧会话核对',async t=>{
+  const {create,finish,services,target,parent,events,native,sent}=schedule(t);
+  create();
+  native.connectorReady=()=>false;
+  await finish();
+  assert.equal(sent.length,0);
+  const item={status:'active',target:{kind:'session',sessionId:target},involvedSessionIds:[parent.id,target]};
+  services.sessions={get:()=>({header:{cwd:'/work',agentPreset:'standard'}})};
+  services.schedule.view=()=>item;
+  services.schedule.edit=async()=>{
+    item.target={kind:'new_once',sessionId:'replacement'};
+    return item;
+  };
+  events['im/session/reset']({sessionId:target});
+  await settled();
+  assert.equal(item.target.sessionId,'replacement');
+  native.connectorReady=()=>true;
+  events['assistant-native-im/bound'](parent.id);
+  await settled();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].content,'time');
+  assert.equal(sent[0].options.session,parent.id);
 });

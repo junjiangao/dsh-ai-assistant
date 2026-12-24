@@ -8,7 +8,9 @@ export function captureHome(ctx,sessionId,message) {
   const {key,ref,source,bot,parent,rootMessage}=message.chat;
   const record=ctx.get('im')?.sessions.get(sessionId);
   const trigger={key:String(message.key),sender:{id:String(message.sender.id)},chat:{key:String(key),source:String(source),bot:String(bot),
-    ref:{id:String(ref.id),...(ref.type ? {type:String(ref.type)} : {})},
+    ref:{id:String(ref.id),...(ref.type ? {type:String(ref.type)} : {}),
+      ...(ref.parent?.id ? {parent:{id:String(ref.parent.id),type:ref.parent.type}} : {}),
+      ...(ref.rootMessageId ? {rootMessageId:String(ref.rootMessageId)} : {})},
     ...(parent ? {parent:String(parent)} : {}),...(rootMessage ? {rootMessage:String(rootMessage)} : {})}};
   const lane=record?.key,scope=record?.meta?.scopeKey;
   return {sessionId,trigger,...(typeof lane==='string' ? {lane} : {}),...(typeof scope==='string' ? {scope} : {})};
@@ -76,6 +78,26 @@ export function currentDestination(ctx,home) {
     if (allowed(ctx,candidate)) matches.push(candidate);
   }
   return matches.length===1 ? matches[0] : undefined;
+}
+
+/**
+ * 只转换已核验的通知身份。保留创建时的 sessionId 和 lane，不能用新会话
+ * 替换调度历史中的创建者，也不能将旧话题当成父聊天。
+ * @param {any} ctx @param {Home} home
+ * @returns {Home|undefined}
+ */
+export function upgradeScheduleHome(ctx,home) {
+  const native=ctx.get('assistantNativeIm');
+  if (!home.scope || !native?.scheduleOriginCandidates || currentDestination(ctx,home)) return;
+  const candidates=[];
+  for (const {sessionId,message} of native.scheduleOriginCandidates(home)) {
+    const next=captureHome(ctx,sessionId,message);
+    if (next?.scope && allowed(ctx,next)) candidates.push(next);
+  }
+  if (candidates.length!==1) return;
+  const [candidate]=candidates;
+  const next={...home,trigger:candidate.trigger,scope:candidate.scope};
+  return currentDestination(ctx,next)?.sessionId===candidate.sessionId ? next : undefined;
 }
 
 /** @param {any} ctx @param {Home} home @param {string} text @param {string} operationId
