@@ -58,6 +58,20 @@ impl RefSet {
 
 fn collect_references(home: &Path, now: u64) -> RefSet {
     let mut refs = RefSet::default();
+    refs.rollbacks
+        .entry("initial-legacy".into())
+        .or_default()
+        .push("legacy_adoption".into());
+    if let Ok(path) = home.join("repo").canonicalize() {
+        if let Ok(rel) = path.strip_prefix(releases_dir(home)) {
+            if let Some(id) = rel.iter().next().and_then(|n| n.to_str()) {
+                refs.artifacts
+                    .entry(id.into())
+                    .or_default()
+                    .push("repo".into());
+            }
+        }
+    }
 
     // 1 & 2: Active generation & latest recoverable previous generation.
     if let Ok(Some(active)) = ActivePointer::load(home) {
@@ -243,6 +257,10 @@ pub fn analyze_gc(home: &Path) -> Result<Value, String> {
 
 pub fn apply_gc(home: &Path) -> Result<Value, String> {
     let _guard = UpgradeLock::acquire_exclusive(home)?;
+    crate::upgrade_transaction::require_clear_transaction(home)?;
+    if let Some(active) = ActivePointer::load(home)? {
+        active.load_verified_manifest(home)?;
+    }
     let report = analyze_gc(home)?;
     let items = report["reclaimable"]
         .as_array()
@@ -258,8 +276,7 @@ pub fn apply_gc(home: &Path) -> Result<Value, String> {
 
     let gc_id = format!("gc-{}-{}", now_secs()?, std::process::id());
     let q_dir = quarantine_root(home).join(&gc_id);
-    fs::create_dir_all(&q_dir)
-        .map_err(|e| format!("无法创建隔离目录 {}：{e}", q_dir.display()))?;
+    fs::create_dir_all(&q_dir).map_err(|e| format!("无法创建隔离目录 {}：{e}", q_dir.display()))?;
 
     let mut moved = 0usize;
     for item in &items {
@@ -274,8 +291,13 @@ pub fn apply_gc(home: &Path) -> Result<Value, String> {
             .map_err(|e| format!("无法创建隔离分类目录 {}：{e}", dst_cat.display()))?;
         let dst = dst_cat.join(id);
         if src.exists() {
-            fs::rename(&src, &dst)
-                .map_err(|e| format!("移入隔离目录失败（{} -> {}）：{e}", src.display(), dst.display()))?;
+            fs::rename(&src, &dst).map_err(|e| {
+                format!(
+                    "移入隔离目录失败（{} -> {}）：{e}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
             moved += 1;
         }
     }

@@ -49,7 +49,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     } else {
         None
     };
-    let output = create_backup(&home, &output, config.as_deref(), offline_bundle)?;
+    let output = create_backup(&home, &output, config.as_deref(), offline_bundle, false)?;
     println!("备份完成：{}", output.display());
     Ok(())
 }
@@ -71,11 +71,16 @@ fn user_home() -> Result<PathBuf, String> {
     nonempty_env("HOME").ok_or_else(|| "无法读取 HOME，请用 --home 指定数据根".into())
 }
 
+pub(crate) fn adoption_backup(home: &Path, output: &Path) -> Result<PathBuf, String> {
+    create_backup(home, output, None, false, true)
+}
+
 fn create_backup(
     home: &Path,
     output: &Path,
     config_dir: Option<&Path>,
     offline_bundle: bool,
+    locked: bool,
 ) -> Result<PathBuf, String> {
     let home = home
         .canonicalize()
@@ -104,7 +109,9 @@ fn create_backup(
     // 现有 DSH 插件也以独占创建 host.pid 为准。归档期间占用同一锁，阻止该实例启动。
     let run_dir = home.join("run");
     fs::create_dir_all(&run_dir).map_err(|error| path_error(&run_dir, error))?;
-    let _offline = crate::upgrade_transaction::UpgradeLock::for_offline_data(&home)?;
+    let _offline = (!locked)
+        .then(|| crate::upgrade_transaction::UpgradeLock::for_offline_data(&home))
+        .transpose()?;
     let lock_path = run_dir.join("host.pid");
     let mut lock = match CreatedFile::new(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -127,9 +134,13 @@ fn create_backup(
         .file
         .try_clone()
         .map_err(|error| path_error(&temporary, error))?;
-    let meta_file = parent.join(format!(".dsh-assistant-meta-{}-{stamp}.json", std::process::id()));
+    let meta_file = parent.join(format!(
+        ".dsh-assistant-meta-{}-{stamp}.json",
+        std::process::id()
+    ));
     let backup_meta = build_backup_metadata(&home, offline_bundle);
-    let _meta_guard = CreatedFile::new(&meta_file).map_err(|error| path_error(&meta_file, error))?;
+    let _meta_guard =
+        CreatedFile::new(&meta_file).map_err(|error| path_error(&meta_file, error))?;
     fs::write(
         &meta_file,
         serde_json::to_vec_pretty(&backup_meta).map_err(|e| e.to_string())?,
@@ -156,6 +167,7 @@ fn create_backup(
         // 助手版本与代码缓存由升级事务维护，不属于业务数据归档。
         "--exclude=./assistant-releases",
         "--exclude=./repo",
+        "--exclude=./.repo-before-*",
         "--exclude=./im-gateway",
         "--exclude=./staging",
         "--exclude=./quarantine",

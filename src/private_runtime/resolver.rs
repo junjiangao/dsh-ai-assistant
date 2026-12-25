@@ -49,7 +49,7 @@ impl ResolvedInstance {
 }
 
 pub fn is_managed_instance(home: &Path) -> bool {
-    active_pointer_path(home).exists()
+    fs::symlink_metadata(active_pointer_path(home)).is_ok()
 }
 
 /// Enforces Section 5.1: managed instances must NEVER silently accept conflicting `DSH_BIN` or `--dsh-bin`.
@@ -241,7 +241,10 @@ pub fn run_command(args: &[OsString]) -> Result<u8, String> {
             }
             Some("--") => in_extra = true,
             Some("--home") => {
-                let v = iter.next().filter(|v| !v.is_empty()).ok_or("--home 需要目录路径")?;
+                let v = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--home 需要目录路径")?;
                 home_args.push(arg.clone());
                 home_args.push(v.clone());
             }
@@ -262,7 +265,10 @@ pub fn run_command(args: &[OsString]) -> Result<u8, String> {
                 candidate_txn = Some(v.to_owned());
             }
             Some("--dsh-bin") => {
-                let v = iter.next().filter(|v| !v.is_empty()).ok_or("--dsh-bin 需要路径")?;
+                let v = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--dsh-bin 需要路径")?;
                 cli_dsh_bin = Some(PathBuf::from(v));
             }
             Some(text) if text.starts_with("--dsh-bin=") => {
@@ -275,6 +281,16 @@ pub fn run_command(args: &[OsString]) -> Result<u8, String> {
     let home = home_dir(&home_args)?;
     check_conflicting_dsh_overrides(&home, cli_dsh_bin.as_deref())?;
 
+    let dir = home.join("run/upgrade-transaction");
+    if dir.join("private-state.json").is_file() {
+        if !upgrade_transaction::admit(&home)? {
+            return Err("维护期间无有效启动许可".into());
+        }
+        let state = read_json_file(&dir.join("private-state.json"))?;
+        if state["phase"] == "validating" && candidate_txn.is_none() {
+            candidate_txn = state["transactionId"].as_str().map(str::to_owned);
+        }
+    }
     let (resolved, launch_mode) = if let Some(txn_id) = candidate_txn.as_deref() {
         let candidate_gen = verify_and_consume_candidate_permit(&home, txn_id)?;
         let res = resolve_managed_runtime(&home, Some(&candidate_gen))?;
@@ -293,7 +309,7 @@ pub fn run_command(args: &[OsString]) -> Result<u8, String> {
         if txn_state_path.is_file() {
             let state = read_json_file(&txn_state_path)?;
             let phase = state["phase"].as_str().unwrap_or("unknown");
-            if !matches!(phase, "committed" | "rolled_back") {
+            if !matches!(phase, "committed" | "rolled_back" | "restored") {
                 return Err(format!(
                     "实例 {} 存在未结联合升级事务（phase={phase}），普通启动已阻止；请先执行 dsh-assistant upgrade --recover",
                     home.display()
@@ -363,9 +379,11 @@ fn verify_and_consume_candidate_permit(home: &Path, txn_id: &str) -> Result<Stri
         .filter(|s| is_valid_id(s))
         .ok_or("候选启动授权缺少 generationId")?
         .to_owned();
+    if state["toGenerationId"] != gen_id {
+        return Err("候选代和事务目标不一致".into());
+    }
     // Atomically consume the permit by removing it before exec.
-    fs::remove_file(&permit_path)
-        .map_err(|e| format!("无法消耗单次候选启动授权：{e}"))?;
+    fs::remove_file(&permit_path).map_err(|e| format!("无法消耗单次候选启动授权：{e}"))?;
     Ok(gen_id)
 }
 
@@ -503,6 +521,7 @@ const LEGACY_HELP: &str = "\
 用法：dsh-assistant legacy <inventory|adopt> [--home <数据根>] [--json]
 
   inventory   只读盘点终端 PATH、npm/pnpm 全局安装、桌面 AppImage、systemd 单元与 Profile 差异（不修改任何文件）
+  adopt --prepare  准备同版接管计划，不停服
   adopt       检查旧实例接管前置条件（检测旧版未决事务、link: 依赖与来源核对）";
 
 pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
@@ -513,20 +532,28 @@ pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
     let sub = args[0].to_str().unwrap_or("");
     let mut home_args: Vec<OsString> = Vec::new();
     let mut json_out = false;
+    let mut prepare_adoption = false;
     let mut iter = args[1..].iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--home") => {
-                let v = iter.next().filter(|v| !v.is_empty()).ok_or("--home 需要目录路径")?;
+                let v = iter
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--home 需要目录路径")?;
                 home_args.push(arg.clone());
                 home_args.push(v.clone());
             }
             Some(text) if text.starts_with("--home=") => home_args.push(arg.clone()),
             Some("--json") => json_out = true,
+            Some("--prepare") if sub == "adopt" => prepare_adoption = true,
             _ => return Err(format!("未知 legacy 参数：{}", arg.to_string_lossy())),
         }
     }
     let home = home_dir(&home_args)?;
+    if prepare_adoption {
+        return super::adopt::prepare(&home, json_out);
+    }
     let inv = legacy_inventory(&home);
 
     match sub {
@@ -538,7 +565,14 @@ pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
                 );
             } else {
                 println!("实例根：{}", home.display());
-                println!("托管状态：{}", if inv["managed"] == true { "已托管（私有运行时）" } else { "旧实例（未托管）" });
+                println!(
+                    "托管状态：{}",
+                    if inv["managed"] == true {
+                        "已托管（私有运行时）"
+                    } else {
+                        "旧实例（未托管）"
+                    }
+                );
                 if let Some(diffs) = inv["differences"].as_array() {
                     if diffs.is_empty() {
                         println!("差异：无明显冲突");
@@ -560,7 +594,10 @@ pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
                 return Ok(0);
             }
             if inv["hasLegacyPendingTransaction"] == true {
-                return Err("检测到旧版未决升级事务，请先使用兼容恢复工具完成处理，不得覆盖旧事务日志".into());
+                return Err(
+                    "检测到旧版未决升级事务，请先使用兼容恢复工具完成处理，不得覆盖旧事务日志"
+                        .into(),
+                );
             }
             // Check for mutable link: dependencies (Section 8.1.3).
             if let Some(deps) = inv["profileAssistantDependencies"].as_object() {
@@ -573,11 +610,12 @@ pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
                     }
                 }
             }
+            super::adopt::inspect(&home)?;
             let report = json!({
                 "readyForAdoption": true,
                 "home": home.to_string_lossy(),
                 "recommendedSteps": [
-                    "1. 使用 dsh-assistant upgrade --prepare --home <root> 准备同基线私有运行时与固定助手制品",
+                    "1. 使用 dsh-assistant legacy adopt --prepare --home <root> 准备同基线私有运行时与固定助手制品",
                     "2. 备份受影响的配置与用户单元（dsh-assistant backup --output <file.tar.gz> --home <root>）",
                     "3. 获准维护窗口后执行 dsh-assistant upgrade --maintenance --plan <planId> --home <root> 切换为私有运行时启动",
                     "4. 接管不会修改或删除旧全局 DSH、桌面启动器或其他 Profile"
@@ -590,7 +628,10 @@ pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("旧实例 {} 满足接管前置条件（只读核验通过，未修改任何文件）。", home.display());
+                println!(
+                    "旧实例 {} 满足接管前置条件（只读核验通过，未修改任何文件）。",
+                    home.display()
+                );
                 if let Some(steps) = report["recommendedSteps"].as_array() {
                     for s in steps {
                         if let Some(line) = s.as_str() {

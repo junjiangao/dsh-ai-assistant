@@ -4,6 +4,10 @@
 
 [原生 DSH 架构](native-im-architecture.md) · [下一步工作计划与验收标准](next-steps.md) · [历史归档](../archive/README.md)
 
+## 当前专项
+
+- [ ] [服务升级、旧实例接管与 repo 软链接实施计划](upgrade-convergence.md)（2026-12-25）。主流程已实施，隔离定向测试通过。继续按清单核实历史部署样本、真实用户单元和故障恢复。
+
 ## 近期已完成
 
 - [x] **DSH `0.4.0-alpha.1` 适配**：完成原生 IM Thread-as-Chat 话题模型、工作区与升级兼容检查适配（提交 `d90cb5d`），并通过类型检查、preset 校验与全量离线回归。

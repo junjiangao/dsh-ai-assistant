@@ -39,6 +39,20 @@ dsh-assistant install --local --bundle full
 
 仅在目标版本已经发布时使用。核对对应 [GitHub Release](https://github.com/junjiangao/dsh-ai-assistant/releases) 的 `release-manifest.json`（助手版本、commit 与 `dshBaseline`），安装同版本 CLI 即可。在 checkout **外**运行 `dsh-assistant install --channel stable`，由 CLI 在实例数据根内准备固定助手制品（`releases/<artifactId>/`）、私有运行时（`runtimes/<runtimeId>/`）与部署代（`deployments/<generationId>/`）。`--channel dev` 跟随 Git 开发分支。旧稳定包按对应 tag 的说明处理。
 
+### 部署来源和更新通道
+
+`dsh-assistant channel status` 分别显示已部署的制品来源和下次更新使用的通道。切换通道只修改实例的 `run/channel.json`，不切换运行版本。三个通道共用准备、维护切换和回滚流程。
+
+| 通道 | 新装 | 已安装实例 | 默认来源 |
+| --- | --- | --- | --- |
+| stable | `install --channel stable` | `channel set stable` | GitHub Release |
+| dev | `install --channel dev` | `channel set dev` | 远端 main |
+| local | `install --local` 或 `install --channel local` | `channel set local /绝对路径/源码目录` | 已绑定的本地工作区 |
+
+受管新装使用 `--repo <目录> install` 或 `install --local` 时默认绑定 local，显式指定其他通道时按指定值记录。已有实例需首次绑定，之后可用 `channel set local` 复用路径。工作区必须独立于实例目录。路径失效时停止更新，移动工作区后需要重新绑定。指定 `upgrade --channel dev` 或 `--channel stable` 只覆盖本次选择。
+
+local 包含工作区未提交修改，按快照部署。修改源码后执行 `dsh-assistant upgrade --dry-run --check-target`，再用 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。聊天仅可预检本地来源。切换通道或重新绑定目录后需重新准备。CLI 自身仍需单独更新。
+
 ### 常用安装选项速查
 
 | 选项 | 用途 |
@@ -136,3 +150,13 @@ dsh-assistant service start
 归档包含可能带凭据的 DSH 存储、会话、身份与工作区、助手业务记录及 `backup-meta.json`（部署清单与版本来源）；默认不含外部 `env` 与可重建的私有运行时缓存，需要时可分别显式指定 `--include-env` 或 `--offline-bundle`。不归档旧 `channels/`、`devices/`、`im-gateway/`、代码缓存或运行锁。
 
 使用同版本 checkout 和匹配的运行时，在停止且独立的目标环境执行 `dsh-assistant --repo <checkout> restore --input <归档> --home <目标目录>`。恢复 Profile 后先核对实际路径、凭据、定时任务和机器人归属，确认没有另一个实例消费相同账号，再启用服务。卸载时 `dsh-assistant uninstall` 默认仅注销服务，传 `--remove-runtimes` 另行移除私有程序，仅同时传 `--purge --yes` 才删除用户数据。更多细节见[备份与恢复演练](design/rust-operations-cli.md#备份与恢复演练)。
+
+## 受管维护和旧版接管
+
+使用与本仓库同步的 CLI。以下命令以默认数据根为例，自定义实例对每条命令追加同一个 `--home <目录>`。
+
+- 正常维护先运行 `dsh-assistant upgrade --dry-run --check-target`。受管实例可用 `upgrade --maintenance --sync` 一次准备并切换，也可分开执行 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。原服务处于运行状态时需要停机窗口。
+- `channel status` 显示活动代与 repo 指向。确认是受管链接缺失或指向旧制品时用 `upgrade --repair-repo`。外部链接、自管目录和归属不明的缓存需要先人工核实。不要在 repo 中执行 git pull。
+- 旧实例运行 `legacy inventory`、`legacy adopt` 只读盘点，核实来源后执行 `legacy adopt --prepare`。同版接管要求可还原的原生助手 file: 包。执行 `upgrade --maintenance --plan <planId>` 时先停稳并在数据根上级目录创建业务备份，另行妥善保管环境文件、旧单元和全局 DSH。首次接管成功后再单独升级目标版本。
+- 已停服的实例切换后保持停止。无用户单元时显式传 `--no-systemd` 并确认无其他写入者。systemd 实例首次启动后运行 `upgrade --verify-start` 核实运行代和心跳。离线实例不能据此宣称已完成运行验收。
+- 中断后运行 `upgrade --recover`。检查活动代、回执和 `health`。已提交的事务只补齐链接、通道和结果。遇到 `needs_attention` 时保留事务和数据，核实兼容性后再人工恢复。显式回滚使用 `upgrade --rollback`，不覆盖业务数据。

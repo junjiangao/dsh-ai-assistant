@@ -21,12 +21,12 @@ pub(crate) const UNIT: &str = "dsh-assistant.service";
 const HELP: &str = "\
 用法：dsh-assistant [--repo <仓库目录>] <命令> [参数]
 
-  install [参数]        安装助手和用户服务（支持 --channel stable|dev、--pin <版本>）
+  install [参数]        安装助手和用户服务（支持 --channel stable|dev|local、--pin <版本>）
   run --home <目录>     校验活动私有运行时后以 exec 移交给官方 DSH（--profile assistant）
   upgrade [参数]        检查、准备或维护升级 DSH 和助手（--prepare / --maintenance --plan / --rollback / --recover）
   legacy <子命令>       只读盘点或检查旧实例接管条件（inventory / adopt）
   gc [参数]             引用计数保留检查与可恢复隔离清理（默认干跑，--apply 移入隔离区）
-  channel [子命令]      查看或切换更新通道（status / set stable|dev）
+  channel [子命令]      查看或切换更新通道（status / set stable|dev|local）
   pin [<版本>|--current] 锁定当前实例版本，跳过后续升级
   unpin                 解除版本锁定，恢复通道追踪
   self-update [参数]    更新 dsh-assistant CLI（--from-release / --from-source）
@@ -40,9 +40,9 @@ const HELP: &str = "\
   service <状态操作>    status / start / stop / restart / enable / disable
 
 各子命令均支持 --help。
-安装前提：宿主机已安装可用的 Node.js（满足 DSH 最低要求）、npm 12 / pnpm 12 与全局 dsh。
-CLI 安装默认使用 stable 通道（GitHub Release 稳定版压缩包），可用 channel set dev 切换开发版；
-源码安装使用本地 checkout（--local / --repo），并支持 pin 锁定提交。";
+受管安装需要满足 DSH 基线的 Node.js 和 pnpm 12+，由 CLI 准备私有 DSH。
+远端安装默认使用 stable（GitHub Release），可用 channel set dev 跟随 main。
+源码安装（--local / --repo）默认绑定 local，已有实例使用 channel set local <源码目录>。";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1).collect()) {
@@ -58,7 +58,8 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
     let mut repo = env::var_os("DSH_ASSISTANT_REPO")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    if args.first().is_some_and(|arg| arg == "--repo") {
+    let explicit = args.first().is_some_and(|arg| arg == "--repo");
+    if explicit {
         if args.len() < 2 || args[1].is_empty() {
             return Err("--repo 需要仓库路径".into());
         }
@@ -79,7 +80,9 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             Ok(0)
         }
         Some("backup") => backup::run(&args[1..]).map(|()| 0),
-        Some("channel") => channel::run_channel(&args[1..]).map(|()| 0),
+        Some("channel") => {
+            channel::run_channel(repo.as_deref().filter(|_| explicit), &args[1..]).map(|()| 0)
+        }
         Some("pin") => channel::run_pin(&args[1..]).map(|()| 0),
         Some("unpin") => channel::run_unpin(&args[1..]).map(|()| 0),
         Some("restore") => restore::run(repo.as_deref(), &args[1..]).map(|()| 0),
@@ -96,7 +99,8 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             println!("{}", private_runtime::model::CLI_PROTOCOL_VERSION);
             Ok(0)
         }
-        Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?).map(|allow| if allow { 0 } else { 1 }),
+        Some("__upgrade-admit") => upgrade_transaction::admit(&home_dir(&args[1..])?)
+            .map(|allow| if allow { 0 } else { 1 }),
         Some("__upgrade-probe") => upgrade::probe(&args[1..]).map(|()| 0),
         Some("__upgrade-checkpoint") => upgrade_transaction::checkpoint(&args[1..]).map(|()| 0),
         Some("__upgrade-commit") => upgrade_transaction::commit(&args[1..]).map(|()| 0),
@@ -105,7 +109,8 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             upgrade_transaction::cold_rebuild_prepare(&args[1..]).map(|()| 0)
         }
         Some("__upgrade-cold-rebuild-done") => upgrade_transaction::cold_rebuild_done().map(|()| 0),
-        Some("upgrade") => run_upgrade(repo.as_deref(), &args[1..]),
+        Some("__snapshot") => private_runtime::service::snapshot(&home_dir(&args[1..])?).map(|_| 0),
+        Some("upgrade") => run_upgrade(if explicit { repo.as_deref() } else { None }, &args[1..]),
         Some("service") => {
             if args
                 .get(1)
@@ -119,10 +124,15 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                     2,
                     Some(action @ ("status" | "start" | "stop" | "restart" | "enable" | "disable")),
                 ) => {
-                    let intent = if action == "stop" { upgrade_transaction::record_operator_stop() }
-                        else { Ok(()) };
+                    let intent = if action == "stop" {
+                        upgrade_transaction::record_operator_stop()
+                    } else {
+                        Ok(())
+                    };
                     let code = exit_status(
-                        Command::new("systemctl").args(["--user", action, UNIT]).status(),
+                        Command::new("systemctl")
+                            .args(["--user", action, UNIT])
+                            .status(),
                         "systemctl",
                     )?;
                     // Even if persisting the upgrade-time intention failed, issue
@@ -130,9 +140,9 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                     intent?;
                     Ok(code)
                 }
-                _ => {
-                    Err("用法：dsh-assistant service <status|start|stop|restart|enable|disable>".into())
-                }
+                _ => Err(
+                    "用法：dsh-assistant service <status|start|stop|restart|enable|disable>".into(),
+                ),
             }
         }
         Some(command @ ("install" | "doctor")) => {
@@ -147,6 +157,20 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             };
             let rest = rest_owned.as_slice();
             let home = deployment_home(rest)?;
+            if install_channel.as_deref() == Some("local")
+                && (has_flag(rest, "--link")
+                    || has_flag(rest, "--offline")
+                    || flag_value(rest, "--repo-url").is_some()
+                    || flag_value(rest, "--ref").is_some()
+                    || flag_value(rest, "--runtime-root").is_some()
+                    || flag_value(rest, "--dsh-bin").is_some()
+                    || env::var_os("DSH_BIN").is_some())
+            {
+                return Err(
+                    "local 通道需要独立的受管源码安装，不能混用缓存、链接、外部运行时或远端参数"
+                        .into(),
+                );
+            }
             let is_help = has_flag(rest, "--help") || has_flag(rest, "-h");
             let is_dry_or_help = has_flag(rest, "--dry-run") || is_help;
             // Keep the same lock across cache bootstrap, installation and
@@ -154,9 +178,16 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
             let _install_guard = (command == "install" && !is_dry_or_help)
                 .then(|| upgrade_transaction::UpgradeLock::for_install(&home))
                 .transpose()?;
-            let install_uses_existing_source = ["--local", "--offline", "--link"]
-                .iter()
-                .any(|flag| has_flag(rest, flag));
+            let install_uses_existing_source = install_channel.as_deref() == Some("local")
+                || ["--local", "--offline", "--link"]
+                    .iter()
+                    .any(|flag| has_flag(rest, flag));
+            if command == "install"
+                && !is_dry_or_help
+                && private_runtime::resolver::is_managed_instance(&home)
+            {
+                return Err("已托管，请使用 upgrade --maintenance --sync 更新或 upgrade --repair-repo 修复链接".into());
+            }
             // 事务提交后 repo 是活动版本指针，不能由 install 原地重新同步或替换。
             // 在 Rust 端挡住稳版下载/替换；直接调用部署脚本也有相同的 Git 同步守卫。
             if command == "install"
@@ -166,6 +197,75 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                     .is_ok_and(|metadata| metadata.file_type().is_symlink())
             {
                 return Err("repo 是已安装版本的符号链接；更新请使用 dsh-assistant upgrade --maintenance --sync".into());
+            }
+            if command == "install"
+                && !is_dry_or_help
+                && !has_flag(rest, "--link")
+                && !has_flag(rest, "--offline")
+                && !has_flag(rest, "--runtime-root")
+                && flag_value(rest, "--runtime-root").is_none()
+                && !has_flag(rest, "--dsh-bin")
+                && flag_value(rest, "--dsh-bin").is_none()
+                && env::var_os("DSH_BIN").is_none()
+                && !home.join("profiles/assistant").exists()
+                && !home.join("repo").exists()
+                && !private_runtime::resolver::is_managed_instance(&home)
+            {
+                use private_runtime::source::Source;
+                let local = repo.is_some()
+                    || has_flag(rest, "--local")
+                    || install_channel.as_deref() == Some("local");
+                let source = if local {
+                    Source::Local(
+                        repo_root(repo.as_deref(), &home)?
+                            .ok_or("没有本地 checkout，请指定 --repo")?,
+                    )
+                } else {
+                    Source::configured(
+                        &home,
+                        install_channel.as_deref(),
+                        flag_value(rest, "--repo-url").map(|s| s.to_string_lossy().into_owned()),
+                        flag_value(rest, "--ref").map(|s| s.to_string_lossy().into_owned()),
+                        None,
+                    )?
+                };
+                let binding = match &source {
+                    Source::Local(root) => Some(channel::local_root(&home, root)?),
+                    _ => None,
+                };
+                let result = private_runtime::bootstrap::install(&home, source, rest, false)?;
+                if result != 0 {
+                    return Ok(result);
+                }
+                let mut state = channel::load_state(&home);
+                state.local_repo = binding;
+                if let Some(ch) = install_channel {
+                    state.channel = ch
+                } else if local {
+                    state.channel = "local".into()
+                } else if !local && state.current_version.is_none() {
+                    state.channel = "dev".into()
+                }
+                if !private_runtime::resolver::is_managed_instance(&home) {
+                    state.current_commit = upgrade_transaction::app_commit(&home.join("repo"));
+                }
+                if let Some(url) = flag_value(rest, "--repo-url") {
+                    state.repo_url = url.to_string_lossy().into_owned();
+                }
+                state.pinned = install_pin;
+                channel::save_state(&home, &state)?;
+                drop(_install_guard);
+                if private_runtime::resolver::is_managed_instance(&home)
+                    && has_flag(rest, "--start")
+                    && !has_flag(rest, "--no-systemd")
+                {
+                    upgrade_transaction::systemctl("start")?;
+                    private_runtime::service::verify_first_start(&home)?;
+                }
+                return Ok(0);
+            }
+            if !is_dry_or_help && install_channel.as_deref() == Some("local") {
+                return Err("已有实例请使用 channel set local <源码目录>，旧实例需先接管".into());
             }
             // 自举或默认缓存同步模式下，先由 CLI 准备 ~/.dsh-assistant/repo，再用新版脚本执行，
             // 避免运行旧缓存里的 install.sh 去渲染新版模板，且同一次安装不再重复联网拉取。
@@ -178,18 +278,24 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
                 && !is_dry_or_help
                 && (home.join("repo").join(".git").is_dir()
                     || install_channel.as_deref() == Some("stable"));
-            let root = if install_syncs_cache {
+            let root = if command == "doctor"
+                && private_runtime::resolver::is_managed_instance(&home)
+                && !is_help
+            {
+                private_runtime::resolver::resolve_managed_runtime(&home, None)?
+                    .artifact_dir
+                    .ok_or("活动代缺少助手制品")?
+            } else if install_syncs_cache {
                 skip_repo_sync = true;
                 install_mode = "cli";
-                let (dir, bundle) =
-                    install_from_remote(rest, &home, install_channel.as_deref())?;
+                let (dir, bundle) = install_from_remote(rest, &home, install_channel.as_deref())?;
                 installed_bundle = bundle;
                 dir
             } else {
                 match repo_root(repo.as_deref(), &home)? {
                     Some(root) => root,
                     None if command == "install" && is_help => {
-                        println!("用法：dsh-assistant install [--home <目录>] [--channel stable|dev] [--pin <版本>] [--local|--offline|--link] [--dry-run] [--no-systemd] [--start]");
+                        println!("用法：dsh-assistant install [--home <目录>] [--channel stable|dev|local] [--pin <版本>] [--local|--offline|--link] [--dry-run] [--no-systemd] [--start]");
                         return Ok(0);
                     }
                     None if command == "install" && is_dry_or_help => {
@@ -252,11 +358,15 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         parse_upgrade_sync_args(raw_args)?;
     // 原生 IM 进程持有平台连接，重启不是无损交接。先拒绝，再谈下载、加锁或停服。
     if has_flag(&forwarded, "--channel-online")
-        || expected.as_ref().is_some_and(|plan| plan["mode"] == "channel-online")
+        || expected
+            .as_ref()
+            .is_some_and(|plan| plan["mode"] == "channel-online")
     {
         return Err(upgrade_target::refuse_online());
     }
-    if let Some(plan) = &expected { upgrade_target::verify_maintenance(plan)?; }
+    if let Some(plan) = &expected {
+        upgrade_target::verify_maintenance(plan)?;
+    }
     let home = deployment_home(&forwarded)?;
     let dry_run = has_flag(&forwarded, "--dry-run");
     if has_flag(raw_args, "--check-target") && !dry_run {
@@ -271,7 +381,9 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .iter()
         .filter(|arg| {
             *arg == "--compatibility-evidence"
-                || arg.to_str().is_some_and(|s| s.starts_with("--compatibility-evidence="))
+                || arg
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("--compatibility-evidence="))
         })
         .count();
     if evidence_count > 1 {
@@ -291,22 +403,28 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         if bytes.len() > 1024 * 1024 {
             return Err("兼容性证据 JSON 超过 1 MiB".into());
         }
-        Some(serde_json::from_slice(&bytes)
-            .map_err(|error| format!("兼容性证据 JSON 无效：{error}"))?)
+        Some(
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("兼容性证据 JSON 无效：{error}"))?,
+        )
     };
     let is_rollback = has_flag(&forwarded, "--rollback");
     let plan_id = flag_value(&forwarded, "--plan").map(|v| v.to_string_lossy().into_owned());
     let rollback_target_gen =
         flag_value(&forwarded, "--to-generation").map(|v| v.to_string_lossy().into_owned());
     let json_output = has_flag(&forwarded, "--json");
-    if expected.is_some() && (!sync || !has_flag(&forwarded, "--maintenance") || is_dry_or_help || is_recover) {
+    if expected.is_some()
+        && (!sync || !has_flag(&forwarded, "--maintenance") || is_dry_or_help || is_recover)
+    {
         return Err("--expect-target 只用于 --maintenance --sync 执行已确认计划".into());
     }
     let no_upgrade_dsh = forwarded.iter().any(|arg| arg == "--no-upgrade-dsh");
     let cli_dsh_bin_arg = flag_value(&forwarded, "--dsh-bin").map(PathBuf::from);
-    let dsh_bin_arg = cli_dsh_bin_arg
-        .clone()
-        .or_else(|| env::var_os("DSH_BIN").filter(|v| !v.is_empty()).map(PathBuf::from));
+    let dsh_bin_arg = cli_dsh_bin_arg.clone().or_else(|| {
+        env::var_os("DSH_BIN")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
 
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         println!("用法：dsh-assistant upgrade [参数]
@@ -316,13 +434,14 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
   --maintenance --plan <planId>  离线复验并切换已准备的绑定计划
   --maintenance --sync           本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
   --rollback [--to-generation <genId>]  新建反向维护事务安全降版到可用旧代
-  --channel stable|dev           选择本次更新通道
+  --channel stable|dev|local           选择本次更新通道
   --repo-url <url>               指定同步仓库
   --ref <ref>                    指定 Git 引用（用于 --prepare 或 --sync）
   --to <tag>                     受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
+  --repair-repo                 按活动代修复受管 repo 链接
+  --verify-start                验收离线切换后的首次启动
   --recover                      幂等恢复未完成的升级事务");
-        let Some(root) = repo_root(explicit_repo, &home)? else { return Ok(0); };
-        return upgrade_transaction::run(&root, &forwarded, None, None, None, None);
+        return Ok(0);
     }
 
     // Managed instances reject conflicting --dsh-bin / DSH_BIN overrides (Section 5.1).
@@ -330,6 +449,15 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
     // Private runtime: `upgrade --recover` checks phased private transaction first.
     if is_recover {
+        if dry_run
+            || sync
+            || is_rollback
+            || has_flag(&forwarded, "--maintenance")
+            || has_flag(&forwarded, "--verify-start")
+            || has_flag(&forwarded, "--repair-repo")
+        {
+            return Err("--recover 必须单独执行".into());
+        }
         if has_flag(raw_args, "--prepare")
             || has_flag(raw_args, "--rollback")
             || plan_id.is_some()
@@ -338,7 +466,10 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         {
             return Err("--recover 不能与其他目标或准备参数同时指定".into());
         }
-        if home.join("run/upgrade-transaction/private-state.json").is_file() {
+        if home
+            .join("run/upgrade-transaction/private-state.json")
+            .is_file()
+        {
             let res = private_runtime::switch::recover_transaction(&home)?;
             if json_output {
                 println!(
@@ -354,46 +485,187 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             } else {
                 println!("upgrade: {}（{}）", res.summary, res.status);
             }
-            return Ok(if matches!(res.status.as_str(), "committed" | "rolled_back" | "clean") { 0 } else { 1 });
+            return Ok(
+                if matches!(res.status.as_str(), "committed" | "rolled_back" | "clean") {
+                    0
+                } else {
+                    1
+                },
+            );
         }
         upgrade_transaction::validate_recovery_args(raw_args)?;
     }
 
     let managed = private_runtime::resolver::is_managed_instance(&home);
-    let remote_args = sync || repo_url.is_some() || repo_ref.is_some() || to_version.is_some() || explicit_channel.is_some();
+    let remote_args = sync
+        || repo_url.is_some()
+        || repo_ref.is_some()
+        || to_version.is_some()
+        || explicit_channel.is_some();
     if dry_run && (is_rollback || plan_id.is_some()) {
         return Err("--dry-run 不能与切换或回滚同时执行".into());
     }
-    if is_prepare || (managed && dry_run && remote_args) {
+    if !managed && home.join("run/managed-repo.json").is_file() && !is_recover {
+        return Err("受管实例缺少活动指针，请恢复部署清单，拒绝使用全局 DSH".into());
+    }
+    if (has_flag(&forwarded, "--plan") && plan_id.is_none())
+        || (is_rollback && plan_id.is_some())
+        || (rollback_target_gen.is_some() && !is_rollback)
+    {
+        return Err("切换计划或回滚参数不完整".into());
+    }
+    let repair = has_flag(&forwarded, "--repair-repo");
+    let verify = has_flag(&forwarded, "--verify-start");
+    if repair || verify {
+        if repair && verify
+            || is_prepare
+            || remote_args
+            || dry_run
+            || is_rollback
+            || is_recover
+            || plan_id.is_some()
+            || has_flag(&forwarded, "--maintenance")
+        {
+            return Err("修复和首次启动验收必须单独执行".into());
+        }
+        if repair {
+            private_runtime::repo::repair(&home)?;
+            println!("已核对并发布活动代 repo");
+        } else {
+            private_runtime::service::verify_first_start(&home)?;
+            println!("已验收当前活动代");
+        }
+        return Ok(0);
+    }
+    if is_recover && managed && !home.join("run/upgrade-transaction").exists() {
+        return Ok(0);
+    }
+    if !managed && explicit_channel.as_deref() == Some("local") {
+        return Err("local 更新需要受管实例".into());
+    }
+    if !managed && expected.as_ref().is_some_and(|p| p["source"] == "private") {
+        return Err("活动代已变化，拒绝回退到旧升级路径".into());
+    }
+    let maintenance = has_flag(&forwarded, "--maintenance");
+    if managed && remote_args && (is_rollback || plan_id.is_some()) {
+        return Err("不能同时指定远端和已准备的计划或回滚目标".into());
+    }
+    let immediate =
+        managed && maintenance && !is_prepare && !is_rollback && !is_recover && plan_id.is_none();
+    if managed
+        && !is_recover
+        && !dry_run
+        && has_flag(&forwarded, "--maintenance")
+        && !remote_args
+        && plan_id.is_none()
+        && explicit_repo.is_none()
+    {
+        return Err(
+            "请用 --maintenance --sync 或 --maintenance --plan <planId> 明确升级目标".into(),
+        );
+    }
+    if is_prepare || (managed && dry_run) || immediate {
         use private_runtime::source::Source;
-        if is_prepare && (dry_run || plan_id.is_some() || is_rollback || has_flag(&forwarded, "--maintenance")) {
+        if is_prepare
+            && (dry_run
+                || plan_id.is_some()
+                || is_rollback
+                || has_flag(&forwarded, "--maintenance"))
+        {
             return Err("--prepare 不能与预检、切换或回滚同时执行".into());
         }
-        let current = managed.then(|| private_runtime::resolver::resolve_managed_runtime(&home, None)).transpose()?;
+        if !managed {
+            return Err("尚未接管，先执行 legacy inventory 和 legacy adopt --prepare".into());
+        }
+        let current = managed
+            .then(|| private_runtime::resolver::resolve_managed_runtime(&home, None))
+            .transpose()?;
+        let selected_channel = channel::load_state(&home);
         let source = if explicit_repo.is_some() || (!managed && !remote_args) {
-            if explicit_repo.is_some() && remote_args {
+            if explicit_repo.is_some()
+                && (repo_url.is_some()
+                    || repo_ref.is_some()
+                    || to_version.is_some()
+                    || explicit_channel.as_deref().is_some_and(|c| c != "local"))
+            {
                 return Err("--repo 指定本地源码，不能同时指定远端升级参数".into());
             }
-            Source::Local(repo_root(explicit_repo, &home)?
-                .ok_or("请在项目 checkout 中运行，或用 --repo 指定项目路径")?)
+            Source::Local(
+                repo_root(explicit_repo, &home)?
+                    .ok_or("请在项目 checkout 中运行，或用 --repo 指定项目路径")?,
+            )
         } else {
-            Source::remote(&home, explicit_channel.as_deref(), repo_url, repo_ref, to_version)?
+            Source::configured(
+                &home,
+                explicit_channel.as_deref(),
+                repo_url,
+                repo_ref,
+                to_version,
+            )?
         };
+        if let Source::Local(path) = &source {
+            if selected_channel.pinned.is_some() {
+                return Err("本地更新前请先解除版本锁定".into());
+            }
+            channel::local_root(&home, path)?;
+            if dry_run {
+                println!(
+                    "upgrade: 本地工作区 {}（{}）",
+                    path.display(),
+                    if is_git_dirty(path) {
+                        "包含未提交修改"
+                    } else {
+                        "本地快照"
+                    }
+                );
+            }
+        }
         if dry_run {
             upgrade_transaction::require_clear_transaction(&home)?;
             let current = current.as_ref().ok_or("缺少活动私有运行时")?;
             let target = source.inspect()?;
             if no_upgrade_dsh && current.runtime.version != target.pin {
-                return Err(format!("已指定 --no-upgrade-dsh，目标要求 DSH {}", target.pin));
+                return Err(format!(
+                    "已指定 --no-upgrade-dsh，目标要求 DSH {}",
+                    target.pin
+                ));
             }
             let running = !has_flag(&forwarded, "--no-systemd") && health::service_running();
-            private_runtime::source::report(current, &target, running);
+            private_runtime::source::report(current, &target, running)?;
             return Ok(0);
         }
         let source = source.checkout()?;
+        if let Some(confirmed) = &expected {
+            let cur = current.as_ref().ok_or("未找到已确认的活动代")?;
+            let identity = match source.kind {
+                "git" => serde_json::json!({"kind":"git","commit":source.commit}),
+                "release" => {
+                    serde_json::json!({"kind":"release","tag":source.tag,"sha256":source.sha256})
+                }
+                _ => return Err("聊天维护不接受本地可变来源".into()),
+            };
+            if confirmed["configuration"]
+                != private_runtime::prepare::compute_user_config_fingerprint(&home)?
+                || confirmed["source"] != "private"
+                || confirmed["target"] != identity
+                || confirmed["currentGenerationId"] != cur.generation_id
+                || confirmed["unitRunning"] != true
+                || confirmed["currentDsh"] != cur.runtime.version
+                || confirmed["dshPin"] != cur.runtime.version
+                || confirmed["compatibility"]["class"] != "bidirectional"
+                || !no_upgrade_dsh
+                || has_flag(&forwarded, "--no-systemd")
+            {
+                return Err("已确认的升级目标或运行状态已变化，请重新预检".into());
+            }
+        }
         let bundle = flag_value(&forwarded, "--bundle")
             .and_then(|v| v.to_str().map(str::to_owned))
-            .or_else(|| current.as_ref()?.manifest["profile"]["bundle"].as_str().map(str::to_owned))
+            .or_else(|| {
+                current.as_ref()?.manifest["profile"]["bundle"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "full".to_owned());
         let req = private_runtime::prepare::PrepareRequest {
             home: home.clone(),
@@ -409,12 +681,62 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             compatibility_evidence,
             // 受管实例优先沿用已验证的工具链，避免登录 PATH 中的 Node 改变 ABI。
             explicit_node: current.as_ref().map(|c| c.runtime.node.clone()),
-            explicit_pnpm: current.as_ref()
+            explicit_pnpm: current
+                .as_ref()
                 .and_then(|c| c.manifest["tools"]["pnpm"].as_str())
-                .map(PathBuf::from).filter(|path| path.is_absolute() && path.is_file()),
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && path.is_file()),
             plan_ttl_secs: None,
         };
-        let outcome = private_runtime::prepare::prepare_upgrade(&req)?;
+        let guard = upgrade_transaction::UpgradeLock::acquire_exclusive(&home)?;
+        upgrade_transaction::require_clear_transaction(&home)?;
+        if channel::load_state(&home) != selected_channel {
+            return Err("更新来源已变化，请重新准备".into());
+        }
+        let cur = private_runtime::resolver::resolve_managed_runtime(&home, None)?;
+        if current
+            .as_ref()
+            .map_or(true, |v| v.generation_id != cur.generation_id)
+        {
+            return Err("准备前活动代已变化".into());
+        }
+        let outcome = match private_runtime::prepare::prepare_upgrade(&req) {
+            Err(e) if e.ends_with("无需重复切换") => {
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"unchanged","generationId":cur.generation_id})
+                    )
+                } else {
+                    println!("{e}")
+                }
+                private_runtime::switch::record_unchanged(&cur)?;
+                return Ok(0);
+            }
+            other => other?,
+        };
+        if let Some(confirmed) = &expected {
+            if confirmed["configuration"] != outcome.plan["userConfigFingerprint"]
+                || confirmed["dshPin"] != outcome.plan["dshVersion"]
+                || outcome.plan["compatibility"]["class"] != "bidirectional"
+                || outcome.plan["runtimeReused"] != true
+                || outcome.plan["runtimeId"] != cur.runtime.runtime_id
+            {
+                return Err("已确认的维护计划发生变化，未切换".into());
+            }
+        }
+        drop(guard);
+        if immediate {
+            let opts = private_runtime::switch::SwitchOptions {
+                no_systemd: has_flag(&forwarded, "--no-systemd"),
+                was_running: expected.is_some(),
+                allow_unknown_compat: false,
+            };
+            return report_switch(
+                private_runtime::switch::execute_plan_switch(&home, &outcome.plan_id, &opts)?,
+                json_output,
+            );
+        }
         if json_output {
             println!(
                 "{}",
@@ -422,12 +744,31 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             );
         } else {
             println!("upgrade: 已准备计划 {}", outcome.plan_id);
-            println!("upgrade: 目标助手    {} {}", req.source_kind,
-                req.commit.as_deref().or(req.tag.as_deref()).unwrap_or("-"));
-            println!("upgrade: 目标代      {}", outcome.plan["targetGenerationId"].as_str().unwrap_or("-"));
-            println!("upgrade: DSH 运行时  {}（复用={}）", outcome.plan["runtimeId"].as_str().unwrap_or("-"), outcome.plan["runtimeReused"]);
-            println!("upgrade: 兼容性      {}", outcome.plan["compatibility"]["class"].as_str().unwrap_or("unknown"));
-            println!("upgrade: 下一步      dsh-assistant upgrade --maintenance --plan {} --home {}", outcome.plan_id, home.display());
+            println!(
+                "upgrade: 目标助手    {} {}",
+                req.source_kind,
+                req.commit.as_deref().or(req.tag.as_deref()).unwrap_or("-")
+            );
+            println!(
+                "upgrade: 目标代      {}",
+                outcome.plan["targetGenerationId"].as_str().unwrap_or("-")
+            );
+            println!(
+                "upgrade: DSH 运行时  {}（复用={}）",
+                outcome.plan["runtimeId"].as_str().unwrap_or("-"),
+                outcome.plan["runtimeReused"]
+            );
+            println!(
+                "upgrade: 兼容性      {}",
+                outcome.plan["compatibility"]["class"]
+                    .as_str()
+                    .unwrap_or("unknown")
+            );
+            println!(
+                "upgrade: 下一步      dsh-assistant upgrade --maintenance --plan {} --home {}",
+                outcome.plan_id,
+                home.display()
+            );
         }
         return Ok(0);
     }
@@ -443,21 +784,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             allow_unknown_compat: has_flag(&forwarded, "--allow-unknown-compatibility"),
         };
         let res = private_runtime::switch::execute_plan_switch(&home, pid, &opts)?;
-        if json_output {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "status": res.status,
-                    "transactionId": res.transaction_id,
-                    "effectiveGenerationId": res.effective_generation_id,
-                    "summary": res.summary,
-                }))
-                .map_err(|e| e.to_string())?
-            );
-        } else {
-            println!("upgrade: {}（{}）", res.summary, res.status);
-        }
-        return Ok(if res.status == "committed" { 0 } else { 1 });
+        return report_switch(res, json_output);
     }
 
     // Private runtime: `upgrade --rollback [--to-generation <genId>]` (P3/P4).
@@ -467,21 +794,12 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             rollback_target_gen.as_deref(),
             has_flag(&forwarded, "--no-systemd"),
         )?;
-        if json_output {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "status": res.status,
-                    "transactionId": res.transaction_id,
-                    "effectiveGenerationId": res.effective_generation_id,
-                    "summary": res.summary,
-                }))
-                .map_err(|e| e.to_string())?
-            );
-        } else {
-            println!("upgrade: {}（{}）", res.summary, res.status);
-        }
-        return Ok(if res.status == "committed" { 0 } else { 1 });
+        return report_switch(res, json_output);
+    }
+    if managed && !is_recover {
+        return Err(
+            "受管实例请使用 --prepare、--maintenance --plan 或 --maintenance --sync".into(),
+        );
     }
     if dry_run && (sync || to_version.is_some()) {
         // No lock file or download just to reject a blocked IM confirmation.
@@ -489,7 +807,12 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         upgrade_transaction::require_clear_transaction(&home)?;
     }
     let guard = (!is_dry_or_help)
-        .then(|| upgrade_transaction::UpgradeLock::acquire(&home, is_recover && upgrade_transaction::automatic_recovery()))
+        .then(|| {
+            upgrade_transaction::UpgradeLock::acquire(
+                &home,
+                is_recover && upgrade_transaction::automatic_recovery(),
+            )
+        })
         .transpose()?;
     if let Some(guard) = guard.as_ref() {
         // 若断在两次缓存 rename 之间，活动 repo 可能暂缺；日志保有候选源码路径。
@@ -507,22 +830,34 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         if let Some(pinned) = &state.pinned {
             let requires_recheck = expected.is_some();
             let summary = if requires_recheck {
-                format!("预检后实例设置了版本锁（{pinned}），本次未升级。解除锁定后请重新预检并确认。")
+                format!(
+                    "预检后实例设置了版本锁（{pinned}），本次未升级。解除锁定后请重新预检并确认。"
+                )
             } else {
                 format!("实例已设置版本锁（{pinned}），跳过升级。可先执行 dsh-assistant unpin，或用 --to <版本> 指定本次目标。")
             };
             // 只有有日志关联的后台任务需要通知；本机跳过不覆盖历史结果。
-            if requires_recheck || env::var_os("DSH_ASSISTANT_UPGRADE_LOG").is_some_and(|path| !path.is_empty()) {
+            if requires_recheck
+                || env::var_os("DSH_ASSISTANT_UPGRADE_LOG").is_some_and(|path| !path.is_empty())
+            {
                 let facts = upgrade_transaction::UpgradeFacts {
                     effective_app_commit: upgrade_transaction::previous_effective(&home),
                     effective_assistant: upgrade_transaction::previous_effective_identity(&home),
                     ..Default::default()
                 };
                 upgrade_transaction::write_upgrade_result_with(
-                    &home, "skipped", "", "", &summary, Some(&facts), None,
+                    &home,
+                    "skipped",
+                    "",
+                    "",
+                    &summary,
+                    Some(&facts),
+                    None,
                 )?;
             }
-            if requires_recheck { return Err(summary); }
+            if requires_recheck {
+                return Err(summary);
+            }
             println!("upgrade: {summary}");
             return Ok(0);
         }
@@ -531,13 +866,24 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     // 先记下 repo 当前的 HEAD 与"上一次已确立的 Profile 生效 commit"：--sync 之后
     // 仓库 HEAD 会变，而 Profile 生效版本只能来自上一次升级结果，绝不拿当前 HEAD 冒充。
     let resolved = repo_root(explicit_repo, &home)?;
-    let from_app_commit = resolved.as_deref().and_then(upgrade_transaction::app_commit);
+    let from_app_commit = resolved
+        .as_deref()
+        .and_then(upgrade_transaction::app_commit);
     let previous_effective = upgrade_transaction::previous_effective(&home);
     // 信任最后一次成功激活/安装记录，不能把当前 checkout HEAD 当作实际应用。
     let active_assistant = upgrade_transaction::previous_effective_identity(&home)
-        .or_else(|| previous_effective.as_ref().or(state.current_commit.as_ref())
-            .map(|commit| format!("commit:{commit}")))
-        .or_else(|| state.current_version.as_ref().map(|version| format!("release:{version}")));
+        .or_else(|| {
+            previous_effective
+                .as_ref()
+                .or(state.current_commit.as_ref())
+                .map(|commit| format!("commit:{commit}"))
+        })
+        .or_else(|| {
+            state
+                .current_version
+                .as_ref()
+                .map(|version| format!("release:{version}"))
+        });
     let head_repo = resolved.clone();
 
     let effective_channel = explicit_channel
@@ -566,9 +912,14 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         let cache = home.join("repo");
         // --to 已绕过本次版本锁，绝不能退回开发分支或本地 HEAD。
         let local_checkout = || -> Result<Option<&PathBuf>, String> {
-            let local = resolved.as_ref().filter(|root| cache.canonicalize().ok().as_ref() != Some(root));
+            let local = resolved
+                .as_ref()
+                .filter(|root| cache.canonicalize().ok().as_ref() != Some(root));
             if local.is_some() && to_version.is_some() {
-                return Err("--to 仅适用于受管安装；当前是自管开发仓库，请离开该目录并去掉 --repo 后重试".into());
+                return Err(
+                    "--to 仅适用于受管安装；当前是自管开发仓库，请离开该目录并去掉 --repo 后重试"
+                        .into(),
+                );
             }
             Ok(local)
         };
@@ -581,7 +932,9 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
         if dry_run {
             // 旧 CLI 遇到 --check-target --dry-run 只会报告未知参数，不会误切生产 checkout。
-            let root = resolved.as_deref().ok_or("未找到已安装助手仓库，无法进行只读升级预检")?;
+            let root = resolved
+                .as_deref()
+                .ok_or("未找到已安装助手仓库，无法进行只读升级预检")?;
             if let Some(pin) = state.pinned.as_ref().filter(|_| to_version.is_none()) {
                 return Err(format!("当前助手已锁定在 {pin}，不会自动升级"));
             }
@@ -592,16 +945,23 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 }
                 upgrade_target::Target::git(root, "HEAD", true)?
             } else if use_stable_release {
-                upgrade_target::Target::release(&channel::fetch_release_manifest(&effective_url, to_version.as_deref())?)
+                upgrade_target::Target::release(&channel::fetch_release_manifest(
+                    &effective_url,
+                    to_version.as_deref(),
+                )?)
             } else {
-                let (commit, pin) = channel::read_remote_git_target(&effective_url, &effective_ref)?;
+                let (commit, pin) =
+                    channel::read_remote_git_target(&effective_url, &effective_ref)?;
                 upgrade_target::Target::source(commit, pin, false)
             };
             println!("upgrade: 目标助手    {}", target.display());
             let probe = upgrade_target::inspect(root, &forwarded, &target.pin, true)?;
             upgrade_target::UpgradePlan {
-                target: &target, probe: &probe, active: active_assistant.as_deref(),
-            }.report();
+                target: &target,
+                probe: &probe,
+                active: active_assistant.as_deref(),
+            }
+            .report();
             return Ok(0);
         }
 
@@ -610,7 +970,9 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 if expected.get("activeAssistant") != Some(&serde_json::json!(active_assistant)) {
                     return Err("已生效的助手版本已变化，未应用升级；请重新预检并确认".into());
                 }
-                let root = resolved.as_deref().ok_or("在用助手仓库已变化，请重新预检")?;
+                let root = resolved
+                    .as_deref()
+                    .ok_or("在用助手仓库已变化，请重新预检")?;
                 let pin = expected["dshPin"].as_str().ok_or("确认计划缺少 DSH pin")?;
                 let mut probe_args = forwarded.clone();
                 probe_args.push("--dry-run".into());
@@ -629,7 +991,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 }
                 eprintln!(
                     "dsh-assistant: 当前使用本地开发仓库 {}（非缓存目录 {}），跳过 --sync 远端同步",
-                    root.display(), cache.display()
+                    root.display(),
+                    cache.display()
                 );
                 if let Some(expected) = &expected {
                     upgrade_target::Target::git(root, "HEAD", true)?.verify(expected)?;
@@ -637,19 +1000,30 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 return Ok(root.clone());
             }
             candidate = guard.as_ref().map(|guard| guard.stage()).transpose()?;
-            let sync_home = candidate.as_ref().map_or(home.as_path(), |candidate| candidate.root());
+            let sync_home = candidate
+                .as_ref()
+                .map_or(home.as_path(), |candidate| candidate.root());
             let staged = if use_stable_release {
                 sync_release_with_dsh_gate(
-                    sync_home, &effective_url, to_version.as_deref(), dsh_bin_arg.as_deref(),
-                    no_upgrade_dsh, expected.as_ref(),
-                ).map(|(dir, bundle)| {
+                    sync_home,
+                    &effective_url,
+                    to_version.as_deref(),
+                    dsh_bin_arg.as_deref(),
+                    no_upgrade_dsh,
+                    expected.as_ref(),
+                )
+                .map(|(dir, bundle)| {
                     synced_release = Some(bundle);
                     dir
                 })
             } else {
                 sync_repo_cache_with_dsh_gate(
-                    sync_home, &effective_url, &effective_ref, dsh_bin_arg.as_deref(),
-                    no_upgrade_dsh, expected.as_ref(),
+                    sync_home,
+                    &effective_url,
+                    &effective_ref,
+                    dsh_bin_arg.as_deref(),
+                    no_upgrade_dsh,
+                    expected.as_ref(),
                 )
             }?;
             if let Some(candidate) = candidate.as_mut() {
@@ -668,9 +1042,16 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                         .or_else(|| cache.exists().then_some(cache));
                     let facts = upgrade_transaction::UpgradeFacts {
                         from_app_commit: from_app_commit.clone(),
-                        to_app_commit: candidate.as_ref()
-                            .and_then(|candidate| upgrade_transaction::app_commit(&candidate.root().join("repo")))
-                            .or_else(|| repo_at_end.as_deref().and_then(upgrade_transaction::app_commit)),
+                        to_app_commit: candidate
+                            .as_ref()
+                            .and_then(|candidate| {
+                                upgrade_transaction::app_commit(&candidate.root().join("repo"))
+                            })
+                            .or_else(|| {
+                                repo_at_end
+                                    .as_deref()
+                                    .and_then(upgrade_transaction::app_commit)
+                            }),
                         effective_app_commit: previous_effective.clone(),
                         effective_assistant: active_assistant.clone(),
                         cold_rebuild: None,
@@ -694,8 +1075,12 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
     };
 
     upgrade_transaction::run(
-        &root, &forwarded, from_app_commit.as_deref(),
-        synced_release.as_ref(), guard.as_ref(), candidate.as_ref(),
+        &root,
+        &forwarded,
+        from_app_commit.as_deref(),
+        synced_release.as_ref(),
+        guard.as_ref(),
+        candidate.as_ref(),
     )
 }
 
@@ -795,14 +1180,14 @@ fn parse_install_channel_args(
                 let value = iter
                     .next()
                     .and_then(|v| v.to_str())
-                    .filter(|v| *v == "stable" || *v == "dev")
-                    .ok_or("--channel 只支持 stable 或 dev")?;
+                    .filter(|v| matches!(*v, "stable" | "dev" | "local"))
+                    .ok_or("--channel 只支持 stable、dev 或 local")?;
                 channel_opt = Some(value.to_owned());
             }
             Some(text) if text.starts_with("--channel=") => {
                 let value = text.strip_prefix("--channel=").unwrap_or("");
-                if value != "stable" && value != "dev" {
-                    return Err("--channel 只支持 stable 或 dev".into());
+                if !matches!(value, "stable" | "dev" | "local") {
+                    return Err("--channel 只支持 stable、dev 或 local".into());
                 }
                 channel_opt = Some(value.to_owned());
             }
@@ -882,14 +1267,14 @@ fn parse_upgrade_sync_args(
                 let value = iter
                     .next()
                     .and_then(|v| v.to_str())
-                    .filter(|v| *v == "stable" || *v == "dev")
-                    .ok_or("--channel 只支持 stable 或 dev")?;
+                    .filter(|v| matches!(*v, "stable" | "dev" | "local"))
+                    .ok_or("--channel 只支持 stable、dev 或 local")?;
                 explicit_channel = Some(value.to_owned());
             }
             Some(text) if text.starts_with("--channel=") => {
                 let value = text.strip_prefix("--channel=").unwrap_or("");
-                if value != "stable" && value != "dev" {
-                    return Err("--channel 只支持 stable 或 dev".into());
+                if !matches!(value, "stable" | "dev" | "local") {
+                    return Err("--channel 只支持 stable、dev 或 local".into());
                 }
                 explicit_channel = Some(value.to_owned());
             }
@@ -1163,7 +1548,10 @@ fn git(args: &[&str]) -> Result<(), String> {
     }
 }
 
-pub(crate) fn exit_status(result: std::io::Result<ExitStatus>, program: &str) -> Result<u8, String> {
+pub(crate) fn exit_status(
+    result: std::io::Result<ExitStatus>,
+    program: &str,
+) -> Result<u8, String> {
     let status = result.map_err(|error| format!("无法启动 {program}：{error}"))?;
     use std::os::unix::process::ExitStatusExt;
     Ok(status
@@ -1171,4 +1559,19 @@ pub(crate) fn exit_status(result: std::io::Result<ExitStatus>, program: &str) ->
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1))
+}
+
+fn report_switch(
+    res: private_runtime::switch::SwitchResult,
+    json_output: bool,
+) -> Result<u8, String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({"status":res.status,"transactionId":res.transaction_id,"effectiveGenerationId":res.effective_generation_id,"summary":res.summary})
+        );
+    } else {
+        println!("upgrade: {}（{}）", res.summary, res.status);
+    }
+    Ok(if res.status == "committed" { 0 } else { 1 })
 }

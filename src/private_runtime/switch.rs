@@ -1,6 +1,7 @@
 //! Phased joint switch (P3), atomic `active.json` commit, runtime evidence validation,
 //! idempotent crash recovery across all Section 7.2 breakpoints, and explicit `upgrade --rollback`.
 
+use super::{repo, service};
 use crate::channel;
 use crate::private_runtime::hash::sha256_file;
 use crate::private_runtime::model::{
@@ -84,9 +85,7 @@ pub fn validate_runtime_heartbeat(
         return Err("候选启动验收失败：缺少 run/heartbeat.json".into());
     }
     let hb = read_json_file(&hb_path)?;
-    let ts = hb["ts"]
-        .as_u64()
-        .ok_or("候选心跳缺少时间戳 ts")?;
+    let ts = hb["ts"].as_u64().ok_or("候选心跳缺少时间戳 ts")?;
     if ts < min_ts_ms {
         return Err(format!(
             "候选心跳已过期（ts={ts} 早于本次启动时间 {min_ts_ms}），拒绝按旧心跳提交"
@@ -180,6 +179,10 @@ pub fn execute_plan_switch(
         return Err("存在未结束的联合升级事务，请先执行 dsh-assistant upgrade --recover".into());
     }
 
+    crate::upgrade_transaction::require_clear_transaction(&home)?;
+    if !is_valid_id(plan_id) {
+        return Err("无效的计划 ID".into());
+    }
     // Idempotency: never consume the same plan twice (Section 6.1).
     let plan_path = plan_dir(&home, plan_id).join("plan.json");
     if plan_path.is_file() {
@@ -192,15 +195,26 @@ pub fn execute_plan_switch(
     }
 
     let plan = verify_plan_binding(&home, plan_id)?;
-    let compat_class = CompatibilityClass::from_str(
-        plan["compatibility"]["class"].as_str().unwrap_or("unknown"),
-    );
+    let compat_class =
+        CompatibilityClass::from_str(plan["compatibility"]["class"].as_str().unwrap_or("unknown"));
     if compat_class == CompatibilityClass::Unknown && !opts.allow_unknown_compat {
         return Err(
             "跨版本数据兼容性为 unknown，阻止一般激活；请补齐数据兼容性证据后再执行切换".into(),
         );
     }
 
+    let staged_profile = plan_dir(&home, plan_id).join("profile");
+    apply(&home, &plan, staged_profile, opts)
+}
+
+fn apply(
+    home: &Path,
+    plan: &Value,
+    staged_profile: PathBuf,
+    opts: &SwitchOptions,
+) -> Result<SwitchResult, String> {
+    let home = home.to_path_buf();
+    let plan_id = plan["planId"].as_str();
     let target_gen = plan["targetGenerationId"]
         .as_str()
         .ok_or("计划缺少 targetGenerationId")?
@@ -214,22 +228,57 @@ pub fn execute_plan_switch(
         .as_str()
         .ok_or("计划缺少 runtimeId")?
         .to_owned();
-    let staged_profile = plan_dir(&home, plan_id).join("profile");
     let active_profile = profile_dir(&home);
 
     // Verify same-filesystem rename capability before stopping the service (Section 6.3.3).
     verify_same_filesystem(&staged_profile, &home)?;
 
+    let target = resolve_managed_runtime(&home, Some(&target_gen))?;
+    let art = target.artifact_dir.as_ref().ok_or("缺少目标助手制品")?;
+    if read_json_file(&art.join("artifact.json"))?["artifactId"]
+        != target.manifest["assistant"]["artifactId"]
+    {
+        return Err("目标助手制品身份不匹配".into());
+    }
+    verify_same_filesystem(&active_profile, &home)?;
+    if let Some(id) = from_gen.as_deref() {
+        if rollback_dir(&home, id).join("profile").exists() {
+            return Err("当前代已有恢复材料，请先核对旧事务".into());
+        }
+    }
+    let before = repo::snapshot(&home)?;
+    let running = service::running(&home, opts.no_systemd)?;
+    if opts.was_running && !running {
+        return Err("已确认的运行状态发生变化，请重新预检".into());
+    }
+    if from_gen.is_none() && plan["adoption"] != true {
+        return Err("旧版实例请使用 legacy adopt --prepare 接管".into());
+    }
+    if from_gen.is_some() {
+        resolve_managed_runtime(&home, None)?;
+    }
+    if !opts.no_systemd
+        && (!art.join("deploy/bin/doctor.sh").is_file()
+            || !art.join("deploy/bin/identity-snapshot.sh").is_file())
+    {
+        return Err("目标缺少启动或验收脚本".into());
+    }
+    if !running && home.join("run/host.pid").exists() {
+        return Err("实例仍有 host.pid，不能离线切换".into());
+    }
     let start_ms = now_ms()?;
-    let txn_id = format!("txn-{}-{}", now_secs()?, std::process::id());
+    let txn_id = format!("txn-{}-{}", now_ms()?, std::process::id());
     let t_dir = txn_dir(&home);
-    fs::create_dir_all(&t_dir)
-        .map_err(|e| format!("无法创建事务目录 {}：{e}", t_dir.display()))?;
+    fs::create_dir_all(&t_dir).map_err(|e| format!("无法创建事务目录 {}：{e}", t_dir.display()))?;
 
     let mut state = json!({
         "schemaVersion": SCHEMA_VERSION,
         "transactionId": txn_id,
-        "kind": "plan-switch",
+        "kind": if plan_id.is_some(){"plan-switch"}else{"explicit-rollback"},
+        "repoBefore":before,
+        "profileSource":staged_profile,
+        "maintenance":true,
+        "logPath":std::env::var("DSH_ASSISTANT_UPGRADE_LOG").ok(),
         "planId": plan_id,
         "phase": "stopping",
         "home": home.to_string_lossy(),
@@ -238,7 +287,7 @@ pub fn execute_plan_switch(
         "targetManifestDigest": target_manifest_digest,
         "runtimeId": runtime_id,
         "compatibility": plan["compatibility"],
-        "wasRunning": opts.was_running,
+        "wasRunning": running,
         "noSystemd": opts.no_systemd,
         "oldProfileMoved": false,
         "newProfileMoved": false,
@@ -246,150 +295,197 @@ pub fn execute_plan_switch(
         "startedAtMs": start_ms,
         "phaseDurationsMs": {},
     });
+    service::record_unit(&home, &mut state)?;
     atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Check host.pid lock is released before moving Profile (Section 6.3.2).
-    if home.join("run/host.pid").exists() {
-        let _ = fs::remove_dir_all(&t_dir);
-        return Err(
-            "检测到 run/host.pid 仍存在，旧实例尚未停稳，拒绝移动 Profile（禁止双写）".into(),
-        );
-    }
-
-    // Re-check userConfigFingerprint after stopping (Section 4.3).
-    let post_stop_cfg = compute_user_config_fingerprint(&home)?;
-    if plan["userConfigFingerprint"].as_str() != Some(post_stop_cfg.as_str()) {
-        let _ = fs::remove_dir_all(&t_dir);
-        return Err("停服后复核发现用户配置已变更，已中止切换；请重新准备计划".into());
-    }
-
-    let checkpoint_ms = now_ms()?;
-    state["phase"] = json!("checkpointed");
-    state["phaseDurationsMs"]["stopping"] = json!(checkpoint_ms.saturating_sub(start_ms));
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Transition to `switching`: move old Profile to rollback/<fromGenId>/profile, move candidate in.
-    state["phase"] = json!("switching");
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    let rollback_key = from_gen.as_deref().unwrap_or("initial-legacy");
-    let rb_dir = rollback_dir(&home, rollback_key);
-    let rb_profile = rb_dir.join("profile");
-    if active_profile.exists() {
-        fs::create_dir_all(&rb_dir)
-            .map_err(|e| format!("无法创建回滚目录 {}：{e}", rb_dir.display()))?;
-        if rb_profile.exists() {
-            fs::remove_dir_all(&rb_profile)
-                .map_err(|e| format!("清理旧回滚目录 {} 失败：{e}", rb_profile.display()))?;
+    let result = (|| -> Result<SwitchResult, String> {
+        if !opts.no_systemd {
+            crate::upgrade_transaction::arm_recovery(&home)?;
         }
-        fs::rename(&active_profile, &rb_profile)
-            .map_err(|e| format!("将旧 Profile 移入回滚目录失败：{e}"))?;
+        if running {
+            service::stop(&home)?;
+        }
+        if home.join("run/host.pid").exists() {
+            return Err("旧实例尚未停稳，拒绝移动 Profile".into());
+        }
+        // Re-check userConfigFingerprint after stopping (Section 4.3).
+        if !opts.no_systemd && service::running(&home, false)? {
+            return Err("旧服务仍在运行".into());
+        }
+        let post_stop_cfg = compute_user_config_fingerprint(&home)?;
+        if plan["userConfigFingerprint"].as_str() != Some(post_stop_cfg.as_str()) {
+            return Err("停服后复核发现用户配置已变更，已中止切换；请重新准备计划".into());
+        }
+
+        let checkpoint_ms = now_ms()?;
+        state["phase"] = json!("checkpointed");
+        state["phaseDurationsMs"]["stopping"] = json!(checkpoint_ms.saturating_sub(start_ms));
+        atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
+
+        if repo::snapshot(&home)? != before {
+            return Err("维护期间 repo 发生变化".into());
+        }
+        if let Some(id) = plan_id {
+            verify_plan_binding(&home, id)?;
+        }
+        if from_gen.is_none() {
+            super::adopt::checkpoint(&home, &plan["legacy"])?;
+        }
+        service::install_unit(&home, &state, false)?;
+        // Transition to `switching`: move old Profile to rollback/<fromGenId>/profile, move candidate in.
+        state["phase"] = json!("switching");
+        state["oldProfileIdentity"] = profile_identity(&active_profile)?;
+        atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
+
+        let rollback_key = from_gen.as_deref().unwrap_or("initial-legacy");
+        let rb_dir = rollback_dir(&home, rollback_key);
+        let rb_profile = rb_dir.join("profile");
+        if active_profile.exists() {
+            fs::create_dir_all(&rb_dir)
+                .map_err(|e| format!("无法创建回滚目录 {}：{e}", rb_dir.display()))?;
+            if rb_profile.exists() {
+                return Err("当前代已有恢复材料，拒绝覆盖".into());
+            }
+            fs::rename(&active_profile, &rb_profile)
+                .map_err(|e| format!("将旧 Profile 移入回滚目录失败：{e}"))?;
+            if let Some(p) = active_profile.parent() {
+                sync_dir(p)?;
+            }
+            sync_dir(&rb_dir)?;
+            let rb_record = json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "generationId": rollback_key,
+                "profileDigest": super::hash::sha256_dir(&rb_profile, true)?,
+                "transactionId": txn_id,
+                "savedAt": now_secs()?,
+            });
+            atomic_write_json(&rb_dir.join("rollback.json"), &rb_record, 0o644)?;
+            state["oldProfileMoved"] = json!(true);
+            state["rollbackDir"] = json!(rb_dir.to_string_lossy());
+            atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
+        }
+
+        if let Some(p) = active_profile.parent() {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("无法创建 profiles 目录 {}：{e}", p.display()))?;
+        }
+        fs::rename(&staged_profile, &active_profile)
+            .map_err(|e| format!("将候选 Profile 移入正式路径失败：{e}"))?;
         if let Some(p) = active_profile.parent() {
             sync_dir(p)?;
         }
-        sync_dir(&rb_dir)?;
-        let rb_record = json!({
-            "schemaVersion": SCHEMA_VERSION,
-            "generationId": rollback_key,
-            "transactionId": txn_id,
-            "savedAt": now_secs()?,
-        });
-        atomic_write_json(&rb_dir.join("rollback.json"), &rb_record, 0o644)?;
-        state["oldProfileMoved"] = json!(true);
-        state["rollbackDir"] = json!(rb_dir.to_string_lossy());
+        state["newProfileMoved"] = json!(true);
+        let switch_done_ms = now_ms()?;
+        state["phaseDurationsMs"]["switching"] =
+            json!(switch_done_ms.saturating_sub(checkpoint_ms));
+        state["phase"] = json!("validating");
         atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
+
+        // Offline verification of the newly placed Profile & private runtime.
+        let target_resolved = resolve_managed_runtime(&home, Some(&target_gen))?;
+        let pending_first_start = !running || operator_stop_path(&home).exists();
+        if !pending_first_start {
+            service::launch(&home, &mut state, &target_resolved)?;
+            if operator_stop_path(&home).exists() {
+                return Err("维护期间已请求停服".into());
+            }
+        }
+        let mut unverified_items: Vec<String> = Vec::new();
+        if pending_first_start {
+            unverified_items.push("live_runtime_start".into());
+        }
+        unverified_items.push("real_business_im_and_model".into());
+
+        if repo::snapshot(&home)? != before {
+            return Err("提交前 repo 已发生变化".into());
+        }
+        if sha256_file(&generation_manifest_path(&home, &target_gen))? != target_manifest_digest {
+            return Err("提交前目标清单已发生变化".into());
+        }
+        // Atomic commit of `run/active.json` (Section 6.3.6).
+        let committed_at = now_secs()?;
+        let active_ptr = ActivePointer {
+            schema_version: SCHEMA_VERSION,
+            transaction_id: txn_id.clone(),
+            generation_id: target_gen.clone(),
+            manifest_digest: target_manifest_digest,
+            previous_generation_id: from_gen.clone(),
+            committed_at,
+            pending_first_start_verification: pending_first_start,
+        };
+        active_ptr.save_atomic(&home)?;
+
+        let commit_ms = now_ms()?;
+        state["phase"] = json!("committed");
+        state["phaseDurationsMs"]["validating"] = json!(commit_ms.saturating_sub(switch_done_ms));
+        atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
+
+        // Sync channel display fields and write rich upgrade-result.json.
+        finalize_committed_result(
+            &home,
+            &state,
+            &target_resolved.runtime.version,
+            &unverified_items,
+        )?;
+
+        // Clean up completed transaction directory.
+        let _ = fs::remove_dir_all(&t_dir);
+
+        let summary = if pending_first_start {
+            format!(
+                "已离线提交目标代 {}（DSH {}），原服务未运行或禁用 systemd，已标记待首次启动验证",
+                target_gen, target_resolved.runtime.version
+            )
+        } else {
+            format!(
+                "已提交目标代 {}（DSH {}）",
+                target_gen, target_resolved.runtime.version
+            )
+        };
+
+        Ok(SwitchResult {
+            status: "committed".into(),
+            transaction_id: txn_id,
+            effective_generation_id: Some(target_gen),
+            summary,
+        })
+    })();
+    match result {
+        Err(reason) => {
+            if ActivePointer::load(&home)?
+                .is_some_and(|a| state["transactionId"] == a.transaction_id)
+            {
+                return Err(format!(
+                    "部署已提交，收尾失败：{reason}，请执行 upgrade --recover"
+                ));
+            }
+            if txn_state_path(&home).is_file() {
+                let mut saved = read_json_file(&txn_state_path(&home))?;
+                saved["failure"] = json!(reason);
+                atomic_write_json(&txn_state_path(&home), &saved, 0o600)?;
+                return fail_and_recover(&home, "", &reason);
+            }
+            Err(reason)
+        }
+        ok => ok,
     }
+}
 
-    if let Some(p) = active_profile.parent() {
-        fs::create_dir_all(p)
-            .map_err(|e| format!("无法创建 profiles 目录 {}：{e}", p.display()))?;
+fn profile_identity(path: &Path) -> Result<Value, String> {
+    let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !m.is_dir() {
+        return Err("Profile 必须是实体目录".into());
     }
-    fs::rename(&staged_profile, &active_profile)
-        .map_err(|e| format!("将候选 Profile 移入正式路径失败：{e}"))?;
-    if let Some(p) = active_profile.parent() {
-        sync_dir(p)?;
-    }
-    state["newProfileMoved"] = json!(true);
-    let switch_done_ms = now_ms()?;
-    state["phaseDurationsMs"]["switching"] = json!(switch_done_ms.saturating_sub(checkpoint_ms));
-    state["phase"] = json!("validating");
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Offline verification of the newly placed Profile & private runtime.
-    let target_resolved = resolve_managed_runtime(&home, Some(&target_gen));
-    if let Err(err) = target_resolved {
-        return fail_and_recover(&home, &txn_id, &format!("候选运行时离线核验失败：{err}"));
-    }
-    let target_resolved = target_resolved.unwrap();
-
-    // Determine whether we should issue a single-use candidate launch permit or commit offline.
-    let operator_stopped = operator_stop_path(&home).exists();
-    let pending_first_start = !opts.was_running || opts.no_systemd || operator_stopped;
-    let mut unverified_items: Vec<String> = Vec::new();
-    if pending_first_start {
-        unverified_items.push("live_runtime_start".into());
-    }
-    unverified_items.push("real_business_im_and_model".into());
-
-    // Atomic commit of `run/active.json` (Section 6.3.6).
-    let committed_at = now_secs()?;
-    let active_ptr = ActivePointer {
-        schema_version: SCHEMA_VERSION,
-        transaction_id: txn_id.clone(),
-        generation_id: target_gen.clone(),
-        manifest_digest: target_manifest_digest,
-        previous_generation_id: from_gen.clone(),
-        committed_at,
-        pending_first_start_verification: pending_first_start,
-    };
-    active_ptr.save_atomic(&home)?;
-
-    let commit_ms = now_ms()?;
-    state["phase"] = json!("committed");
-    state["phaseDurationsMs"]["validating"] = json!(commit_ms.saturating_sub(switch_done_ms));
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Mark plan as consumed so it cannot be re-executed.
-    let mut consumed_plan = plan.clone();
-    consumed_plan["status"] = json!("consumed");
-    consumed_plan["consumedByTxn"] = json!(txn_id);
-    let _ = atomic_write_json(&plan_path, &consumed_plan, 0o644);
-
-    // Sync channel display fields and write rich upgrade-result.json.
-    finalize_committed_result(
-        &home,
-        &state,
-        &target_resolved.runtime.version,
-        &unverified_items,
-    )?;
-
-    // Clean up completed transaction directory.
-    let _ = fs::remove_dir_all(&t_dir);
-
-    let summary = if pending_first_start {
-        format!(
-            "已离线提交目标代 {}（DSH {}），原服务未运行或禁用 systemd，已标记待首次启动验证",
-            target_gen, target_resolved.runtime.version
-        )
-    } else {
-        format!(
-            "已提交目标代 {}（DSH {}）",
-            target_gen, target_resolved.runtime.version
-        )
-    };
-
-    Ok(SwitchResult {
-        status: "committed".into(),
-        transaction_id: txn_id,
-        effective_generation_id: Some(target_gen),
-        summary,
-    })
+    Ok(json!([m.dev(), m.ino()]))
 }
 
 /// Issues a single-use candidate launch permit and records `data-touched` BEFORE candidate
 /// touches real instance data (Section 6.3.5, Section 7.1).
 #[allow(dead_code)]
-pub fn arm_candidate_launch(home: &Path, txn_id: &str, generation_id: &str) -> Result<PathBuf, String> {
+pub fn arm_candidate_launch(
+    home: &Path,
+    txn_id: &str,
+    generation_id: &str,
+) -> Result<PathBuf, String> {
     let t_dir = txn_dir(home);
     let mut state = read_json_file(&txn_state_path(home))?;
     if state["transactionId"].as_str() != Some(txn_id) {
@@ -425,7 +521,11 @@ pub fn arm_candidate_launch(home: &Path, txn_id: &str, generation_id: &str) -> R
 
 /// Idempotent crash recovery across all breakpoints in Section 7.2.
 pub fn recover_transaction(home: &Path) -> Result<SwitchResult, String> {
-    let _guard = UpgradeLock::acquire_exclusive(home)?;
+    let _guard = UpgradeLock::lock(
+        home,
+        crate::upgrade_transaction::automatic_recovery(),
+        false,
+    )?;
     recover_transaction_locked(home)
 }
 
@@ -460,10 +560,11 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
             if active.transaction_id == txn_id
                 && to_gen.as_deref() == Some(active.generation_id.as_str()) =>
         {
-            let dsh_ver = resolve_managed_runtime(&home, None)
-                .map(|r| r.runtime.version)
-                .unwrap_or_default();
-            let unverified = vec!["recovered_post_commit".to_owned()];
+            let dsh_ver = resolve_managed_runtime(&home, None)?.runtime.version;
+            let mut unverified = vec!["real_business_im_and_model".to_owned()];
+            if active.pending_first_start_verification {
+                unverified.push("live_runtime_start".into());
+            }
             finalize_committed_result(&home, &state, &dsh_ver, &unverified)?;
             let _ = fs::remove_dir_all(&t_dir);
             return Ok(SwitchResult {
@@ -479,6 +580,17 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
                 "活动指针 active.json 损坏或摘要矛盾（{corrupt_err}），禁止猜测或回退到全局 DSH；已保留恢复材料等待人工处置"
             );
             return enter_needs_attention(&home, &mut state, &txn_id, &msg);
+        }
+        Ok(active)
+            if state["maintenance"] == true
+                && active.as_ref().map(|a| &a.generation_id) != from_gen.as_ref() =>
+        {
+            return enter_needs_attention(
+                &home,
+                &mut state,
+                &txn_id,
+                "恢复时活动代与事务不一致，拒绝移动 Profile",
+            )
         }
         _ => {}
     }
@@ -498,14 +610,21 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
     let data_touched =
         state["dataTouched"].as_bool().unwrap_or(false) || data_touched_path(&home).exists();
 
-    if data_touched {
+    if state["maintenance"] == true && phase == "restored" {
+        service::restart_old(&home, &mut state)?;
+    } else if data_touched {
+        if state["wasRunning"] == true && state["noSystemd"] != true {
+            service::stop(&home)?;
+        }
         // Ensure candidate process is stopped before any recovery (single-writer invariant).
         if home.join("run/host.pid").exists() {
             let msg = "候选进程可能仍在运行（run/host.pid 存在），请先确认停止后再执行 --recover";
             return enter_needs_attention(&home, &mut state, &txn_id, msg);
         }
         let compat = CompatibilityClass::from_str(
-            state["compatibility"]["class"].as_str().unwrap_or("unknown"),
+            state["compatibility"]["class"]
+                .as_str()
+                .unwrap_or("unknown"),
         );
         if compat != CompatibilityClass::Bidirectional {
             let msg = format!(
@@ -524,17 +643,40 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
         .map(|d| PathBuf::from(d).join("profile"))
         .unwrap_or_else(|| rollback_dir(&home, rollback_key).join("profile"));
 
-    let old_moved = state["oldProfileMoved"].as_bool().unwrap_or(false) || rb_profile.is_dir();
+    let old_moved = if state["maintenance"] == true {
+        rb_profile.is_dir() && state["oldProfileIdentity"] == profile_identity(&rb_profile)?
+    } else {
+        state["oldProfileMoved"] == true || rb_profile.is_dir()
+    };
 
+    if state["maintenance"] == true
+        && state["oldProfileIdentity"].is_array()
+        && !old_moved
+        && profile_identity(&active_profile).ok().as_ref() != Some(&state["oldProfileIdentity"])
+    {
+        return enter_needs_attention(
+            &home,
+            &mut state,
+            &txn_id,
+            "无法核实旧 Profile 身份，保留恢复材料",
+        );
+    }
     if old_moved && rb_profile.is_dir() {
+        if home.join("run/host.pid").exists() {
+            return Err("仍有写入者，拒绝恢复 Profile".into());
+        }
         // If a candidate Profile is currently sitting at `profiles/assistant`, quarantine it first.
         if active_profile.exists() {
-            let q_dir = quarantine_root(&home).join(format!("failed-{txn_id}"));
-            fs::create_dir_all(&q_dir)
-                .map_err(|e| format!("无法创建隔离目录 {}：{e}", q_dir.display()))?;
-            let q_profile = q_dir.join("profile");
+            let q_profile = if state["kind"] == "explicit-rollback" {
+                rollback_dir(&home, to_gen.as_deref().ok_or("缺少回滚代")?).join("profile")
+            } else {
+                quarantine_root(&home)
+                    .join(format!("failed-{txn_id}"))
+                    .join("profile")
+            };
+            fs::create_dir_all(q_profile.parent().unwrap()).map_err(|e| e.to_string())?;
             if q_profile.exists() {
-                let _ = fs::remove_dir_all(&q_profile);
+                return Err("恢复目标已存在，拒绝覆盖".into());
             }
             fs::rename(&active_profile, &q_profile)
                 .map_err(|e| format!("隔离失败候选 Profile 失败：{e}"))?;
@@ -556,12 +698,23 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
         }
     }
 
+    if state["maintenance"] == true && state["noSystemd"] != true && phase != "restored" {
+        service::restart_old(&home, &mut state)?;
+    }
     let summary = if data_touched {
         "候选已接触数据但为双向兼容：已隔离候选并恢复旧组合（保留新增业务记录）".to_owned()
     } else {
         "已离线恢复旧组合，原活动指针与用户数据未受损".to_owned()
     };
 
+    let summary = format!(
+        "{}{}",
+        state["failure"]
+            .as_str()
+            .map(|e| format!("{e}；"))
+            .unwrap_or_default(),
+        summary
+    );
     write_private_upgrade_result(
         &home,
         "rolled_back",
@@ -590,7 +743,9 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
 
 fn fail_and_recover(home: &Path, _txn_id: &str, reason: &str) -> Result<SwitchResult, String> {
     let mut rec = recover_transaction_locked(home)?;
-    rec.summary = format!("{reason}；{}", rec.summary);
+    if !rec.summary.starts_with(reason) {
+        rec.summary = format!("{reason}；{}", rec.summary);
+    }
     Ok(rec)
 }
 
@@ -654,10 +809,9 @@ pub fn execute_rollback(
             }
             g.to_owned()
         }
-        None => active
-            .previous_generation_id
-            .clone()
-            .ok_or("active.json 未记录可用的上一代 previousGenerationId，请用 --to-generation 显式指定")?,
+        None => active.previous_generation_id.clone().ok_or(
+            "active.json 未记录可用的上一代 previousGenerationId，请用 --to-generation 显式指定",
+        )?,
     };
     if target_gen == active.generation_id {
         return Err(format!("目标代 {target_gen} 已是当前活动代"));
@@ -673,6 +827,33 @@ pub fn execute_rollback(
             "目标旧代 {target_gen} 缺少离线 Profile 恢复材料（{}），无法执行回滚",
             rb_profile.display()
         ));
+    }
+    let record = read_json_file(&rollback_dir(&home, &target_gen).join("rollback.json"))?;
+    if record["generationId"] != target_gen {
+        return Err("回滚记录不属于目标代".into());
+    }
+    // DSH 首次启动或 doctor 会生成 cordis.yml，实际停机快照才是恢复依据。
+    let actual = super::hash::sha256_dir(&rb_profile, true)?;
+    if let Some(saved) = record["profileDigest"].as_str() {
+        if saved != actual {
+            return Err("回滚材料与停机快照不匹配，拒绝切换".into());
+        }
+    } else {
+        let original = target_resolved.manifest["profile"]["managedDigest"]
+            .as_str()
+            .ok_or("旧清单缺少 Profile 摘要")?;
+        if original != actual {
+            let config = rb_profile.join("cordis.yml");
+            let current = profile_dir(&home).join("cordis.yml");
+            if !config.is_file()
+                || config.is_symlink()
+                || current.is_symlink()
+                || sha256_file(&config)? != sha256_file(&current)?
+                || super::hash::directory_digest(&rb_profile, true, true)? != original
+            {
+                return Err("回滚材料与原部署不匹配，拒绝切换".into());
+            }
+        }
     }
 
     // Re-evaluate directional compatibility from current -> target (Section 5.1 & 7.1).
@@ -694,89 +875,27 @@ pub fn execute_rollback(
         ));
     }
 
-    if home.join("run/host.pid").exists() {
-        return Err("检测到 run/host.pid 仍存在，请先停止服务再执行回滚".into());
+    crate::upgrade_transaction::require_clear_transaction(&home)?;
+    if target_gen == active.generation_id {
+        return Err("目标已是活动代".into());
     }
-
-    let txn_id = format!("rollback-{}-{}", now_secs()?, std::process::id());
-    let t_dir = txn_dir(&home);
-    fs::create_dir_all(&t_dir)
-        .map_err(|e| format!("无法创建回滚事务目录 {}：{e}", t_dir.display()))?;
-
-    let mut state = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "transactionId": txn_id,
-        "kind": "explicit-rollback",
-        "planId": Value::Null,
-        "phase": "switching",
-        "home": home.to_string_lossy(),
-        "fromGenerationId": active.generation_id,
-        "toGenerationId": target_gen,
-        "targetManifestDigest": target_manifest_digest,
-        "runtimeId": target_resolved.runtime.runtime_id,
-        "compatibility": compat,
-        "wasRunning": false,
-        "noSystemd": no_systemd,
-        "oldProfileMoved": false,
-        "newProfileMoved": false,
-        "dataTouched": false,
-        "startedAtMs": now_ms()?,
+    let plan = json!({
+        "fromGenerationId":active.generation_id,
+        "targetGenerationId":target_gen,
+        "targetManifestDigest":target_manifest_digest,
+        "runtimeId":target_resolved.runtime.runtime_id,
+        "compatibility":compat,
+        "userConfigFingerprint":compute_user_config_fingerprint(&home)?
     });
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Save current active profile into rollback/<currentGenId>/profile before moving target in.
-    let active_profile = profile_dir(&home);
-    let cur_rb_dir = rollback_dir(&home, &active.generation_id);
-    let cur_rb_profile = cur_rb_dir.join("profile");
-    fs::create_dir_all(&cur_rb_dir)
-        .map_err(|e| format!("无法创建当前代备份目录 {}：{e}", cur_rb_dir.display()))?;
-    if cur_rb_profile.exists() {
-        fs::remove_dir_all(&cur_rb_profile)
-            .map_err(|e| format!("清理旧回滚目录失败：{e}"))?;
-    }
-    fs::rename(&active_profile, &cur_rb_profile)
-        .map_err(|e| format!("保存当前 Profile 失败：{e}"))?;
-    state["oldProfileMoved"] = json!(true);
-    state["rollbackDir"] = json!(cur_rb_dir.to_string_lossy());
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    fs::rename(&rb_profile, &active_profile)
-        .map_err(|e| format!("恢复目标旧代 Profile 失败：{e}"))?;
-    if let Some(p) = active_profile.parent() {
-        sync_dir(p)?;
-    }
-    state["newProfileMoved"] = json!(true);
-    state["phase"] = json!("validating");
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    // Atomically commit active.json pointing to the rolled-back target generation.
-    let next_ptr = ActivePointer {
-        schema_version: SCHEMA_VERSION,
-        transaction_id: txn_id.clone(),
-        generation_id: target_gen.clone(),
-        manifest_digest: target_manifest_digest,
-        previous_generation_id: Some(active.generation_id.clone()),
-        committed_at: now_secs()?,
-        pending_first_start_verification: true,
-    };
-    next_ptr.save_atomic(&home)?;
-
-    state["phase"] = json!("committed");
-    atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
-
-    let unverified = vec!["live_runtime_start".to_owned()];
-    finalize_committed_result(&home, &state, &target_resolved.runtime.version, &unverified)?;
-    let _ = fs::remove_dir_all(&t_dir);
-
-    Ok(SwitchResult {
-        status: "committed".into(),
-        transaction_id: txn_id,
-        effective_generation_id: Some(target_gen.clone()),
-        summary: format!(
-            "已通过反向维护事务降版至 {target_gen}（DSH {}），保留新增用户数据，待首次启动验证",
-            target_resolved.runtime.version
-        ),
-    })
+    apply(
+        &home,
+        &plan,
+        rb_profile,
+        &SwitchOptions {
+            no_systemd,
+            ..Default::default()
+        },
+    )
 }
 
 fn verify_same_filesystem(a: &Path, b: &Path) -> Result<(), String> {
@@ -803,13 +922,24 @@ fn finalize_committed_result(
     unverified_items: &[String],
 ) -> Result<(), String> {
     // Sync channel.json display fields from the newly committed generation manifest.
-    if let Ok(resolved) = resolve_managed_runtime(home, None) {
+    {
+        let resolved = resolve_managed_runtime(home, None)?;
+        if state["maintenance"] == true {
+            repo::publish(home, &state["repoBefore"])?;
+            if let Some(id) = state["planId"].as_str() {
+                let path = plan_dir(home, id).join("plan.json");
+                let mut plan = read_json_file(&path)?;
+                plan["status"] = json!("consumed");
+                plan["consumedByTxn"] = state["transactionId"].clone();
+                atomic_write_json(&path, &plan, 0o600)?;
+            }
+        }
         let mut ch = channel::load_state(home);
         let assistant = &resolved.manifest["assistant"];
         ch.current_version = assistant["tag"].as_str().map(str::to_owned);
         ch.current_commit = assistant["commit"].as_str().map(str::to_owned);
         ch.current_sha256 = assistant["tarballSha256"].as_str().map(str::to_owned);
-        let _ = channel::save_state(home, &ch);
+        channel::save_state(home, &ch)?;
     }
 
     let unverified_refs: Vec<&str> = unverified_items.iter().map(String::as_str).collect();
@@ -845,16 +975,33 @@ fn write_private_upgrade_result(
 ) -> Result<(), String> {
     let payload = json!({
         "schemaVersion": SCHEMA_VERSION,
+        "logPath":read_json_file(&txn_state_path(home)).ok().and_then(|s|s["logPath"].as_str().map(str::to_owned)),
+        "toDshVersion":effective_gen.and_then(|g|read_json_file(&generation_manifest_path(home,g)).ok()).map(|m|m["runtime"]["version"].clone()),
         "status": status,
         "planId": plan_id,
         "fromGenerationId": from_gen,
         "toGenerationId": to_gen,
         "effectiveGenerationId": effective_gen,
-        "runtimeId": runtime_id,
+        "runtimeId":effective_gen.and_then(|g|read_json_file(&generation_manifest_path(home,g)).ok()).map(|m|m["runtime"]["id"].clone()).unwrap_or_else(||json!(runtime_id)),
+        "effectiveAppCommit":effective_gen.and_then(|g|read_json_file(&generation_manifest_path(home,g)).ok()).map(|m|m["assistant"]["commit"].clone()),
         "summary": summary,
         "recoveryScope": recovery_scope,
         "unverifiedItems": unverified_items,
         "finishedAt": now_secs()?,
     });
     atomic_write_json(&home.join("run/upgrade-result.json"), &payload, 0o600)
+}
+
+pub fn record_unchanged(r: &super::resolver::ResolvedInstance) -> Result<(), String> {
+    if let Ok(log) = std::env::var("DSH_ASSISTANT_UPGRADE_LOG") {
+        atomic_write_json(
+            &r.home.join("run/upgrade-result.json"),
+            &json!({
+                "status":"skipped","logPath":log,"effectiveGenerationId":r.generation_id,
+                "toDshVersion":r.runtime.version,"summary":"已是目标代","finishedAt":now_secs()?
+            }),
+            0o600,
+        )?;
+    }
+    Ok(())
 }

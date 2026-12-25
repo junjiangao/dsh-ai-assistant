@@ -47,7 +47,7 @@ impl UpgradeLock {
         Self::lock(home, false, false)
     }
 
-    fn lock(home: &Path, wait: bool, inherit: bool) -> Result<Self, String> {
+    pub(crate) fn lock(home: &Path, wait: bool, inherit: bool) -> Result<Self, String> {
         let run_dir = home.join("run");
         fs::create_dir_all(&run_dir).map_err(|error| format!("无法准备运行目录：{error}"))?;
         let lock = OpenOptions::new()
@@ -169,11 +169,20 @@ fn guarded_home() -> Result<Option<PathBuf>, String> {
     Ok(Some(PathBuf::from(value.replace("%%", "%"))))
 }
 
-fn arm_recovery(home: &Path) -> Result<(), String> {
-    if guarded_home()?.and_then(|p| p.canonicalize().ok()).as_deref() != Some(home) { return Ok(()); }
+pub(crate) fn arm_recovery(home: &Path) -> Result<(), String> {
+    if guarded_home()?
+        .and_then(|p| p.canonicalize().ok())
+        .as_deref()
+        != Some(home)
+    {
+        return Ok(());
+    }
     // Restart rather than coalescing start with a previous oneshot that is
     // about to exit. We hold the lock; it cannot be in the recovery critical section.
-    execute(Command::new("systemctl").args(["--user", "--no-block", "restart", RECONCILE]), "排队后台升级恢复")
+    execute(
+        Command::new("systemctl").args(["--user", "--no-block", "restart", RECONCILE]),
+        "排队后台升级恢复",
+    )
 }
 
 pub fn record_operator_stop() -> Result<(), String> {
@@ -210,10 +219,19 @@ pub fn admit(home: &Path) -> Result<bool, String> {
     if present(&journal.join("operator-stop"))? {
         return Ok(false);
     }
+    if journal.join("private-state.json").is_file() {
+        return live_start_permit(&journal);
+    }
     let record = read_journal(&journal)?;
-    if install_intent::verify_start(home, &journal, record.as_ref()).is_err() { return Ok(false); }
-    let Some(record) = record else { return Ok(true); };
-    if record["running"] != true { return Ok(false); }
+    if install_intent::verify_start(home, &journal, record.as_ref()).is_err() {
+        return Ok(false);
+    }
+    let Some(record) = record else {
+        return Ok(true);
+    };
+    if record["running"] != true {
+        return Ok(false);
+    }
     Ok(match record["phase"].as_str() {
         Some("committed" | "recovered") => true,
         Some("protected" | "restored" | "stopping") => live_start_permit(&journal)?,
@@ -223,27 +241,47 @@ pub fn admit(home: &Path) -> Result<bool, String> {
 
 // A permit file may survive SIGKILL. Its close-on-exec lock cannot: only the
 // synchronous caller authorizing this start holds it, not the systemctl child.
-fn live_start_permit(journal: &Path) -> Result<bool, String> {
+pub(crate) fn live_start_permit(journal: &Path) -> Result<bool, String> {
     let file = match File::open(start_permit(journal)?) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
-    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 { return Ok(false); }
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        return Ok(false);
+    }
     let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock { Ok(true) } else { Err(error.to_string()) }
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(true)
+    } else {
+        Err(error.to_string())
+    }
 }
 
 fn authorized_start(journal: &Path) -> Result<(), String> {
-    let home = journal.parent().and_then(Path::parent).ok_or("升级日志目录缺少数据根")?;
+    with_start_permit(journal, || systemctl("start"))
+}
+pub(crate) fn with_start_permit(
+    journal: &Path,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let home = journal
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("升级日志目录缺少数据根")?;
     install_intent::verify_start(home, journal, read_journal(journal)?.as_ref())?;
-    if present(&journal.join("operator-stop"))? { return Err("升级期间已请求停服，不会自动启动".into()); }
+    if present(&journal.join("operator-stop"))? {
+        return Err("升级期间已请求停服，不会自动启动".into());
+    }
     let permit = start_permit(journal)?;
     let lease = File::create(&permit).map_err(|e| e.to_string())?;
     if unsafe { flock(lease.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-        return Err(format!("无法取得本次启动许可：{}", io::Error::last_os_error()));
+        return Err(format!(
+            "无法取得本次启动许可：{}",
+            io::Error::last_os_error()
+        ));
     }
-    let result = systemctl("start");
+    let result = launch();
     let _ = fs::remove_file(permit);
     result
 }
@@ -257,11 +295,18 @@ pub struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    pub fn root(&self) -> &Path { &self.dir }
+    pub fn root(&self) -> &Path {
+        &self.dir
+    }
 
-    pub fn bind_install(&mut self, release: Option<&channel::ReleaseBundle>, expected: Option<&Value>) -> Result<(), String> {
+    pub fn bind_install(
+        &mut self,
+        release: Option<&channel::ReleaseBundle>,
+        expected: Option<&Value>,
+    ) -> Result<(), String> {
         self.intent = Value::Null;
-        self.intent = install_intent::capture(&self.guard.home, &self.dir.join("repo"), release, expected)?;
+        self.intent =
+            install_intent::capture(&self.guard.home, &self.dir.join("repo"), release, expected)?;
         Ok(())
     }
 }
@@ -271,7 +316,8 @@ impl Drop for Candidate<'_> {
         // Never remove a committed candidate (used by the live Profile/unit) or a
         // candidate an interrupted transaction may still need for recovery.
         if !self.guard.journal.exists()
-            && fs::read_link(self.guard.home.join("repo")).ok().as_deref() != Some(self.dir.join("repo").as_path())
+            && fs::read_link(self.guard.home.join("repo")).ok().as_deref()
+                != Some(self.dir.join("repo").as_path())
         {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -1421,7 +1467,7 @@ fn has_field(output: &str, field: &str) -> bool {
     output.lines().any(|line| line == field)
 }
 
-fn systemctl(action: &str) -> Result<(), String> {
+pub(crate) fn systemctl(action: &str) -> Result<(), String> {
     let mut command = Command::new("systemctl");
     command.args(["--user", action]);
     if action != "daemon-reload" {

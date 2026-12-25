@@ -366,6 +366,11 @@ fn a02_a03_a04_a05_prepare_drift_offline_switch_and_rollback() {
 
     // A08: Simulate new user session data written after upgrade, then execute explicit rollback.
     fs::write(home.join("sessions/s1/log.jsonl"), "{\"msg\":\"initial\"}\n{\"msg\":\"new_work\"}\n").unwrap();
+    // 停服后归档的 Profile 不允许在回滚前被改写。
+    let changed = rollback_dir(&home, &gen1).join("profile/after-save.yml");
+    fs::write(&changed, "changed").unwrap();
+    assert!(execute_rollback(&home, None, true).unwrap_err().contains("停机快照"));
+    fs::remove_file(changed).unwrap();
     let rb = execute_rollback(&home, None, true).unwrap();
     assert_eq!(rb.status, "committed");
     assert_eq!(rb.effective_generation_id.as_deref(), Some(gen1.as_str()));
@@ -680,53 +685,555 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
     let (old, _) = seed_active_generation(&home, &rt, version, &node, &pnpm, "147", "old");
     seed_fake_repo(&repo, version, "new");
     fs::create_dir_all(repo.join("deploy/bin")).unwrap();
-    for file in ["deploy/install.sh", "deploy/upgrade.sh", "deploy/bin/doctor.sh"] {
+    for file in [
+        "deploy/install.sh",
+        "deploy/upgrade.sh",
+        "deploy/bin/doctor.sh",
+    ] {
         fs::write(repo.join(file), "exit 1").unwrap();
     }
     for args in [
-        &["init", "-q", "-b", "main"][..], &["add", "."],
-        &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "new"],
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "new",
+        ],
     ] {
-        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
     }
     let sha = crate::channel::read_git_commit(&repo, "HEAD").unwrap();
     let state = crate::channel::ChannelState {
-        channel: "dev".into(), repo_url: repo.display().to_string(),
-        current_version: Some("old-tag".into()), current_commit: Some("old-commit".into()),
+        channel: "dev".into(),
+        repo_url: repo.display().to_string(),
+        current_version: Some("old-tag".into()),
+        current_commit: Some("old-commit".into()),
         ..Default::default()
     };
     crate::channel::save_state(&home, &state).unwrap();
-    let args = ["--home", home.to_str().unwrap(), "--dry-run", "--sync", "--channel", "dev", "--no-systemd"];
+    let args = [
+        "--home",
+        home.to_str().unwrap(),
+        "--dry-run",
+        "--sync",
+        "--channel",
+        "dev",
+        "--no-systemd",
+    ];
     assert_eq!(crate::run_upgrade(None, &args.map(Into::into)).unwrap(), 0);
     assert!(!home.join("staging").exists());
-    let source = |reference| super::source::Source::remote(&home, None, None, reference, None).unwrap();
+    let source =
+        |reference| super::source::Source::configured(&home, None, None, reference, None).unwrap();
     assert_eq!(source(None).inspect().unwrap().commit(), Some(sha.as_str()));
     assert!(source(Some("missing-ref".into())).checkout().is_err());
-    let args = ["--home", home.to_str().unwrap(), "--prepare", "--channel", "dev",
-        "--repo-url", repo.to_str().unwrap(), "--ref", &sha[..12], "--no-upgrade-dsh"].map(Into::into);
+    let args = [
+        "--home",
+        home.to_str().unwrap(),
+        "--prepare",
+        "--channel",
+        "dev",
+        "--repo-url",
+        repo.to_str().unwrap(),
+        "--ref",
+        &sha[..12],
+        "--no-upgrade-dsh",
+    ]
+    .map(Into::into);
     assert_eq!(crate::run_upgrade(None, &args).unwrap(), 0);
-    let dir = fs::read_dir(home.join("staging")).unwrap().next().unwrap().unwrap().path();
+    let dir = fs::read_dir(home.join("staging"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let plan: Value = serde_json::from_slice(&fs::read(dir.join("plan.json")).unwrap()).unwrap();
     assert_eq!(plan["assistant"]["commit"], sha);
     assert_eq!(plan["assistant"]["kind"], "git");
     assert_eq!(plan["runtimeReused"], true);
     let artifact = release_dir(&home, plan["targetArtifactId"].as_str().unwrap());
-    assert!(fs::read_to_string(artifact.join("deploy/gen-preset.mjs")).unwrap().contains("// new"));
-    assert_eq!(ActivePointer::load(&home).unwrap().unwrap().generation_id, old);
-    assert_eq!(crate::channel::load_state(&home).current_commit, state.current_commit);
-    let result = execute_plan_switch(&home, plan["planId"].as_str().unwrap(), &SwitchOptions {
-        no_systemd: true, was_running: false, allow_unknown_compat: false,
-    }).unwrap();
+    assert!(fs::read_to_string(artifact.join("deploy/gen-preset.mjs"))
+        .unwrap()
+        .contains("// new"));
+    assert_eq!(
+        ActivePointer::load(&home).unwrap().unwrap().generation_id,
+        old
+    );
+    assert_eq!(
+        crate::channel::load_state(&home).current_commit,
+        state.current_commit
+    );
+    let result = execute_plan_switch(
+        &home,
+        plan["planId"].as_str().unwrap(),
+        &SwitchOptions {
+            no_systemd: true,
+            was_running: false,
+            allow_unknown_compat: false,
+        },
+    )
+    .unwrap();
     assert_eq!(result.status, "committed");
     let updated = crate::channel::load_state(&home);
     assert_eq!(updated.current_commit.as_deref(), Some(sha.as_str()));
     assert_eq!(updated.current_version, None);
     let default_args = ["--home", home.to_str().unwrap(), "--prepare"].map(Into::into);
-    assert!(crate::run_upgrade(None, &default_args).unwrap_err().contains("已生效"));
-    assert_eq!(source(Some(sha.clone())).inspect().unwrap().commit(), Some(sha.as_str()));
+    assert_eq!(crate::run_upgrade(None, &default_args).unwrap(), 0);
+    assert_eq!(fs::read_link(home.join("repo")).unwrap(), artifact);
+    fs::write(repo.join("marker"), "C").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "marker"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "C"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let sync = [
+        "--home",
+        home.to_str().unwrap(),
+        "--maintenance",
+        "--sync",
+        "--no-systemd",
+    ]
+    .map(Into::into);
+    assert_eq!(crate::run_upgrade(None, &sync).unwrap(), 0);
+    assert_eq!(fs::read_to_string(home.join("repo/marker")).unwrap(), "C");
+    assert_eq!(
+        execute_rollback(&home, None, true).unwrap().status,
+        "committed"
+    );
+    assert_eq!(fs::read_link(home.join("repo")).unwrap(), artifact);
+    assert_eq!(
+        source(Some(sha.clone())).inspect().unwrap().commit(),
+        Some(sha.as_str())
+    );
     assert!(source(Some("000000000000".into())).inspect().is_err());
     assert!(dir.join("plan.json").is_file());
     assert!(resolve_managed_runtime(&home, None).is_ok());
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn repo_repair_only_replaces_managed_links_and_recovers_after_commit() {
+    use super::{model::read_json_file, repo};
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("repo-recovery");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    let (rt, _) = seed_verified_runtime(&home, "0.4.0-alpha.1", &node, &pnpm, "147");
+    let (gen, _) =
+        seed_active_generation(&home, &rt, "0.4.0-alpha.1", &node, &pnpm, "147", "current");
+    let link = home.join("repo");
+    let old = home.join("assistant-releases/previous/repo");
+    fs::create_dir_all(old.join("deploy/bin")).unwrap();
+    for f in [
+        "deploy/install.sh",
+        "deploy/upgrade.sh",
+        "deploy/bin/doctor.sh",
+    ] {
+        fs::write(old.join(f), "old").unwrap();
+    }
+    symlink("assistant-releases/previous/repo", &link).unwrap();
+    let txn = home.join("run/upgrade-transaction/private-state.json");
+    atomic_write_json(&txn,&json!({"phase":"validating","transactionId":"txn-init","maintenance":true,"toGenerationId":gen,"repoBefore":repo::snapshot(&home).unwrap()}),0o600).unwrap();
+    assert_eq!(recover_transaction(&home).unwrap().status, "committed");
+    assert_eq!(recover_transaction(&home).unwrap().status, "clean");
+    assert_eq!(fs::read_link(&link).unwrap(), release_dir(&home, "current"));
+    assert_eq!(
+        read_json_file(&home.join("run/upgrade-result.json")).unwrap()["effectiveGenerationId"],
+        gen
+    );
+    fs::remove_file(&link).unwrap();
+    symlink(root.join("external"), &link).unwrap();
+    assert!(repo::repair(&home).is_err());
+    assert_eq!(fs::read_link(&link).unwrap(), root.join("external"));
+    fs::remove_file(&link).unwrap();
+    repo::repair(&home).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), release_dir(&home, "current"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn offline_native_legacy_adoption_preserves_data_and_extras() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("adopt");
+    let home = root.join("home");
+    let src = root.join("legacy");
+    let profile = profile_dir(&home);
+    let version = "0.4.0-alpha.1";
+    fs::create_dir_all(&home).unwrap();
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    seed_verified_runtime(&home, version, &node, &pnpm, "147");
+    seed_fake_repo(&src, version, "A");
+    fs::create_dir_all(src.join("deploy/bin")).unwrap();
+    for f in [
+        "deploy/install.sh",
+        "deploy/upgrade.sh",
+        "deploy/bin/doctor.sh",
+    ] {
+        fs::write(src.join(f), "exit 1").unwrap();
+    }
+    let modules = profile.join("node_modules");
+    fs::create_dir_all(modules.join("@junjiangao")).unwrap();
+    for pkg in [
+        "assistant-core-bundle",
+        "assistant-startup",
+        "assistant-native-im",
+        "assistant-runtime",
+        "assistant-memory",
+        "assistant-roles",
+    ] {
+        let path = src.join("packages").join(pkg);
+        if !path.exists() {
+            atomic_write_json(&path.join("package.json"), &json!({"name":pkg}), 0o600).unwrap();
+        }
+        symlink(&path, modules.join("@junjiangao").join(pkg)).unwrap();
+    }
+    atomic_write_json(
+        &modules.join("@deepseek-ai/dsh-im-bundle/package.json"),
+        &json!({"version":version}),
+        0o600,
+    )
+    .unwrap();
+    atomic_write_json(&profile.join("package.json"),&json!({"dependencies":{
+        "@deepseek-ai/dsh-im-bundle":version,
+        "@junjiangao/assistant-core-bundle":format!("file:{}/packages/assistant-core-bundle",src.display()),
+        "@junjiangao/assistant-extra":"1.0.0"
+    },"dsh":{"profile":{"bundles":["@junjiangao/assistant-extra"]}}}),0o600).unwrap();
+    fs::write(home.join("note"), "existing").unwrap();
+    let (_, evidence) = super::adopt::inspect(&home).unwrap();
+    let mut outcome = prepare_upgrade(&PrepareRequest {
+        home: home.clone(),
+        source_repo: src,
+        source_kind: "local".into(),
+        commit: None,
+        tag: None,
+        repo_url: None,
+        tarball_sha256: None,
+        dirty: false,
+        bundle: "core".into(),
+        no_upgrade_dsh: true,
+        compatibility_evidence: None,
+        explicit_node: Some(node),
+        explicit_pnpm: Some(pnpm),
+        plan_ttl_secs: None,
+    })
+    .unwrap();
+    outcome.plan["adoption"] = json!(true);
+    outcome.plan["legacy"] = evidence;
+    atomic_write_json(&outcome.plan_path, &outcome.plan, 0o600).unwrap();
+    let result = execute_plan_switch(
+        &home,
+        &outcome.plan_id,
+        &SwitchOptions {
+            no_systemd: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.status, "committed", "{}", result.summary);
+    assert_eq!(fs::read_to_string(home.join("note")).unwrap(), "existing");
+    assert!(home.join("repo").is_symlink());
+    let data = super::model::read_json_file(&profile.join("package.json")).unwrap();
+    assert_eq!(data["dependencies"]["@junjiangao/assistant-extra"], "1.0.0");
+    let record =
+        super::model::read_json_file(&rollback_dir(&home, "initial-legacy").join("adoption.json"))
+            .unwrap();
+    assert!(Path::new(record["backup"].as_str().unwrap()).is_file());
+    fs::remove_dir_all(root).unwrap();
+}
+
+// 用独立测试进程隔离 PATH 与用户单元目录，不能访问真实用户管理器。
+#[test]
+fn running_upgrade_and_doctor_failure_restore_service() {
+    use std::process::Command;
+    let Ok(dir) = std::env::var("ASSISTANT_TEST_SERVICE_ROOT") else {
+        let root = temp_dir("service");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "private_runtime::tests::running_upgrade_and_doctor_failure_restore_service",
+                "--nocapture",
+            ])
+            .env("ASSISTANT_TEST_SERVICE_ROOT", &root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env_remove("DSH_BIN")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    };
+    let root = PathBuf::from(dir);
+    let home = root.join("home");
+    if std::env::var_os("TEST_LAUNCH").is_some() {
+        super::resolver::run_command(&["--home".into(), home.into_os_string()]).unwrap();
+        return;
+    }
+    fs::create_dir_all(&home).unwrap();
+    let version = "0.4.0-alpha.1";
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    let (rt, entry) = seed_verified_runtime(&home, version, &node, &pnpm, "147");
+    seed_active_generation(&home, &rt, version, &node, &pnpm, "147", "a");
+    let cli = std::env::current_exe().unwrap();
+    fs::write(root.join("cli"), cli.as_os_str().as_encoded_bytes()).unwrap();
+    fs::write(&entry,r#"#!/bin/sh
+echo 202 > "$DSH_HOME/run/host.pid"
+echo "{\"ts\":$(date +%s%3N),\"pid\":202,\"runtime\":{\"generationId\":\"$DSH_ASSISTANT_GENERATION_ID\",\"runtimeId\":\"$DSH_ASSISTANT_RUNTIME_ID\",\"dshVersion\":\"0.4.0-alpha.1\",\"dshEntry\":\"$0\",\"plugins\":[{\"name\":\"assistant-startup\",\"status\":\"loaded\"}]}}" > "$DSH_HOME/run/heartbeat.json"
+"#).unwrap();
+    fs::write(home.join("run/host.pid"), "101").unwrap();
+    let ctl = root.join("systemctl");
+    fs::write(&ctl,r#"#!/bin/sh
+set -eu
+h="$HOME/home"
+p="$h/run/host.pid"
+cli=$(cat "$HOME/cli")
+case "$2" in
+show)
+  case "$5" in
+    Environment) echo "ASSISTANT_HOME=$h";;
+    ActiveState) if test -f "$p"; then echo active; else echo inactive; fi;;
+    MainPID) if test -f "$p"; then cat "$p"; else echo 0; fi;;
+    ExecStart) echo "$cli run --home $h";;
+    *) exit 2;;
+  esac;;
+stop) echo stop >> "$HOME/actions"; if test -f "$p"; then unlink "$p"; fi;;
+start) echo start >> "$HOME/actions"; TEST_LAUNCH=1 "$cli" --exact private_runtime::tests::running_upgrade_and_doctor_failure_restore_service;;
+daemon-reload) :;;
+*) exit 3;;
+esac
+"#).unwrap();
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, doctor, status) in [("b", "exit 0", "committed"), ("c", "exit 1", "rolled_back")] {
+        let src = root.join(name);
+        seed_fake_repo(&src, version, name);
+        fs::create_dir_all(src.join("deploy/bin")).unwrap();
+        fs::write(src.join("deploy/bin/doctor.sh"), doctor).unwrap();
+        fs::write(src.join("deploy/bin/identity-snapshot.sh"), "exit 0").unwrap();
+        let outcome = prepare_upgrade(&PrepareRequest {
+            home: home.clone(),
+            source_repo: src,
+            source_kind: "local".into(),
+            commit: None,
+            tag: None,
+            repo_url: None,
+            tarball_sha256: None,
+            dirty: false,
+            bundle: "full".into(),
+            no_upgrade_dsh: true,
+            compatibility_evidence: None,
+            explicit_node: Some(node.clone()),
+            explicit_pnpm: Some(pnpm.clone()),
+            plan_ttl_secs: None,
+        })
+        .unwrap();
+        let result =
+            execute_plan_switch(&home, &outcome.plan_id, &SwitchOptions::default()).unwrap();
+        assert_eq!(result.status, status, "{}", result.summary);
+        let active = ActivePointer::load(&home).unwrap().unwrap();
+        assert!(!active.pending_first_start_verification);
+        let heartbeat = super::model::read_json_file(&home.join("run/heartbeat.json")).unwrap();
+        assert_eq!(heartbeat["runtime"]["generationId"], active.generation_id);
+        assert_eq!(
+            fs::read_to_string(home.join("repo/deploy/bin/doctor.sh")).unwrap(),
+            "exit 0"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("actions")).unwrap(),
+        "stop\nstart\nstop\nstart\nstop\nstart\n"
+    );
+}
+
+#[test]
+fn first_install_and_managed_restore_bind_the_new_home() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    let Ok(dir) = std::env::var("ASSISTANT_TEST_BOOTSTRAP_ROOT") else {
+        let root = temp_dir("bootstrap");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "private_runtime::tests::first_install_and_managed_restore_bind_the_new_home",
+                "--nocapture",
+            ])
+            .env("ASSISTANT_TEST_BOOTSTRAP_ROOT", &root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env_remove("DSH_BIN")
+            .env_remove("DSH_ASSISTANT_REPO")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    };
+    let root = PathBuf::from(dir);
+    let version = "0.4.0-alpha.1";
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    symlink(&node, root.join("node")).unwrap();
+    symlink(&pnpm, root.join("pnpm")).unwrap();
+    let src = root.join("source");
+    seed_fake_repo(&src, version, "initial");
+    fs::create_dir_all(src.join("deploy/bin")).unwrap();
+    fs::write(
+        src.join("deploy/install.sh"),
+        "test \"$DSH_ASSISTANT_BOOTSTRAP_ONLY\" = 1",
+    )
+    .unwrap();
+    fs::write(src.join("deploy/upgrade.sh"), "exit 1").unwrap();
+    fs::write(src.join("deploy/bin/doctor.sh"), "exit 0").unwrap();
+    let backup = root.join("data.tar.gz");
+    for mode in ["install", "restore"] {
+        let home = root.join(mode);
+        fs::create_dir_all(&home).unwrap();
+        seed_verified_runtime(&home, version, &node, &pnpm, "147");
+        let mut args = vec![
+            "--repo",
+            src.to_str().unwrap(),
+            mode,
+            "--home",
+            home.to_str().unwrap(),
+            "--no-systemd",
+        ];
+        if mode == "restore" {
+            args.extend(["--input", backup.to_str().unwrap()])
+        }
+        assert_eq!(
+            crate::run(args.into_iter().map(Into::into).collect()).unwrap(),
+            0
+        );
+        let r = resolve_managed_runtime(&home, None).unwrap();
+        assert_eq!(
+            home.join("repo").canonicalize().unwrap(),
+            r.artifact_dir.unwrap()
+        );
+        let pkg = fs::read_to_string(profile_dir(&home).join("package.json")).unwrap();
+        assert!(pkg.contains(home.to_str().unwrap()));
+        if mode == "install" {
+            let state = crate::channel::load_state(&home);
+            assert_eq!(state.channel, "local");
+            assert_eq!(state.local_repo.as_ref(), Some(&src));
+            let select = |args: &[&str]| {
+                let mut v = vec!["--home".into(), home.clone().into_os_string(), "set".into()];
+                v.extend(args.iter().map(Into::into));
+                crate::channel::run_channel(None, &v)
+            };
+            let configured = || super::source::Source::configured(&home, None, None, None, None);
+            assert!(select(&["local", home.join("repo").to_str().unwrap()]).is_err());
+            select(&["dev"]).unwrap();
+            assert!(matches!(
+                configured().unwrap(),
+                super::source::Source::Git { .. }
+            ));
+            select(&["stable"]).unwrap();
+            assert!(matches!(
+                configured().unwrap(),
+                super::source::Source::Release { .. }
+            ));
+            select(&["local"]).unwrap();
+            assert_eq!(configured().unwrap().inspect().unwrap().pin, version);
+            assert!(super::source::Source::configured(
+                &home,
+                Some("local"),
+                None,
+                Some("main".into()),
+                None
+            )
+            .is_err());
+            let original = super::hash::source_digest(&src).unwrap();
+            fs::create_dir_all(src.join("target")).unwrap();
+            fs::write(src.join("target/build"), "ignored").unwrap();
+            assert_eq!(original, super::hash::source_digest(&src).unwrap());
+            fs::rename(&src, root.join("moved")).unwrap();
+            assert!(configured().is_err());
+            fs::rename(root.join("moved"), &src).unwrap();
+            fs::write(src.join("local-change"), "new").unwrap();
+            let args = [
+                "--home",
+                home.to_str().unwrap(),
+                "--prepare",
+                "--no-systemd",
+            ]
+            .map(Into::into);
+            crate::run_upgrade(None, &args).unwrap();
+            let plan = fs::read_dir(home.join("staging"))
+                .unwrap()
+                .filter_map(|entry| {
+                    super::model::read_json_file(&entry.ok()?.path().join("plan.json")).ok()
+                })
+                .find(|v| v["status"] == "prepared")
+                .unwrap();
+            assert_eq!(plan["assistant"]["kind"], "local");
+            assert_eq!(plan["assistant"]["localRepo"], json!(src));
+            let id = plan["planId"].as_str().unwrap();
+            verify_plan_binding(&home, id).unwrap();
+            let other = root.join("other");
+            seed_fake_repo(&other, version, "other");
+            for name in [
+                "deploy/install.sh",
+                "deploy/upgrade.sh",
+                "deploy/bin/doctor.sh",
+            ] {
+                fs::create_dir_all(other.join(name).parent().unwrap()).unwrap();
+                fs::copy(src.join(name), other.join(name)).unwrap();
+            }
+            select(&["local", other.to_str().unwrap()]).unwrap();
+            assert!(verify_plan_binding(&home, id).unwrap_err().contains("通道"));
+            select(&["local", src.to_str().unwrap()]).unwrap();
+            fs::write(home.join("data"), "kept").unwrap();
+            crate::backup::run(&[
+                "--home".into(),
+                home.into_os_string(),
+                "--output".into(),
+                backup.clone().into_os_string(),
+            ])
+            .unwrap();
+        } else {
+            assert_eq!(fs::read_to_string(home.join("data")).unwrap(), "kept");
+        }
+    }
 }

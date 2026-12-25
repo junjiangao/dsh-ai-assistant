@@ -22,7 +22,7 @@ pub struct Checkout {
 }
 
 impl Source {
-    pub fn remote(
+    pub fn configured(
         home: &Path,
         channel: Option<&str>,
         url: Option<String>,
@@ -34,6 +34,25 @@ impl Source {
             return Err(format!(
                 "当前助手已锁定在 {pin}，请使用 --to 指定版本或先解除锁定"
             ));
+        }
+        if channel == Some("local") && (tag.is_some() || reference.is_some() || url.is_some()) {
+            return Err("local 不能与 --to、--repo-url 或 --ref 同用".into());
+        }
+        if channel.unwrap_or(&state.channel) == "local"
+            && tag.is_none()
+            && reference.is_none()
+            && url.is_none()
+        {
+            let path = state
+                .local_repo
+                .as_deref()
+                .filter(|p| p.is_absolute())
+                .ok_or("未绑定本地源码，请先执行 channel set local <源码目录>")?;
+            let root = channel::local_root(home, path)?;
+            if root != path {
+                return Err("本地源码路径已重定向，请重新绑定".into());
+            }
+            return Ok(Self::Local(root));
         }
         let env = |key| std::env::var(key).ok().filter(|s| !s.is_empty());
         let url = url
@@ -57,7 +76,16 @@ impl Source {
 
     pub fn inspect(&self) -> Result<Target, String> {
         match self {
-            Self::Local(root) => Target::git(root, "HEAD", true),
+            Self::Local(root) => {
+                let script = std::fs::read_to_string(root.join("deploy/gen-preset.mjs"))
+                    .map_err(|e| e.to_string())?;
+                let pin = channel::extract_baseline(&script).ok_or("本地源码缺少 DSH 基线")?;
+                Ok(Target::source(
+                    crate::upgrade_transaction::app_commit(root).unwrap_or_default(),
+                    pin,
+                    true,
+                ))
+            }
             Self::Git { url, reference } => {
                 let (commit, pin) = channel::read_remote_git_target(url, reference)?;
                 Ok(Target::source(commit, pin, false))
@@ -114,7 +142,7 @@ impl Source {
     }
 }
 
-pub fn report(current: &ResolvedInstance, target: &Target, running: bool) {
+pub fn report(current: &ResolvedInstance, target: &Target, running: bool) -> Result<(), String> {
     let assistant = &current.manifest["assistant"];
     let active = assistant["commit"]
         .as_str()
@@ -133,5 +161,8 @@ pub fn report(current: &ResolvedInstance, target: &Target, running: bool) {
         probe: &probe,
         active: active.as_deref(),
     }
-    .report();
+    .report_with_config(Some(&super::prepare::compute_user_config_fingerprint(
+        &current.home,
+    )?));
+    Ok(())
 }

@@ -121,20 +121,7 @@ pub fn compute_user_config_fingerprint(home: &Path) -> Result<String, String> {
     };
     let extra_plugins = if pkg_json.is_file() {
         let v = read_json_file(&pkg_json)?;
-        let mut extras: Vec<String> = v["dependencies"]
-            .as_object()
-            .map(|deps| {
-                deps.iter()
-                    .filter(|(k, _)| {
-                        !k.starts_with("@junjiangao/assistant-")
-                            && !k.starts_with("@deepseek-ai/dsh-")
-                    })
-                    .map(|(k, val)| format!("{k}={}", val.as_str().unwrap_or("")))
-                    .collect()
-            })
-            .unwrap_or_default();
-        extras.sort();
-        extras.join(",")
+        serde_json::to_string(&v).map_err(|e| e.to_string())?
     } else {
         String::new()
     };
@@ -177,7 +164,9 @@ pub(crate) fn validate_compatibility_evidence(
     from_dsh: Option<&str>,
     to_dsh: &str,
 ) -> Result<(), String> {
-    let Some(evidence) = evidence else { return Ok(()); };
+    let Some(evidence) = evidence else {
+        return Ok(());
+    };
     let expected_from = from_dsh.map_or(Value::Null, |version| json!(version));
     if !evidence.is_object()
         || evidence.get("fromDsh") != Some(&expected_from)
@@ -204,6 +193,18 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
             .map_err(|e| format!("无法解析实例根 {}：{e}", req.home.display()))?
     };
 
+    if !matches!(req.bundle.as_str(), "core" | "full") {
+        return Err("无效的助手组合".into());
+    }
+    if req
+        .source_repo
+        .canonicalize()
+        .is_ok_and(|p| home.starts_with(&p))
+    {
+        return Err("数据根不得位于源码目录内".into());
+    }
+    let initial_config = compute_user_config_fingerprint(&home)?;
+    let initial_channel = channel::load_state(&home);
     let space_budget = check_space_budget(&home, default_required_space_bytes())?;
     let toolchain = probe_toolchain(req.explicit_node.as_deref(), req.explicit_pnpm.as_deref())?;
 
@@ -216,10 +217,9 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
 
     // Determine current active generation & DSH version if managed.
     let current_resolved = super::resolver::is_managed_instance(&home)
-        .then(|| resolve_managed_runtime(&home, None)).transpose()?;
-    let from_generation_id = current_resolved
-        .as_ref()
-        .map(|r| r.generation_id.clone());
+        .then(|| resolve_managed_runtime(&home, None))
+        .transpose()?;
+    let from_generation_id = current_resolved.as_ref().map(|r| r.generation_id.clone());
     let from_dsh = current_resolved
         .as_ref()
         .map(|r| r.runtime.version.clone())
@@ -252,23 +252,36 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
 
     // Materialize immutable assistant artifact under `releases/<artifactId>/`.
     let (artifact_id, artifact_dir, profile_inputs_digest, reproducible) =
-        materialize_artifact(&home, req, &target_dsh)?;
+        materialize_artifact(&home, req, &target_dsh, &toolchain.pnpm)?;
 
     // Reuse or install private DSH runtime under `runtimes/<runtimeId>/`.
     let (runtime, runtime_reused) =
         if let Some(existing) = find_reusable_runtime(&home, &target_dsh, &toolchain) {
             (existing, true)
         } else {
-            let installed = install_private_runtime(
-                &home,
-                &target_dsh,
-                &toolchain,
-                Some(&req.source_repo),
-                None,
-            )?;
+            let installed =
+                install_private_runtime(&home, &target_dsh, &toolchain, Some(&artifact_dir), None)?;
             (installed, false)
         };
 
+    if runtime_reused
+        && artifact_dir
+            .join("packages/assistant-core-bundle/generated/preset-standard.patch.yml")
+            .is_file()
+    {
+        let check = Command::new(&toolchain.node)
+            .arg(artifact_dir.join("deploy/gen-preset.mjs"))
+            .args(["--check", "--runtime-root"])
+            .arg(&runtime.dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !check.status.success() {
+            return Err(format!(
+                "目标制品预设与复用宿主不兼容：{}",
+                String::from_utf8_lossy(&check.stderr)
+            ));
+        }
+    }
     // Create staging/<planId>/ and prepare an isolated movable Profile.
     let created_at = now_secs()?;
     let expires_at = created_at + req.plan_ttl_secs.unwrap_or(DEFAULT_PLAN_TTL_SECS);
@@ -277,16 +290,22 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         home.display(),
         artifact_id,
         runtime.runtime_id,
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?.as_nanos(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos(),
         std::process::id()
     );
     let plan_id = format!("plan-{}-{}", created_at, &sha256_str(&plan_seed)[..10]);
     let p_dir = plan_dir(&home, &plan_id);
     let staged_profile = p_dir.join("profile");
     let verify_home = p_dir.join("verify-home");
-    fs::create_dir_all(&staged_profile)
-        .map_err(|e| format!("无法创建候选 Profile 目录 {}：{e}", staged_profile.display()))?;
+    fs::create_dir_all(&staged_profile).map_err(|e| {
+        format!(
+            "无法创建候选 Profile 目录 {}：{e}",
+            staged_profile.display()
+        )
+    })?;
     fs::create_dir_all(&verify_home)
         .map_err(|e| format!("无法创建隔离验证目录 {}：{e}", verify_home.display()))?;
 
@@ -303,6 +322,9 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
     verify_profile_movability(&staged_profile, &p_dir)?;
 
     let user_config_fingerprint = compute_user_config_fingerprint(&home)?;
+    if user_config_fingerprint != initial_config {
+        return Err("准备期间用户配置发生变化，请重新准备".into());
+    }
     let extra_plugins_digest = sha256_str(&extra_plugins.join(","));
     let target_generation_id = compute_generation_id(
         &artifact_id,
@@ -317,7 +339,9 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
     // 重复准备同一代不能改写已被 active.json 绑定的清单。
     if from_generation_id.as_deref() == Some(&target_generation_id) {
         let _ = fs::remove_dir_all(&p_dir);
-        return Err(format!("目标代 {target_generation_id} 已生效，无需重复切换"));
+        return Err(format!(
+            "目标代 {target_generation_id} 已生效，无需重复切换"
+        ));
     }
 
     let compatibility = evaluate_compatibility(
@@ -342,6 +366,8 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         "buildPolicy": "pinned-private-runtime",
         "assistant": {
             "kind": req.source_kind,
+            "localRepo": (req.source_kind == "local").then_some(&req.source_repo),
+            "dirty": req.dirty,
             "tag": req.tag,
             "commit": req.commit,
             "repoUrl": req.repo_url,
@@ -383,10 +409,18 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         },
     });
     let manifest_path = generation_manifest_path(&home, &target_generation_id);
+    if super::model::rollback_dir(&home, &target_generation_id)
+        .join("profile")
+        .exists()
+    {
+        return Err(format!(
+            "目标代已有回滚材料，请使用 upgrade --rollback --to-generation {target_generation_id}"
+        ));
+    }
     atomic_write_json(&manifest_path, &manifest, 0o644)?;
     let manifest_digest = sha256_file(&manifest_path)?;
 
-    let pinned_state = channel::load_state(&home).pinned;
+    let pinned_state = initial_channel.pinned;
     let plan = json!({
         "schemaVersion": SCHEMA_VERSION,
         "planId": plan_id,
@@ -404,6 +438,9 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         "profileInputsDigest": profile_inputs_digest,
         "userConfigFingerprint": user_config_fingerprint,
         "channelPinned": pinned_state,
+        "channel":initial_channel.channel,
+        "localRepo":initial_channel.local_repo,
+        "protocol": CLI_PROTOCOL_VERSION,
         "envConstraints": {
             "os": toolchain.os,
             "arch": toolchain.arch,
@@ -446,10 +483,13 @@ fn materialize_artifact(
     home: &Path,
     req: &PrepareRequest,
     dsh_baseline: &str,
+    pnpm: &Path,
 ) -> Result<(String, PathBuf, String, bool), String> {
-    let content_digest = sha256_dir(&req.source_repo, true)?;
+    let content_digest = super::hash::source_digest(&req.source_repo)?;
     let profile_inputs_digest = compute_profile_inputs_digest(&req.source_repo)?;
-    let reproducible = req.source_kind == "release" || (req.source_kind == "git" && !req.dirty) || (!req.dirty && req.commit.is_some());
+    let reproducible = req.source_kind == "release"
+        || (req.source_kind == "git" && !req.dirty)
+        || (!req.dirty && req.commit.is_some());
 
     let artifact_id = match req.source_kind.as_str() {
         "release" => compute_release_artifact_id(
@@ -474,17 +514,37 @@ fn materialize_artifact(
     let target_dir = release_dir(home, &artifact_id);
     if !target_dir.join("artifact.json").is_file() {
         let releases_root = target_dir.parent().ok_or("无效的 releases 路径")?;
-        fs::create_dir_all(releases_root)
-            .map_err(|e| format!("无法创建 releases 目录：{e}"))?;
+        fs::create_dir_all(releases_root).map_err(|e| format!("无法创建 releases 目录：{e}"))?;
         let tmp = releases_root.join(format!(".artifact-{}-{}", std::process::id(), now_secs()?));
         if tmp.exists() {
             let _ = fs::remove_dir_all(&tmp);
         }
+        if tmp.starts_with(&req.source_repo) {
+            return Err("实例目录不能位于候选源码目录内部".into());
+        }
         copy_tree_filtered(&req.source_repo, &tmp)?;
+        // 远端 Git 与 Release 不携带 node_modules，预设校验依赖 js-yaml。
+        if tmp.join("pnpm-lock.yaml").is_file() && tmp.join("package.json").is_file() {
+            let result = Command::new(pnpm)
+                .current_dir(&tmp)
+                .args(["install", "--frozen-lockfile", "--ignore-scripts"])
+                .env("npm_config_manage_package_manager_versions", "false")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(format!(
+                    "候选部署脚本依赖安装失败：{}",
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+        }
         let record = json!({
             "schemaVersion": SCHEMA_VERSION,
             "artifactId": artifact_id,
             "kind": req.source_kind,
+            "localRepo": (req.source_kind == "local").then_some(&req.source_repo),
+            "dirty": req.dirty,
             "tag": req.tag,
             "commit": req.commit,
             "repoUrl": req.repo_url,
@@ -544,7 +604,24 @@ fn prepare_isolated_profile(
     if let Ok(existing_pkg) = read_json_file(&current_profile.join("package.json")) {
         if let Some(existing_deps) = existing_pkg["dependencies"].as_object() {
             for (k, v) in existing_deps {
-                if !k.starts_with("@junjiangao/assistant-") && !k.starts_with("@deepseek-ai/dsh-") {
+                if !matches!(
+                    k.as_str(),
+                    "@junjiangao/assistant-core-bundle"
+                        | "@junjiangao/assistant-bundle"
+                        | "@deepseek-ai/dsh-im-bundle"
+                        | "@deepseek-ai/dsh-base"
+                        | "@deepseek-ai/dsh-web-app"
+                ) {
+                    if let Some(relative) = v
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("file:").or_else(|| s.strip_prefix("link:")))
+                    {
+                        if !Path::new(relative).is_absolute() {
+                            return Err(format!(
+                                "额外插件 {k} 使用相对路径，请先固定为绝对路径，避免换位失效"
+                            ));
+                        }
+                    }
                     deps.insert(k.clone(), v.clone());
                     extra_plugins.push(k.clone());
                 }
@@ -560,7 +637,21 @@ fn prepare_isolated_profile(
                         | "@junjiangao/assistant-core-bundle"
                         | "@junjiangao/assistant-bundle"
                 ) {
-                    extra_bundles.push(b.to_owned());
+                    let builtin = matches!(
+                        b,
+                        "@junjiangao/assistant-roles" | "@junjiangao/assistant-memory"
+                    ) || (bundle == "full"
+                        && matches!(
+                            b,
+                            "@junjiangao/assistant-tasks"
+                                | "@junjiangao/assistant-stt"
+                                | "@junjiangao/channel-telegram"
+                                | "@junjiangao/channel-wecom"
+                                | "@junjiangao/channel-discord"
+                        ));
+                    if !builtin && !extra_bundles.iter().any(|v| v == b) {
+                        extra_bundles.push(b.to_owned());
+                    }
                 }
             }
         }
@@ -582,11 +673,18 @@ fn prepare_isolated_profile(
                 }
                 let src = entry.path();
                 let dst = staged_profile.join(&name);
+                if src.is_symlink() {
+                    return Err(format!(
+                        "用户 Profile 含可变链接，请先固定来源：{}",
+                        src.display()
+                    ));
+                }
                 if src.is_dir() {
                     copy_tree_filtered(&src, &dst)?;
                 } else if src.is_file() {
-                    fs::copy(&src, &dst)
-                        .map_err(|e| format!("复制用户 Profile 文件 {} 失败：{e}", src.display()))?;
+                    fs::copy(&src, &dst).map_err(|e| {
+                        format!("复制用户 Profile 文件 {} 失败：{e}", src.display())
+                    })?;
                     if let Ok(meta) = fs::metadata(&src) {
                         let _ = fs::set_permissions(&dst, meta.permissions());
                     }
@@ -618,7 +716,7 @@ fn prepare_isolated_profile(
     }
     bundles.extend(extra_bundles);
 
-    let profile_pkg = json!({
+    let mut profile_pkg = json!({
         "name": "dsh-profile-assistant",
         "private": true,
         "dependencies": Value::Object(deps),
@@ -628,6 +726,12 @@ fn prepare_isolated_profile(
             }
         }
     });
+    if current_profile.join("package.json").is_file() {
+        let mut original = read_json_file(&current_profile.join("package.json"))?;
+        original["dependencies"] = profile_pkg["dependencies"].clone();
+        original["dsh"]["profile"]["bundles"] = profile_pkg["dsh"]["profile"]["bundles"].clone();
+        profile_pkg = original;
+    }
     let pkg_path = staged_profile.join("package.json");
     atomic_write_json(&pkg_path, &profile_pkg, 0o600)?;
 
@@ -745,7 +849,8 @@ fn check_rollback_eligibility(
 
 fn copy_tree_filtered(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("无法创建目录 {}：{e}", dst.display()))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("无法读取目录 {}：{e}", src.display()))? {
+    for entry in fs::read_dir(src).map_err(|e| format!("无法读取目录 {}：{e}", src.display()))?
+    {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -770,10 +875,16 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
     let home = home
         .canonicalize()
         .map_err(|e| format!("无法解析实例根 {}：{e}", home.display()))?;
+    if !super::model::is_valid_id(plan_id) {
+        return Err("无效的计划编号".into());
+    }
     let p_dir = plan_dir(&home, plan_id);
     let plan_path = p_dir.join("plan.json");
     if !plan_path.is_file() {
-        return Err(format!("未找到升级计划 {plan_id}（{}）", plan_path.display()));
+        return Err(format!(
+            "未找到升级计划 {plan_id}（{}）",
+            plan_path.display()
+        ));
     }
     let plan = read_json_file(&plan_path)?;
     if plan["planId"].as_str() != Some(plan_id) {
@@ -799,7 +910,15 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
         ));
     }
     // Verify channel pin has not changed since prepare.
-    let current_pin = channel::load_state(&home).pinned;
+    let channel = channel::load_state(&home);
+    if plan["channel"] != channel.channel
+        || (channel.channel == "local" && plan["localRepo"] != json!(channel.local_repo))
+        || plan["protocol"] != CLI_PROTOCOL_VERSION
+        || plan["status"] != "prepared"
+    {
+        return Err("通道、计划状态或 CLI 协议已变化，请重新准备".into());
+    }
+    let current_pin = channel.pinned;
     let plan_pin = plan["channelPinned"].as_str().map(str::to_owned);
     if current_pin != plan_pin {
         return Err(format!(
@@ -810,12 +929,17 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
     // Verify user config fingerprint has not drifted (e.g., Web UI edits during prepare).
     let current_cfg = compute_user_config_fingerprint(&home)?;
     if plan["userConfigFingerprint"].as_str() != Some(current_cfg.as_str()) {
-        return Err("准备后检测到用户配置或额外插件变更，已阻止切换；请重新运行 upgrade --prepare".into());
+        return Err(
+            "准备后检测到用户配置或额外插件变更，已阻止切换；请重新运行 upgrade --prepare".into(),
+        );
     }
     // Verify target manifest digest still matches.
     let target_gen = plan["targetGenerationId"]
         .as_str()
         .ok_or("计划缺少 targetGenerationId")?;
+    if !super::model::is_valid_id(target_gen) {
+        return Err("无效的部署代".into());
+    }
     let manifest_path = generation_manifest_path(&home, target_gen);
     let actual_manifest_digest = sha256_file(&manifest_path)?;
     if plan["targetManifestDigest"].as_str() != Some(actual_manifest_digest.as_str()) {
@@ -830,6 +954,13 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
         ));
     }
     verify_profile_movability(&staged_profile, &p_dir)?;
+    let manifest = read_json_file(&manifest_path)?;
+    if manifest["profile"]["managedDigest"] != sha256_dir(&staged_profile, true)?
+        || manifest["assistant"] != plan["assistant"]
+        || manifest["runtime"]["id"] != plan["runtimeId"]
+    {
+        return Err("候选 Profile 或目标身份变化，请重新准备".into());
+    }
     // Verify toolchain ABI matches plan constraints.
     let node_str = plan["envConstraints"]["node"]
         .as_str()
@@ -837,7 +968,8 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
     let expected_abi = plan["envConstraints"]["nodeAbi"]
         .as_str()
         .ok_or("计划缺少 envConstraints.nodeAbi")?;
-    let (_, actual_abi) = crate::private_runtime::runtime_store::query_node_info(Path::new(node_str))?;
+    let (_, actual_abi) =
+        crate::private_runtime::runtime_store::query_node_info(Path::new(node_str))?;
     if actual_abi != expected_abi {
         return Err(format!(
             "系统 Node ABI 已变化（计划要求 {expected_abi}，当前 {actual_abi}），请重新准备计划"

@@ -49,6 +49,10 @@ export function maintenancePlan(output) {
 
   /** @type {Record<string, unknown>} */
   const extra = {};
+  if (plan.configuration != null) {
+    if (typeof plan.configuration !== 'string' || !/^[a-f0-9]{64}$/u.test(plan.configuration)) return;
+    extra.configuration = plan.configuration;
+  }
   if ('currentGenerationId' in plan) {
     if (plan.currentGenerationId !== null && !(typeof plan.currentGenerationId === 'string' && GEN_ID.test(plan.currentGenerationId))) return;
     extra.currentGenerationId = plan.currentGenerationId;
@@ -80,7 +84,7 @@ export function maintenancePlan(output) {
  *   target: {kind:'release', tag:string, sha256:string} | {kind:'local'|'git', commit:string},
  *   dshPin: string, currentDsh: string, activeAssistant: string | null,
  *   source: 'private'|'pnpm'|'npm', unitRunning: boolean,
- *   currentGenerationId?: string | null,
+ *   currentGenerationId?: string | null, configuration?: string,
  *   compatibility?: string | { class: string } | null,
  *   crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
  * }} Plan */
@@ -317,10 +321,11 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       : (plan.target.kind === 'git' ? 'Git ' : '本地源码 ')+plan.target.commit?.slice(0,12);
     const genSuffix = plan.currentGenerationId ? '，当前代 '+plan.currentGenerationId : '';
     const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。';
+    if (plan.target.kind === 'local') return text+'本地工作区可能包含未提交修改，须本机维护。请在本机执行 dsh-assistant upgrade --prepare。';
     const isCrossHost = plan.crossHost === true || plan.currentDsh !== plan.dshPin || (plan.source === 'private' && plan.runtimeReuse === false);
     const compatClass = typeof plan.compatibility === 'string' ? plan.compatibility : plan.compatibility?.class;
-    if (isCrossHost || !plan.unitRunning || compatClass === 'irreversible') {
-      return text+'基座不匹配、不可逆迁移或服务未运行，须本机维护（请在本机执行 dsh-assistant upgrade --prepare 与 dsh-assistant upgrade --maintenance）。';
+    if (isCrossHost || !plan.unitRunning || compatClass === 'irreversible' || compatClass === 'unknown' || (plan.source === 'private' && (compatClass !== 'bidirectional' || !plan.currentGenerationId))) {
+      return text+'基座不匹配、不可逆迁移、兼容性未确认或服务未运行，须本机维护（请在本机执行 dsh-assistant upgrade --prepare 与 dsh-assistant upgrade --maintenance --plan <planId>）。';
     }
     const pending = {...entry,expires:now()+TTL,plan};
     plans.set(key,pending);

@@ -59,7 +59,7 @@ MANAGED_NODE=""
 MANAGED_ENTRY=""
 MANAGED_GEN=""
 MANAGED_RUNTIME_ID=""
-if [ -f "$DSH_HOME/run/active.json" ]; then
+if [ -f "$DSH_HOME/run/active.json" ] || [ -n "${DSH_ASSISTANT_RESOLVED_RUNTIME_JSON:-}" ]; then
   MANAGED_MODE=1
   managed_json=""
   if [ -n "${DSH_ASSISTANT_RESOLVED_RUNTIME_JSON:-}" ]; then
@@ -120,7 +120,7 @@ else
 fi
 
 # 默认模型由 Profile 内的 Doctor 按 DSH 当前选择检查。仅显式配置的旧环境变量探针另行执行。
-if [ -n "${ASSISTANT_MODEL_KEY_ENV:-}" ] || [ -n "${ASSISTANT_MODEL_BASE_URL:-}" ]; then
+if [ "${DSH_ASSISTANT_OFFLINE_DOCTOR:-0}" != 1 ] && { [ -n "${ASSISTANT_MODEL_KEY_ENV:-}" ] || [ -n "${ASSISTANT_MODEL_BASE_URL:-}" ]; }; then
   model_provider="${ASSISTANT_MODEL_PROVIDER:-deepseek-official}"
   model_name="${ASSISTANT_MODEL:-deepseek-flash}"
   model_key_var="${ASSISTANT_MODEL_KEY_ENV:-DEEPSEEK_API_KEY}"

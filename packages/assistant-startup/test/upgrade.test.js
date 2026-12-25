@@ -500,3 +500,12 @@ test('A11: private runtime same-host plan confirms without forwarding DSH_BIN, c
   assert.equal(f.sent.length,before+1,'unknown delivery receipt must never auto-replay');
   assert.match(await f.command('status'),/上次结果未确认送达，不自动重发/u);
 });
+
+test('本地源码只允许本机维护，不发送聊天确认卡',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  f.plan={...plan,target:{kind:'local',commit:'a'.repeat(40)}};
+  assert.match(await f.command('check'),/本地工作区.*须本机维护/u);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.started,undefined);
+});

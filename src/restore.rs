@@ -105,8 +105,19 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
     }
 
     let home = home_dir(&home_args)?;
+    let managed = entries.iter().any(|e| e == "backup-meta.json")
+        && read_backup_meta(&archive).is_some_and(|m| m["managed"] == true);
+    if managed
+        && (link
+            || home.join("profiles/assistant").exists()
+            || home.join("repo").symlink_metadata().is_ok()
+            || crate::private_runtime::resolver::is_managed_instance(&home))
+    {
+        return Err("受管备份只能恢复到独立的新数据根，不支持 link:".into());
+    }
     let repo = repo_root(explicit_repo, &home)?.ok_or_else(|| {
-        "请在项目 checkout 中运行，或用 --repo 指定项目路径（用于执行 deploy/install.sh）".to_owned()
+        "请在项目 checkout 中运行，或用 --repo 指定项目路径（用于执行 deploy/install.sh）"
+            .to_owned()
     })?;
 
     crate::require_native_checkout(&repo)?;
@@ -138,7 +149,9 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
                 lock_path.display()
             ));
         }
-        result => result.map_err(|error| format!("无法创建 PID 锁 {}：{error}", lock_path.display()))?,
+        result => {
+            result.map_err(|error| format!("无法创建 PID 锁 {}：{error}", lock_path.display()))?
+        }
     };
     writeln!(lock.file, "{}", std::process::id())
         .map_err(|error| format!("无法写入 PID 锁 {}：{error}", lock_path.display()))?;
@@ -152,7 +165,12 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         .args(["--strip-components=1", "-C"])
         .arg(&home)
         // 恢复 DSH 数据，不携带已退役的入口、配对记录或本地授权。
-        .args(["--anchored", "--exclude=data/devices", "--exclude=data/im-gateway", "--exclude=data/channels"])
+        .args([
+            "--anchored",
+            "--exclude=data/devices",
+            "--exclude=data/im-gateway",
+            "--exclude=data/channels",
+        ])
         .arg("data")
         .status()
         .map_err(|error| format!("无法启动 tar：{error}"))?;
@@ -175,14 +193,28 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
         let backup_lock = home.join(format!(
             "profiles/assistant/pnpm-lock.yaml.pre-restore-{stamp}"
         ));
-        fs::rename(&lockfile, &backup_lock).map_err(|error| {
-            format!(
-                "无法移开旧 {}：{error}",
-                lockfile.display()
-            )
-        })?;
+        fs::rename(&lockfile, &backup_lock)
+            .map_err(|error| format!("无法移开旧 {}：{error}", lockfile.display()))?;
     }
 
+    if managed {
+        let meta = read_backup_meta(&archive).ok_or("缺少受管备份清单")?;
+        let bundle = meta["manifest"]["profile"]["bundle"]
+            .as_str()
+            .ok_or("缺少原组合")?;
+        let mut args = vec![OsString::from("--bundle"), OsString::from(bundle)];
+        if no_systemd {
+            args.push("--no-systemd".into());
+        }
+        crate::private_runtime::bootstrap::install(
+            &home,
+            crate::private_runtime::source::Source::Local(repo),
+            &args,
+            true,
+        )?;
+        println!("已恢复受管部署，请复核工作区和账号归属后再启动");
+        return Ok(());
+    }
     // 调用 deploy/install.sh --local --home <target> 重建 Profile 依赖
     let mut install = Command::new("bash");
     install

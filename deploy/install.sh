@@ -450,6 +450,7 @@ if [ -d "$REPO_ROOT/deploy/templates/skills" ]; then
   done
 fi
 
+if [ "${DSH_ASSISTANT_BOOTSTRAP_ONLY:-0}" != 1 ]; then
 # ── 3. preset 快照 ────────────────────────────────────────────────────────────
 say "install: 生成 preset 快照并核对 row 引用（--web-app $WEB_APP_DIR）"
 # --strict：本 bundle 引用的 row id / 包名必须全部命中（安装时不允许"悄悄失效"的补丁）。
@@ -553,6 +554,7 @@ fi
 run "$DSH_BIN" plugin --profile assistant install
 run "$NODE_BIN" "$REPO_ROOT/deploy/profile-preflight.mjs" --native-installed "$PROFILE_DIR" "$BASELINE_VERSION"
 
+fi
 # ── 5. systemd ────────────────────────────────────────────────────────────────
 render() {
   local template="$1" target="$2"
@@ -603,9 +605,18 @@ if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   run mkdir -p "$UNIT_DIR"
   # Direct shell/source installs may not have the Rust CLI. An older CLI must
   # not install a gate it cannot satisfy, especially during migration rollback.
+  if [ "${DSH_ASSISTANT_BOOTSTRAP_ONLY:-0}" = 1 ]; then
+    if [ -e "$UNIT_DIR/dsh-assistant.service" ] || [ -L "$UNIT_DIR/dsh-assistant.service" ] || [ -d "$UNIT_DIR/dsh-assistant.service.d" ]; then
+      echo "install: 已有用户单元或覆盖配置，拒绝覆盖。请先核实实例归属，独立恢复可使用 --no-systemd" >&2
+      exit 1
+    fi
+  fi
   guarded=0
   managed_unit=0
   service_cli="$(PATH="$SERVICE_PATH" type -P dsh-assistant || true)"
+  if [ "${DSH_ASSISTANT_BOOTSTRAP_ONLY:-0}" = 1 ]; then
+    service_cli="${DSH_ASSISTANT_BOOTSTRAP_CLI:?缺少受管 CLI}"
+  fi
   cli_protocol() { [ -n "$1" ] && "$1" __upgrade-admit --protocol 2>/dev/null || true; }
   supports_recovery() {
     local p
@@ -631,6 +642,10 @@ if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
     exit 1
   else
     say "install: 未启用升级事务守护；请先更新服务 PATH 中的 dsh-assistant CLI，再运行 install"
+  fi
+  if [ "${DSH_ASSISTANT_BOOTSTRAP_ONLY:-0}" = 1 ] && [ "$managed_unit" != 1 ]; then
+    echo "install: 当前 CLI 不支持受管启动" >&2
+    exit 1
   fi
   render "$REPO_ROOT/deploy/systemd/dsh-assistant.service.in" "$UNIT_DIR/dsh-assistant.service"
   if [ "$guarded" = 1 ]; then

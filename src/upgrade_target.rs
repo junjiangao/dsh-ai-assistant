@@ -69,7 +69,8 @@ pub(crate) fn refuse_online() -> String {
 }
 
 pub(crate) fn verify_maintenance(plan: &Value) -> Result<(), String> {
-    if plan["mode"] != "maintenance" || plan["executable"] != true
+    if plan["mode"] != "maintenance"
+        || plan["executable"] != true
         || plan.get("reason") != Some(&Value::Null)
     {
         return Err("预检未放行或升级模式已变化，请重新预检并确认".into());
@@ -85,6 +86,9 @@ pub(crate) struct UpgradePlan<'a> {
 
 impl UpgradePlan<'_> {
     pub fn report(&self) {
+        self.report_with_config(None);
+    }
+    pub fn report_with_config(&self, config: Option<&str>) {
         let compatibility = crate::private_runtime::model::evaluate_compatibility(
             Some(&self.probe.current),
             &self.target.pin,
@@ -93,6 +97,7 @@ impl UpgradePlan<'_> {
         let plan = json!({
             "schema": 1,
             "target": self.target.identity,
+            "configuration":config,
             "dshPin": self.target.pin,
             "currentDsh": self.probe.current,
             "activeAssistant": self.active,

@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CHANNEL_HELP: &str = "\
-用法：dsh-assistant channel [status | set <stable|dev>] [--home <数据根>]
+用法：dsh-assistant channel [status | set <stable|dev> | set local [源码目录]] [--home <数据根>]
 
 查看或切换应用更新通道（状态记录在 <数据根>/run/channel.json）：
   status        查看当前安装模式、更新通道与版本锁定状态（默认）
   set stable    切换为稳定通道（从 GitHub Releases 拉取稳定版压缩包）
-  set dev       切换为开发通道（跟随 GitHub 仓库 main 分支）";
+  set dev       切换为开发通道（跟随 GitHub 仓库 main 分支）
+  set local [目录] 绑定本地工作区（包含未提交修改），省略目录时复用已有绑定";
 
 const PIN_HELP: &str = "\
 用法：dsh-assistant pin [<版本或提交> | --current] [--home <数据根>]
@@ -33,6 +34,7 @@ const UNPIN_HELP: &str = "\
 pub struct ChannelState {
     pub install_mode: String,
     pub channel: String,
+    pub local_repo: Option<PathBuf>,
     pub repo_url: String,
     pub pinned: Option<String>,
     pub current_version: Option<String>,
@@ -45,6 +47,7 @@ impl Default for ChannelState {
         Self {
             install_mode: "cli".to_owned(),
             channel: "stable".to_owned(),
+            local_repo: None,
             repo_url: DEFAULT_REPO_URL.to_owned(),
             pinned: None,
             current_version: None,
@@ -108,9 +111,10 @@ pub fn load_state(home: &Path) -> ChannelState {
             .to_owned(),
         channel: value["channel"]
             .as_str()
-            .filter(|v| *v == "stable" || *v == "dev")
+            .filter(|v| matches!(*v, "stable" | "dev" | "local"))
             .unwrap_or("stable")
             .to_owned(),
+        local_repo: value["localRepo"].as_str().map(PathBuf::from),
         repo_url: value["repoUrl"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -141,6 +145,7 @@ pub fn save_state(home: &Path, state: &ChannelState) -> Result<(), String> {
     let payload = json!({
         "installMode": state.install_mode,
         "channel": state.channel,
+        "localRepo": state.local_repo,
         "repoUrl": state.repo_url,
         "pinned": state.pinned,
         "currentVersion": state.current_version,
@@ -169,7 +174,17 @@ pub fn save_state(home: &Path, state: &ChannelState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_channel(args: &[OsString]) -> Result<(), String> {
+pub fn local_root(home: &Path, path: &Path) -> Result<PathBuf, String> {
+    let root = crate::repo_root(Some(path), home)?.ok_or("缺少本地源码目录")?;
+    let home = home.canonicalize().map_err(|e| e.to_string())?;
+    if root.starts_with(&home) || home.starts_with(&root) {
+        return Err("本地源码必须独立于实例目录，不能绑定 repo 软链接或部署制品".into());
+    }
+    crate::require_native_checkout(&root)?;
+    Ok(root)
+}
+
+pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         println!("{CHANNEL_HELP}");
         return Ok(());
@@ -179,9 +194,71 @@ pub fn run_channel(args: &[OsString]) -> Result<(), String> {
     match positional.as_slice() {
         [] | ["status"] => {
             let state = load_state(&home);
+            if crate::private_runtime::resolver::is_managed_instance(&home) {
+                let r = crate::private_runtime::resolver::resolve_managed_runtime(&home, None)?;
+                let source = &r.manifest["assistant"];
+                let kind = match source["kind"].as_str() {
+                    Some("git") => "dev（Git）",
+                    Some("release") => "stable（Release）",
+                    Some("local") => "local（本地快照）",
+                    _ => "未记录",
+                };
+                println!("部署来源：{kind}");
+                if let Some(path) = source["localRepo"].as_str() {
+                    println!("部署时源码目录：{path}");
+                }
+                if source["dirty"] == true
+                    || source["artifactId"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("-dirty-"))
+                {
+                    println!("部署内容包含未提交修改");
+                }
+                let link = fs::read_link(home.join("repo")).ok();
+                let actual = home.join("repo").canonicalize().ok();
+                let ok = link.is_some() && actual.is_some() && actual == r.artifact_dir;
+                println!(
+                    "活动部署代：{}，DSH {}，组合 {}，CLI 协议 {}",
+                    r.generation_id,
+                    r.runtime.version,
+                    r.manifest["profile"]["bundle"],
+                    crate::private_runtime::model::CLI_PROTOCOL_VERSION
+                );
+                println!(
+                    "repo：{:?} → {:?}（{}）",
+                    link,
+                    actual,
+                    if ok {
+                        "一致"
+                    } else {
+                        "偏离，请核对 upgrade --repair-repo"
+                    }
+                );
+                println!(
+                    "部署验收：{}",
+                    if r.active_pointer
+                        .is_some_and(|a| a.pending_first_start_verification)
+                    {
+                        "待首次启动验证"
+                    } else {
+                        "已完成，实时状态请用 health"
+                    }
+                );
+            }
             println!("安装模式：{}", state.install_mode);
             println!("更新通道：{}", state.channel);
-            println!("仓库地址：{}", state.repo_url);
+            if state.channel == "local" {
+                println!(
+                    "更新源码目录：{}",
+                    state
+                        .local_repo
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .unwrap_or("未绑定")
+                );
+            } else {
+                println!("仓库地址：{}", state.repo_url);
+            }
             println!(
                 "当前版本：{}",
                 state
@@ -190,14 +267,28 @@ pub fn run_channel(args: &[OsString]) -> Result<(), String> {
                     .or(state.current_commit.as_deref())
                     .unwrap_or("（未记录）")
             );
-            println!(
-                "版本锁定：{}",
-                state.pinned.as_deref().unwrap_or("未锁定")
-            );
+            println!("版本锁定：{}", state.pinned.as_deref().unwrap_or("未锁定"));
             Ok(())
         }
-        ["set", target @ ("stable" | "dev")] => {
+        ["set", target @ ("stable" | "dev" | "local")] | ["set", target @ "local", _] => {
+            let _guard = upgrade_transaction::UpgradeLock::acquire_exclusive(&home)?;
+            upgrade_transaction::require_clear_transaction(&home)?;
             let mut state = load_state(&home);
+            if *target == "local" {
+                if !crate::private_runtime::resolver::is_managed_instance(&home) {
+                    return Err("local 更新需要先安装或接管受管实例".into());
+                }
+                if repo.is_some() && positional.len() == 3 {
+                    return Err("请只指定一个本地源码目录".into());
+                }
+                let path = positional
+                    .get(2)
+                    .map(Path::new)
+                    .or(repo)
+                    .or(state.local_repo.as_deref())
+                    .ok_or("请使用 channel set local <源码目录> 绑定工作区")?;
+                state.local_repo = Some(local_root(&home, path)?);
+            }
             state.channel = (*target).to_owned();
             save_state(&home, &state)?;
             println!("已切换更新通道为：{target}");
@@ -669,6 +760,7 @@ mod tests {
         assert_eq!(default.pinned, None);
 
         let updated = ChannelState {
+            local_repo: Some(base.join("local checkout")),
             install_mode: "source".to_owned(),
             channel: "dev".to_owned(),
             repo_url: "https://github.com/example/repo.git".to_owned(),

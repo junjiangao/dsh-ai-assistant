@@ -182,8 +182,34 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// Computes a deterministic SHA-256 over regular files and symlink targets in a directory tree,
 /// ignoring `.git` and `node_modules` when `skip_heavy` is true.
 pub fn sha256_dir(root: &Path, skip_heavy: bool) -> Result<String, String> {
+    directory_digest(root, skip_heavy, false)
+}
+
+// 旧清单可能先于 DSH 首次生成 cordis.yml。仅在该文件与当前配置完全一致时调用。
+pub(super) fn directory_digest(
+    root: &Path,
+    skip_heavy: bool,
+    omit_cordis: bool,
+) -> Result<String, String> {
+    digest_tree(root, skip_heavy, omit_cordis, false)
+}
+
+// 与制品复制规则一致，重新编译 CLI 不改变本地源码版本。
+pub(super) fn source_digest(root: &Path) -> Result<String, String> {
+    digest_tree(root, true, false, true)
+}
+
+fn digest_tree(
+    root: &Path,
+    skip_heavy: bool,
+    omit_cordis: bool,
+    source: bool,
+) -> Result<String, String> {
     let mut entries: Vec<(String, String)> = Vec::new();
-    collect_dir_hashes(root, root, skip_heavy, &mut entries)?;
+    collect_dir_hashes(root, root, skip_heavy, source, &mut entries)?;
+    if omit_cordis {
+        entries.retain(|(name, _)| name != "cordis.yml");
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     for (rel, digest) in entries {
@@ -199,15 +225,18 @@ fn collect_dir_hashes(
     base: &Path,
     dir: &Path,
     skip_heavy: bool,
+    source: bool,
     out: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    let read_dir = fs::read_dir(dir)
-        .map_err(|error| format!("无法遍历目录 {}：{error}", dir.display()))?;
+    let read_dir =
+        fs::read_dir(dir).map_err(|error| format!("无法遍历目录 {}：{error}", dir.display()))?;
     for entry in read_dir {
         let entry = entry.map_err(|error| format!("遍历目录项失败：{error}"))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if skip_heavy && (name_str == ".git" || name_str == "node_modules") {
+        if (source && name_str == "target")
+            || skip_heavy && (name_str == ".git" || name_str == "node_modules")
+        {
             continue;
         }
         let path = entry.path();
@@ -223,7 +252,7 @@ fn collect_dir_hashes(
                 .map_err(|error| format!("读取符号链接 {} 失败：{error}", path.display()))?;
             out.push((rel, format!("symlink:{}", target.to_string_lossy())));
         } else if meta.is_dir() {
-            collect_dir_hashes(base, &path, skip_heavy, out)?;
+            collect_dir_hashes(base, &path, skip_heavy, source, out)?;
         } else if meta.is_file() {
             let digest = sha256_file(&path)?;
             out.push((rel, format!("file:{digest}")));
@@ -265,7 +294,13 @@ pub fn compute_git_artifact_id(
     content_digest: &str,
     profile_inputs_digest: &str,
 ) -> String {
-    let hash = sha256_parts(&["git", repo_url, commit, content_digest, profile_inputs_digest]);
+    let hash = sha256_parts(&[
+        "git",
+        repo_url,
+        commit,
+        content_digest,
+        profile_inputs_digest,
+    ]);
     let short = &commit[..commit.len().min(12)];
     format!("git-{}-{}", sanitize_segment(short), &hash[..16])
 }
@@ -388,11 +423,17 @@ mod tests {
             "127",
             "{}",
         );
-        assert_ne!(r1, r2, "same version with different integrity must produce distinct runtimeId");
+        assert_ne!(
+            r1, r2,
+            "same version with different integrity must produce distinct runtimeId"
+        );
         assert!(r1.starts_with("dsh-0.3.0-rc.4-linux-x86_64-abi127-"));
 
         let g1 = compute_generation_id("rel-v1-a", &r1, "full", "0.3.0-rc.4", "pl1", "pm1", "ep1");
         let g2 = compute_generation_id("rel-v1-a", &r1, "core", "0.3.0-rc.4", "pl1", "pm1", "ep1");
-        assert_ne!(g1, g2, "different bundle flavor must produce distinct generationId");
+        assert_ne!(
+            g1, g2,
+            "different bundle flavor must produce distinct generationId"
+        );
     }
 }
