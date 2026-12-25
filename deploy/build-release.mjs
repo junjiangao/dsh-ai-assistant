@@ -315,6 +315,7 @@ export function buildRelease(options) {
     version,
     commit,
     dshBaseline,
+    minCliProtocol: pkg.minCliProtocol,
     dshChannel: dshDistTag(dshBaseline),
     artifactDigest,
     artifactId: `rel-${version}-${artifactDigest.slice(0, 16)}`,

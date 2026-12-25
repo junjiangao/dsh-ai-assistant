@@ -391,13 +391,13 @@ test('the original chat can read the effective version after another local resul
   await f.run();
   const {id}=JSON.parse(f.started.notice);
   const logPath=join(f.dir,'logs','upgrade-'+id+'.log');
-  const facts={status:'rolled_back',logPath,toDshVersion:baseline,
+  const facts={status:'rolled_back',phase:'validating',logPath,toDshVersion:baseline,
     effectiveAssistant:'release:v2026.12.01.1@sha256:'+'f'.repeat(64),
     toAppCommit:'1'.repeat(40),summary:'local details',effectiveDshBin:'/local/cli'};
   writeFileSync(f.file('upgrade-result.json'),JSON.stringify(facts));
   await f.manager.report();
   const text=f.sent.at(-1).text;
-  assert.match(text,/已回滚.*v2026\.12\.01\.1 SHA-256 f{12}。/u);
+  assert.match(text,/已回滚.*候选验收.*v2026\.12\.01\.1 SHA-256 f{12}。/u);
   assert.ok(text.includes('本次记录的 DSH：'+baseline+'。'));
   assert.doesNotMatch(text,/local|1{12}|2026\.12\.07/u);
   assert.doesNotMatch(readFileSync(f.file('upgrade-notice.json'),'utf8'),/local|1{12}|2026\.12\.07/u);
@@ -508,4 +508,36 @@ test('本地源码只允许本机维护，不发送聊天确认卡',async t=>{
   assert.match(await f.command('check'),/本地工作区.*须本机维护/u);
   assert.equal(f.sent.length,0);
   assert.equal(f.started,undefined);
+});
+
+test('已是目标版本或仅文档变更时不发出停服确认', async t=>{
+  const f=fixture(t);
+  for (const change of ['current','docs']) {
+    f.plan={...plan,source:'private',change,target:{kind:'git',commit:'a'.repeat(40)},
+      runtimeReuse:true,currentGenerationId:'gen-a',compatibility:{class:'bidirectional'}};
+    const text=await f.command('check');
+    assert.match(text,change==='current' ? /已是目标版本/u : /仅 Markdown 文档/u);
+    assert.doesNotMatch(text,/upgrade run/u);
+  }
+  assert.equal(f.sent.length,0);
+});
+
+test('原聊天展示维护计划、维护前提交与实际生效提交',async t=>{
+  const f=fixture(t);
+  await f.run();
+  const {id}=JSON.parse(f.started.notice);
+  writeFileSync(f.file('upgrade-result.json'),JSON.stringify({status:'committed',
+    planId:'plan-123-0123456789',previousEffectiveCommit:'a'.repeat(40),effectiveAppCommit:'b'.repeat(40),
+    logPath:join(f.dir,'logs','upgrade-'+id+'.log')}));
+  assert.match(await f.command('status'),/plan-123-0123456789.*a{12}.*b{12}/u);
+});
+
+test('独立维护单元在建立事务前失败时，原聊天读取同一请求的失败回执',async t=>{
+  const f=fixture(t);
+  await f.run();
+  const {id}=JSON.parse(f.started.notice);
+  writeFileSync(join(f.dir,'logs','upgrade-'+id+'.result.json'),JSON.stringify({
+    status:'failed',phase:'preflight',logPath:join(f.dir,'logs','upgrade-'+id+'.log')
+  }));
+  assert.match(await f.command('status'),/未取得切换结果/u);
 });

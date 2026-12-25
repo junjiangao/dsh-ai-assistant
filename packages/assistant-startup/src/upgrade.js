@@ -49,6 +49,10 @@ export function maintenancePlan(output) {
 
   /** @type {Record<string, unknown>} */
   const extra = {};
+  if (plan.change != null) {
+    if (!['current','docs','local','different'].includes(plan.change)) return;
+    extra.change = plan.change;
+  }
   if (plan.configuration != null) {
     if (typeof plan.configuration !== 'string' || !/^[a-f0-9]{64}$/u.test(plan.configuration)) return;
     extra.configuration = plan.configuration;
@@ -86,10 +90,10 @@ export function maintenancePlan(output) {
  *   source: 'private'|'pnpm'|'npm', unitRunning: boolean,
  *   currentGenerationId?: string | null, configuration?: string,
  *   compatibility?: string | { class: string } | null,
- *   crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
+ *   change?: string, crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
  * }} Plan */
 /** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string,type?:string},parent?:string,rootMessage?:string}}}} Origin */
-/** @typedef {{status:string,effectiveAssistant?:string,effectiveGenerationId?:string,toDshVersion?:string}} Outcome */
+/** @typedef {{status:string,planId?:string,previousEffectiveCommit?:string,phase?:string,effectiveAssistant?:string,effectiveGenerationId?:string,toDshVersion?:string}} Outcome */
 /** @typedef {{schema:1, id:string, origin:Origin, pending?:string, missing?:string, missingAt?:number, final?:string, outcome?:Outcome}} Notice */
 /** @typedef {{code:string,expires:number,plan?:Plan,card?:{key:string,token:string,origin:Origin}}} Pending */
 /** @typedef {(file:string, args:string[], timeout:number)=>Promise<{ok:boolean,stdout:string}>} Runner */
@@ -102,6 +106,9 @@ function outcomeOf(result) {
   const {status,effectiveAssistant,effectiveAppCommit,effectiveGenerationId,toDshVersion} = result;
   return {
     status,
+    planId:typeof result.planId === 'string' && /^plan-[0-9]+-[a-f0-9]{10}$/u.test(result.planId) ? result.planId : undefined,
+    previousEffectiveCommit:typeof result.previousEffectiveCommit === 'string' && COMMIT.test(result.previousEffectiveCommit) ? result.previousEffectiveCommit : undefined,
+    phase:['preflight','stopping','checkpointed','switching','validating'].includes(result.phase) ? result.phase : undefined,
     effectiveAssistant:typeof effectiveAssistant === 'string' && ASSISTANT_ID.test(effectiveAssistant) ? effectiveAssistant :
       typeof effectiveAppCommit === 'string' && COMMIT.test(effectiveAppCommit) ? 'commit:'+effectiveAppCommit : undefined,
     effectiveGenerationId:typeof effectiveGenerationId === 'string' && GEN_ID.test(effectiveGenerationId) ? effectiveGenerationId : undefined,
@@ -113,7 +120,15 @@ function outcomeOf(result) {
 function describe(outcome) {
   const {status,effectiveAssistant:identity,effectiveGenerationId,toDshVersion} = outcome;
   const version = identity?.startsWith('commit:') ? identity.slice(7,19) : identity?.slice(8).replace(/@sha256:(.{12}).+$/u,' SHA-256 $1');
-  return String(outcomes.get(status)) + (version ? ' 本次生效助手：'+version+'。' : '') +
+  if (status === 'failed' && outcome.phase === 'preflight') {
+    return '维护失败，未取得切换结果。请重新 /upgrade check 并在本机核对 status 和维护日志。';
+  }
+  const stage = new Map([['stopping','停服'],['checkpointed','检查点'],['switching','切换'],['validating','候选验收']]).get(outcome.phase ?? '');
+  return String(outcomes.get(status)) +
+    (stage ? ' 失败阶段：'+stage+'。' : '') +
+    (outcome.planId ? ' 计划 '+outcome.planId+'。' : '') +
+    (outcome.previousEffectiveCommit ? ' 维护前助手：'+outcome.previousEffectiveCommit.slice(0,12)+'。' : '') +
+    (version ? ' 本次生效助手：'+version+'。' : '') +
     (effectiveGenerationId ? ' 本次生效代：'+effectiveGenerationId+'。' : '') +
     (toDshVersion ? ' 本次记录的 DSH：'+toDshVersion+'。' : '');
 }
@@ -200,6 +215,8 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
   function resultFor(current) {
     const result = /** @type {any} */ (readJsonIfExists(resultPath));
     if (!current || result?.logPath === logPath(current.id)) return outcomeOf(result);
+    const failure = /** @type {any} */ (readJsonIfExists(join(dshHome,'logs','upgrade-'+current.id+'.result.json')));
+    if (failure?.logPath === logPath(current.id) && failure.status === 'failed') return outcomeOf(failure);
   }
 
   /** @param {Notice|undefined} current */
@@ -315,17 +332,25 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     const result = await runner(cli,['upgrade','--dry-run','--check-target','--home',dshHome],60_000);
     if (plans.get(key) !== entry) return '本次预检已被替换或取消。';
     plans.delete(key);
+    if (!result.ok && result.stdout.split(/\r?\n/u).includes('upgrade: cli-update-required') &&
+        !closed && !signal.aborted && allowed(ctx,origin)) {
+      return '目标版本需要更新 CLI，请在本机使用 dsh-assistant self-update 更新后再检查。未执行升级。';
+    }
     const plan = result.ok && maintenancePlan(result.stdout);
     if (!plan || closed || signal.aborted || !allowed(ctx,origin)) return '无法核实精确升级计划。'+LOCAL;
     const target = plan.target.kind === 'release' ? plan.target.tag+' '+plan.target.sha256?.slice(0,12)
       : (plan.target.kind === 'git' ? 'Git ' : '本地源码 ')+plan.target.commit?.slice(0,12);
     const genSuffix = plan.currentGenerationId ? '，当前代 '+plan.currentGenerationId : '';
     const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。';
+    if (plan.source === 'private' && plan.target.kind !== 'local' && plan.currentDsh === plan.dshPin) {
+      if (plan.change === 'current') return text+'已是目标版本，无需重复升级。';
+      if (plan.change === 'docs') return text+'仅 Markdown 文档变化，无需部署。';
+    }
     if (plan.target.kind === 'local') return text+'本地工作区可能包含未提交修改，须本机维护。请在本机执行 dsh-assistant upgrade --prepare。';
     const isCrossHost = plan.crossHost === true || plan.currentDsh !== plan.dshPin || (plan.source === 'private' && plan.runtimeReuse === false);
     const compatClass = typeof plan.compatibility === 'string' ? plan.compatibility : plan.compatibility?.class;
     if (isCrossHost || !plan.unitRunning || compatClass === 'irreversible' || compatClass === 'unknown' || (plan.source === 'private' && (compatClass !== 'bidirectional' || !plan.currentGenerationId))) {
-      return text+'基座不匹配、不可逆迁移、兼容性未确认或服务未运行，须本机维护（请在本机执行 dsh-assistant upgrade --prepare 与 dsh-assistant upgrade --maintenance --plan <planId>）。';
+      return text+'基座不匹配、不可逆迁移、兼容性未确认或服务未运行，须本机维护（在本机执行 dsh-assistant upgrade --prepare，核对兼容性后复制“下一步”整条命令）。';
     }
     const pending = {...entry,expires:now()+TTL,plan};
     plans.set(key,pending);

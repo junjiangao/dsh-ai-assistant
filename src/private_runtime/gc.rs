@@ -13,9 +13,10 @@ use std::fs;
 use std::path::Path;
 
 const GC_HELP: &str = "\
-用法：dsh-assistant gc [--home <数据根>] [--apply] [--purge-quarantine] [--json]
+用法：dsh-assistant gc [--home <数据根>] [--keep N] [--apply | --purge-quarantine] [--json]
 
 默认以只读干跑模式计算引用并列出可回收对象与受保护原因：
+  --keep N            额外保护最近 N 个有回滚快照的历史代及关联制品，不含活动代
   --apply             获取实例锁后将未引用对象移入 quarantine/<gcId>/（可恢复）
   --purge-quarantine  清理 quarantine/ 下已隔离的旧对象
   --json              输出 JSON 报告";
@@ -222,9 +223,44 @@ fn scan_category(
     }
 }
 
-pub fn analyze_gc(home: &Path) -> Result<Value, String> {
+fn protect_history(home: &Path, refs: &mut RefSet, keep: usize) -> Result<(), String> {
+    let root = rollback_root(home);
+    if keep == 0 || !root.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    let active = ActivePointer::load(home)?;
+    let mut history = Vec::new();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let id = entry.file_name().into_string().map_err(|_| "无法识别回滚目录")?;
+        if id == "initial-legacy" || id.starts_with('.') ||
+            active.as_ref().is_some_and(|a| a.generation_id == id) { continue; }
+        let dir = entry.path();
+        if !dir.join("profile").try_exists().map_err(|e| e.to_string())? { continue; }
+        let record = read_json_file(&dir.join("rollback.json"))?;
+        if record["generationId"] != id || !super::model::is_valid_id(&id) {
+            return Err(format!("回滚记录与目录不一致：{id}"));
+        }
+        let saved = record["savedAt"].as_u64().ok_or("回滚记录缺少 savedAt")?;
+        history.push((saved, id));
+    }
+    history.sort_unstable_by(|a,b| b.cmp(a));
+    for (_, id) in history.into_iter().take(keep) {
+        let manifest = read_json_file(&generation_manifest_path(home, &id))?;
+        if manifest["runtime"]["id"].as_str().is_none() || manifest["assistant"]["artifactId"].as_str().is_none() {
+            return Err(format!("无法确定历史代 {id} 的关联制品，停止清理"));
+        }
+        refs.protect_gen(home, &id, "keep_history");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn analyze_gc(home: &Path) -> Result<Value, String> { analyze_with_keep(home, 0) }
+
+pub(super) fn analyze_with_keep(home: &Path, keep: usize) -> Result<Value, String> {
     let now = now_secs()?;
-    let refs = collect_references(home, now);
+    let mut refs = collect_references(home, now);
+    protect_history(home, &mut refs, keep)?;
     let mut protected: Vec<Value> = Vec::new();
     let mut reclaimable: Vec<(String, String, u64)> = Vec::new();
 
@@ -249,19 +285,23 @@ pub fn analyze_gc(home: &Path) -> Result<Value, String> {
     Ok(json!({
         "home": home.to_string_lossy(),
         "dryRun": true,
+        "keep": keep,
         "reclaimableBytes": reclaimable_bytes,
         "reclaimable": reclaimable_json,
         "protected": protected,
     }))
 }
 
-pub fn apply_gc(home: &Path) -> Result<Value, String> {
+#[cfg(test)]
+pub fn apply_gc(home: &Path) -> Result<Value, String> { apply_with_keep(home, 0) }
+
+pub(super) fn apply_with_keep(home: &Path, keep: usize) -> Result<Value, String> {
     let _guard = UpgradeLock::acquire_exclusive(home)?;
     crate::upgrade_transaction::require_clear_transaction(home)?;
     if let Some(active) = ActivePointer::load(home)? {
         active.load_verified_manifest(home)?;
     }
-    let report = analyze_gc(home)?;
+    let report = analyze_with_keep(home, keep)?;
     let items = report["reclaimable"]
         .as_array()
         .cloned()
@@ -337,6 +377,7 @@ pub fn purge_quarantine(home: &Path) -> Result<Value, String> {
 
 pub fn run_gc_cmd(args: &[OsString]) -> Result<u8, String> {
     let mut home_args: Vec<OsString> = Vec::new();
+    let mut keep = None;
     let mut apply = false;
     let mut purge = false;
     let mut json_out = false;
@@ -354,6 +395,10 @@ pub fn run_gc_cmd(args: &[OsString]) -> Result<u8, String> {
                 home_args.push(v.clone());
             }
             Some(text) if text.starts_with("--home=") => home_args.push(arg.clone()),
+            Some("--keep") if keep.is_none() => {
+                keep = Some(iter.next().and_then(|v| v.to_str()).and_then(|v| v.parse::<usize>().ok())
+                    .ok_or("--keep 需要非负整数")?);
+            }
             Some("--apply") => apply = true,
             Some("--purge-quarantine") => purge = true,
             Some("--json") => json_out = true,
@@ -361,13 +406,17 @@ pub fn run_gc_cmd(args: &[OsString]) -> Result<u8, String> {
         }
     }
 
+    if purge && (apply || keep.is_some()) {
+        return Err("--purge-quarantine 永久删除整个隔离区，不得与 --keep 或 --apply 同用".into());
+    }
+    let keep = keep.unwrap_or(0);
     let home = home_dir(&home_args)?;
     let result = if purge {
         purge_quarantine(&home)?
     } else if apply {
-        apply_gc(&home)?
+        apply_with_keep(&home, keep)?
     } else {
-        analyze_gc(&home)?
+        analyze_with_keep(&home, keep)?
     };
 
     if json_out {
@@ -387,8 +436,19 @@ pub fn run_gc_cmd(args: &[OsString]) -> Result<u8, String> {
             result["quarantineDir"].as_str().unwrap_or("无")
         );
     } else {
+        let mut counts = BTreeMap::new();
+        for row in result["reclaimable"].as_array().into_iter().flatten() {
+            let category = row["category"].as_str().unwrap_or("未知");
+            let pair = counts.entry(category).or_insert((0usize, 0u64));
+            pair.0 += 1;
+            pair.1 += row["bytes"].as_u64().unwrap_or(0);
+        }
+        println!("历史快照保留数：{keep}，活动代和其他已有保护始终生效");
+        for (category, (count, bytes)) in counts {
+            println!("  {category}：{count} 项，{:.2} MiB", bytes as f64 / 1048576.0);
+        }
         println!(
-            "干跑完成：可回收 {} 项（{} 字节），受保护 {} 项。传入 --apply 可移入可恢复隔离区。",
+            "干跑完成：可回收 {} 项（{} 字节），受保护 {} 项。在相同参数后追加 --apply 可移入可恢复隔离区。",
             result["reclaimable"].as_array().map(|a| a.len()).unwrap_or(0),
             result["reclaimableBytes"],
             result["protected"].as_array().map(|a| a.len()).unwrap_or(0),

@@ -1,6 +1,7 @@
 {
   "name": "dsh-ai-assistant",
   "private": true,
+  "minCliProtocol": 2,
   "license": "MIT",
   "type": "module",
   "engines": {

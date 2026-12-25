@@ -71,7 +71,7 @@ describe('doctor.sh：显式参数锁定"检查哪个实例"', () => {
       const args=['--home',box.home,'--dsh-bin',box.dsh];
       assert.doesNotMatch(runDoctor(box,args),/密钥 DEEPSEEK_API_KEY 未设置/u);
       writeFileSync(join(box.config,'env'),'unset TEST_MODEL_KEY ASSISTANT_MODEL_BASE_URL\nASSISTANT_MODEL_KEY_ENV=TEST_MODEL_KEY\n');
-      assert.throws(()=>runDoctor(box,args),{status:1});
+      assert.doesNotMatch(runDoctor(box,args),/TEST_MODEL_KEY|网关 200/u);
       writeFileSync(join(box.config,'env'),'unset DEEPSEEK_API_KEY ASSISTANT_MODEL_KEY_ENV ASSISTANT_MODEL_BASE_URL\n');
       writeFileSync(box.dsh,'#!/usr/bin/env bash\nexit 1\n');
       assert.throws(()=>runDoctor(box,args),{status:1});
@@ -353,4 +353,18 @@ describe('doctor：服务工具链检查', () => {
       rmSync(box.root, { recursive: true, force: true });
     }
   });
+});
+
+it('受管制品没有 .git 时只对匹配的目录展示活动代提交',async t=>{
+  const {versionReport}=await import('../doctor-version.mjs');
+  const box=fixture();
+  t.after(()=>rmSync(box.root,{recursive:true,force:true}));
+  const repo=join(box.home,'releases','git-a');
+  for (const dir of [repo,join(box.home,'run'),join(box.home,'deployments','gen-a')]) mkdirSync(dir,{recursive:true});
+  writeFileSync(join(box.home,'run','active.json'),JSON.stringify({generationId:'gen-a'}));
+  writeFileSync(join(box.home,'deployments','gen-a','manifest.json'),JSON.stringify({
+    assistant:{kind:'git',artifactId:'git-a',commit:'a'.repeat(40)}
+  }));
+  assert.match(versionReport(box.home,repo),/受管制品 git a{12}/u);
+  assert.doesNotMatch(versionReport(box.home,box.root),/受管制品 git/u);
 });

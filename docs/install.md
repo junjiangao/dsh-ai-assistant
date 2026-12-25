@@ -81,7 +81,7 @@ dsh-assistant web
 - 先在 DSH 配置模型、工作区和原生权限。只使用 Web 时无需添加机器人。接入 Telegram、企业微信、Discord、飞书 / Lark、QQ 时，按[原生 IM 配置](notes/native-im.md)决定准入、回复与语音策略。
 - `doctor` 核对基座、目录、心跳、运行中进程与下次启动单元的工具搜索路径；不登录机器人、不验证端到端收发。工具缺失时分别检查运行进程和单元 PATH。systemd 的环境文件不展开 `$HOME`、`$PATH`；如需覆盖，写完整绝对路径列表。
 - `doctor` 与 `health --json` 分列已提交代（`run/active.json`）、运行进程通过 `heartbeat.json` 报告的实际加载证据（代、运行时入口与版本、IM Bundle、助手包摘要及插件状态）、下次启动目标及不一致原因。安装文件相同只能证明磁盘内容一致，运行健康需同时核对新心跳与进程 PID。维护未结束时不沿用旧的版本记录。
-- 默认模型按 DSH 当前提供方和原生凭据状态检查。未配置 API 密钥会报错，无法读取状态或需要账号登录时给出提示。已配置不代表模型调用成功。显式指定 `ASSISTANT_MODEL_KEY_ENV` 或 `ASSISTANT_MODEL_BASE_URL` 时还会执行原环境变量检查，后者可能访问网关的模型列表。
+- 默认模型按 DSH 当前提供方和原生凭据状态检查。未配置 API 密钥会报错，无法读取状态或需要账号登录时给出提示。已配置不代表模型调用成功。诊断不再通过旧环境变量访问网关。DSH 默认模型与机器人、角色和当前会话实际选择的模型可能不同。
 - `--once` 和 `--doctor` 不启动 Web、IM 或定时调度。常驻进程随心跳记录已启用机器人的平台与连接状态。Doctor 只展示来自当前存活锁持有者且未过期的快照。重连、账号冲突和启动失败会提示，旧版本无快照时请查看 DSH Web。连接状态不能证明消息已送达。
 
 ## 升级与恢复
@@ -157,7 +157,7 @@ dsh-assistant service start
 
 使用与本仓库同步的 CLI。以下命令以默认数据根为例，自定义实例对每条命令追加同一个 `--home <目录>`。
 
-- 正常维护先运行 `dsh-assistant upgrade --dry-run --check-target`。受管实例可用 `upgrade --maintenance --sync` 一次准备并切换，也可分开执行 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。原服务处于运行状态时需要停机窗口。
+- 日常维护先用 `dsh-assistant status` 查看部署和健康，再用 `dsh-assistant upgrade --check` 比较版本。同基座可执行 `dsh-assistant upgrade --prepare --confirm --no-upgrade-dsh`，输入 `yes` 后停服切换。受管实例可用 `upgrade --maintenance --sync` 一次准备并切换，也可分开执行 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。原服务处于运行状态时需要停机窗口。
 - `channel status` 显示活动代与 repo 指向。确认是受管链接缺失或指向旧制品时用 `upgrade --repair-repo`。外部链接、自管目录和归属不明的缓存需要先人工核实。不要在 repo 中执行 git pull。
 - 旧实例运行 `legacy inventory`、`legacy adopt` 只读盘点，核实来源后执行 `legacy adopt --prepare`。同版接管要求可还原的原生助手 file: 包。执行 `upgrade --maintenance --plan <planId>` 时先停稳并在数据根上级目录创建业务备份，另行妥善保管环境文件、旧单元和全局 DSH。首次接管成功后再单独升级目标版本。
 - 已停服的实例切换后保持停止。无用户单元时显式传 `--no-systemd` 并确认无其他写入者。systemd 实例首次启动后运行 `upgrade --verify-start` 核实运行代和心跳。离线实例不能据此宣称已完成运行验收。

@@ -119,33 +119,6 @@ else
   fi
 fi
 
-# 默认模型由 Profile 内的 Doctor 按 DSH 当前选择检查。仅显式配置的旧环境变量探针另行执行。
-if [ "${DSH_ASSISTANT_OFFLINE_DOCTOR:-0}" != 1 ] && { [ -n "${ASSISTANT_MODEL_KEY_ENV:-}" ] || [ -n "${ASSISTANT_MODEL_BASE_URL:-}" ]; }; then
-  model_provider="${ASSISTANT_MODEL_PROVIDER:-deepseek-official}"
-  model_name="${ASSISTANT_MODEL:-deepseek-flash}"
-  model_key_var="${ASSISTANT_MODEL_KEY_ENV:-DEEPSEEK_API_KEY}"
-  model_base_url="${ASSISTANT_MODEL_BASE_URL:-}"
-  model_key=""
-  if [ -n "$model_key_var" ] && [ -n "${!model_key_var:-}" ]; then model_key="${!model_key_var}"; fi
-  if [ -z "$model_key" ]; then
-    model_detail="密钥 $model_key_var 未设置"
-    status=1
-  elif [ -z "$model_base_url" ]; then
-    model_detail="直连 $model_provider（未配置网关）"
-  elif command -v curl >/dev/null 2>&1; then
-    code="$(curl -s -o /dev/null --max-time 5 -H "authorization: Bearer $model_key" -w '%{http_code}' "${model_base_url%/}/models" 2>/dev/null || true)"
-    if [ "$code" = "200" ]; then
-      model_detail="网关 200"
-    else
-      model_detail="网关不可用（HTTP ${code:-超时}）"
-      status=1
-    fi
-  else
-    model_detail="网关（curl 不可用，未检查）"
-  fi
-  echo "  模型：$model_provider/$model_name（$model_detail）"
-fi
-
 # Web 控制台：daemon 只监听 127.0.0.1（设计文档 §9.2），远程访问走 SSH 端口转发。
 # 端口与 systemd 的 EnvironmentFile 同源（上面已 source 过），默认 18080。
 WEB_PORT="${DSH_ASSISTANT_WEB_PORT:-18080}"

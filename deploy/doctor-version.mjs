@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { bundleFreshness } from './upgrade-lib.mjs';
 
@@ -13,7 +13,7 @@ export function versionReport(home,repoRoot=resolve(import.meta.dirname,'..')) {
   }
   const head=existsSync(join(repoRoot,'.git')) ? git(['rev-parse','HEAD']) : undefined;
   const dirty=head ? git(['status','--porcelain','--','packages','deploy']) : undefined;
-  const source=head ? head.slice(0,12)+(dirty===undefined ? '（改动未知）' : dirty ? '（含本地改动）' : '') : '无 Git 信息';
+  let source=head ? head.slice(0,12)+(dirty===undefined ? '（改动未知）' : dirty ? '（含本地改动）' : '') : '无 Git 信息';
   const run=join(home,'run');
   let recorded='未知';
   if (existsSync(join(run,'upgrade-transaction'))) recorded='维护事务未结束';
@@ -38,6 +38,11 @@ export function versionReport(home,repoRoot=resolve(import.meta.dirname,'..')) {
       let rtLabel='';
       try {
         const dep=JSON.parse(readFileSync(join(home,'deployments',active.generationId,'manifest.json'),'utf8'));
+        const app=dep?.assistant;
+        if (!head && app?.artifactId && realpathSync(repoRoot)===realpathSync(join(home,'releases',app.artifactId))) {
+          const commit=/^[a-f0-9]{40,64}$/u.test(app.commit) ? ' '+app.commit.slice(0,12) : '';
+          source='受管制品 '+(app.tag || app.kind || app.artifactId)+commit+(app.dirty ? '（含本地改动）' : '');
+        }
         if (typeof dep?.runtime?.version==='string') rtLabel='（DSH '+dep.runtime.version+'）';
       } catch { /* 清单缺失时只显示代 ID */ }
       activeInfo='；活动代：'+active.generationId+rtLabel;

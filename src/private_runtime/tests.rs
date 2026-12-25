@@ -737,6 +737,9 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
         |reference| super::source::Source::configured(&home, None, None, reference, None).unwrap();
     assert_eq!(source(None).inspect().unwrap().commit(), Some(sha.as_str()));
     assert!(source(Some("missing-ref".into())).checkout().is_err());
+    let check = ["--home", home.to_str().unwrap(), "--check"].map(Into::into);
+    assert_eq!(crate::run_upgrade(None, &check).unwrap(), 0);
+    assert!(!home.join("staging").exists());
     let args = [
         "--home",
         home.to_str().unwrap(),
@@ -784,6 +787,9 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
     )
     .unwrap();
     assert_eq!(result.status, "committed");
+    let receipt = super::model::read_json_file(&home.join("run/upgrade-result.json")).unwrap();
+    assert_eq!(receipt["planId"], plan["planId"]);
+    assert_eq!(receipt["effectiveAppCommit"], sha);
     let updated = crate::channel::load_state(&home);
     assert_eq!(updated.current_commit.as_deref(), Some(sha.as_str()));
     assert_eq!(updated.current_version, None);
@@ -832,6 +838,16 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
         Some(sha.as_str())
     );
     assert!(source(Some("000000000000".into())).inspect().is_err());
+    let prior = crate::channel::read_git_commit(&repo, "HEAD").unwrap();
+    fs::write(repo.join("README.md"), "documentation").unwrap();
+    for args in [&["add", "README.md"][..], &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--no-gpg-sign", "-qm", "docs"]] {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+    let target = source(None).inspect_for(Some(&prior)).unwrap();
+    assert_eq!(target.change(&json!({"kind":"git","commit":prior}), version), "docs");
+    assert_eq!(target.change(&json!({"kind":"git","commit":target.commit()}), version), "current");
+    assert!(!source(None).inspect_for(Some(&sha)).unwrap().docs_only);
     assert!(dir.join("plan.json").is_file());
     assert!(resolve_managed_runtime(&home, None).is_ok());
 
@@ -1066,6 +1082,11 @@ esac
         let result =
             execute_plan_switch(&home, &outcome.plan_id, &SwitchOptions::default()).unwrap();
         assert_eq!(result.status, status, "{}", result.summary);
+        if status == "rolled_back" {
+            let receipt = super::model::read_json_file(&home.join("run/upgrade-result.json")).unwrap();
+            assert_eq!(receipt["phase"], "validating");
+            assert!(result.summary.contains("候选验收阶段失败"));
+        }
         let active = ActivePointer::load(&home).unwrap().unwrap();
         assert!(!active.pending_first_start_verification);
         let heartbeat = super::model::read_json_file(&home.join("run/heartbeat.json")).unwrap();
@@ -1236,4 +1257,45 @@ fn first_install_and_managed_restore_bind_the_new_home() {
             assert_eq!(fs::read_to_string(home.join("data")).unwrap(), "kept");
         }
     }
+}
+
+#[test]
+fn manual_upgrade_options_and_protocol() {
+    use crate::upgrade_target::check_protocol;
+    assert!(crate::confirm_maintenance(true, &b"yes\n"[..]).unwrap());
+    assert!(!crate::confirm_maintenance(true, &b"\n"[..]).unwrap());
+    assert!(!crate::confirm_maintenance(true, &b"no\n"[..]).unwrap());
+    assert!(crate::confirm_maintenance(false, &b"yes\n"[..]).is_err());
+    assert!(check_protocol(&json!({})).is_ok());
+    assert!(check_protocol(&json!({"minCliProtocol":CLI_PROTOCOL_VERSION})).is_ok());
+    assert!(check_protocol(&json!({"minCliProtocol":CLI_PROTOCOL_VERSION + 1})).unwrap_err().contains("self-update"));
+    for args in [["--check","--maintenance"],["--check","--recover"],["--confirm","--sync"]] {
+        assert!(crate::run_upgrade(None, &args.map(Into::into)).is_err());
+    }
+    assert!(super::gc::run_gc_cmd(&["--keep","2","--purge-quarantine"].map(Into::into)).is_err());
+    assert!(super::gc::run_gc_cmd(&["--keep","-1"].map(Into::into)).is_err());
+}
+
+#[test]
+fn manual_gc_keep_protects_newest_snapshot_and_dependencies() {
+    let home = temp_dir("keep");
+    for (id, saved) in [("gen-z",1), ("gen-a",2)] {
+        let dir = rollback_dir(&home, id);
+        fs::create_dir_all(dir.join("profile")).unwrap();
+        fs::create_dir_all(runtime_dir(&home,id)).unwrap();
+        fs::create_dir_all(release_dir(&home,id)).unwrap();
+        atomic_write_json(&dir.join("rollback.json"), &json!({"generationId":id,"savedAt":saved}),0o600).unwrap();
+        atomic_write_json(&generation_manifest_path(&home,id),
+            &json!({"runtime":{"id":id},"assistant":{"artifactId":id}}),0o600).unwrap();
+    }
+    let preview = super::gc::analyze_with_keep(&home,1).unwrap();
+    assert_eq!(preview["reclaimable"].as_array().unwrap().len(),4);
+    assert!(rollback_dir(&home,"gen-z").exists());
+    let applied = super::gc::apply_with_keep(&home,1).unwrap();
+    assert_eq!(applied["reclaimable"],preview["reclaimable"]);
+    for cat in ["deployments","rollback","runtimes","releases"] {
+        assert!(home.join(cat).join("gen-a").exists());
+        assert!(!home.join(cat).join("gen-z").exists());
+    }
+    fs::remove_dir_all(home).unwrap();
 }

@@ -180,6 +180,7 @@ pub(crate) fn validate_compatibility_evidence(
 /// Executes online preparation (P2): creates immutable artifact, private runtime, movable candidate
 /// Profile, generation manifest, and bound `staging/<planId>/plan.json`.
 pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
+    crate::upgrade_target::check_source_protocol(&req.source_repo)?;
     check_conflicting_dsh_overrides(&req.home, None)?;
     let home = if req.home.exists() {
         req.home

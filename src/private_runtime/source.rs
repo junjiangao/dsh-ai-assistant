@@ -74,9 +74,15 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
     pub fn inspect(&self) -> Result<Target, String> {
+        self.inspect_for(None)
+    }
+
+    pub fn inspect_for(&self, previous: Option<&str>) -> Result<Target, String> {
         match self {
             Self::Local(root) => {
+                crate::upgrade_target::check_source_protocol(root)?;
                 let script = std::fs::read_to_string(root.join("deploy/gen-preset.mjs"))
                     .map_err(|e| e.to_string())?;
                 let pin = channel::extract_baseline(&script).ok_or("本地源码缺少 DSH 基线")?;
@@ -87,8 +93,24 @@ impl Source {
                 ))
             }
             Self::Git { url, reference } => {
-                let (commit, pin) = channel::read_remote_git_target(url, reference)?;
-                Ok(Target::source(commit, pin, false))
+                let stage = SourceStage::new()?;
+                let commit = stage.fetch(url, reference, false)?;
+                let pin = channel::read_git_ref_baseline(&stage.0, &commit)?;
+                let package = std::process::Command::new("git").arg("-C").arg(&stage.0)
+                    .args(["show", &format!("{commit}:package.json")]).output().map_err(|e| e.to_string())?;
+                if package.status.success() {
+                    crate::upgrade_target::check_protocol(&serde_json::from_slice(&package.stdout)
+                        .map_err(|e| format!("目标 package.json 无效：{e}"))?)?;
+                }
+                let mut target = Target::source(commit.clone(), pin, false);
+                if let Some(old) = previous.filter(|v| *v != commit && matches!(v.len(), 40 | 64)
+                    && v.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    // 浅克隆不一定有旧提交。无法比较时按一般变更处理。
+                    if stage.fetch(url, old, false).as_deref() == Ok(old) {
+                        target.docs_only = docs_only(&stage.0, old, &commit);
+                    }
+                }
+                Ok(target)
             }
             Self::Release { url, tag } => Ok(Target::release(&channel::fetch_release_manifest(
                 url,
@@ -142,12 +164,18 @@ impl Source {
     }
 }
 
-pub fn report(current: &ResolvedInstance, target: &Target, running: bool) -> Result<(), String> {
+fn docs_only(repo: &Path, old: &str, new: &str) -> bool {
+    std::process::Command::new("git").arg("-C").arg(repo)
+        .args(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", old, new, "--"])
+        .output().is_ok_and(|out| out.status.success() && !out.stdout.is_empty()
+            && out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).all(|p|
+                p == b"README.md" || (p.starts_with(b"docs/") && p.ends_with(b".md"))))
+}
+
+pub fn report(current: &ResolvedInstance, target: &Target, running: bool, human_only: bool) -> Result<(), String> {
     let assistant = &current.manifest["assistant"];
-    let active = assistant["commit"]
-        .as_str()
-        .map(|v| format!("commit:{v}"))
-        .or_else(|| assistant["tag"].as_str().map(|v| format!("release:{v}")));
+    let active = assistant["tag"].as_str().map(|v| format!("release:{v}"))
+        .or_else(|| assistant["commit"].as_str().map(|v| format!("commit:{v}")));
     let probe = Probe {
         current: current.runtime.version.clone(),
         source: "private".into(),
@@ -155,7 +183,18 @@ pub fn report(current: &ResolvedInstance, target: &Target, running: bool) -> Res
         current_generation_id: Some(current.generation_id.clone()),
         runtime_reuse: Some(current.runtime.version == target.pin),
     };
+    let change = target.change(assistant, &current.runtime.version);
+    println!("upgrade: 当前助手    {}", active.as_deref().unwrap_or("未记录"));
     println!("upgrade: 目标助手    {}", target.display());
+    println!("upgrade: DSH         {} → {}，CLI 协议 {}", current.runtime.version, target.pin, super::model::CLI_PROTOCOL_VERSION);
+    println!("upgrade: 检查结果    {}", match change {
+        "current" => "已是目标版本，无需重复升级",
+        "docs" => "仅 Markdown 文档变化，无需部署",
+        "local" => "本地源码可能包含未提交变更，请以准备结果为准",
+        _ if current.runtime.version != target.pin => "目标基座不同，请在本机评估迁移和回滚条件",
+        _ => "目标版本或来源不同，可执行 upgrade --prepare --no-upgrade-dsh",
+    });
+    if human_only { return Ok(()); }
     UpgradePlan {
         target,
         probe: &probe,
@@ -163,6 +202,6 @@ pub fn report(current: &ResolvedInstance, target: &Target, running: bool) -> Res
     }
     .report_with_config(Some(&super::prepare::compute_user_config_fingerprint(
         &current.home,
-    )?));
+    )?), Some(change));
     Ok(())
 }

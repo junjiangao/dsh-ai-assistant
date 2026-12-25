@@ -193,10 +193,12 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
     let positional = positional_args(args)?;
     match positional.as_slice() {
         [] | ["status"] => {
-            let state = load_state(&home);
+            let mut state = load_state(&home);
             if crate::private_runtime::resolver::is_managed_instance(&home) {
                 let r = crate::private_runtime::resolver::resolve_managed_runtime(&home, None)?;
                 let source = &r.manifest["assistant"];
+                state.current_version = source["tag"].as_str().map(str::to_owned);
+                state.current_commit = source["commit"].as_str().map(str::to_owned);
                 let kind = match source["kind"].as_str() {
                     Some("git") => "dev（Git）",
                     Some("release") => "stable（Release）",
@@ -221,13 +223,13 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
                     "活动部署代：{}，DSH {}，组合 {}，CLI 协议 {}",
                     r.generation_id,
                     r.runtime.version,
-                    r.manifest["profile"]["bundle"],
+                    r.manifest["profile"]["bundle"].as_str().unwrap_or("未知"),
                     crate::private_runtime::model::CLI_PROTOCOL_VERSION
                 );
                 println!(
-                    "repo：{:?} → {:?}（{}）",
-                    link,
-                    actual,
+                    "repo：{} → {}（{}）",
+                    home.join("repo").display(),
+                    actual.as_deref().or(link.as_deref()).map(|p| p.display().to_string()).unwrap_or_else(|| "缺失".into()),
                     if ok {
                         "一致"
                     } else {
@@ -443,6 +445,7 @@ pub(crate) fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, Str
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("无法解析 release-manifest.json：{error}"))?;
 
+    crate::upgrade_target::check_protocol(&manifest)?;
     let version = manifest["version"]
         .as_str()
         .filter(|v| !v.is_empty())

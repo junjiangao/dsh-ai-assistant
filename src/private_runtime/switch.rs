@@ -460,6 +460,16 @@ fn apply(
             }
             if txn_state_path(&home).is_file() {
                 let mut saved = read_json_file(&txn_state_path(&home))?;
+                let phase = saved["phase"].clone();
+                saved["failurePhase"] = phase.clone();
+                let stage = match phase.as_str() {
+                    Some("stopping") => "停服",
+                    Some("checkpointed") => "检查点",
+                    Some("switching") => "切换",
+                    Some("validating") => "候选验收",
+                    _ => "维护",
+                };
+                let reason = format!("{stage}阶段失败：{reason}");
                 saved["failure"] = json!(reason);
                 atomic_write_json(&txn_state_path(&home), &saved, 0o600)?;
                 return fail_and_recover(&home, "", &reason);
@@ -973,13 +983,16 @@ fn write_private_upgrade_result(
     recovery_scope: &str,
     unverified_items: &[&str],
 ) -> Result<(), String> {
+    let state = read_json_file(&txn_state_path(home)).unwrap_or(Value::Null);
     let payload = json!({
         "schemaVersion": SCHEMA_VERSION,
-        "logPath":read_json_file(&txn_state_path(home)).ok().and_then(|s|s["logPath"].as_str().map(str::to_owned)),
+        "logPath":state["logPath"],
+        "phase":state["failurePhase"],
         "toDshVersion":effective_gen.and_then(|g|read_json_file(&generation_manifest_path(home,g)).ok()).map(|m|m["runtime"]["version"].clone()),
         "status": status,
         "planId": plan_id,
         "fromGenerationId": from_gen,
+        "previousEffectiveCommit": from_gen.and_then(|g| read_json_file(&generation_manifest_path(home,g)).ok()).map(|m| m["assistant"]["commit"].clone()),
         "toGenerationId": to_gen,
         "effectiveGenerationId": effective_gen,
         "runtimeId":effective_gen.and_then(|g|read_json_file(&generation_manifest_path(home,g)).ok()).map(|m|m["runtime"]["id"].clone()).unwrap_or_else(||json!(runtime_id)),
@@ -998,10 +1011,27 @@ pub fn record_unchanged(r: &super::resolver::ResolvedInstance) -> Result<(), Str
             &r.home.join("run/upgrade-result.json"),
             &json!({
                 "status":"skipped","logPath":log,"effectiveGenerationId":r.generation_id,
+                "effectiveAppCommit":r.manifest["assistant"]["commit"],
                 "toDshVersion":r.runtime.version,"summary":"已是目标代","finishedAt":now_secs()?
             }),
             0o600,
         )?;
     }
     Ok(())
+}
+
+
+// 独立维护单元可能在创建事务前退出。只写本次请求的旁路回执，保留上次已提交结果。
+pub fn record_preflight_failure(home: &Path) -> Result<(), String> {
+    let Ok(log) = std::env::var("DSH_ASSISTANT_UPGRADE_LOG") else { return Ok(()) };
+    let notice = read_json_file(&home.join("run/upgrade-notice.json"))?;
+    let id = notice["id"].as_str().ok_or("缺少维护请求编号")?;
+    if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || home.join(format!("logs/upgrade-{id}.log")) != Path::new(&log)
+        || txn_dir(home).exists()
+    {
+        return Ok(());
+    }
+    atomic_write_json(&home.join(format!("logs/upgrade-{id}.result.json")),
+        &json!({"status":"failed","logPath":log,"phase":"preflight"}), 0o600)
 }

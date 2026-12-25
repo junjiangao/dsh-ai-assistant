@@ -9,12 +9,14 @@ use std::process::Command;
 pub(crate) struct Target {
     identity: Value,
     pub pin: String,
+    pub docs_only: bool,
 }
 
 impl Target {
     pub fn release(bundle: &ReleaseBundle) -> Self {
         Self {
             identity: json!({"kind":"release","tag":bundle.version,"sha256":bundle.tarball_sha256}),
+            docs_only: false,
             pin: bundle.dsh_baseline.clone(),
         }
     }
@@ -27,7 +29,21 @@ impl Target {
 
     pub fn source(commit: String, pin: String, local: bool) -> Self {
         let kind = if local { "local" } else { "git" };
-        Self { identity: json!({"kind":kind,"commit":commit}), pin }
+        Self { identity: json!({"kind":kind,"commit":commit}), pin, docs_only: false }
+    }
+
+    pub fn change(&self, app: &Value, dsh: &str) -> &'static str {
+        if self.identity["kind"] == "local" { return "local"; }
+        if dsh != self.pin || app["kind"] != self.identity["kind"] || app["dirty"] == true {
+            return "different";
+        }
+        if self.identity["kind"] == "git" {
+            if self.identity["commit"] == app["commit"] { return "current"; }
+            if self.docs_only { return "docs"; }
+        } else if self.identity["tag"] == app["tag"] && self.identity["sha256"] == app["tarballSha256"] {
+            return "current";
+        }
+        "different"
     }
 
     pub fn display(&self) -> String {
@@ -86,9 +102,9 @@ pub(crate) struct UpgradePlan<'a> {
 
 impl UpgradePlan<'_> {
     pub fn report(&self) {
-        self.report_with_config(None);
+        self.report_with_config(None, None);
     }
-    pub fn report_with_config(&self, config: Option<&str>) {
+    pub fn report_with_config(&self, config: Option<&str>, change: Option<&str>) {
         let compatibility = crate::private_runtime::model::evaluate_compatibility(
             Some(&self.probe.current),
             &self.target.pin,
@@ -98,6 +114,7 @@ impl UpgradePlan<'_> {
             "schema": 1,
             "target": self.target.identity,
             "configuration":config,
+            "change":change,
             "dshPin": self.target.pin,
             "currentDsh": self.probe.current,
             "activeAssistant": self.active,
@@ -154,4 +171,22 @@ pub(crate) fn inspect(
             }),
         _ => Err("部署脚本没有返回唯一、有效的 DSH 目标预检记录".into()),
     }
+}
+
+pub(crate) fn check_protocol(package: &Value) -> Result<(), String> {
+    let Some(value) = package.get("minCliProtocol") else { return Ok(()) };
+    let min = value.as_u64().ok_or("目标 minCliProtocol 无效")?;
+    let current = crate::private_runtime::model::CLI_PROTOCOL_VERSION;
+    if min > u64::from(current) {
+        return Err(format!("目标要求 CLI 协议 {min}，当前为 {current}，请先执行 dsh-assistant self-update 更新 CLI"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_source_protocol(root: &Path) -> Result<(), String> {
+    let path = root.join("package.json");
+    if path.try_exists().map_err(|e| e.to_string())? {
+        check_protocol(&crate::private_runtime::model::read_json_file(&path)?)?;
+    }
+    Ok(())
 }

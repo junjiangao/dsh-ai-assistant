@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -195,6 +195,17 @@ it('只读核对原生模型重试、不同备用路由和搜索状态，不发�
     ctx: { get: key => services[key] ?? fixture.ctx.get(key) },
     config: { dshHome: fixture.home }, env: fixture.env, now: fixture.now
   });
+  assert.match(report.text, /DSH 默认模型.*p\/a.*未验证推理/u);
   assert.match(report.text, /最多重试 3 次.*1 条备用路由/u);
   assert.match(report.text, /当前私有会话的 DSH 搜索/u);
+});
+
+it('区分 candidate 启动方式与当前提交状态',async t=>{
+  const {home,now,ctx}=healthyHome();
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  writeFileSync(join(home,'run','active.json'),JSON.stringify({generationId:'gen-a'}));
+  writeFileSync(join(home,'run','heartbeat.json'),JSON.stringify({ts:now,pid:process.pid,
+    runtime:{generationId:'gen-a',launchMode:'candidate'}}));
+  const report=await runDoctor({ctx,config:{dshHome:home},now,env:{}});
+  assert.match(report.text,/与已提交代一致.*启动模式 candidate/u);
 });

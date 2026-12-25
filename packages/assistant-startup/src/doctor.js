@@ -90,6 +90,11 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   // fallback routes are a separate, explicitly configured stream extension.
   try {
     const selection = ctx.get?.('agentDefaultModel')?.currentSelection?.();
+    if (selection?.provider && selection?.model) {
+      add('DSH 默认模型', 'ok', `${selection.provider}/${selection.model}（机器人、角色或会话可覆盖，未验证推理）`);
+    } else {
+      add('DSH 默认模型', 'warn', '未读取到完整的默认模型配置');
+    }
     if (selection) {
       const entries = ctx.get?.('loader')?.entries?.();
       const active = entries && [...entries].some(row =>
@@ -132,15 +137,24 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
   if (freshLiveHeartbeat && heartbeat?.runtime && typeof heartbeat.runtime === 'object') {
     const rt = heartbeat.runtime;
     const failedPlugins = Array.isArray(rt.plugins) ? rt.plugins.filter((/** @type {any} */ p) => p?.status === 'failed').length : 0;
+    let deployment = '未核实提交状态';
+    try {
+      const active = JSON.parse(readFileSync(join(config.dshHome,'run','active.json'),'utf8'));
+      if (active.generationId && rt.generationId) {
+        deployment = active.generationId !== rt.generationId ? '与已提交代不同' :
+          active.pendingFirstStartVerification ? '已提交，待首次启动验收' : '与已提交代一致';
+      }
+    } catch { /* 非受管实例可能没有活动指针。 */ }
     const parts = [
-      `模式 ${rt.launchMode ?? '未知'}`,
+      deployment,
+      `启动模式 ${rt.launchMode ?? '未知'}`,
       `代 ${rt.generationId ?? '未验证'}`,
       rt.dshVersion ? `DSH ${rt.dshVersion}` : 'DSH 未知',
       rt.imBundleVersion ? `IM Bundle ${rt.imBundleVersion}` : undefined,
       failedPlugins > 0 ? `${failedPlugins} 个插件失败` : undefined
     ].filter(Boolean);
     const mismatch = rt.launchedGenerationId && rt.generationId !== rt.launchedGenerationId;
-    add('运行证据', failedPlugins > 0 || mismatch ? 'warn' : 'ok',
+    add('运行证据', failedPlugins > 0 || mismatch || deployment === '与已提交代不同' ? 'warn' : 'ok',
       parts.join('；') + (mismatch ? `（期望代 ${rt.launchedGenerationId} 与实际不符）` : ''));
   }
   if (Array.isArray(im) && freshLiveHeartbeat) {

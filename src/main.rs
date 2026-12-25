@@ -34,6 +34,7 @@ const HELP: &str = "\
   restore [参数]        从备份归档恢复助手实例并重建 Profile
   uninstall [参数]      卸载用户服务（默认保留数据，--purge --yes 一并删除）
   doctor [参数]         检查实例与通道
+  status [--home <目录>] 查看部署、最近维护结果与实时健康
   health [参数]         聚合检查服务、心跳、监听与单元 PATH（支持 --json）
   logs [参数]           查看 dsh-assistant.service 日志（包装 journalctl）
   web                   启动用户服务并在浏览器打开控制台
@@ -89,6 +90,26 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
         Some("uninstall") => uninstall::run(&args[1..]).map(|()| 0),
         Some("self-update") => self_update::run(repo.as_deref(), &args[1..]).map(|()| 0),
         Some("logs") => logs::run(&args[1..]),
+        Some("status") => {
+            let rest = &args[1..];
+            if has_flag(rest, "--help") || has_flag(rest, "-h") {
+                println!("用法：dsh-assistant status [--home <目录>]");
+                return Ok(0);
+            }
+            let home = deployment_home(rest)?;
+            let mut options = vec![OsString::from("status")];
+            options.extend_from_slice(rest);
+            channel::run_channel(None, &options)?;
+            if home.join("run/upgrade-transaction").exists() {
+                println!("维护事务未结束，请核对 dsh-assistant upgrade --recover");
+            } else if let Ok(last) = private_runtime::model::read_json_file(&home.join("run/upgrade-result.json")) {
+                println!("最近维护：{}，计划 {}，生效代 {}",
+                    last["status"].as_str().unwrap_or("未知"),
+                    last["planId"].as_str().unwrap_or("未记录"),
+                    last["effectiveGenerationId"].as_str().unwrap_or("未记录"));
+            }
+            health::run(rest)
+        }
         Some("health") => health::run(&args[1..]),
         Some("web") => web::run(&args[1..]).map(|()| 0),
         Some("run") => private_runtime::resolver::run_command(&args[1..]),
@@ -354,6 +375,35 @@ fn run(mut args: Vec<OsString>) -> Result<u8, String> {
 }
 
 fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8, String> {
+    let check = has_flag(raw_args, "--check");
+    if check {
+        let mut args = raw_args.iter();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--check") => (),
+                Some("--home") if args.next().is_some_and(|v| !v.is_empty()) => (),
+                Some(v) if v.starts_with("--home=") => (),
+                _ => return Err("--check 仅支持 --home，不能同时执行维护操作".into()),
+            }
+        }
+        let home = deployment_home(raw_args)?;
+        if !private_runtime::resolver::is_managed_instance(&home) {
+            return Err("请先执行 legacy inventory 核对旧实例".into());
+        }
+        let check_args = ["--dry-run".into(), "--check-target".into(), "--home".into(), home.into_os_string()];
+        return upgrade_inner(explicit_repo, &check_args, true);
+    }
+    let result = upgrade_inner(explicit_repo, raw_args, false);
+    if result.is_err() && has_flag(raw_args, "--expect-target") {
+        if let Ok(home) = deployment_home(raw_args) {
+            // 事务尚未建立的失败也要通知原聊天，不能覆盖其他维护事务的结果。
+            let _ = private_runtime::switch::record_preflight_failure(&home);
+        }
+    }
+    result
+}
+
+fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_check: bool) -> Result<u8, String> {
     let (sync, repo_url, repo_ref, to_version, explicit_channel, expected, mut forwarded) =
         parse_upgrade_sync_args(raw_args)?;
     // 原生 IM 进程持有平台连接，重启不是无损交接。先拒绝，再谈下载、加锁或停服。
@@ -377,6 +427,10 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
     let is_recover = forwarded.iter().any(|arg| arg == "--recover");
     let is_prepare = has_flag(&forwarded, "--prepare");
+    let confirm = has_flag(&forwarded, "--confirm");
+    if confirm && (!is_prepare || has_flag(&forwarded, "--json") || has_flag(&forwarded, "--no-systemd")) {
+        return Err("--confirm 仅用于交互式 --prepare，不能与 --json 或 --no-systemd 同用".into());
+    }
     let evidence_count = forwarded
         .iter()
         .filter(|arg| {
@@ -428,6 +482,8 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
 
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         println!("用法：dsh-assistant upgrade [参数]
+  --check                        只读比较受管实例与配置的更新目标
+  --prepare --confirm            不停服准备，输入 yes 后按本次计划切换
   --dry-run --check-target       只读检查目标版本和 DSH 基线
   --prepare                      在线准备私有运行时与可移动候选 Profile，返回 planId（不停服、不改活动指针）
   --compatibility-evidence <json> 提供本地维护的跨 DSH 数据域证据（JSON 须含 fromDsh/toDsh，仅 --prepare）
@@ -623,18 +679,26 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         if dry_run {
             upgrade_transaction::require_clear_transaction(&home)?;
             let current = current.as_ref().ok_or("缺少活动私有运行时")?;
-            let target = source.inspect()?;
+            let app = &current.manifest["assistant"];
+            let old = app["commit"].as_str().filter(|_| app["kind"] == "git" && app["dirty"] != true);
+            let target = source.inspect_for(old).map_err(|error| {
+                if !human_check && error.starts_with("目标要求 CLI 协议") {
+                    println!("upgrade: cli-update-required");
+                }
+                error
+            })?;
+            println!("upgrade: 配置通道    {}", selected_channel.channel);
             if no_upgrade_dsh && current.runtime.version != target.pin {
                 return Err(format!(
                     "已指定 --no-upgrade-dsh，目标要求 DSH {}",
                     target.pin
                 ));
             }
-            let running = !has_flag(&forwarded, "--no-systemd") && health::service_running();
-            private_runtime::source::report(current, &target, running)?;
+            let running = !human_check && !has_flag(&forwarded, "--no-systemd") && health::service_running();
+            private_runtime::source::report(current, &target, running, human_check)?;
             return Ok(0);
         }
-        let source = source.checkout()?;
+        let source = source.checkout().map_err(|e| format!("获取升级制品失败，未停服：{e}"))?;
         if let Some(confirmed) = &expected {
             let cur = current.as_ref().ok_or("未找到已确认的活动代")?;
             let identity = match source.kind {
@@ -713,7 +777,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
                 private_runtime::switch::record_unchanged(&cur)?;
                 return Ok(0);
             }
-            other => other?,
+            other => other.map_err(|e| format!("准备失败，未停服：{e}"))?,
         };
         if let Some(confirmed) = &expected {
             if confirmed["configuration"] != outcome.plan["userConfigFingerprint"]
@@ -726,23 +790,16 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             }
         }
         drop(guard);
-        if immediate {
-            let opts = private_runtime::switch::SwitchOptions {
-                no_systemd: has_flag(&forwarded, "--no-systemd"),
-                was_running: expected.is_some(),
-                allow_unknown_compat: false,
-            };
-            return report_switch(
-                private_runtime::switch::execute_plan_switch(&home, &outcome.plan_id, &opts)?,
-                json_output,
-            );
+        if immediate && !json_output {
+            println!("upgrade: 维护计划 {}，{} → {}", outcome.plan_id, cur.generation_id,
+                outcome.plan["targetGenerationId"].as_str().unwrap_or("未知"));
         }
-        if json_output {
+        if !immediate && json_output {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&outcome.plan).map_err(|e| e.to_string())?
             );
-        } else {
+        } else if !immediate {
             println!("upgrade: 已准备计划 {}", outcome.plan_id);
             println!(
                 "upgrade: 目标助手    {} {}",
@@ -767,10 +824,19 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
             println!(
                 "upgrade: 下一步      dsh-assistant upgrade --maintenance --plan {} --home {}",
                 outcome.plan_id,
-                home.display()
+                shell_path(&home)
             );
         }
-        return Ok(0);
+        if !immediate {
+            if !confirm { return Ok(0); }
+            use std::io::IsTerminal;
+            let stdin = std::io::stdin();
+            if !confirm_maintenance(stdin.is_terminal(), stdin.lock())? {
+                println!("upgrade: 已保留计划，未执行切换");
+                return Ok(0);
+            }
+        }
+        return switch_prepared(&home, &outcome.plan_id, &forwarded, expected.is_some(), json_output);
     }
 
     // Private runtime: `upgrade --maintenance --plan <planId>` (P3).
@@ -778,13 +844,7 @@ fn run_upgrade(explicit_repo: Option<&Path>, raw_args: &[OsString]) -> Result<u8
         if !has_flag(&forwarded, "--maintenance") {
             return Err("--plan 必须配合 --maintenance 使用".into());
         }
-        let opts = private_runtime::switch::SwitchOptions {
-            no_systemd: has_flag(&forwarded, "--no-systemd"),
-            was_running: false,
-            allow_unknown_compat: has_flag(&forwarded, "--allow-unknown-compatibility"),
-        };
-        let res = private_runtime::switch::execute_plan_switch(&home, pid, &opts)?;
-        return report_switch(res, json_output);
+        return switch_prepared(&home, pid, &forwarded, false, json_output);
     }
 
     // Private runtime: `upgrade --rollback [--to-generation <genId>]` (P3/P4).
@@ -1561,6 +1621,40 @@ pub(crate) fn exit_status(
         .unwrap_or(1))
 }
 
+fn confirm_maintenance(terminal: bool, mut input: impl std::io::BufRead) -> Result<bool, String> {
+    if !terminal {
+        return Err("未连接交互终端，已保留计划，未切换".into());
+    }
+    eprintln!("即将停服切换，输入 yes 并回车确认，其他输入仅保留计划：");
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(|e| e.to_string())?;
+    Ok(answer.trim() == "yes")
+}
+
+fn shell_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    if value.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-@".contains(&b)) {
+        value.into_owned()
+    } else {
+        format!("'{}'", value.replace("'", "'\\''"))
+    }
+}
+
+fn switch_prepared(home: &Path, id: &str, args: &[OsString], im: bool, json: bool) -> Result<u8, String> {
+    let opts = private_runtime::switch::SwitchOptions {
+        no_systemd: has_flag(args, "--no-systemd"),
+        was_running: im,
+        allow_unknown_compat: !im && has_flag(args, "--plan") && has_flag(args, "--allow-unknown-compatibility"),
+    };
+    let res = private_runtime::switch::execute_plan_switch(home, id, &opts).map_err(|e| {
+        let hint = if home.join("run/upgrade-transaction").exists() {
+            "请先核对 upgrade --recover"
+        } else { "请核对 status 和计划有效期" };
+        format!("计划 {id} 切换未完成，{hint}：{e}")
+    })?;
+    report_switch(res, json)
+}
+
 fn report_switch(
     res: private_runtime::switch::SwitchResult,
     json_output: bool,
@@ -1572,6 +1666,12 @@ fn report_switch(
         );
     } else {
         println!("upgrade: {}（{}）", res.summary, res.status);
+        println!("upgrade: 生效代 {}，{}", res.effective_generation_id.as_deref().unwrap_or("未核实"),
+            match res.status.as_str() {
+                "committed" => "可用 dsh-assistant status 查看服务状态",
+                "rolled_back" => "已回滚，请检查服务状态和日志后再准备",
+                _ => "请检查事务状态和日志，勿重复切换",
+            });
     }
     Ok(if res.status == "committed" { 0 } else { 1 })
 }
