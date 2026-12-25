@@ -86,6 +86,8 @@ dsh-assistant web
 
 ## 升级与恢复
 
+已使用受管运行时的实例，参见[服务器升级与旧版本清理手册](notes/assistant-upgrade-and-cleanup.md)，了解如何识别计划编号、执行维护切换、验收服务和清理旧版本。
+
 DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check` 检查同基座维护计划、`/upgrade run <确认码>` 显式确认、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。跨基座或不可逆迁移请求仅在聊天展示计划并提示本机维护；未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
 
 受管安装在 checkout 外执行两阶段维护（在线准备 + 离线联合切换）：
