@@ -24,7 +24,9 @@ function fixture(t) {
     enabled:true,online:true,receipt:'confirmed',units:'',clock:12345678,plan:{...plan}};
   const services = {
     loader:{entries:()=>[{options:{name:'@deepseek-ai/dsh-im-session-commands'},fiber:{state:2,effectiveConfig:policy}}]},
-    assistantNativeIm:{commandTrigger:id=>id===f.session ? f.message : undefined, canNotify:()=>f.enabled && !f.readOnly,actionCard:(text,buttons)=>({text,buttons})},
+    assistantNativeIm:{commandTrigger:id=>id===f.session ? f.message : undefined,
+      canNotify:(_id,trigger)=>f.enabled && !f.readOnly && (trigger.chat.ref.type!=='thread' || (trigger.chat.ref.parent?.id==='chat' && trigger.chat.ref.rootMessageId==='root:'+trigger.chat.ref.id)),
+      actionCard:(text,buttons)=>({text,buttons})},
     imConnector:{list:()=>[{id:'entry',satoriId:'bot',enabled:f.enabled,platform:f.platform}],state:()=>({kind:'running',status:f.online?1:0})},
     im:{history,sessions:{forChat:()=>[{sessionId:'lane'},{sessionId:'other'}]},
       async send(chat,text,options){
@@ -55,7 +57,8 @@ function fixture(t) {
   f.start();
   f.command = async input=>{
     const rawInput = input ? ' '+input : '';
-    const chat={key:'bot|chat'+(f.thread ? '|thread:'+f.thread : ''),ref:{id:f.thread ?? 'chat',...(f.thread ? {type:'thread'} : {type:'direct'})},
+    const chat={key:'bot|chat'+(f.thread ? '|thread:'+f.thread : ''),
+      ref:{id:f.thread ?? 'chat',...(f.thread ? {type:'thread',parent:{id:'chat',type:'group'},rootMessageId:'root:'+f.thread} : {type:'direct'})},
       source:'im-connector:entry',bot:'bot',...(f.thread ? {parent:'bot|chat',rootMessage:'bot|root:'+f.thread} : {})};
     const message = {key:'bot|'+history.size,chat,sender:{id:f.sender},addressed:true,command:{name:'upgrade',rawInput}};
     f.message=message;
@@ -534,4 +537,16 @@ test('独立维护单元在建立事务前失败时，原聊天读取同一请�
     status:'failed',phase:'preflight',logPath:join(f.dir,'logs','upgrade-'+id+'.log')
   }));
   assert.match(await f.command('status'),/未取得切换结果/u);
+});
+
+test('群话题（thread）中保留 ref.parent 与 ref.rootMessageId，可正常完成 /upgrade check 与 confirm',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  f.thread='9';
+  const text=await f.command('check');
+  assert.match(text,/\/upgrade confirm/u);
+  assert.match(await f.command('confirm'),/已提交维护单元/u);
+  const {origin}=JSON.parse(f.started.notice);
+  assert.equal(origin.trigger.chat.ref.parent?.id,'chat');
+  assert.equal(origin.trigger.chat.ref.rootMessageId,'root:9');
 });

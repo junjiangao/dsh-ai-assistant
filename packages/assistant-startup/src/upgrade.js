@@ -92,7 +92,7 @@ export function maintenancePlan(output) {
  *   compatibility?: string | { class: string } | null,
  *   change?: string, crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
  * }} Plan */
-/** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string,type?:string},parent?:string,rootMessage?:string}}}} Origin */
+/** @typedef {{sessionId:string, trigger:{key:string, sender:{id:string}, chat:{key:string,source:string,bot:string,ref:{id:string,type?:string,parent?:{id:string,type?:string},rootMessageId?:string},parent?:string,rootMessage?:string}}}} Origin */
 /** @typedef {{status:string,planId?:string,previousEffectiveCommit?:string,phase?:string,effectiveAssistant?:string,effectiveGenerationId?:string,toDshVersion?:string}} Outcome */
 /** @typedef {{schema:1, id:string, origin:Origin, pending?:string, missing?:string, missingAt?:number, final?:string, outcome?:Outcome}} Notice */
 /** @typedef {{code:string,expires:number,plan?:Plan,card?:{key:string,token:string,origin:Origin}}} Pending */
@@ -142,14 +142,21 @@ const execute = (file, args, timeout) => new Promise(resolve => {
 /** @param {string} sessionId @param {any} message @returns {Origin} */
 function capture(sessionId,message) {
   const {key,bot,source,ref,parent,rootMessage} = message.chat;
+  const refParent = ref?.parent?.id
+    ? {id:ref.parent.id,...(ref.parent.type ? {type:ref.parent.type} : {})}
+    : undefined;
   return {sessionId,trigger:{key:message.key, sender:{id:message.sender.id}, chat:{key,bot,source,
-    ref:{id:ref.id,...(ref.type ? {type:ref.type} : {})},...(parent ? {parent} : {}),...(rootMessage ? {rootMessage} : {})}}};
+    ref:{id:ref.id,...(ref.type ? {type:ref.type} : {}),
+      ...(refParent ? {parent:refParent} : {}),
+      ...(ref.rootMessageId ? {rootMessageId:ref.rootMessageId} : {})},
+    ...(parent ? {parent} : {}),...(rootMessage ? {rootMessage} : {})}}};
 }
 
 /** @param {Origin} origin */
 function route({sessionId,trigger}) {
   const {chat,sender} = trigger;
-  return JSON.stringify([sessionId,chat.source,chat.bot,chat.key,chat.ref.id,chat.ref.type,chat.parent,chat.rootMessage,sender.id]);
+  return JSON.stringify([sessionId,chat.source,chat.bot,chat.key,chat.ref.id,chat.ref.type,
+    chat.ref.parent?.id,chat.ref.rootMessageId,chat.parent,chat.rootMessage,sender.id]);
 }
 
 /** Re-check DSH's live operator policy, current binding and the original message.
@@ -263,6 +270,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     return !!message?.key && (!expectedKey || message.key === expectedKey) && message.via === 'self' && message.sender?.self === true &&
       chat?.source === trigger.chat.source && chat.bot === trigger.chat.bot && chat.key === trigger.chat.key &&
       chat.ref?.id === trigger.chat.ref.id && chat.ref?.type === trigger.chat.ref.type &&
+      chat.ref?.parent?.id === trigger.chat.ref.parent?.id && chat.ref?.rootMessageId === trigger.chat.ref.rootMessageId &&
       chat.parent === trigger.chat.parent && chat.rootMessage === trigger.chat.rootMessage;
   }
 
