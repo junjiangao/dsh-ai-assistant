@@ -22,7 +22,7 @@ pnpm --version
 - Node.js `^24.22.3 || >=26.13.1`、pnpm 12+。私有运行时模式下**无需另装全局 DSH**；助手 CLI 会在实例数据根内安装精确版本的官方 `@deepseek-ai/dsh`，与桌面 AppImage 及全局 npm/pnpm 隔离。旧全局实例可通过 `dsh-assistant legacy inventory` 盘点并按需接管。
 - 通过 fnm、nvm 等管理 Node 时，先在安装终端选择对应版本，确保 `node`、`pnpm` 和 CLI 在持久有效的目录。自定义 `PNPM_HOME` 用绝对路径。用户服务不会加载交互式 shell 初始化脚本。
 - 仅在编译 CLI 时需要 Rust / Cargo 1.74+。源码基线见 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs)。
-- 新发布的预览包可能还未满足 pnpm 的 [`minimumReleaseAge`](https://pnpm.io/settings#minimumreleaseage)。遇到此提示请核对包名、版本与锁文件，等到满足时间要求后再安装。无需修改全局策略。
+- 仓库根目录的 [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) 与私有运行时安装器已内置 `minimumReleaseAgeExclude: ["@deepseek-ai/*"]`，官方预发布包无需手工放宽全局 pnpm 策略即可安装。
 
 ## 从源码安装
 
@@ -52,7 +52,7 @@ dsh-assistant install --local --bundle full
 
 受管新装使用 `--repo <目录> install` 或 `install --local` 时默认绑定 local，显式指定其他通道时按指定值记录。已有实例需首次绑定，之后可用 `channel set local` 复用路径。工作区必须独立于实例目录。路径失效时停止更新，移动工作区后需要重新绑定。指定 `upgrade --channel dev` 或 `--channel stable` 只覆盖本次选择。
 
-local 包含工作区未提交修改，按快照部署。修改源码后执行 `dsh-assistant upgrade --dry-run --check-target`，再用 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。聊天仅可预检本地来源。切换通道或重新绑定目录后需重新准备。CLI 自身仍需单独更新。
+local 包含工作区未提交修改，按快照部署。修改源码后直接运行 `dsh-assistant upgrade`（或先用 `dsh-assistant upgrade --check` 只读预览），会先比对 `Cargo.toml` 版本号按需更新 CLI，再完成准备与停服切换。聊天仅可预检本地来源，不能远程确认。切换通道或重新绑定目录后重新执行升级即可。
 
 ### 常用安装选项速查
 
@@ -92,27 +92,32 @@ dsh-assistant web
 
 DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check`（或 `/upgrade`）只读检查计划、`/upgrade confirm` 确认执行（支持跨基座升级，本机 `local` 工作区除外）、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
 
-受管安装在 checkout 外执行两阶段维护（在线准备 + 离线联合切换）：
+日常升级只需一条命令（会自动按当前通道完成 CLI 自更新、准备候选运行时与可移动 Profile、停服备份与必要数据迁移、切换并启动、插件激活与 `doctor` 验收；任一步失败自动回滚到升级前快照）：
 
 ```sh
+# 1. 可选：只读检查当前状态与目标版本
 dsh-assistant channel status
-dsh-assistant upgrade --dry-run --check-target
-# 1. 在线准备候选运行时与可移动 Profile（不影响正在运行的服务），返回 planId
-dsh-assistant upgrade --prepare
-# 2. 确认目标、兼容性结论与维护窗口后执行离线联合切换
-dsh-assistant upgrade --maintenance --plan <planId>
+dsh-assistant upgrade --check
+
+# 2. 一键升级（按当前通道：stable / dev / local）
+dsh-assistant upgrade
+
+# 3. 升级后核对服务、插件激活状态与 IM 通道在线状态
+dsh-assistant health
 ```
 
-私有运行时实例的 `--prepare` 默认按已配置的通道取源码。dev 在临时目录拉取 Git 提交，stable 使用发布包。预检与准备之间分支可能更新，需要固定目标时，把预检输出的完整 `target.commit` 传给准备命令。
+按需覆盖本次目标来源（不修改持久化通道）：
 
 ```sh
-dsh-assistant upgrade --dry-run --sync --channel dev
-dsh-assistant upgrade --prepare --channel dev --ref <完整提交> --json
+# 临时指定 dev 分支或特定提交
+dsh-assistant upgrade --channel dev --ref <完整提交>
+# 临时指定稳定版 tag（不创建版本锁）
+dsh-assistant upgrade --to <tag>
+# 使用指定本地源码目录
+dsh-assistant --repo <checkout> upgrade
 ```
 
-准备后核对 `assistant.kind`、`assistant.commit`、`targetGenerationId` 和 `runtimeId`。准备阶段不会更新 `channel status`，切换成功后再核对生效提交。私有实例从活动代清单校验 DSH，不需要指定全局 `--dsh-bin`。要使用本地源码时，显式执行 `dsh-assistant --repo <checkout> upgrade --prepare`，不要同时传远端选项。
-
-`--to <tag>` 只选本次受管升级目标。仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
+原有两阶段参数（`--prepare`、`--maintenance --plan <planId>`、`--maintenance --sync`）仍保留为隐藏的内部兼容入口，日常运维无需使用。私有实例从活动代清单校验 DSH，不需要指定全局 `--dsh-bin`。仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
 
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。

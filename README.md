@@ -15,12 +15,9 @@
 
 本分支锁定[预发布版 DSH 0.4.0-alpha.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-alpha.2)（`@deepseek-ai/dsh@0.4.0-alpha.2`）。适用于新的独立实例，已有部署请先阅读[切换说明](docs/install.md#从旧版切换)。源码说明不代表最新稳定包已经包含这些变化。
 
-在本仓库根目录，以运行服务的普通用户执行。准备好 Node.js `^24.22.3 || >=26.13.1`、pnpm 12+、Rust 1.74+ 及 systemd 用户会话。
+在本仓库根目录，以运行服务的普通用户执行。准备好 Node.js `^24.22.3 || >=26.13.1`、pnpm 12+、Rust 1.74+ 及 systemd 用户会话（无需预先安装全局 DSH，安装器会在实例目录内自动准备私有 DSH 运行时）：
 
 ```sh
-# 若还没有安装对应版本的 DSH
-pnpm add -g @deepseek-ai/dsh@0.4.0-alpha.2
-
 export PATH="$HOME/.local/bin:$PATH"
 cargo install --root "$HOME/.local" --path . --locked
 dsh-assistant install --local
@@ -37,7 +34,7 @@ Web 默认监听 `127.0.0.1:18080`，登录链接含凭据。先在 DSH 配好�
 - `/agent list` 查看角色，`/agent use <角色>` 在同一工作区内切换。不同工作区可从 Web 新建角色会话，或启用委派后通过 `/task start <角色> <说明>` 交办。
 - `/task list`、`/task status <编号>` 查看任务。执行完成、产物验收和消息送达是不同状态。`/task retry <编号>` 仅在明确未送达时补发，不重新执行。
 - 持久偏好使用本地 Markdown 记忆；[Hindsight](docs/notes/hindsight-memory.md) 是可选项。语音保留原附件，可启用 [DSH 入站转写](docs/notes/native-im.md#语音转写)。
-- `dsh-assistant health` 查看服务，`dsh-assistant logs -f` 跟踪日志。升级使用[本机维护流程](docs/install.md#升级与恢复)，会暂停服务；聊天中的 `/upgrade` 支持已授权管理员预检和显式确认同基座维护，可能短暂断线，不执行无损热切换。
+- `dsh-assistant health` 查看服务、插件激活状态与 IM 通道在线状态，`dsh-assistant logs -f` 跟踪日志。升级直接运行 `dsh-assistant upgrade`（见[升级与恢复](docs/install.md#升级与恢复)），会先按通道更新 CLI 再执行备份、迁移、停服切换与验收；配置好 DSH IM 管理员后，也可在聊天中发送 `/upgrade` 与 `/upgrade confirm` 触发 `stable`/`dev` 通道的同基座或跨基座维护（含群话题），期间会短暂断线，不支持无损热切换。
 
 [安装、备份与恢复](docs/install.md) · [原生架构](docs/design/native-im-architecture.md) · [重构验收](docs/design/native-im-parity.md) · [扩展平台](docs/notes/channel-extension-contract.md) · [开发约定](AGENTS.md) · [待办](docs/design/backlog.md)
 

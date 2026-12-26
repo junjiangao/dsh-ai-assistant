@@ -7,14 +7,14 @@ DSH 继续提供模型运行、会话、调度和 Cordis 插件宿主，现有 J
 | --- | --- |
 | `run --home <dir> [--candidate-txn <id>]` | 统一受管启动入口：核验实例、`run/active.json`（或本次事务授权的候选代）、私有运行时入口与 Profile 后，在 Linux 上 `exec` 移交给同进程官方 DSH（`--profile assistant`）。受管实例拒绝回退到 `PATH` 或冲突的 `DSH_BIN`/`--dsh-bin`，且发现未决切换事务时执行启动门控。 |
 | `install`、`doctor` | 准备私有 DSH 运行时（`runtimes/<runtimeId>/`）、固定助手制品（`releases/<artifactId>/`）、部署清单（`deployments/<generationId>/manifest.json`）与 `assistant` Profile，首次成功后原子写入 `run/active.json`；`doctor` 复用同一运行时解析器，核对 `heartbeat.json` 新鲜度、实际运行证据（`runtime` 字段）及单元有效路径。 |
-| `upgrade` | 支持 `--dry-run --check-target`（输出含 `source: "private"\|"pnpm"\|"npm"`、`currentGenerationId`、`compatibility`、`crossHost`、`runtimeReuse`、`downtimeRequired` 的 `target-plan` v1）、`--prepare`（在线准备隔离候选与可移动 Profile 并返回 `planId`）、`--maintenance --plan <planId>`（离线联合切换与原子提交 `run/active.json`）、`--recover`（按断点幂等恢复）与 `--rollback [--to-generation <genId>]`（经兼容性核验的显式反向维护事务）。终态原子写入 `$DSH_HOME/run/upgrade-result.json`（含 `needs_attention` 与代际字段）。 |
+| `upgrade` | 一键维护升级入口（CLI-first：先按当前通道对比 Release 或 `Cargo.toml` 版本并自动更新重入 CLI，再在线准备候选运行时与可移动 Profile、停服备份并自动执行 `im_sessions` v1→v2 迁移、原子提交 `run/active.json` 并校验运行证据与插件激活状态；失败自动回滚 Profile 与迁移前数据）。支持 `--check` / `--dry-run --check-target`、`--recover`（按断点幂等恢复）与 `--rollback [--to-generation <genId>]`；原 `--prepare`、`--maintenance`、`--plan`、`--sync` 收敛为隐藏的内部兼容参数。终态原子写入 `$DSH_HOME/run/upgrade-result.json`。 |
 | `legacy inventory\|adopt [--json]` | 只读盘点共存的全局/桌面/源码 DSH 安装与旧实例状态（`inventory`），或在核对来源与重建旧组合后受控接管为私有运行时（`adopt`）。 |
 | `gc [--apply] [--purge-quarantine] [--json]` | 基于清单、未决事务、未过期计划与保留标记计算引用，默认只读预览；`--apply` 移入可恢复隔离目录 `quarantine/<gcId>/`，绝不清理活动代或最近可恢复旧代。 |
 | `channel [status\|set <stable\|dev>]` | 查看或切换更新通道（持久化在 `$DSH_HOME/run/channel.json`）；CLI 安装默认 `stable`（拉取 GitHub Release 稳定版压缩包），可切换 `dev` 追踪 `main` 分支。 |
 | `pin [<版本>\|--current]` / `unpin` | 锁定或解除当前实例版本锁定；默认不锁定。仅 `pin` 或安装时显式 `--pin` 写入版本锁；`upgrade --to <版本>` 只选择本次目标，不创建、替换或解除版本锁。 |
-| `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 与 `--from-source`），核对 CLI 协议版本（`CLI_PROTOCOL_VERSION = 2`）并在存在未决维护事务时拒绝替换。 |
+| `self-update` | 更新 `~/.local/bin/dsh-assistant`（支持 `--from-release` 与 `--from-source`），校验 `--version` 后原子替换，在存在未决维护事务时拒绝替换。 |
 | `service status\|start\|stop\|restart\|enable\|disable` | 操作 `dsh-assistant.service` 的 systemd 用户单元。 |
-| `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`（含顶层 `runtime` 实际加载证据）、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`；`--json` 附加 `deployment`（分列已提交代、运行进程报告代、下次启动目标、宿主版本、心跳新鲜度、不一致原因、未决事务与旧环境盘点），输出 `healthy` / `degraded` / `down`。 |
+| `health [--home <dir>] [--json]` | 聚合 `systemctl --user show`、`run/heartbeat.json`（含顶层 `runtime` 实际加载证据、`plugins` 的 `failed`/`pending` 状态及 `adapters.im` 在线状态）、`run/host.pid`、回环监听（`ss -lntpH`）与单元有效 `PATH`；`--json` 附加 `deployment`（分列已提交代、运行进程报告代、下次启动目标、宿主版本、心跳新鲜度、不一致原因、未决事务与旧环境盘点），输出 `healthy` / `degraded` / `down`。 |
 | `logs [-f] [-n <N>] [--since <time>] [--priority <lvl>]` | 包装 `journalctl --user -u dsh-assistant.service`（非 `-f` 模式默认 `-n 100 --no-pager`，支持透传额外 journalctl 参数）。 |
 | `web` | 启动用户单元，从本次启动日志取得登录地址并调用本机浏览器。 |
 | `backup --output <路径> [--offline-bundle] [--include-env]` | Rust 管理人可读的命令入口、运行锁、部署清单/锁摘要元数据（`backup-meta.json`）、归档范围和原子发布，调用 GNU tar 生成 gzip 归档；默认区分用户数据与可重建程序缓存，传 `--offline-bundle` 时另行包含完整离线制品。 |
