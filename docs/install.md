@@ -117,38 +117,31 @@ dsh-assistant upgrade --prepare --channel dev --ref <完整提交> --json
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
-- CLI 升级与服务升级分开。用同版本源码重新编译 CLI 或在已确认目标发行版时使用 `dsh-assistant self-update --from-release`（存在未决事务或协议不兼容时拒绝替换）。
+- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、迁移、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。
 
 ## 跨基座迁移
 
-从 0.2 或 0.3 系列到 `0.4.0-alpha.2` 属于跨基座变更，不能由聊天确认升级。请先完成旧版未决事务，备份后从本机安排维护。私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH，在线准备阶段完成下载与隔离预检，停机窗口内只做离线切换并原子替换 `run/active.json`。数据兼容性按方向分类（`bidirectional` / `reversible` / `irreversible` / `unknown`）；新版接触真实数据前记录可能写入，未知或不可逆迁移禁止自动降级并停在可诊断状态（`needs_attention`）。
+私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH：在线准备阶段完成下载、依赖安装与候选 Profile 隔离预检；停机窗口内完成备份、切换、必要数据迁移（如 `im_sessions` v1 → v2）并原子替换 `run/active.json`；随后启动新服务并校验运行代、插件激活状态（含 `failed`/`pending`）与 `doctor` 复验。若启动或验收失败，自动隔离失败候选、恢复旧 Profile 与迁移前备份数据，重启旧服务。`stable` / `dev` 通道支持在 IM 管理员聊天中通过 `/upgrade` + `/upgrade confirm` 确认跨基座升级（`local` 本地工作区仅限本机终端执行）。
 
-检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。预检不是任意自定义插件的兼容性证明。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.2/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。若第三方插件的 `engines.dsh` 不兼容目标版本，准备阶段会在停服前拦截并提示。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.2/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
 
-### 0.4 停机演练
+### `im_sessions` 自动迁移与离线演练
 
-从 `0.4.0-alpha.1` 到 `0.4.0-alpha.2` 也要按跨版本检查。已是 `im_sessions` v2 的实例跳过 v1 转换。旧附件回执没有执行主机，保留投递状态，补发前需在原工作区重新声明文件。新版附件会记录本机或执行主机 ID，旧程序无法据此限制读取位置。不要将两版投递记录标成可双向读写。
+升级到 DSH `>= 0.4.0` 且实例存在 v1 `storages/im_sessions.json` 时，`dsh-assistant upgrade` 会在停服后的维护窗口内**自动备份原文件并运行迁移**（完整 RC4 实例调用 [migrate-rc4-snapshot.mjs](../deploy/migrate-rc4-snapshot.mjs)，精简实例调用 [migrate-im-sessions.mjs](../deploy/migrate-im-sessions.mjs)），并在升级失败回滚时自动还原 v1 备份；已是 `im_sessions` v2 的实例自动跳过。若存在无法自动判定的历史冲突（如未决消息、未受理投递等），会在改动任何实例文件前中止并保持原服务运行，提示人工介入。
 
-1. 记录旧运行时、Profile 和数据目录。先停机，备份整个实例及外部配置文件，确认能在隔离目录还原。演练副本不要连接生产机器人，不允许两个实例消费同一账号。下面的命令只处理 JSON 存储快照，SQLite 或自定义后端需单独验证。
-2. 先运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages`。工作区 v2 和计划任务 v1、v2 由 DSH 兼容读取，工作区启动时可能重写。工具只报告这些版本，不替上游改写。没有 `im_sessions` 或已经是 v2 时不会生成新文件。
-3. 对旧 IM v1，只有能与聊天表核对的单一可写、非话题助手记录可以生成候选文件。运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to/candidate.json`。确认统计后，只在另一份演练副本中将候选文件放到 `storages/im_sessions.json`。旧话题、多重绑定、投递和重置记录、结果不明的回执需逐项核对。保留旧版及快照，禁止只改版本号、丢弃回执或将话题改投父聊天。
-4. 用新版本在隔离副本核对会话列表、角色、工作区、计划任务、记忆可见性、机器人准入与未决通知，再用旧运行时和未改写的整份快照演练恢复。旧版不能直接打开新版写过的数据。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`，需要同版本已构建的 DSH 仓库和开发依赖。
-5. 升级时无需编写或传入 `--compatibility-evidence` JSON；助手新版本绑定新的 `dshBaseline` 本身代表开发侧已完成适配。升级会先按当前通道（`stable` / `dev` / `local`）检查并更新 CLI，再由新版 CLI 执行备份、停服、切换与健康检查。
-
-#### RC4 话题与投递记录
-
-完整的 `0.3.0-rc.4` JSON 快照可用[专用检查工具](../deploy/migrate-rc4-snapshot.mjs)核对。它针对有角色记录的单一可写绑定、私聊及有明确消息证据的 Telegram 话题。需要保留消息、受理记录、回执、角色、调度、命令偏好与记忆目录的原相对路径。原工作区的路径解析也应保持一致。
+如需提前在冷备副本上手工演练迁移，也可直接离线运行检查脚本（只读检查或输出到快照外目录，不改原快照）：
 
 ```bash
+# 完整 0.3.0-rc.4 实例快照（含角色、Telegram 话题、投递与定时来源）
 node deploy/migrate-rc4-snapshot.mjs /path/to/rc4-snapshot
 node deploy/migrate-rc4-snapshot.mjs /path/to/rc4-snapshot --output-dir /path/to/new-changes
+
+# 仅含基础 storages 的精简快照
+node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages
+node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to/candidate.json
 ```
 
-第一条只核对并报告数量，第二条在快照外新建私有目录，**只包含发生变化的文件**。把这些文件按相对路径覆盖到另一份完整副本，用新宿主重开核对。命令失败时不要使用输出目录。工具不停止服务、不切换版本。正式操作须停服后从最新冷备重新生成并复核，切勿把在线盘点时的候选文件直接用于切换。
-
-- 仅转换可以从旧聊天、平台消息、发送者、角色、工作区和旧摘要共同确认的入口。保留会话 ID、选择顺序、原消息键和已受理投递键。群话题按父聊天和根消息分开，不能回落到父群。
-- 终稿与定时来源按原会话和原触发消息重新绑定。原生回执、事件摘要及待人工核对的定时结果保持原样。未知送达保持未知，不能自动重放。缺失记录、未受理投递、未完成重置、无法归属的回执或冲突的记忆目录需另行核对。
-- 对照新旧副本的会话日志、投递去重标记、可见记忆、任务目标和准入范围。旧版恢复要取回同一时点的整份旧实例、外部配置和匹配 CLI。不要将旧宿主指向新版已写入的目录。
+演练副本不要连接生产机器人，不允许两个实例消费同一账号。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`。
 
 ### Profile 调整
 
@@ -187,7 +180,8 @@ dsh-assistant service start
 
 使用与本仓库同步的 CLI。以下命令以默认数据根为例，自定义实例对每条命令追加同一个 `--home <目录>`。
 
-- 日常维护先用 `dsh-assistant status` 查看部署和健康，再用 `dsh-assistant upgrade --check` 比较版本。同基座可执行 `dsh-assistant upgrade --prepare --confirm --no-upgrade-dsh`，输入 `yes` 后停服切换。受管实例可用 `upgrade --maintenance --sync` 一次准备并切换，也可分开执行 `upgrade --prepare` 和 `upgrade --maintenance --plan <planId>`。原服务处于运行状态时需要停机窗口。
+- 日常升级直接运行 `dsh-assistant upgrade`（或先用 `dsh-assistant upgrade --check` 只读检查更新），完成后用 `dsh-assistant health` 核对服务、插件激活状态与各 IM 通道在线状态。内部兼容参数（`--prepare`、`--plan`、`--maintenance`、`--sync`）仍保留但不作为日常入口。原服务处于运行状态时需要短暂维护窗口。
+- 如需在 IM 中执行 `/upgrade` / `/upgrade confirm`，在 `~/.dsh-assistant/profiles/assistant/cordis.patch.yml` 的 `im-session-commands.config` 中显式配置 `allow: admins` 与 `admins`（注意纯数字 ID 须加引号，建议写成 `"<bot>|<senderId>"` 且覆盖所有需要用斜杠命令的机器人，并完整保留 `passthrough` 列表）。
 - `channel status` 显示活动代与 repo 指向。确认是受管链接缺失或指向旧制品时用 `upgrade --repair-repo`。外部链接、自管目录和归属不明的缓存需要先人工核实。不要在 repo 中执行 git pull。
 - 旧实例运行 `legacy inventory`、`legacy adopt` 只读盘点，核实来源后执行 `legacy adopt --prepare`。同版接管要求可还原的原生助手 file: 包。执行 `upgrade --maintenance --plan <planId>` 时先停稳并在数据根上级目录创建业务备份，另行妥善保管环境文件、旧单元和全局 DSH。首次接管成功后再单独升级目标版本。
 - 已停服的实例切换后保持停止。无用户单元时显式传 `--no-systemd` 并确认无其他写入者。systemd 实例首次启动后运行 `upgrade --verify-start` 核实运行代和心跳。离线实例不能据此宣称已完成运行验收。
