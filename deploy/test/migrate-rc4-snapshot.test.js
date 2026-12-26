@@ -123,3 +123,15 @@ test('RC4 旧绑定、历史消息与投递凭证必须相互印证，未受理�
     save(file,old);
   }
 });
+
+test('workspace 与 schedule 已升级到 v3 时仍可迁移 v1 im_sessions',t=>{
+  const {root,out,save}=fixture(t);
+  for (const name of ['workspace','schedule']) {
+    const data=read(root,'storages/'+name);
+    data.unit.version=3;
+    save('storages/'+name,data);
+  }
+  const result=migrateRc4Snapshot(root,out);
+  assert.equal(result.written,true);
+  assert.equal(read(out,'storages/im_sessions').unit.version,2);
+});

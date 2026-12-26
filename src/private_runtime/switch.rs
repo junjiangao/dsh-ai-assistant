@@ -14,8 +14,9 @@ use crate::private_runtime::resolver::{check_conflicting_dsh_overrides, resolve_
 use crate::upgrade_transaction::UpgradeLock;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct SwitchOptions {
@@ -141,13 +142,21 @@ pub fn validate_runtime_heartbeat(
         ));
     }
 
-    // Check required plugins reported in heartbeat.
+    // Check plugins reported in heartbeat (reject failed or pending plugins).
     if let Some(plugins) = rt["plugins"].as_array() {
         for plugin in plugins {
-            if plugin["status"].as_str() == Some("failed") {
-                let pname = plugin["name"].as_str().unwrap_or("unknown");
-                let perr = plugin["error"].as_str().unwrap_or("未知错误");
-                return Err(format!("候选必需插件 {pname} 加载失败：{perr}"));
+            match plugin["status"].as_str() {
+                Some("failed") => {
+                    let pname = plugin["name"].as_str().unwrap_or("unknown");
+                    let perr = plugin["error"].as_str().unwrap_or("未知错误");
+                    return Err(format!("候选插件 {pname} 加载失败：{perr}"));
+                }
+                Some("pending") => {
+                    let pname = plugin["name"].as_str().unwrap_or("unknown");
+                    let perr = plugin["error"].as_str().unwrap_or("等待依赖服务");
+                    return Err(format!("候选插件 {pname} 未激活（{perr}）"));
+                }
+                _ => {}
             }
         }
     }
@@ -372,6 +381,8 @@ fn apply(
 
         // Offline verification of the newly placed Profile & private runtime.
         let target_resolved = resolve_managed_runtime(&home, Some(&target_gen))?;
+        // Automatically migrate v1 im_sessions storage to v2 when upgrading to DSH >= 0.4.0.
+        maybe_migrate_im_sessions(&home, &target_resolved, &mut state, &txn_id)?;
         let pending_first_start = !running || operator_stop_path(&home).exists();
         if !pending_first_start {
             service::launch(&home, &mut state, &target_resolved)?;
@@ -688,6 +699,9 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
         }
     }
 
+    // Restore pre-migration data files if automatic migration touched user data before failure.
+    restore_migrated_data(&home, &state)?;
+
     if state["maintenance"] == true && state["noSystemd"] != true && phase != "restored" {
         service::restart_old(&home, &mut state)?;
     }
@@ -1001,4 +1015,182 @@ pub fn record_preflight_failure(home: &Path) -> Result<(), String> {
     }
     atomic_write_json(&home.join(format!("logs/upgrade-{id}.result.json")),
         &json!({"status":"failed","logPath":log,"phase":"preflight"}), 0o600)
+}
+
+/// Returns true when the target DSH semver requires `im_sessions` storage v2 (`>= 0.4.0-0`).
+pub(crate) fn dsh_requires_im_sessions_v2(version: &str) -> bool {
+    let v = version.trim().trim_start_matches('v');
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    major > 0 || minor >= 4
+}
+
+fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("无法读取迁移输出目录 {}：{e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_relative_files(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_path_buf();
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
+    }
+    let data = fs::read(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+    let tmp = dst.with_extension(format!("mig-tmp-{}", std::process::id()));
+    fs::write(&tmp, &data).map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("原子替换 {} 失败：{e}", dst.display())
+    })?;
+    if let Some(parent) = dst.parent() {
+        let _ = sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Automatically migrates `storages/im_sessions.json` from v1 to v2 during the offline
+/// maintenance window when upgrading to DSH >= 0.4.0. Backs up all overwritten files
+/// under `run/upgrade-transaction/data-backup` so rollback restores v1 cleanly.
+pub(crate) fn maybe_migrate_im_sessions(
+    home: &Path,
+    target: &super::resolver::ResolvedInstance,
+    state: &mut Value,
+    txn_id: &str,
+) -> Result<(), String> {
+    if !dsh_requires_im_sessions_v2(&target.runtime.version) {
+        return Ok(());
+    }
+    let im_sessions_path = home.join("storages/im_sessions.json");
+    if !im_sessions_path.is_file() {
+        return Ok(());
+    }
+    let im_sessions = read_json_file(&im_sessions_path)?;
+    if im_sessions["unit"]["version"].as_u64() != Some(1) {
+        return Ok(());
+    }
+
+    let art = target
+        .artifact_dir
+        .as_ref()
+        .ok_or("缺少目标助手制品，无法执行 im_sessions 自动迁移")?;
+    let tmp_out = std::env::temp_dir().join(format!(
+        "dsh-im-migrate-{txn_id}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_out);
+
+    let rc4_script = art.join("deploy/migrate-rc4-snapshot.mjs");
+    let simple_script = art.join("deploy/migrate-im-sessions.mjs");
+    let output = if home.join("assistant/role-sessions.json").is_file() && rc4_script.is_file() {
+        Command::new("node")
+            .arg(&rc4_script)
+            .arg(home)
+            .arg("--output-dir")
+            .arg(&tmp_out)
+            .output()
+            .map_err(|e| format!("启动 im_sessions 迁移脚本失败：{e}"))?
+    } else if simple_script.is_file() {
+        fs::create_dir_all(tmp_out.join("storages"))
+            .map_err(|e| format!("创建迁移临时目录失败：{e}"))?;
+        Command::new("node")
+            .arg(&simple_script)
+            .arg(home.join("storages"))
+            .arg("--output")
+            .arg(tmp_out.join("storages/im_sessions.json"))
+            .output()
+            .map_err(|e| format!("启动 im_sessions 迁移脚本失败：{e}"))?
+    } else {
+        return Err("目标制品缺少 im_sessions 迁移脚本，无法自动迁移 v1 存储".into());
+    };
+
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&tmp_out);
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "im_sessions v1→v2 自动迁移失败：{}",
+            if detail.is_empty() {
+                "迁移脚本返回非零退出码"
+            } else {
+                &detail
+            }
+        ));
+    }
+
+    let mut rel_files: Vec<PathBuf> = Vec::new();
+    collect_relative_files(&tmp_out, &tmp_out, &mut rel_files)?;
+    rel_files.sort();
+    if rel_files.is_empty() {
+        let _ = fs::remove_dir_all(&tmp_out);
+        return Ok(());
+    }
+
+    let backup_dir = txn_dir(home).join("data-backup");
+    let mut overwritten: Vec<String> = Vec::new();
+    let mut created: Vec<String> = Vec::new();
+
+    for rel in &rel_files {
+        let dst = home.join(rel);
+        let rel_str = rel.to_string_lossy().into_owned();
+        if dst.is_file() {
+            atomic_copy_file(&dst, &backup_dir.join(rel), 0o600)?;
+            overwritten.push(rel_str);
+        } else {
+            created.push(rel_str);
+        }
+    }
+
+    // Record backup metadata before mutating any live data files.
+    state["dataBackupDir"] = json!(backup_dir.to_string_lossy());
+    state["migratedOverwrittenFiles"] = json!(overwritten);
+    state["migratedCreatedFiles"] = json!(created);
+    state["dataTouched"] = json!(true);
+    atomic_write_json(&txn_state_path(home), state, 0o600)?;
+
+    for rel in &rel_files {
+        atomic_copy_file(&tmp_out.join(rel), &home.join(rel), 0o600)?;
+    }
+    let _ = fs::remove_dir_all(&tmp_out);
+    Ok(())
+}
+
+fn restore_migrated_data(home: &Path, state: &Value) -> Result<(), String> {
+    let Some(backup_str) = state["dataBackupDir"].as_str() else {
+        return Ok(());
+    };
+    let backup_dir = PathBuf::from(backup_str);
+    if let Some(overwritten) = state["migratedOverwrittenFiles"].as_array() {
+        for item in overwritten {
+            if let Some(rel) = item.as_str() {
+                let src = backup_dir.join(rel);
+                if src.is_file() {
+                    atomic_copy_file(&src, &home.join(rel), 0o600)?;
+                }
+            }
+        }
+    }
+    if let Some(created) = state["migratedCreatedFiles"].as_array() {
+        for item in created {
+            if let Some(rel) = item.as_str() {
+                let _ = fs::remove_file(home.join(rel));
+            }
+        }
+    }
+    Ok(())
 }

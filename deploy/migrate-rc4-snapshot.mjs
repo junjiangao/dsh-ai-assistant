@@ -62,17 +62,17 @@ export function migrateRc4Snapshot(snapshot,output) {
   const root=realpathSync(snapshot);
   /** @param {string} file */
   const read=file=>JSON.parse(readFileSync(join(root,file+'.json'),'utf8'));
-  /** @param {string} name @param {number} [version] */
+  /** @param {string} name @param {number | number[]} [version] */
   function domain(name,version=1) {
-    const data=readDomain(join(root,'storages'),name,[version]);
+    const data=readDomain(join(root,'storages'),name,Array.isArray(version) ? version : [version]);
     if (!data) throw Error('缺少存储域 '+name);
     return data;
   }
   const state=domain('im_sessions'),history=domain('im_messages');
   const {chats,messages}=history.tables,{sessions,deliveries,resets}=state.tables;
   const {receipts}=domain('im_receipts').tables;
-  const {tasks}=domain('schedule',2).tables;
-  domain('workspace',2);
+  const {tasks}=domain('schedule',[2,3]).tables;
+  domain('workspace',[2,3]);
   if ([resets,domain('im_session_commands').tables.commands,domain('session_auto_resume').tables.running]
     .some(table=>Object.keys(table).length)) throw Error('存在重置、命令或待恢复会话');
   const roles=read('assistant/role-sessions'),finals=read('run/native-im-final-receipts');

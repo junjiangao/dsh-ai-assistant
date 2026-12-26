@@ -7,7 +7,7 @@ import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { Heartbeat } from '@junjiangao/assistant-runtime/heartbeat';
 import { runDoctor } from '../src/doctor.js';
 import { apply, internals } from '../src/index.js';
-import { computePackageDigest, createRuntimeEvidenceSampler, sampleWebListening } from '../src/runtime-evidence.js';
+import { computePackageDigest, createRuntimeEvidenceSampler, samplePlugins, sampleWebListening } from '../src/runtime-evidence.js';
 import { capture, createStartupHost } from './support/fake.js';
 import { eventually } from './support/wait.js';
 
@@ -317,5 +317,30 @@ describe('runtime evidence heartbeat', () => {
     assert.equal(evCheck.status, 'warn');
     assert.match(evCheck.detail, /期望代 gen-expected 与实际不符/u);
     assert.match(evCheck.detail, /1 个插件失败/u);
+  });
+
+  it('samplePlugins distinguishes Cordis FiberState active, pending, failed, and disabled', () => {
+    const ctx = {
+      get(name) {
+        if (name !== 'loader') return undefined;
+        return {
+          entries: () => [
+            { options: { name: '@deepseek-ai/dsh-im' }, fiber: { uid: 1, state: 3 } },
+            {
+              options: { name: '@deepseek-ai/dsh-im-connector' },
+              fiber: { uid: 2, state: 0, inject: { im: {} }, ctx: { get: () => undefined } }
+            },
+            { options: { name: '@junjiangao/assistant-startup' }, fiber: { uid: 3, state: 2 } },
+            { options: { name: '@deepseek-ai/dsh-tool-bash' }, disabled: true, fiber: { uid: 4, state: 0 } }
+          ]
+        };
+      }
+    };
+    assert.deepEqual(samplePlugins(ctx), [
+      { name: '@deepseek-ai/dsh-im', status: 'failed', error: 'fiber state 3' },
+      { name: '@deepseek-ai/dsh-im-connector', status: 'pending', error: 'waiting for services: im' },
+      { name: '@deepseek-ai/dsh-tool-bash', status: 'disabled', error: null },
+      { name: '@junjiangao/assistant-startup', status: 'loaded', error: null }
+    ]);
   });
 });

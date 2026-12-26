@@ -106,6 +106,7 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
             if let Some(last_err) = heartbeat.last_error.as_deref().filter(|s| !s.is_empty()) {
                 issues.push(format!("心跳记录最近错误：{last_err}"));
             }
+            check_heartbeat_plugins_and_im(&heartbeat, &mut issues);
         }
     }
 
@@ -262,6 +263,21 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 deployment["committedDshVersion"].as_str().unwrap_or("-"),
                 deployment["runningDshVersion"].as_str().unwrap_or("-"),
             );
+        }
+        if let Some(im_list) = heartbeat.adapters.get("im").and_then(Value::as_array) {
+            if !im_list.is_empty() {
+                let summary: Vec<String> = im_list
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "{}={}",
+                            row["platform"].as_str().unwrap_or("unknown"),
+                            row["state"].as_str().unwrap_or("unknown")
+                        )
+                    })
+                    .collect();
+                println!("IM 通道：{}", summary.join(", "));
+            }
         }
         if !issues.is_empty() {
             println!("问题：");
@@ -458,6 +474,70 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
         adapters,
         runtime,
         parse_error: None,
+    }
+}
+
+fn check_heartbeat_plugins_and_im(heartbeat: &HeartbeatInfo, issues: &mut Vec<String>) {
+    if let Some(plugins) = heartbeat
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt["plugins"].as_array())
+    {
+        let mut failed: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = Vec::new();
+        for plugin in plugins {
+            let name = plugin["name"].as_str().unwrap_or("unknown");
+            match plugin["status"].as_str() {
+                Some("failed") => {
+                    let detail = plugin["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|e| format!("{name}（{e}）"))
+                        .unwrap_or_else(|| name.to_owned());
+                    failed.push(detail);
+                }
+                Some("pending") => {
+                    pending.push(name.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if !failed.is_empty() {
+            let preview: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+            let suffix = if failed.len() > 3 {
+                format!(" 等共 {} 个", failed.len())
+            } else {
+                String::new()
+            };
+            issues.push(format!("插件加载失败：{}{}", preview.join(", "), suffix));
+        }
+        if !pending.is_empty() {
+            let preview: Vec<&str> = pending.iter().take(3).map(String::as_str).collect();
+            let suffix = if pending.len() > 3 {
+                format!(" 等共 {} 个", pending.len())
+            } else {
+                String::new()
+            };
+            issues.push(format!(
+                "插件未激活（pending）：{}{}",
+                preview.join(", "),
+                suffix
+            ));
+        }
+    }
+
+    if let Some(im_list) = heartbeat.adapters.get("im").and_then(Value::as_array) {
+        let mut unhealthy: Vec<String> = Vec::new();
+        for row in im_list {
+            let state = row["state"].as_str().unwrap_or("unknown");
+            if state != "online" {
+                let platform = row["platform"].as_str().unwrap_or("unknown");
+                unhealthy.push(format!("{platform}={state}"));
+            }
+        }
+        if !unhealthy.is_empty() {
+            issues.push(format!("IM 通道未就绪或异常：{}", unhealthy.join(", ")));
+        }
     }
 }
 
@@ -814,5 +894,54 @@ LISTEN 0 511 [::1]:18081 [::]:* users:((\"node\",pid=4242,fd=22))
         let (addrs, non_lb) = parse_ss_listeners(sample, 4242);
         assert_eq!(addrs, vec!["127.0.0.1:18080", "[::1]:18081"]);
         assert!(non_lb.is_empty());
+    }
+
+    #[test]
+    fn heartbeat_plugin_and_im_health_detection() {
+        let make_hb = |plugins: Value, adapters: Value| HeartbeatInfo {
+            present: true,
+            pid: Some(123),
+            pid_matches: true,
+            age_seconds: Some(5),
+            stale: false,
+            in_flight: Some(0),
+            queue_depth: Some(0),
+            last_error: None,
+            adapters,
+            runtime: Some(json!({ "plugins": plugins })),
+            parse_error: None,
+        };
+
+        // 1. Healthy: all loaded & IM online
+        let mut issues = Vec::new();
+        check_heartbeat_plugins_and_im(
+            &make_hb(
+                json!([
+                    {"name": "@deepseek-ai/dsh-im", "status": "loaded", "error": null},
+                    {"name": "@deepseek-ai/dsh-tool-bash", "status": "disabled", "error": null}
+                ]),
+                json!({"im": [{"platform": "telegram", "state": "online"}, {"platform": "wecom", "state": "online"}]}),
+            ),
+            &mut issues,
+        );
+        assert!(issues.is_empty(), "expected no issues, got {issues:?}");
+
+        // 2. Degraded: failed plugin + pending plugins + unavailable IM
+        let mut issues = Vec::new();
+        check_heartbeat_plugins_and_im(
+            &make_hb(
+                json!([
+                    {"name": "@deepseek-ai/dsh-im", "status": "failed", "error": "fiber state 3"},
+                    {"name": "@deepseek-ai/dsh-im-connector", "status": "pending", "error": "waiting for services: im"},
+                    {"name": "@junjiangao/channel-telegram/native", "status": "pending", "error": "waiting for services: imConnector"}
+                ]),
+                json!({"im": [{"platform": "telegram", "state": "unavailable"}, {"platform": "wecom", "state": "online"}]}),
+            ),
+            &mut issues,
+        );
+        assert_eq!(issues.len(), 3, "expected 3 issues, got {issues:?}");
+        assert!(issues[0].contains("插件加载失败") && issues[0].contains("@deepseek-ai/dsh-im"));
+        assert!(issues[1].contains("插件未激活") && issues[1].contains("@deepseek-ai/dsh-im-connector"));
+        assert!(issues[2].contains("IM 通道未就绪或异常") && issues[2].contains("telegram=unavailable"));
     }
 }

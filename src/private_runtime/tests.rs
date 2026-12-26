@@ -1273,3 +1273,102 @@ fn manual_gc_keep_protects_newest_snapshot_and_dependencies() {
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn dsh_v2_detection_and_pending_plugin_validation() {
+    assert!(!super::switch::dsh_requires_im_sessions_v2("0.3.0-rc.4"));
+    assert!(!super::switch::dsh_requires_im_sessions_v2("0.3.9"));
+    assert!(super::switch::dsh_requires_im_sessions_v2("0.4.0-alpha.1"));
+    assert!(super::switch::dsh_requires_im_sessions_v2("0.4.0-alpha.2"));
+    assert!(super::switch::dsh_requires_im_sessions_v2("0.4.0"));
+    assert!(super::switch::dsh_requires_im_sessions_v2("1.0.0"));
+
+    let home = temp_dir("pending-plugin-hb");
+    let entry = home.join("runtimes/rt-1/node_modules/@deepseek-ai/dsh/lib/bin.js");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&entry, "#!/usr/bin/env node\n").unwrap();
+    let now = now_ms().unwrap();
+    atomic_write_json(
+        &home.join("run/heartbeat.json"),
+        &json!({
+            "ts": now,
+            "pid": 42,
+            "runtime": {
+                "dshVersion": "0.4.0-alpha.2",
+                "dshEntry": entry.to_string_lossy(),
+                "generationId": "gen-1",
+                "plugins": [
+                    {"name": "@junjiangao/assistant-startup", "status": "loaded", "error": null},
+                    {"name": "@deepseek-ai/dsh-im-connector", "status": "pending", "error": "waiting for services: im"}
+                ]
+            }
+        }),
+        0o600,
+    )
+    .unwrap();
+    let err = super::switch::validate_runtime_heartbeat(&home, "gen-1", "0.4.0-alpha.2", &entry, Some(42), now - 1000)
+        .unwrap_err();
+    assert!(err.contains("未激活"), "unexpected err: {err}");
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn auto_im_sessions_migration_and_rollback_restore() {
+    let home = temp_dir("auto-migrate-im");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::create_dir_all(home.join("storages")).unwrap();
+    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
+    // Minimal v1 im_sessions storage (empty sessions table, valid for migrate-im-sessions.mjs).
+    let v1_json = json!({
+        "unit": {"name": "im_sessions", "version": 1},
+        "tables": {"sessions": {}, "deliveries": {}, "resets": {}}
+    });
+    atomic_write_json(&home.join("storages/im_sessions.json"), &v1_json, 0o600).unwrap();
+
+    let resolved = super::resolver::ResolvedInstance {
+        home: home.clone(),
+        generation_id: "gen-target".into(),
+        runtime: super::runtime_store::VerifiedRuntime {
+            runtime_id: "rt-04".into(),
+            dir: home.join("runtimes/rt-04"),
+            version: "0.4.0-alpha.2".into(),
+            entry: home.join("runtimes/rt-04/bin.js"),
+            relative_entry: "bin.js".into(),
+            lock_digest: "0".repeat(64),
+            node: PathBuf::from("node"),
+            node_abi: "147".into(),
+            web_version: None,
+            base_version: None,
+            record: json!({}),
+        },
+        profile_dir: home.join("profiles/assistant"),
+        artifact_dir: Some(repo_root),
+        manifest: json!({}),
+        active_pointer: None,
+    };
+    let mut state = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "transactionId": "txn-mig-test",
+        "phase": "validating",
+        "fromGenerationId": null,
+        "toGenerationId": "gen-target",
+        "wasRunning": false,
+        "noSystemd": true,
+        "dataTouched": false
+    });
+    atomic_write_json(&home.join("run/upgrade-transaction/private-state.json"), &state, 0o600).unwrap();
+
+    // Run automatic migration: v1 -> v2
+    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state, "txn-mig-test").unwrap();
+    let migrated = super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap();
+    assert_eq!(migrated["unit"]["version"], 2);
+    assert_eq!(state["dataTouched"], true);
+    assert!(state["dataBackupDir"].as_str().is_some());
+
+    // Simulate rollback recovery: should restore original v1 im_sessions.json!
+    let rec = super::switch::recover_transaction(&home).unwrap();
+    assert_eq!(rec.status, "rolled_back");
+    let restored = super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap();
+    assert_eq!(restored["unit"]["version"], 1);
+    fs::remove_dir_all(home).unwrap();
+}

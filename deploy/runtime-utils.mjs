@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const OFFICIAL_REMOTE = 'https://github.com/deepseek-ai/deepseek-harness';
@@ -118,12 +118,7 @@ export function readBaseline(genPreset) {
   return match[1];
 }
 
-/**
- * 把 origin 的 HTTPS / SSH 写法标准化，只用来做"是不是官方仓库"的比对。
- * @param {string} url
- * @returns {string}
- */
-
+/** @param {string} left @param {string} right @returns {string} */
 export function commonAncestor(left, right) {
   const a = resolve(left).split('/');
   const b = resolve(right).split('/');
@@ -137,17 +132,21 @@ export function commonAncestor(left, right) {
   return joined === '' ? '/' : joined;
 }
 
+/** @param {string} path @returns {string} */
 function realpathOrResolve(path) {
   return realpathOrUndefined(path) ?? resolve(path);
 }
 
+/** @param {string} root @param {string} target @returns {boolean} */
 export function isInside(root, target) {
   const base = root.endsWith('/') ? root.slice(0, -1) : root;
   return target === base || target.startsWith(base + '/');
 }
 
-/** @param {string} dir @returns {string | undefined} */
-
+/**
+ * 校验 dsh-web-app 与兄弟包 dsh-base 位于同一棵 DSH 树且版本一致。
+ * @param {{ webAppDir: string, expectedVersion?: string }} input
+ */
 export function verifyInstallTree({ webAppDir, expectedVersion }) {
   const webApp = realpathOrUndefined(webAppDir) ?? fail('dsh-web-app 目录不存在：' + webAppDir);
   const webAppManifest = readJson(join(webApp, 'package.json')) ?? fail('读不到 ' + webApp + '/package.json');
@@ -413,6 +412,26 @@ export function verifyPnpmRole({ role, bin, cwd, expected = '', dryRun = false }
 }
 
 /**
+ * 读取源码树目标 tag 的 package.json 中的工具链声明。
+ * @param {{ sourceDir: string, tag: string }} input
+ * @returns {{ node: string, packageManager: string }}
+ */
+export function readTagToolchain({ sourceDir, tag }) {
+  const manifest = run('git', ['-C', sourceDir, 'show', tag + ':package.json']);
+  if (!manifest.ok) fail('读不到 ' + tag + ' 的根 package.json：' + manifest.err);
+  /** @type {any} */
+  let parsed = {};
+  try {
+    parsed = JSON.parse(manifest.out) ?? {};
+  } catch {
+    parsed = {};
+  }
+  const node = typeof parsed?.engines?.node === 'string' ? parsed.engines.node : '';
+  const packageManager = typeof parsed?.packageManager === 'string' ? parsed.packageManager : '';
+  return { node, packageManager };
+}
+
+/**
  * 一次性解析两个 pnpm 角色（升级脚本只需要一次调用）。
  * source 角色只在给了 --source/--tag 或显式 --source-bin 时才核验，否则 state=unused。
  * @param {{ sourceDir?: string, tag?: string, sourceBin?: string, dryRun?: boolean }} input
@@ -459,11 +478,9 @@ export function pnpmBinding({ sourceDir = '', tag = '', sourceBin = '', dryRun =
 }
 
 /**
- * 源码树的只读校验：origin、干净工作区、HEAD 位置、目标 tag 的存在与一致性、目标清单版本。
- * @param {{ sourceDir: string, baseline: string, fetch?: boolean, checkRemote?: boolean }} input
- * @returns {{ tag: string, commit: string, sourceDir: string }}
+ * 检查 profile 里 assistant-bundle 的依赖协议（仅支持 link: 或 file:）。
+ * @param {{ home: string }} input
  */
-
 export function profileBundleProtocol({ home }) {
   const profileDir = join(home, 'profiles', 'assistant');
   const manifestPath = join(profileDir, 'package.json');
@@ -639,40 +656,17 @@ export function bundleFreshness({ home, repoRoot }) {
   };
 }
 
-/**
- * 预检用：实际会使用的 pnpm 与仓库状态。
- *
- * 升级现场最常见的事故是"以为用的 pnpm 与实际子进程用的不是一个版本"，所以都要如实打印：
- * PATH 的 pnpm / npm 与实际解析到的版本、仓库 package.json 声明的 packageManager、以及 profile
- * 目录里再跑一次 `pnpm --version` 得到的版本。子进程带 manage-package-manager-versions=false，
- * 避免预检为了报版本去下另一个 pnpm（升级预检必须能在离线/弱网下跑完）。
- *
- * 仓库对两条安装来源都只要求大版本 >= 12（不锁补丁号）：pnpm 负责 profile 依赖与 file: 快照刷新，
- * npm 只是 DSH 的另一种全局安装来源。
- * dry-run 保持"只读预检不执行任何包管理器"的约定：那时只报路径与 package.json 声明，
- * 版本字段留空（由调用方显示成"dry-run 未执行"）。
- * @param {{ home: string, repoRoot: string, dryRun?: boolean }} input
- * @returns {Record<string, string>}
- */
-
+/** @param {string | number} version @returns {string} */
 export function majorOf(version) {
   return (/^v?(\d+)/u.exec(String(version))?.[1]) ?? '';
 }
 
-/** 无法安全展示时的占位：只说明"配了"，不说明内容。 */
-const HIDDEN = '已设置（已隐藏）';
-
 /**
- * 展示用的 URL 脱敏：严格白名单输出 协议 + 主机端口。
- *
- * 代理和私有 registry 的凭据常被塞进 URL（http://user:secret@proxy:8080/path?token=x），
- * 而升级日志会被贴进聊天、工单和 CI 输出里。这里**只**输出 URL 的 protocol 与 host：
- * userinfo、pathname、search、hash 一律丢弃（不是"替换成 ***"，而是根本不出现）；
- * 解析失败（缺 scheme、非法格式）也绝不回退原文，统一给 HIDDEN。
- * @param {string} value
- * @returns {string} 空串表示未设置
+ * 从指定目录向上解析包目录。
+ * @param {string} fromDir
+ * @param {string} name
+ * @returns {string | undefined}
  */
-
 export function resolvePackageDir(fromDir, name) {
   // 先对起点做 realpath：真实 pnpm 布局里 profile 顶层的 bundle 是符号链接，
   // 指向 <store>/<bundle>@x/node_modules/@junjiangao/assistant-bundle，
@@ -689,8 +683,11 @@ export function resolvePackageDir(fromDir, name) {
   return undefined;
 }
 
-/** @param {string} output @returns {Record<string, string>} */
-
+/**
+ * 解析受管实例的私有运行时与部署代。
+ * @param {{ home: string, generationId?: string, cliBin?: string }} input
+ * @returns {Record<string, any>}
+ */
 export function resolveManagedRuntime({ home, generationId = undefined, cliBin = undefined }) {
   const resolvedHome = resolve(home);
   const activePath = join(resolvedHome, 'run', 'active.json');
@@ -801,15 +798,7 @@ export function heartbeatStatus({ home, expectPid, sinceMs, maxAgeMs = undefined
   return { state: 'ok', pid, ts, ageMs };
 }
 
-/**
- * pid 锁的状态（只有三种结论，含糊一律算 error）。
- *
- * 判定规则刻意保守：**只**把 ENOENT（锁文件不存在）与"严格纯数字 pid 的 ESRCH（进程不存在）"
- * 判成 gone；EACCES/EIO/坏格式等一律 error —— 让调用方拒绝写入，而不是把"读不出来"当成"已停"。
- * @param {{ pidFile: string }} input
- * @returns {{ state: 'gone'|'running'|'error', pid: number, code: string }}
- */
-
+/** @param {string} file @returns {string} */
 function readShimText(file) {
   try {
     return readFileSync(file, 'utf8');
@@ -818,6 +807,7 @@ function readShimText(file) {
   }
 }
 
+/** @param {string} shim @returns {{ target: string, dir: string } | undefined} */
 export function shimTarget(shim) {
   const text = readShimText(shim);
   if (text === '') return undefined;
@@ -836,6 +826,7 @@ export function shimTarget(shim) {
   return { target: resolved, dir: resolved.slice(0, resolved.indexOf(marker)) + marker.slice(0, -1) };
 }
 
+/** @param {string | undefined} dshBin @returns {string | undefined} */
 export function readDshNodeEngines(dshBin) {
   if (!dshBin) return undefined;
   const real = realpathOrUndefined(resolve(dshBin));
@@ -898,11 +889,10 @@ export function verifyNodeEngines({ dshBin, repoRoot, requiredRange, nodeVersion
 }
 
 /**
- * 按宿主机包管理器（npm / pnpm）检查 @deepseek-ai/dsh 的 alpha 通道最新版本。
- * @param {{ kind: string, npmBin?: string, pnpmBin?: string, dryRun?: boolean }} input
- * @returns {{ channel: string, latest: string, status: string }}
+ * 解析命令行参数。
+ * @param {string[]} argv
+ * @returns {{ command: string, flags: Record<string, string> }}
  */
-
 export function parseCli(argv) {
   const command = argv[0] ?? '';
   /** @type {Record<string, string>} */

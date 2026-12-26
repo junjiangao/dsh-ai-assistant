@@ -16,7 +16,7 @@ const HASH_EXTS = new Set(['.js', '.mjs', '.cjs', '.json']);
 /**
  * @typedef {object} PluginEvidence
  * @property {string} name
- * @property {'loaded'|'failed'|'disabled'} status
+ * @property {'loaded'|'pending'|'failed'|'disabled'} status
  * @property {string | null} error
  */
 
@@ -246,6 +246,32 @@ function formatError(err) {
   return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw;
 }
 
+const FIBER_PENDING = 0;
+const FIBER_LOADING = 1;
+const FIBER_ACTIVE = 2;
+const FIBER_FAILED = 3;
+const FIBER_DISPOSED = 4;
+
+/** @param {any} row @returns {boolean} */
+function isEntryDisabled(row) {
+  if (row?.options?.disabled === true) return true;
+  try {
+    if (row?.disabled === true) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** @param {any} fiber @returns {string} */
+function formatPendingError(fiber) {
+  if (fiber?.inject && typeof fiber.inject === 'object' && typeof fiber?.ctx?.get === 'function') {
+    const missing = Object.keys(fiber.inject).filter((service) => fiber.ctx.get(service) === undefined);
+    if (missing.length > 0) return `waiting for services: ${missing.join(', ')}`;
+  }
+  return 'pending';
+}
+
 /** @param {any} ctx @returns {PluginEvidence[]} */
 export function samplePlugins(ctx) {
   const entries = ctx?.get?.('loader')?.entries?.();
@@ -255,12 +281,29 @@ export function samplePlugins(ctx) {
   for (const row of entries) {
     const name = row?.options?.name;
     if (typeof name !== 'string' || !name.trim()) continue;
-    const err = row?.fiber?.error ?? row?.error;
-    if (row?.options?.disabled === true) {
+    if (isEntryDisabled(row)) {
       plugins.push({ name, status: 'disabled', error: null });
-    } else if (err) {
+      continue;
+    }
+    const err = row?.fiber?.error ?? row?.error;
+    if (err) {
       plugins.push({ name, status: 'failed', error: formatError(err) });
-    } else if (row?.fiber?.uid != null) {
+      continue;
+    }
+    const state = row?.fiber?.state;
+    if (typeof state === 'number') {
+      if (state === FIBER_ACTIVE) {
+        plugins.push({ name, status: 'loaded', error: null });
+      } else if (state === FIBER_PENDING || state === FIBER_LOADING) {
+        plugins.push({ name, status: 'pending', error: formatPendingError(row.fiber) });
+      } else if (state === FIBER_FAILED || state === FIBER_DISPOSED) {
+        plugins.push({ name, status: 'failed', error: `fiber state ${state}` });
+      } else {
+        plugins.push({ name, status: 'failed', error: `fiber state ${state}` });
+      }
+      continue;
+    }
+    if (row?.fiber?.uid != null) {
       plugins.push({ name, status: 'loaded', error: null });
     } else {
       plugins.push({ name, status: 'disabled', error: null });
