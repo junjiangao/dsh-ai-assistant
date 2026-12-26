@@ -440,6 +440,7 @@ pub fn maybe_update_cli_and_exec(
     release_tag: Option<&str>,
     repo_url: Option<&str>,
     repo_ref: Option<&str>,
+    explicit_repo: Option<&Path>,
     forwarded_args: &[OsString],
 ) -> Result<(), String> {
     let current_exe = env::current_exe().map_err(|e| format!("无法确定当前 CLI 路径：{e}"))?;
@@ -490,6 +491,9 @@ pub fn maybe_update_cli_and_exec(
         return Ok(());
     }
     let mut cmd = Command::new(&target_exe);
+    if let Some(repo) = explicit_repo {
+        cmd.arg("--repo").arg(repo);
+    }
     cmd.arg("upgrade");
     cmd.arg("--skip-cli-update");
     cmd.args(forwarded_args);

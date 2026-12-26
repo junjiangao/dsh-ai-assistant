@@ -574,24 +574,10 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
     if !managed && expected.as_ref().is_some_and(|p| p["source"] == "private") {
         return Err("活动代已变化，拒绝回退到旧升级路径".into());
     }
-    let maintenance = has_flag(&forwarded, "--maintenance");
     if managed && remote_args && (is_rollback || plan_id.is_some()) {
         return Err("不能同时指定远端和已准备的计划或回滚目标".into());
     }
-    let immediate =
-        managed && maintenance && !is_prepare && !is_rollback && !is_recover && plan_id.is_none();
-    if managed
-        && !is_recover
-        && !dry_run
-        && has_flag(&forwarded, "--maintenance")
-        && !remote_args
-        && plan_id.is_none()
-        && explicit_repo.is_none()
-    {
-        return Err(
-            "请用 --maintenance --sync 或 --maintenance --plan <planId> 明确升级目标".into(),
-        );
-    }
+    let immediate = managed && !is_prepare && !is_rollback && !is_recover && !dry_run && plan_id.is_none();
     if is_prepare || (managed && dry_run) || immediate {
         use private_runtime::source::Source;
         if is_prepare
@@ -667,8 +653,8 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
         }
         let source = source.checkout().map_err(|e| format!("获取升级制品失败，未停服：{e}"))?;
         if !skip_cli_update && !is_recover && !dry_run {
-            let mut exec_args: Vec<OsString> = Vec::with_capacity(forwarded.len());
-            for a in &forwarded {
+            let mut exec_args: Vec<OsString> = Vec::with_capacity(raw_args.len());
+            for a in raw_args {
                 if a != "--skip-cli-update" {
                     exec_args.push(a.clone());
                 }
@@ -681,6 +667,7 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
                 source.tag.as_deref(),
                 source.url.as_deref(),
                 repo_ref.as_deref(),
+                explicit_repo,
                 &exec_args,
             )?;
         }
@@ -763,8 +750,6 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             if confirmed["configuration"] != outcome.plan["userConfigFingerprint"]
                 || confirmed["dshPin"] != outcome.plan["dshVersion"]
                 || outcome.plan["compatibility"]["class"] != "bidirectional"
-                || outcome.plan["runtimeReused"] != true
-                || outcome.plan["runtimeId"] != cur.runtime.runtime_id
             {
                 return Err("已确认的维护计划发生变化，未切换".into());
             }
