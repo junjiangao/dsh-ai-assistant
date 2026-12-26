@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import yaml from 'js-yaml';
-import { readBaseline } from '../upgrade-lib.mjs';
+import { readBaseline } from '../runtime-utils.mjs';
 import { EXPRESSION_SCHEMA } from '../plugin-bundles.mjs';
 import { normalizeProfileBundles } from '../profile-bundles.mjs';
 import { checkNativeBundle } from '../profile-preflight.mjs';

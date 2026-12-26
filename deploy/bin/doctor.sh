@@ -69,7 +69,7 @@ if [ -f "$DSH_HOME/run/active.json" ] || [ -n "${DSH_ASSISTANT_RESOLVED_RUNTIME_
     if [ -n "$cli_resolver" ] && [ -x "$cli_resolver" ] && managed_json="$("$cli_resolver" __resolve-runtime --home "$DSH_HOME" --json 2>/dev/null)"; then
       :
     elif PATH="$DIAGNOSTIC_PATH" command -v node >/dev/null 2>&1; then
-      managed_json="$(PATH="$DIAGNOSTIC_PATH" node "$REPO_ROOT/deploy/upgrade-lib.mjs" managed-runtime --home "$DSH_HOME" --json 2>&1)" || {
+      managed_json="$(PATH="$DIAGNOSTIC_PATH" node "$REPO_ROOT/deploy/runtime-utils.mjs" managed-runtime --home "$DSH_HOME" --json 2>&1)" || {
         echo "doctor: 受管实例运行时解析失败（禁止回退到 PATH）：$managed_json" >&2
         managed_json=""
         status=1

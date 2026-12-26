@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { bundleFreshness } from '../upgrade-lib.mjs';
+import { bundleFreshness } from '../runtime-utils.mjs';
 
 /**
  * 真实的 pnpm 12.25.1 快照刷新对比（同路径增 / 改 / 删）。

@@ -4,6 +4,7 @@
   "deploy/gen-preset.mjs",
   "deploy/profile-bundles.mjs",
   "deploy/profile-preflight.mjs",
+  "deploy/runtime-utils.mjs",
   "deploy/upgrade-lib.mjs",
   "deploy/local-packages.mjs",
   "packages/assistant-runtime/src/state-files.js",

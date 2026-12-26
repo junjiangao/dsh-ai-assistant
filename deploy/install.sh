@@ -230,7 +230,7 @@ if [ -f "$ASSISTANT_HOME/run/active.json" ]; then
   MANAGED_INSTANCE=1
 fi
 if [ -n "$RUNTIME_ROOT" ]; then
-  runtime_info="$("$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" private-runtime-tree --runtime-dir "$RUNTIME_ROOT")" || exit 1
+  runtime_info="$("$NODE_BIN" "$REPO_ROOT/deploy/runtime-utils.mjs" private-runtime-tree --runtime-dir "$RUNTIME_ROOT")" || exit 1
   RESOLVED_ENTRY="$(printf '%s\n' "$runtime_info" | awk -F'\t' '$1=="entry"{print $2}')"
   if [ -n "$EXPLICIT_DSH_BIN" ]; then
     if [ "$(realpath -m -- "$EXPLICIT_DSH_BIN" 2>/dev/null || printf '%s' "$EXPLICIT_DSH_BIN")" != "$(realpath -m -- "$RESOLVED_ENTRY" 2>/dev/null || printf '%s' "$RESOLVED_ENTRY")" ]; then
@@ -248,7 +248,7 @@ elif [ "$MANAGED_INSTANCE" -eq 1 ]; then
     if [ -n "$cli_resolver" ] && [ -x "$cli_resolver" ] && managed_json="$("$cli_resolver" __resolve-runtime --home "$ASSISTANT_HOME" --json 2>/dev/null)"; then
       :
     else
-      managed_json="$("$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" managed-runtime --home "$ASSISTANT_HOME" --json)" || exit 1
+      managed_json="$("$NODE_BIN" "$REPO_ROOT/deploy/runtime-utils.mjs" managed-runtime --home "$ASSISTANT_HOME" --json)" || exit 1
     fi
   fi
   RESOLVED_ENTRY="$("$NODE_BIN" -e 'const d=JSON.parse(process.argv[1]); if(!d.managed||!d.entry){process.exit(1);} process.stdout.write(d.entry);' "$managed_json")" \
@@ -331,7 +331,7 @@ fi
 export npm_config_manage_package_manager_versions=false NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false
 if [ "$OFFLINE" -eq 1 ]; then export COREPACK_ENABLE_NETWORK=0; fi
 if [ "$DRY_RUN" -eq 0 ]; then
-  "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" pnpm-binding >/dev/null
+  "$NODE_BIN" "$REPO_ROOT/deploy/runtime-utils.mjs" pnpm-binding >/dev/null
 fi
 
 unit_env() {
@@ -366,8 +366,8 @@ fi
 
 # ── 0.1 基线核对：安装、校验、运行必须是同一份 DSH ──────────────────────────────
 # 基线只写在 gen-preset.mjs 一处，这里读出来，避免两处版本号漂移。
-if [ -f "$REPO_ROOT/deploy/upgrade-lib.mjs" ]; then
-  "$NODE_BIN" "$REPO_ROOT/deploy/upgrade-lib.mjs" node-check --dsh-bin "$DSH_BIN" --repo "$REPO_ROOT" >/dev/null \
+if [ -f "$REPO_ROOT/deploy/runtime-utils.mjs" ]; then
+  "$NODE_BIN" "$REPO_ROOT/deploy/runtime-utils.mjs" node-check --dsh-bin "$DSH_BIN" --repo "$REPO_ROOT" >/dev/null \
     || exit 1
 fi
 BASELINE_VERSION="$(sed -n "s/^const BASELINE_VERSION = '\([^']*\)'.*$/\1/p" "$REPO_ROOT/deploy/gen-preset.mjs" | head -n 1)"

@@ -90,7 +90,7 @@ dsh-assistant web
 
 已使用受管运行时的实例，参见[服务器升级与旧版本清理手册](notes/assistant-upgrade-and-cleanup.md)，了解如何识别计划编号、执行维护切换、验收服务和清理旧版本。
 
-DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check` 检查同基座维护计划、`/upgrade run <确认码>` 显式确认、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。跨基座或不可逆迁移请求仅在聊天展示计划并提示本机维护；未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
+DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check`（或 `/upgrade`）只读检查计划、`/upgrade confirm` 确认执行（支持跨基座升级，本机 `local` 工作区除外）、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
 
 受管安装在 checkout 外执行两阶段维护（在线准备 + 离线联合切换）：
 
@@ -133,7 +133,7 @@ dsh-assistant upgrade --prepare --channel dev --ref <完整提交> --json
 2. 先运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages`。工作区 v2 和计划任务 v1、v2 由 DSH 兼容读取，工作区启动时可能重写。工具只报告这些版本，不替上游改写。没有 `im_sessions` 或已经是 v2 时不会生成新文件。
 3. 对旧 IM v1，只有能与聊天表核对的单一可写、非话题助手记录可以生成候选文件。运行 `node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to/candidate.json`。确认统计后，只在另一份演练副本中将候选文件放到 `storages/im_sessions.json`。旧话题、多重绑定、投递和重置记录、结果不明的回执需逐项核对。保留旧版及快照，禁止只改版本号、丢弃回执或将话题改投父聊天。
 4. 用新版本在隔离副本核对会话列表、角色、工作区、计划任务、记忆可见性、机器人准入与未决通知，再用旧运行时和未改写的整份快照演练恢复。旧版不能直接打开新版写过的数据。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`，需要同版本已构建的 DSH 仓库和开发依赖。
-5. 只有实际完成维护评审后，才可在本机使用 `dsh-assistant upgrade --prepare --compatibility-evidence /path/to/evidence.json`。JSON 顶层的 `fromDsh`、`toDsh` 必须精确匹配源和目标版本，`evidence` 数组记录无凭据的验证依据。按 [REQUIRED_DATA_DOMAINS](../src/private_runtime/model.rs) 将各域分类直接写作顶层字段。缺项或未知会阻断跨版激活。只有全部域均为 `bidirectional` 才允许接触数据后自动回滚。证据文件是维护者的本地声明，命令不会替你执行数据转换或验证声明的真实性。
+5. 升级时无需编写或传入 `--compatibility-evidence` JSON；助手新版本绑定新的 `dshBaseline` 本身代表开发侧已完成适配。升级会先按当前通道（`stable` / `dev` / `local`）检查并更新 CLI，再由新版 CLI 执行备份、停服、切换与健康检查。
 
 #### RC4 话题与投递记录
 

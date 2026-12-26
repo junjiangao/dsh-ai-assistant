@@ -8,7 +8,7 @@ import { localPackageClosure } from '../local-packages.mjs';
 import { normalizeProfileBundles } from '../profile-bundles.mjs';
 import { EXPRESSION_SCHEMA,generatePluginBundles } from '../plugin-bundles.mjs';
 import {checkProfileRows} from '../profile-preflight.mjs';
-import { bundleFreshness,profileBundleProtocol } from '../upgrade-lib.mjs';
+import { bundleFreshness,profileBundleProtocol } from '../runtime-utils.mjs';
 const repo=resolve(import.meta.dirname,'../..');
 const read=path=>JSON.parse(readFileSync(path,'utf8'));
 const manifest=(dir,name,dependencies={})=>{mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'package.json'),JSON.stringify({name,dependencies}));};

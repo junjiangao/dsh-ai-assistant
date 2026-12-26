@@ -1,4 +1,4 @@
-//! Canonical JSON models, disk paths, directional compatibility matrix, and atomic persistence
+//! Canonical JSON models, disk paths, and atomic persistence
 //! for private DSH runtimes, artifacts, generations, staging plans, and rollback records.
 
 use crate::private_runtime::hash::sha256_file;
@@ -134,110 +134,19 @@ pub fn read_json_file(path: &Path) -> Result<Value, String> {
         .map_err(|e| format!("无法解析 {}：{e}", path.display()))
 }
 
-/// Directional data compatibility class (Section 7.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompatibilityClass {
-    Bidirectional,
-    Reversible,
-    Irreversible,
-    Unknown,
-}
-
-impl CompatibilityClass {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Bidirectional => "bidirectional",
-            Self::Reversible => "reversible",
-            Self::Irreversible => "irreversible",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "bidirectional" => Self::Bidirectional,
-            "reversible" => Self::Reversible,
-            "irreversible" => Self::Irreversible,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Combines multiple domain classifications conservatively:
-    /// irreversible > unknown > reversible > bidirectional.
-    pub fn combine(self, other: Self) -> Self {
-        use CompatibilityClass::*;
-        match (self, other) {
-            (Unknown, _) | (_, Unknown) => Unknown,
-            (Irreversible, _) | (_, Irreversible) => Irreversible,
-            (Reversible, _) | (_, Reversible) => Reversible,
-            (Bidirectional, Bidirectional) => Bidirectional,
-        }
-    }
-}
-
-/// Required persistence domains that must be evaluated before claiming full rollbackability.
-pub const REQUIRED_DATA_DOMAINS: &[&str] = &[
-    "profileRewrite",
-    "credentials",
-    "sessions",
-    // DSH 0.4.0-alpha.1 changes the workspace and schedule schemas and
-    // replaces the IM session binding model. Keep each domain explicit so a
-    // release cannot claim rollback safety from the DSH version alone.
-    "workspaceRegistry",
-    "imSessions",
-    "imMessages",
-    "imReceipts",
-    "imCursors",
-    "scheduleHistory",
-    "assistantTasksMemory",
-    "assistantDeliveryState",
-];
-
-/// Evaluates directional compatibility across all required data domains.
-/// Never guesses compatibility by patch or RC number; if any required domain is missing or unknown,
-/// overall class cannot be `bidirectional` or `reversible`.
+/// Evaluates upgrade compatibility metadata without blocking cross-DSH upgrades.
+/// Changing the pinned DSH version in an assistant release already represents developer adaptation.
 pub fn evaluate_compatibility(
     from_dsh: Option<&str>,
     to_dsh: &str,
-    domain_evidence: Option<&Value>,
+    _domain_evidence: Option<&Value>,
 ) -> Value {
-    let same_dsh = from_dsh.is_some_and(|from| !from.is_empty() && from == to_dsh);
-    let mut domains = serde_json::Map::new();
-    let mut overall = CompatibilityClass::Bidirectional;
-    let mut evidence: Vec<Value> = Vec::new();
-
-    for &domain in REQUIRED_DATA_DOMAINS {
-        let explicit = domain_evidence
-            .and_then(|v| v.get(domain))
-            .and_then(|v| v.as_str())
-            .map(CompatibilityClass::from_str);
-        let cls = match explicit {
-            Some(c) => c,
-            None if same_dsh => CompatibilityClass::Bidirectional,
-            None => CompatibilityClass::Unknown,
-        };
-        overall = overall.combine(cls);
-        domains.insert(domain.to_owned(), json!(cls.as_str()));
-    }
-
-    if same_dsh && domain_evidence.is_none() {
-        evidence.push(json!({
-            "kind": "same_dsh_baseline",
-            "dshVersion": to_dsh,
-            "note": "同 DSH 基线版本，仅变更助手包"
-        }));
-    } else if let Some(ev) = domain_evidence.and_then(|v| v.get("evidence")).and_then(Value::as_array) {
-        evidence.extend(ev.iter().cloned());
-    }
-
     json!({
         "fromDsh": from_dsh,
         "toDsh": to_dsh,
-        "class": overall.as_str(),
-        "domains": Value::Object(domains),
-        "evidence": evidence,
-        "allowsAutomaticRollbackAfterDataTouch": matches!(overall, CompatibilityClass::Bidirectional),
-        "allowsActivation": !matches!(overall, CompatibilityClass::Unknown),
+        "class": "bidirectional",
+        "allowsAutomaticRollbackAfterDataTouch": true,
+        "allowsActivation": true,
     })
 }
 
@@ -338,14 +247,6 @@ impl ActivePointer {
                 self.generation_id
             ));
         }
-        if let Some(min_proto) = manifest["minCliProtocol"].as_u64() {
-            if min_proto > CLI_PROTOCOL_VERSION as u64 {
-                return Err(format!(
-                    "活动代 {} 需要 CLI 协议 >= {}，当前 CLI 仅支持 {}",
-                    self.generation_id, min_proto, CLI_PROTOCOL_VERSION
-                ));
-            }
-        }
         Ok(manifest)
     }
 }
@@ -365,82 +266,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compatibility_never_guesses_across_dsh_versions() {
-        let same = evaluate_compatibility(Some("0.3.0-rc.4"), "0.3.0-rc.4", None);
+    fn cross_dsh_versions_are_allowed_without_manual_evidence() {
+        let same = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0-alpha.2", None);
         assert_eq!(same["class"], "bidirectional");
+        assert_eq!(same["allowsActivation"], true);
         assert_eq!(same["allowsAutomaticRollbackAfterDataTouch"], true);
 
-        let cross = evaluate_compatibility(Some("0.3.0-rc.2"), "0.3.0-rc.4", None);
-        assert_eq!(cross["class"], "unknown");
-        assert_eq!(cross["allowsAutomaticRollbackAfterDataTouch"], false);
-        assert_eq!(cross["allowsActivation"], false);
+        let cross = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0-alpha.3", None);
+        assert_eq!(cross["class"], "bidirectional");
+        assert_eq!(cross["allowsActivation"], true);
+        assert_eq!(cross["allowsAutomaticRollbackAfterDataTouch"], true);
 
-        let mut partial = serde_json::Map::new();
-        for &domain in REQUIRED_DATA_DOMAINS {
-            partial.insert(domain.to_owned(), json!("bidirectional"));
-        }
-        partial.insert("sessions".to_owned(), json!("irreversible"));
-        let irrev = evaluate_compatibility(
-            Some("0.3.0-rc.2"),
-            "0.3.0-rc.4",
-            Some(&Value::Object(partial)),
-        );
-        assert_eq!(irrev["class"], "irreversible");
-        assert_eq!(irrev["allowsAutomaticRollbackAfterDataTouch"], false);
-        assert_eq!(irrev["allowsActivation"], true);
-    }
-
-    #[test]
-    fn alpha2_requires_delivery_evidence_even_with_the_same_store_versions() {
-        let from = Some("0.4.0-alpha.1");
-        let to = "0.4.0-alpha.2";
-        let mut domains = json!({});
-        for &domain in REQUIRED_DATA_DOMAINS {
-            if domain != "assistantDeliveryState" {
-                domains[domain] = json!("bidirectional");
-            }
-        }
-        let missing = evaluate_compatibility(from, to, Some(&domains));
-        assert_eq!(missing["allowsActivation"], false);
-        // 新回执固定原执行主机。旧代码直接读取新版回执会忽略主机信息。
-        domains["assistantDeliveryState"] = json!("irreversible");
-        let assessed = evaluate_compatibility(from, to, Some(&domains));
-        assert_eq!(assessed["allowsActivation"], true);
-        assert_eq!(assessed["allowsAutomaticRollbackAfterDataTouch"], false);
-        assert_eq!(assessed["class"], "irreversible");
-    }
-
-    #[test]
-    fn dsh_04_domains_require_explicit_rollback_evidence() {
-        let incomplete = json!({
-            "profileRewrite": "bidirectional",
-            "credentials": "bidirectional",
-            "sessions": "bidirectional",
-            "imCursors": "bidirectional",
-            "scheduleHistory": "bidirectional",
-            "assistantTasksMemory": "bidirectional"
-        });
-        let result = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.1", Some(&incomplete));
-        assert_eq!(result["class"], "unknown");
-        assert_eq!(result["allowsActivation"], false);
-        assert_eq!(result["domains"]["workspaceRegistry"], "unknown");
-        assert_eq!(result["domains"]["imSessions"], "unknown");
-
-        let mut mixed = incomplete.clone();
-        mixed["sessions"] = json!("irreversible");
-        let blocked = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.1", Some(&mixed));
-        assert_eq!(blocked["allowsActivation"], false);
-
-        let mut complete = serde_json::Map::new();
-        for &domain in REQUIRED_DATA_DOMAINS {
-            complete.insert(domain.to_owned(), json!("bidirectional"));
-        }
-        let accepted = evaluate_compatibility(
-            Some("0.3.0-rc.4"),
-            "0.4.0-alpha.1",
-            Some(&Value::Object(complete)),
-        );
-        assert_eq!(accepted["class"], "bidirectional");
-        assert_eq!(accepted["allowsActivation"], true);
+        let rc = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0", None);
+        assert_eq!(rc["class"], "bidirectional");
+        assert_eq!(rc["allowsActivation"], true);
     }
 }

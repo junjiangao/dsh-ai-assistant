@@ -75,7 +75,6 @@ pub fn install(
         dirty: src.dirty,
         bundle,
         no_upgrade_dsh: restore,
-        compatibility_evidence: None,
         explicit_node: None,
         explicit_pnpm: None,
         plan_ttl_secs: None,

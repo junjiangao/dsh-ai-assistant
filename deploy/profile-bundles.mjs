@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { readBaseline } from './upgrade-lib.mjs';
+import { readBaseline } from './runtime-utils.mjs';
 import { writeJsonAtomicSync } from '../packages/assistant-runtime/src/state-files.js';
 const IM='@deepseek-ai/dsh-im-bundle';
 const CORE='@junjiangao/assistant-core-bundle',FULL='@junjiangao/assistant-bundle';

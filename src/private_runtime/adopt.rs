@@ -125,7 +125,6 @@ pub fn prepare(home: &Path, as_json: bool) -> Result<u8, String> {
         dirty: false,
         bundle: legacy["bundle"].as_str().unwrap().to_owned(),
         no_upgrade_dsh: true,
-        compatibility_evidence: None,
         explicit_node: None,
         explicit_pnpm: None,
         plan_ttl_secs: None,

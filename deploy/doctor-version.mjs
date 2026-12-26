@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { bundleFreshness } from './upgrade-lib.mjs';
+import { bundleFreshness } from './runtime-utils.mjs';
 
 /** 分开记录源码、维护事务和安装快照，避免把任一项当作运行进程的提交。
  * @param {string} home @param {string} [repoRoot] */

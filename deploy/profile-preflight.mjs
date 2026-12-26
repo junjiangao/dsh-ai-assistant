@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { EXPRESSION_SCHEMA } from './plugin-bundles.mjs';
 import { listExtraPlugins, normalizeProfileBundles } from './profile-bundles.mjs';
-import { isInside, readBaseline, resolvePackageDir } from './upgrade-lib.mjs';
+import { isInside, readBaseline, resolvePackageDir } from './runtime-utils.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 // DSH 0.4：只校验直接参与 Profile 组合的声明；不执行 !!js、不改写用户补丁或会话。

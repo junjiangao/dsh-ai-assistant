@@ -588,8 +588,11 @@ fn upgrade_help_lists_cli_target_options_before_install() {
     let f = Fixture::new("upgrade-help");
     let out = f.cli().args(["upgrade", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
-    for flag in ["--dry-run --check-target", "--sync", "--ref", "--to <tag>"] {
+    for flag in ["--check", "--channel stable|dev|local", "--to <tag>", "--ref <ref>", "--recover"] {
         assert!(help.contains(flag), "{help}");
+    }
+    for hidden in ["--compatibility-evidence", "--prepare", "--maintenance", "--sync"] {
+        assert!(!help.contains(hidden), "help should hide {hidden}: {help}");
     }
     assert_success(out);
     assert!(!f.0.join("assistant data").exists());

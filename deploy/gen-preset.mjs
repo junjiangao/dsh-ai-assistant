@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { generatePluginBundles } from './plugin-bundles.mjs';
 import { localPackageClosure } from './local-packages.mjs';
-import { isInside, verifyInstallTree } from './upgrade-lib.mjs';
+import { isInside, verifyInstallTree } from './runtime-utils.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');

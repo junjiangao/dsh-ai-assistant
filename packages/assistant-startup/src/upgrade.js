@@ -7,7 +7,7 @@ import { isImAdmin } from '@junjiangao/assistant-runtime/im-admin';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
 const LOCAL = '未执行升级。可在本机执行 dsh-assistant upgrade --maintenance --sync，期间服务会短暂停止。';
-const USAGE = '用法：/upgrade check、/upgrade run <确认码>、/upgrade cancel 或 /upgrade status。仅支持停机维护，不支持在线热切换。';
+const USAGE = '用法：/upgrade check、/upgrade confirm、/upgrade cancel 或 /upgrade status。仅支持停机维护，不支持在线热切换。';
 const WARNING = '这是停机维护，消息通道会短暂断开，期间可能收不到消息。';
 const TTL = 5 * 60_000;
 const RESULT_GRACE = 10 * 60_000;
@@ -332,9 +332,8 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     const result = await runner(cli,['upgrade','--dry-run','--check-target','--home',dshHome],60_000);
     if (plans.get(key) !== entry) return '本次预检已被替换或取消。';
     plans.delete(key);
-    if (!result.ok && result.stdout.split(/\r?\n/u).includes('upgrade: cli-update-required') &&
-        !closed && !signal.aborted && allowed(ctx,origin)) {
-      return '目标版本需要更新 CLI，请在本机使用 dsh-assistant self-update 更新后再检查。未执行升级。';
+    if (!result.ok && !closed && !signal.aborted && allowed(ctx,origin)) {
+      return '无法核实精确升级计划。'+LOCAL;
     }
     const plan = result.ok && maintenancePlan(result.stdout);
     if (!plan || closed || signal.aborted || !allowed(ctx,origin)) return '无法核实精确升级计划。'+LOCAL;
@@ -346,11 +345,9 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       if (plan.change === 'current') return text+'已是目标版本，无需重复升级。';
       if (plan.change === 'docs') return text+'仅 Markdown 文档变化，无需部署。';
     }
-    if (plan.target.kind === 'local') return text+'本地工作区可能包含未提交修改，须本机维护。请在本机执行 dsh-assistant upgrade --prepare。';
-    const isCrossHost = plan.crossHost === true || plan.currentDsh !== plan.dshPin || (plan.source === 'private' && plan.runtimeReuse === false);
-    const compatClass = typeof plan.compatibility === 'string' ? plan.compatibility : plan.compatibility?.class;
-    if (isCrossHost || !plan.unitRunning || compatClass === 'irreversible' || compatClass === 'unknown' || (plan.source === 'private' && (compatClass !== 'bidirectional' || !plan.currentGenerationId))) {
-      return text+'基座不匹配、不可逆迁移、兼容性未确认或服务未运行，须本机维护（在本机执行 dsh-assistant upgrade --prepare，核对兼容性后复制“下一步”整条命令）。';
+    if (plan.target.kind === 'local') return text+'本地工作区可能包含未提交修改，须本机维护。请在本机执行 dsh-assistant upgrade。';
+    if (!plan.unitRunning || (plan.source === 'private' && !plan.currentGenerationId)) {
+      return text+'服务未运行或缺少当前代信息，须本机维护（在本机执行 dsh-assistant upgrade）。';
     }
     const pending = {...entry,expires:now()+TTL,plan};
     plans.set(key,pending);
@@ -361,7 +358,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       plans.delete(key);
       return LOCAL;
     }
-    return text+'\n'+WARNING+'确认请在 5 分钟内从原聊天发送 /upgrade run '+entry.code+'，取消用 /upgrade cancel。';
+    return text+'\n'+WARNING+'确认请在 5 分钟内从原聊天发送 /upgrade confirm，取消用 /upgrade cancel。';
   }
 
   /** @param {Origin} origin @param {string} code @param {AbortSignal} signal */
@@ -404,7 +401,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
           .filter(k=>env[k]).map(k=>'--setenv='+k+'='+env[k]),
         '--property=StandardOutput=append:'+log,'--property=StandardError=append:'+log,
         '--',...(isAbsolute(cli) ? [cli] : ['/usr/bin/env','dsh-assistant']),
-        'upgrade','--maintenance','--sync','--no-upgrade-dsh','--expect-target',JSON.stringify(entry.plan),'--home',dshHome
+        'upgrade','--maintenance','--sync','--expect-target',JSON.stringify(entry.plan),'--home',dshHome
       ],15_000);
       audit.record('upgrade-submit',{id,accepted:launched.ok});
       return launched.ok ? '已提交维护单元，恢复后向原聊天回报。' : '未确认维护单元启动，请先查询 /upgrade status，不要重复提交。';
@@ -426,9 +423,9 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
         return {kind:'error',text:LOCAL};
       }
       const input = rawInput.trim();
-      const confirmed = /^run\s+([a-f0-9]{24})$/u.exec(input);
-      const action = confirmed ? 'run' : input || 'check';
-      audit.record('upgrade-command',{action:['run','check','status','cancel'].includes(action) ? action : 'invalid',origin});
+      const confirmed = input === 'confirm';
+      const action = confirmed ? 'confirm' : input || 'check';
+      audit.record('upgrade-command',{action:['confirm','check','status','cancel'].includes(action) ? action : 'invalid',origin});
       let text = USAGE;
       if (action === 'status') {
         const current = notice();
@@ -442,7 +439,10 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       } else if (action === 'cancel') {
         text = plans.delete(route(origin)) ? '已取消待确认的升级计划。' : '没有待确认的升级计划。';
       } else if (action === 'check') text = await check(origin,signal);
-      else if (confirmed) text = await run(origin,confirmed[1],signal);
+      else if (confirmed) {
+        const pending = plans.get(route(origin));
+        text = pending?.plan ? await run(origin,pending.code,signal) : '没有待确认的升级计划，请先发送 /upgrade check。';
+      }
       return {kind:'success',text};
     } catch {
       ctx.logger.warn('无法核实维护状态，请在本机检查。');

@@ -29,7 +29,7 @@ import {
   readBaseline,
   resolveManagedRuntime,
   verifyPrivateRuntimeTree
-} from '../upgrade-lib.mjs';
+} from '../runtime-utils.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
 const BASELINE = readBaseline(join(REPO_ROOT, 'deploy', 'gen-preset.mjs'));
@@ -314,7 +314,7 @@ describe('A01：受管实例 doctor.sh 与 install.sh 禁止 PATH 回退，统�
 
     copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(repo, 'deploy', 'install.sh'));
     chmodSync(join(repo, 'deploy', 'install.sh'), 0o755);
-    for (const file of ['local-packages.mjs', 'profile-bundles.mjs', 'upgrade-lib.mjs']) {
+    for (const file of ['local-packages.mjs', 'profile-bundles.mjs', 'runtime-utils.mjs']) {
       copyFileSync(join(REPO_ROOT, 'deploy', file), join(repo, 'deploy', file));
     }
     copyFileSync(join(REPO_ROOT, 'packages/assistant-runtime/src/state-files.js'), join(repo, 'packages/assistant-runtime/src/state-files.js'));

@@ -143,7 +143,6 @@ pub struct PrepareRequest {
     pub dirty: bool,
     pub bundle: String, // "full" | "core"
     pub no_upgrade_dsh: bool,
-    pub compatibility_evidence: Option<Value>,
     pub explicit_node: Option<PathBuf>,
     pub explicit_pnpm: Option<PathBuf>,
     pub plan_ttl_secs: Option<u64>,
@@ -158,29 +157,9 @@ pub struct PrepareOutcome {
     pub report: Value,
 }
 
-/// Rejects evidence written for a different source or target DSH version.
-pub(crate) fn validate_compatibility_evidence(
-    evidence: Option<&Value>,
-    from_dsh: Option<&str>,
-    to_dsh: &str,
-) -> Result<(), String> {
-    let Some(evidence) = evidence else {
-        return Ok(());
-    };
-    let expected_from = from_dsh.map_or(Value::Null, |version| json!(version));
-    if !evidence.is_object()
-        || evidence.get("fromDsh") != Some(&expected_from)
-        || evidence["toDsh"].as_str() != Some(to_dsh)
-    {
-        return Err("兼容性证据的 fromDsh/toDsh 与当前源版本或目标版本不一致".into());
-    }
-    Ok(())
-}
-
 /// Executes online preparation (P2): creates immutable artifact, private runtime, movable candidate
 /// Profile, generation manifest, and bound `staging/<planId>/plan.json`.
 pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
-    crate::upgrade_target::check_source_protocol(&req.source_repo)?;
     check_conflicting_dsh_overrides(&req.home, None)?;
     let home = if req.home.exists() {
         req.home
@@ -233,12 +212,6 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
                         .map(str::to_owned)
                 })
         });
-
-    validate_compatibility_evidence(
-        req.compatibility_evidence.as_ref(),
-        from_dsh.as_deref(),
-        &target_dsh,
-    )?;
 
     // Strict --no-upgrade-dsh gate (Section 5.1): reject even if target DSH is already cached!
     if req.no_upgrade_dsh {
@@ -367,11 +340,7 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         ));
     }
 
-    let compatibility = evaluate_compatibility(
-        from_dsh.as_deref(),
-        &target_dsh,
-        req.compatibility_evidence.as_ref(),
-    );
+    let compatibility = evaluate_compatibility(from_dsh.as_deref(), &target_dsh, None);
 
     // Check rollback eligibility of current active generation (Section 6.2.4).
     let rollback_eligibility = check_rollback_eligibility(&home, current_resolved.as_ref());
@@ -932,14 +901,13 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
             expected_from, current_gen
         ));
     }
-    // Verify channel pin has not changed since prepare.
+    // Channel pin and plan status must still match before switching.
     let channel = channel::load_state(&home);
     if plan["channel"] != channel.channel
         || (channel.channel == "local" && plan["localRepo"] != json!(channel.local_repo))
-        || plan["protocol"] != CLI_PROTOCOL_VERSION
         || plan["status"] != "prepared"
     {
-        return Err("通道、计划状态或 CLI 协议已变化，请重新准备".into());
+        return Err("通道或计划状态已变化，请重新准备".into());
     }
     let current_pin = channel.pinned;
     let plan_pin = plan["channelPinned"].as_str().map(str::to_owned);

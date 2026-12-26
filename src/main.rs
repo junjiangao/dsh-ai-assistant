@@ -427,41 +427,19 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
         .any(|arg| arg == "--dry-run" || arg == "--help" || arg == "-h");
     let is_recover = forwarded.iter().any(|arg| arg == "--recover");
     let is_prepare = has_flag(&forwarded, "--prepare");
+    let skip_cli_update = has_flag(&forwarded, "--skip-cli-update");
     let confirm = has_flag(&forwarded, "--confirm");
     if confirm && (!is_prepare || has_flag(&forwarded, "--json") || has_flag(&forwarded, "--no-systemd")) {
         return Err("--confirm 仅用于交互式 --prepare，不能与 --json 或 --no-systemd 同用".into());
     }
-    let evidence_count = forwarded
-        .iter()
-        .filter(|arg| {
-            *arg == "--compatibility-evidence"
-                || arg
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("--compatibility-evidence="))
-        })
-        .count();
-    if evidence_count > 1 {
-        return Err("不能重复指定 --compatibility-evidence".into());
+    if forwarded.iter().any(|arg| {
+        *arg == "--compatibility-evidence"
+            || arg
+                .to_str()
+                .is_some_and(|s| s.starts_with("--compatibility-evidence="))
+    }) {
+        return Err("--compatibility-evidence 已移除；代码绑定版本变化即代表已完成适配，无需手工声明兼容性".into());
     }
-    if evidence_count > 0 && !is_prepare {
-        return Err("--compatibility-evidence 只能配合 --prepare 使用".into());
-    }
-    let compatibility_evidence = if evidence_count == 0 {
-        None
-    } else {
-        let path = flag_value(&forwarded, "--compatibility-evidence")
-            .ok_or("--compatibility-evidence 需要 JSON 文件路径")?;
-        let bytes = fs::read(&path).map_err(|error| {
-            format!("无法读取兼容性证据 {}：{error}", Path::new(&path).display())
-        })?;
-        if bytes.len() > 1024 * 1024 {
-            return Err("兼容性证据 JSON 超过 1 MiB".into());
-        }
-        Some(
-            serde_json::from_slice(&bytes)
-                .map_err(|error| format!("兼容性证据 JSON 无效：{error}"))?,
-        )
-    };
     let is_rollback = has_flag(&forwarded, "--rollback");
     let plan_id = flag_value(&forwarded, "--plan").map(|v| v.to_string_lossy().into_owned());
     let rollback_target_gen =
@@ -483,19 +461,13 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
     if has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h") {
         println!("用法：dsh-assistant upgrade [参数]
   --check                        只读比较受管实例与配置的更新目标
-  --prepare --confirm            不停服准备，输入 yes 后按本次计划切换
-  --dry-run --check-target       只读检查目标版本和 DSH 基线
-  --prepare                      在线准备私有运行时与可移动候选 Profile，返回 planId（不停服、不改活动指针）
-  --compatibility-evidence <json> 提供本地维护的跨 DSH 数据域证据（JSON 须含 fromDsh/toDsh，仅 --prepare）
-  --maintenance --plan <planId>  离线复验并切换已准备的绑定计划
-  --maintenance --sync           本机维护升级，期间服务暂停，原生 IM 不支持在线热切换
-  --rollback [--to-generation <genId>]  新建反向维护事务安全降版到可用旧代
-  --channel stable|dev|local           选择本次更新通道
-  --repo-url <url>               指定同步仓库
-  --ref <ref>                    指定 Git 引用（用于 --prepare 或 --sync）
+  --channel stable|dev|local     选择本次更新通道
   --to <tag>                     受管安装本次使用指定 Release，不改通道或版本锁，不能与 --ref 同用
-  --repair-repo                 按活动代修复受管 repo 链接
-  --verify-start                验收离线切换后的首次启动
+  --repo-url <url>               指定同步仓库
+  --ref <ref>                    指定 Git 引用
+  --rollback [--to-generation <genId>]  安全回滚到上一可用快照
+  --repair-repo                  按活动代修复受管 repo 链接
+  --verify-start                 验收离线切换后的首次启动
   --recover                      幂等恢复未完成的升级事务");
         return Ok(0);
     }
@@ -655,7 +627,7 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
                 &home,
                 explicit_channel.as_deref(),
                 repo_url,
-                repo_ref,
+                repo_ref.clone(),
                 to_version,
             )?
         };
@@ -681,12 +653,7 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             let current = current.as_ref().ok_or("缺少活动私有运行时")?;
             let app = &current.manifest["assistant"];
             let old = app["commit"].as_str().filter(|_| app["kind"] == "git" && app["dirty"] != true);
-            let target = source.inspect_for(old).map_err(|error| {
-                if !human_check && error.starts_with("目标要求 CLI 协议") {
-                    println!("upgrade: cli-update-required");
-                }
-                error
-            })?;
+            let target = source.inspect_for(old)?;
             println!("upgrade: 配置通道    {}", selected_channel.channel);
             if no_upgrade_dsh && current.runtime.version != target.pin {
                 return Err(format!(
@@ -699,6 +666,24 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             return Ok(0);
         }
         let source = source.checkout().map_err(|e| format!("获取升级制品失败，未停服：{e}"))?;
+        if !skip_cli_update && !is_recover && !dry_run {
+            let mut exec_args: Vec<OsString> = Vec::with_capacity(forwarded.len());
+            for a in &forwarded {
+                if a != "--skip-cli-update" {
+                    exec_args.push(a.clone());
+                }
+            }
+            self_update::maybe_update_cli_and_exec(
+                &home,
+                &selected_channel.channel,
+                source.kind,
+                &source.root,
+                source.tag.as_deref(),
+                source.url.as_deref(),
+                repo_ref.as_deref(),
+                &exec_args,
+            )?;
+        }
         if let Some(confirmed) = &expected {
             let cur = current.as_ref().ok_or("未找到已确认的活动代")?;
             let identity = match source.kind {
@@ -714,10 +699,6 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
                 || confirmed["target"] != identity
                 || confirmed["currentGenerationId"] != cur.generation_id
                 || confirmed["unitRunning"] != true
-                || confirmed["currentDsh"] != cur.runtime.version
-                || confirmed["dshPin"] != cur.runtime.version
-                || confirmed["compatibility"]["class"] != "bidirectional"
-                || !no_upgrade_dsh
                 || has_flag(&forwarded, "--no-systemd")
             {
                 return Err("已确认的升级目标或运行状态已变化，请重新预检".into());
@@ -742,7 +723,6 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             dirty: source.dirty,
             bundle,
             no_upgrade_dsh,
-            compatibility_evidence,
             // 受管实例优先沿用已验证的工具链，避免登录 PATH 中的 Node 改变 ABI。
             explicit_node: current.as_ref().map(|c| c.runtime.node.clone()),
             explicit_pnpm: current
@@ -1644,7 +1624,6 @@ fn switch_prepared(home: &Path, id: &str, args: &[OsString], im: bool, json: boo
     let opts = private_runtime::switch::SwitchOptions {
         no_systemd: has_flag(args, "--no-systemd"),
         was_running: im,
-        allow_unknown_compat: !im && has_flag(args, "--plan") && has_flag(args, "--allow-unknown-compatibility"),
     };
     let res = private_runtime::switch::execute_plan_switch(home, id, &opts).map_err(|e| {
         let hint = if home.join("run/upgrade-transaction").exists() {

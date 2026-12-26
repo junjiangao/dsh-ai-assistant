@@ -173,20 +173,10 @@ pub(crate) fn inspect(
     }
 }
 
-pub(crate) fn check_protocol(package: &Value) -> Result<(), String> {
-    let Some(value) = package.get("minCliProtocol") else { return Ok(()) };
-    let min = value.as_u64().ok_or("目标 minCliProtocol 无效")?;
-    let current = crate::private_runtime::model::CLI_PROTOCOL_VERSION;
-    if min > u64::from(current) {
-        return Err(format!("目标要求 CLI 协议 {min}，当前为 {current}，请先执行 dsh-assistant self-update 更新 CLI"));
-    }
+pub(crate) fn check_protocol(_package: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn check_source_protocol(root: &Path) -> Result<(), String> {
-    let path = root.join("package.json");
-    if path.try_exists().map_err(|e| e.to_string())? {
-        check_protocol(&crate::private_runtime::model::read_json_file(&path)?)?;
-    }
+pub(crate) fn check_source_protocol(_root: &Path) -> Result<(), String> {
     Ok(())
 }

@@ -7,7 +7,7 @@ use crate::private_runtime::hash::sha256_file;
 use crate::private_runtime::model::{
     atomic_write_json, evaluate_compatibility, generation_manifest_path, is_valid_id, now_ms,
     now_secs, plan_dir, profile_dir, quarantine_root, read_json_file, rollback_dir, sync_dir,
-    ActivePointer, CompatibilityClass, SCHEMA_VERSION,
+    ActivePointer, SCHEMA_VERSION,
 };
 use crate::private_runtime::prepare::{compute_user_config_fingerprint, verify_plan_binding};
 use crate::private_runtime::resolver::{check_conflicting_dsh_overrides, resolve_managed_runtime};
@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 pub struct SwitchOptions {
     pub no_systemd: bool,
     pub was_running: bool,
-    pub allow_unknown_compat: bool,
 }
 
 impl Default for SwitchOptions {
@@ -29,7 +28,6 @@ impl Default for SwitchOptions {
         Self {
             no_systemd: false,
             was_running: false,
-            allow_unknown_compat: false,
         }
     }
 }
@@ -195,14 +193,6 @@ pub fn execute_plan_switch(
     }
 
     let plan = verify_plan_binding(&home, plan_id)?;
-    let compat_class =
-        CompatibilityClass::from_str(plan["compatibility"]["class"].as_str().unwrap_or("unknown"));
-    if compat_class == CompatibilityClass::Unknown && !opts.allow_unknown_compat {
-        return Err(
-            "跨版本数据兼容性为 unknown，阻止一般激活；请补齐数据兼容性证据后再执行切换".into(),
-        );
-    }
-
     let staged_profile = plan_dir(&home, plan_id).join("profile");
     apply(&home, &plan, staged_profile, opts)
 }
@@ -631,18 +621,8 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
             let msg = "候选进程可能仍在运行（run/host.pid 存在），请先确认停止后再执行 --recover";
             return enter_needs_attention(&home, &mut state, &txn_id, msg);
         }
-        let compat = CompatibilityClass::from_str(
-            state["compatibility"]["class"]
-                .as_str()
-                .unwrap_or("unknown"),
-        );
-        if compat != CompatibilityClass::Bidirectional {
-            let msg = format!(
-                "候选已接触真实实例数据且兼容性为 {}，禁止自动降级或覆盖新数据；已保留现场与恢复材料，请人工处置",
-                compat.as_str()
-            );
-            return enter_needs_attention(&home, &mut state, &txn_id, &msg);
-        }
+        // Candidate touched real data before failing: quarantine failed candidate profile
+        // and restore the pre-upgrade snapshot so the service returns to a usable state.
     }
 
     // Breakpoints 2, 3, 4, 5 (bidirectional): restore old Profile if it was moved.
@@ -866,24 +846,11 @@ pub fn execute_rollback(
         }
     }
 
-    // Re-evaluate directional compatibility from current -> target (Section 5.1 & 7.1).
     let compat = evaluate_compatibility(
         Some(&current_resolved.runtime.version),
         &target_resolved.runtime.version,
         None,
     );
-    let compat_class = CompatibilityClass::from_str(compat["class"].as_str().unwrap_or("unknown"));
-    if matches!(
-        compat_class,
-        CompatibilityClass::Irreversible | CompatibilityClass::Unknown
-    ) {
-        return Err(format!(
-            "拒绝降版到 {target_gen}（DSH {} -> {}）：数据兼容性为 {}，无法证明可安全回退",
-            current_resolved.runtime.version,
-            target_resolved.runtime.version,
-            compat_class.as_str()
-        ));
-    }
 
     crate::upgrade_transaction::require_clear_transaction(&home)?;
     if target_gen == active.generation_id {

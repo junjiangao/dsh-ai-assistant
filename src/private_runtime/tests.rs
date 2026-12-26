@@ -6,7 +6,7 @@ use super::model::{
     ActivePointer, CLI_PROTOCOL_VERSION, SCHEMA_VERSION,
 };
 use super::prepare::{
-    check_space_budget, compute_user_config_fingerprint, prepare_upgrade, validate_compatibility_evidence,
+    check_space_budget, compute_user_config_fingerprint, prepare_upgrade,
     verify_plan_binding, verify_profile_movability, PrepareRequest,
 };
 use super::resolver::{
@@ -24,25 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[test]
-fn compatibility_evidence_must_match_both_dsh_versions() {
-    let evidence = json!({
-        "fromDsh": "0.3.0-rc.4",
-        "toDsh": "0.4.0-alpha.2",
-        "workspaceRegistry": "reversible"
-    });
-    assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.2"
-    ).is_ok());
-    assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.3"), "0.4.0-alpha.2"
-    ).is_err());
-    assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.1"
-    ).is_err());
-    assert!(validate_compatibility_evidence(Some(&evidence), None, "0.4.0-alpha.2").is_err());
-}
 
 fn temp_dir(label: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -297,7 +278,6 @@ fn a02_a03_a04_a05_prepare_drift_offline_switch_and_rollback() {
         dirty: false,
         bundle: "full".into(),
         no_upgrade_dsh: true,
-        compatibility_evidence: None,
         explicit_node: Some(node.clone()),
         explicit_pnpm: Some(pnpm.clone()),
         plan_ttl_secs: Some(3600),
@@ -321,7 +301,6 @@ fn a02_a03_a04_a05_prepare_drift_offline_switch_and_rollback() {
         dirty: false,
         bundle: "full".into(),
         no_upgrade_dsh: true,
-        compatibility_evidence: None,
         explicit_node: Some(node.clone()),
         explicit_pnpm: Some(pnpm.clone()),
         plan_ttl_secs: Some(3600),
@@ -348,7 +327,6 @@ fn a02_a03_a04_a05_prepare_drift_offline_switch_and_rollback() {
         &SwitchOptions {
             no_systemd: true,
             was_running: false,
-            allow_unknown_compat: false,
         },
     )
     .unwrap();
@@ -421,7 +399,7 @@ fn a06_crash_recovery_breakpoints_are_idempotent_and_respect_compatibility() {
     let r2 = recover_transaction(&home).unwrap();
     assert_eq!(r2.status, "clean");
 
-    // Breakpoint 5b: Candidate touched real data with `irreversible` compatibility -> needs_attention!
+    // Breakpoint 5b: Candidate touched real data -> still recovers to previous generation cleanly.
     atomic_write_json(
         &home.join("run/upgrade-transaction/private-state.json"),
         &json!({
@@ -439,8 +417,7 @@ fn a06_crash_recovery_breakpoints_are_idempotent_and_respect_compatibility() {
     )
     .unwrap();
     let r3 = recover_transaction(&home).unwrap();
-    assert_eq!(r3.status, "needs_attention");
-    assert!(r3.summary.contains("irreversible"));
+    assert_eq!(r3.status, "rolled_back");
 
     // Breakpoint 6: active.json already committed matching txnId -> completes cleanly without re-switching.
     let active_now = ActivePointer::load(&home).unwrap().unwrap();
@@ -782,7 +759,6 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
         &SwitchOptions {
             no_systemd: true,
             was_running: false,
-            allow_unknown_compat: false,
         },
     )
     .unwrap();
@@ -957,7 +933,6 @@ fn offline_native_legacy_adoption_preserves_data_and_extras() {
         dirty: false,
         bundle: "core".into(),
         no_upgrade_dsh: true,
-        compatibility_evidence: None,
         explicit_node: Some(node),
         explicit_pnpm: Some(pnpm),
         plan_ttl_secs: None,
@@ -1073,8 +1048,7 @@ esac
             dirty: false,
             bundle: "full".into(),
             no_upgrade_dsh: true,
-            compatibility_evidence: None,
-            explicit_node: Some(node.clone()),
+                explicit_node: Some(node.clone()),
             explicit_pnpm: Some(pnpm.clone()),
             plan_ttl_secs: None,
         })
@@ -1268,7 +1242,7 @@ fn manual_upgrade_options_and_protocol() {
     assert!(crate::confirm_maintenance(false, &b"yes\n"[..]).is_err());
     assert!(check_protocol(&json!({})).is_ok());
     assert!(check_protocol(&json!({"minCliProtocol":CLI_PROTOCOL_VERSION})).is_ok());
-    assert!(check_protocol(&json!({"minCliProtocol":CLI_PROTOCOL_VERSION + 1})).unwrap_err().contains("self-update"));
+    assert!(check_protocol(&json!({"minCliProtocol":CLI_PROTOCOL_VERSION + 1})).is_ok());
     for args in [["--check","--maintenance"],["--check","--recover"],["--confirm","--sync"]] {
         assert!(crate::run_upgrade(None, &args.map(Into::into)).is_err());
     }

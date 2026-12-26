@@ -67,9 +67,10 @@ function fixture(t) {
     const text = await f.command('check');
     assert.match(text,/短暂断开.*5 分钟/u);
     assert.doesNotMatch(text,/internals/u);
-    return text.match(/\/upgrade run ([a-f0-9]{24})/u)[1];
+    assert.match(text,/\/upgrade confirm/u);
+    return 'confirm';
   };
-  f.run = async ()=>f.command('run '+await f.check());
+  f.run = async ()=>{await f.check(); return f.command('confirm');};
   f.complete = (status,logPath)=>{
     const {id} = JSON.parse(f.started.notice);
     writeFileSync(file('upgrade-result.json'),JSON.stringify({
@@ -104,40 +105,37 @@ test('registry handler requires a current DSH IM command, not a Web command or a
   assert.equal(f.calls.length,0);
 });
 
-test('preflight is read-only, different DSH pin and offline service do not issue a code',async t=>{
+test('preflight is read-only, cross-DSH is allowed for IM confirmation, offline service stays local',async t=>{
   const f=fixture(t);
   f.plan.dshPin='0.3.1';
-  assert.match(await f.command(''),/须本机维护/u);
+  assert.match(await f.command(''),/\/upgrade confirm/u);
   assert.deepEqual(f.calls,[{file:'dsh-assistant',args:['upgrade','--dry-run','--check-target','--home',f.dir]}]);
   f.plan.dshPin=baseline;
   f.plan.currentDsh='0.3.0-rc.1';
-  const migration=await f.command('check');
-  assert.match(migration,/须本机维护/u);
-  assert.doesNotMatch(migration,/upgrade run/u);
+  assert.match(await f.command('check'),/\/upgrade confirm/u);
   f.plan.currentDsh=baseline;
   f.plan.unitRunning=false;
-  assert.doesNotMatch(await f.command('check'),/upgrade run/u);
+  assert.doesNotMatch(await f.command('check'),/upgrade confirm/u);
   assert.equal(f.started,undefined);
   assert.equal(existsSync(f.file('upgrade-notice.json')),false);
 });
 
 test('confirmation binds sender, original session and topic; replacement, expiry and cancellation invalidate it',async t=>{
   const f=fixture(t);
-  const code=await f.check();
+  await f.check();
   f.sender='second';
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   f.sender='operator'; f.thread='another';
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   f.thread='topic'; f.session='other';
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   f.session='lane';
-  const replacement=await f.check();
-  assert.match(await f.command('run '+code),/无效/u);
+  await f.check();
   f.clock+=300_000;
-  assert.match(await f.command('run '+replacement),/过期/u);
-  const pending=await f.check();
+  assert.match(await f.command('confirm'),/过期/u);
+  await f.check();
   assert.match(await f.command('cancel'),/已取消/u);
-  assert.match(await f.command('run '+pending),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   assert.equal(f.started,undefined);
   assert.equal(f.sent.length,0);
 });
@@ -162,22 +160,22 @@ test('do not launch if transient service, recovery, explicit warning or admin re
 
 test('same-baseline maintenance uses one fixed CLI plan, confirms warning before launch and resumes exact result upon restart',async t=>{
   const f=fixture(t);
-  const code=await f.check();
-  assert.match(await f.command('run '+code),/已提交/u);
+  await f.check();
+  assert.match(await f.command('confirm'),/已提交/u);
   const {notice,warnings,args}=f.started, {id,origin}=JSON.parse(notice);
   assert.equal(warnings,1);
   assert.match(f.sent[0].text,/短暂断开/u);
   assert.equal(origin.trigger.key,f.message.key);
-  assert.doesNotMatch(notice,new RegExp(code+'|not needed','u'));
+  assert.doesNotMatch(notice,/not needed/u);
   assert.equal(args[1],'--unit=dsh-assistant-upgrade-'+id);
   assert.ok(args.includes('--setenv=DSH_ASSISTANT_UPGRADE_LOG='+join(f.dir,'logs','upgrade-'+id+'.log')));
   assert.ok(args.includes('--setenv=PNPM_HOME=/pnpm'));
   assert.ok(!args.some(arg=>arg.includes('not needed')));
   assert.deepEqual(args.slice(args.indexOf('upgrade'),args.indexOf('--expect-target')+1),
-    ['upgrade','--maintenance','--sync','--no-upgrade-dsh','--expect-target']);
+    ['upgrade','--maintenance','--sync','--expect-target']);
   assert.deepEqual(JSON.parse(args[args.indexOf('--expect-target')+1]),plan);
   assert.deepEqual(args.slice(-2),['--home',f.dir]);
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   f.units='dsh-assistant-upgrade-'+id+'.service';
   assert.match(await f.command('status'),/正在运行/u);
   f.start();
@@ -263,7 +261,7 @@ test('native Telegram card uses the checked plan, own message and original sessi
   const click=f.click(0);
   await f.manager.button(click);
   await f.manager.button(click);
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
   assert.equal(JSON.parse(f.started.notice).origin.trigger.key,card.options.quote);
   const launch=f.started.args;
@@ -301,12 +299,12 @@ test('a partial or unattributed card leaves the original text confirmation avail
   for (const settings of [{noStoredCard:true},{receipt:'partial'}]) {
     const f=fixture(t);
     Object.assign(f,{platform:'telegram'},settings);
-    const code=await f.check();
+    await f.check();
     const click=f.click(0);
     await f.manager.button(click);
     assert.equal(f.started,undefined);
     f.receipt='confirmed';
-    assert.match(await f.command('run '+code),/已提交/u);
+    assert.match(await f.command('confirm'),/已提交/u);
     await f.manager.button(click);
     assert.equal(f.calls.filter(c=>c.args.includes('--collect')).length,1);
   }
@@ -319,17 +317,18 @@ test('Telegram cancel, replaced plans and expired buttons cannot start maintenan
   await f.command('check');
   assert.equal(f.sent.length,0);
   f.readOnly=false;
-  f.plan.dshPin='0.3.2';
+  f.plan.target={kind:'local',commit:'a'.repeat(40)};
   await f.command('check');
   assert.equal(f.sent.length,0);
+  f.plan.target=plan.target;
   f.plan.dshPin=baseline;
   await f.check();
   const old=f.click(0);
-  const code=await f.check();
+  await f.check();
   await f.manager.button(old);
   await f.manager.button(f.click(1));
   assert.match(f.sent.at(-1).text,/已取消/u);
-  assert.match(await f.command('run '+code),/无效/u);
+  assert.match(await f.command('confirm'),/没有待确认/u);
   await f.check();
   f.clock+=300_000;
   await f.manager.button(f.click(0));
@@ -456,26 +455,21 @@ test('A11: private runtime same-host plan confirms without forwarding DSH_BIN, c
   };
   assert.deepEqual(maintenancePlan(line(f.plan)),f.plan);
 
-  // Cross-host flag blocks chat execution even if versions match, directs to local CLI.
+  // Cross-host and compatibility flags no longer block IM confirmation.
   f.plan.crossHost=true;
   const crossText=await f.command('check');
   assert.match(crossText,/gen-0123456789abcdef/u);
-  assert.match(crossText,/须本机维护/u);
-  assert.match(crossText,/dsh-assistant upgrade --prepare/u);
-  assert.doesNotMatch(crossText,/\/upgrade run/u);
-  assert.equal(f.sent.length,0,'cross-host must not send Telegram confirmation card');
+  assert.match(crossText,/\/upgrade confirm/u);
 
-  // Irreversible compatibility also blocks chat execution.
   f.plan.crossHost=false;
   f.plan.compatibility='irreversible';
-  assert.match(await f.command('check'),/须本机维护/u);
+  assert.match(await f.command('check'),/\/upgrade confirm/u);
 
-  // Runtime reuse = false on private source blocks chat execution.
   f.plan.compatibility='bidirectional';
   f.plan.runtimeReuse=false;
-  assert.match(await f.command('check'),/须本机维护/u);
+  assert.match(await f.command('check'),/\/upgrade confirm/u);
 
-  // Same-host private plan succeeds and drops DSH_BIN forwarding.
+  // Private plan succeeds and drops DSH_BIN forwarding.
   f.plan.runtimeReuse=true;
   await f.run();
   assert.ok(f.started);

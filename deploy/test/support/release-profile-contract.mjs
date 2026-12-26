@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import { EXPRESSION_SCHEMA } from '../../plugin-bundles.mjs';
 import { measureManagedProfile } from '../../profile-preflight.mjs';
-import { bundleFreshness } from '../../upgrade-lib.mjs';
+import { bundleFreshness } from '../../runtime-utils.mjs';
 
 const read=file=>readFileSync(file,'utf8');
 const json=file=>JSON.parse(read(file));

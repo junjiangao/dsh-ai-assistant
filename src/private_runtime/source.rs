@@ -186,13 +186,13 @@ pub fn report(current: &ResolvedInstance, target: &Target, running: bool, human_
     let change = target.change(assistant, &current.runtime.version);
     println!("upgrade: 当前助手    {}", active.as_deref().unwrap_or("未记录"));
     println!("upgrade: 目标助手    {}", target.display());
-    println!("upgrade: DSH         {} → {}，CLI 协议 {}", current.runtime.version, target.pin, super::model::CLI_PROTOCOL_VERSION);
+    println!("upgrade: DSH         {} → {}", current.runtime.version, target.pin);
     println!("upgrade: 检查结果    {}", match change {
         "current" => "已是目标版本，无需重复升级",
         "docs" => "仅 Markdown 文档变化，无需部署",
         "local" => "本地源码可能包含未提交变更，请以准备结果为准",
-        _ if current.runtime.version != target.pin => "目标基座不同，请在本机评估迁移和回滚条件",
-        _ => "目标版本或来源不同，可执行 upgrade --prepare --no-upgrade-dsh",
+        _ if current.runtime.version != target.pin => "目标将同时升级助手与 DSH 基座，可执行 dsh-assistant upgrade",
+        _ => "目标版本或来源不同，可执行 dsh-assistant upgrade",
     });
     if human_only { return Ok(()); }
     UpgradePlan {

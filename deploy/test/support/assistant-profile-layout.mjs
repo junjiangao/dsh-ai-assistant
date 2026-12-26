@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { EXPRESSION_SCHEMA } from '../../plugin-bundles.mjs';
 import { normalizeProfileBundles } from '../../profile-bundles.mjs';
-import { readBaseline } from '../../upgrade-lib.mjs';
+import { readBaseline } from '../../runtime-utils.mjs';
 
 const root=fileURLToPath(new URL('../../../',import.meta.url));
 const baseline=readBaseline(join(root,'deploy','gen-preset.mjs'));

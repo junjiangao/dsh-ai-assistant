@@ -253,7 +253,7 @@ fn select_release_asset(release: &Value, os: &str, arch: &str) -> Option<String>
     None
 }
 
-fn install_release_asset(home: &Path, bin_dir: &Path, asset_url: &str) -> Result<(), String> {
+fn install_release_asset(_home: &Path, bin_dir: &Path, asset_url: &str) -> Result<(), String> {
     fs::create_dir_all(bin_dir)
         .map_err(|error| format!("无法创建目标目录 {}：{error}", bin_dir.display()))?;
     let stamp = SystemTime::now()
@@ -294,27 +294,6 @@ fn install_release_asset(home: &Path, bin_dir: &Path, asset_url: &str) -> Result
         return Err(format!(
             "下载产物校验失败（--version 返回：{version_out}）"
         ));
-    }
-
-    // If an active managed generation specifies minCliProtocol, verify candidate CLI supports it.
-    if let Ok(Some(active)) = crate::private_runtime::model::ActivePointer::load(home) {
-        if let Ok(manifest) = active.load_verified_manifest(home) {
-            if let Some(min_proto) = manifest["minCliProtocol"].as_u64() {
-                let proto_out = Command::new(&temp_path)
-                    .args(["__upgrade-admit", "--protocol"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                if proto_out < min_proto {
-                    let _ = fs::remove_file(&temp_path);
-                    return Err(format!(
-                        "候选 CLI 协议版本（{proto_out}）低于当前活动代要求（minCliProtocol={min_proto}），拒绝替换"
-                    ));
-                }
-            }
-        }
     }
 
     let target = bin_dir.join("dsh-assistant");
@@ -423,6 +402,101 @@ fn github_slug(repo_url: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn read_cargo_toml_version(repo: &Path) -> Option<String> {
+    let text = fs::read_to_string(repo.join("Cargo.toml")).ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// CLI-first upgrade helper: checks whether the target (release tag or source Cargo.toml version)
+/// differs from the running CLI binary. On update, atomically replaces the executable and `exec`s
+/// into the new binary with `--skip-cli-update` so each upgrade updates the CLI at most once.
+pub fn maybe_update_cli_and_exec(
+    home: &Path,
+    channel_name: &str,
+    source_kind: &str,
+    source_root: &Path,
+    release_tag: Option<&str>,
+    repo_url: Option<&str>,
+    repo_ref: Option<&str>,
+    forwarded_args: &[OsString],
+) -> Result<(), String> {
+    let current_exe = env::current_exe().map_err(|e| format!("无法确定当前 CLI 路径：{e}"))?;
+    let bin_dir = current_exe
+        .parent()
+        .ok_or_else(|| "当前 CLI 路径缺少父目录".to_owned())?;
+    let current_version = env!("CARGO_PKG_VERSION");
+
+    let needs_update = match source_kind {
+        "release" => release_tag
+            .map(|tag| tag.trim_start_matches('v') != current_version)
+            .unwrap_or(false),
+        "git" | "local" => read_cargo_toml_version(source_root)
+            .map(|target_ver| target_ver != current_version)
+            .unwrap_or(false),
+        _ => false,
+    };
+
+    if !needs_update {
+        return Ok(());
+    }
+
+    match channel_name {
+        "stable" => {
+            if let Some(url) = repo_url {
+                let _ = update_from_release(home, bin_dir, url);
+            } else {
+                let _ = update_from_release(home, bin_dir, DEFAULT_REPO_URL);
+            }
+        }
+        "dev" | "local" => {
+            let url = repo_url.unwrap_or(DEFAULT_REPO_URL);
+            let reference = repo_ref.unwrap_or(DEFAULT_REPO_REF);
+            update_from_source(
+                (source_kind == "local").then_some(source_root),
+                home,
+                bin_dir,
+                url,
+                reference,
+                source_kind == "git",
+            )?;
+        }
+        _ => return Ok(()),
+    }
+
+    let target_exe = bin_dir.join("dsh-assistant");
+    if !target_exe.is_file() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(&target_exe);
+    cmd.arg("upgrade");
+    cmd.arg("--skip-cli-update");
+    cmd.args(forwarded_args);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("无法切换到新版 CLI {}：{e}", target_exe.display()))?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 #[cfg(test)]
