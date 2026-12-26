@@ -224,6 +224,18 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         }
     }
 
+    let compatibility = evaluate_compatibility(from_dsh.as_deref(), &target_dsh, None);
+    if compatibility["allowsActivation"] != true {
+        return Err(format!(
+            "拒绝准备从 DSH {} 降级到 {} 的维护计划：{}；如需降级请使用升级前离线备份执行 restore",
+            from_dsh.as_deref().unwrap_or("unknown"),
+            target_dsh,
+            compatibility["reason"]
+                .as_str()
+                .unwrap_or("跨代际存储不兼容")
+        ));
+    }
+
     // Materialize immutable assistant artifact under `releases/<artifactId>/`.
     let (artifact_id, artifact_dir, profile_inputs_digest, reproducible) =
         materialize_artifact(&home, req, &target_dsh, &toolchain.pnpm)?;
@@ -339,8 +351,6 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
             "目标代 {target_generation_id} 已生效，无需重复切换"
         ));
     }
-
-    let compatibility = evaluate_compatibility(from_dsh.as_deref(), &target_dsh, None);
 
     // Check rollback eligibility of current active generation (Section 6.2.4).
     let rollback_eligibility = check_rollback_eligibility(&home, current_resolved.as_ref());

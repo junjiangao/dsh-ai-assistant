@@ -7,6 +7,8 @@
   "deploy/runtime-utils.mjs",
   "deploy/upgrade-lib.mjs",
   "deploy/local-packages.mjs",
+  "deploy/migrate-im-sessions.mjs",
+  "deploy/migrate-rc4-snapshot.mjs",
   "packages/assistant-runtime/src/state-files.js",
   "packages/assistant-core-bundle/package.json",
   "packages/assistant-core-bundle/cordis.patch.yml",

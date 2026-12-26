@@ -105,22 +105,35 @@ impl UpgradePlan<'_> {
         self.report_with_config(None, None);
     }
     pub fn report_with_config(&self, config: Option<&str>, change: Option<&str>) {
+        let plan = self.plan_json(config, change);
+        println!("upgrade: target-plan {plan}");
+    }
+
+    pub(crate) fn plan_json(&self, config: Option<&str>, change: Option<&str>) -> Value {
         let compatibility = crate::private_runtime::model::evaluate_compatibility(
             Some(&self.probe.current),
             &self.target.pin,
             None,
         );
-        let plan = json!({
+        let executable = compatibility["allowsActivation"].as_bool().unwrap_or(true);
+        let reason = if executable {
+            Value::Null
+        } else {
+            json!(compatibility["reason"]
+                .as_str()
+                .unwrap_or("目标版本与当前存储代际不兼容，无法直接激活"))
+        };
+        json!({
             "schema": 1,
             "target": self.target.identity,
-            "configuration":config,
-            "change":change,
+            "configuration": config,
+            "change": change,
             "dshPin": self.target.pin,
             "currentDsh": self.probe.current,
             "activeAssistant": self.active,
             "mode": "maintenance",
-            "executable": true,
-            "reason": null,
+            "executable": executable,
+            "reason": reason,
             "source": self.probe.source,
             "unitRunning": self.probe.running,
             "currentGenerationId": self.probe.current_generation_id,
@@ -128,8 +141,7 @@ impl UpgradePlan<'_> {
             "crossHost": self.probe.current != self.target.pin,
             "runtimeReuse": self.probe.runtime_reuse.unwrap_or(self.probe.current == self.target.pin),
             "downtimeRequired": true,
-        });
-        println!("upgrade: target-plan {plan}");
+        })
     }
 }
 

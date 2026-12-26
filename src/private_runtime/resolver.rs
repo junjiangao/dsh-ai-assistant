@@ -478,13 +478,25 @@ pub fn legacy_inventory(home: &Path) -> Value {
     })
 }
 
-fn is_likely_appimage_wrapper(path: &Path) -> bool {
+pub(crate) fn is_likely_appimage_wrapper(path: &Path) -> bool {
     let s = path.to_string_lossy();
     if s.contains("AppImage") || s.contains("appimage") {
         return true;
     }
+    if let Ok(real) = path.canonicalize() {
+        let rs = real.to_string_lossy();
+        if rs.contains("AppImage") || rs.contains("appimage") {
+            return true;
+        }
+    }
     if let Ok(content) = fs::read_to_string(path) {
-        if content.len() < 4096 && (content.contains("AppImage") || content.contains(".AppImage")) {
+        if content.len() < 4096
+            && (content.contains("AppImage")
+                || content.contains(".AppImage")
+                || content.contains("--appimage-mount")
+                || content.contains("TARGET_APPIMAGE")
+                || content.contains("APPIMAGE_EXTRACT_AND_RUN"))
+        {
             return true;
         }
     }

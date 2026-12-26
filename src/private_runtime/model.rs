@@ -134,20 +134,57 @@ pub fn read_json_file(path: &Path) -> Result<Value, String> {
         .map_err(|e| format!("无法解析 {}：{e}", path.display()))
 }
 
-/// Evaluates upgrade compatibility metadata without blocking cross-DSH upgrades.
-/// Changing the pinned DSH version in an assistant release already represents developer adaptation.
+/// Returns true when the DSH semver uses `im_sessions` storage v2 (`>= 0.4.0-0`).
+pub fn dsh_requires_im_sessions_v2(version: &str) -> bool {
+    let v = version.trim().trim_start_matches('v');
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    major > 0 || minor >= 4
+}
+
+/// Evaluates upgrade compatibility metadata while protecting cross-epoch (`<0.4.0` vs `>=0.4.0`)
+/// storage transitions:
+/// - Same storage epoch (both `<0.4.0` or both `>=0.4.0`, or initial install): `bidirectional`.
+/// - Forward `<0.4.0 -> >=0.4.0`: `forward_only` (`allowsActivation: true`, but once the
+///   candidate host starts and may upgrade other storage domains like `workspace`/`schedule`,
+///   automatic rollback back to `0.3.x` is disabled).
+/// - Downgrade `>=0.4.0 -> <0.4.0`: `incompatible_downgrade` (`allowsActivation: false`),
+///   preventing explicit `upgrade --rollback` from launching `0.3.x` against v2 storage.
 pub fn evaluate_compatibility(
     from_dsh: Option<&str>,
     to_dsh: &str,
     _domain_evidence: Option<&Value>,
 ) -> Value {
-    json!({
-        "fromDsh": from_dsh,
-        "toDsh": to_dsh,
-        "class": "bidirectional",
-        "allowsAutomaticRollbackAfterDataTouch": true,
-        "allowsActivation": true,
-    })
+    let from_v2 = from_dsh.map(dsh_requires_im_sessions_v2);
+    let to_v2 = dsh_requires_im_sessions_v2(to_dsh);
+
+    match (from_v2, to_v2) {
+        (Some(false), true) => json!({
+            "fromDsh": from_dsh,
+            "toDsh": to_dsh,
+            "class": "forward_only",
+            "allowsAutomaticRollbackAfterDataTouch": false,
+            "allowsActivation": true,
+            "reason": "跨存储代际升级（DSH <0.4.0 → >=0.4.0）：支持自动迁移 im_sessions，但候选宿主启动触达其他存储域后不支持自动回退到 0.3.x",
+        }),
+        (Some(true), false) => json!({
+            "fromDsh": from_dsh,
+            "toDsh": to_dsh,
+            "class": "incompatible_downgrade",
+            "allowsAutomaticRollbackAfterDataTouch": false,
+            "allowsActivation": false,
+            "reason": "禁止从 DSH >=0.4.0 直接降级到 <0.4.0：缺少 im_sessions v2→v1 及其他存储域逆向迁移，旧宿主无法安全读取已升级存储",
+        }),
+        _ => json!({
+            "fromDsh": from_dsh,
+            "toDsh": to_dsh,
+            "class": "bidirectional",
+            "allowsAutomaticRollbackAfterDataTouch": true,
+            "allowsActivation": true,
+        }),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,5 +317,15 @@ mod tests {
         let rc = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0", None);
         assert_eq!(rc["class"], "bidirectional");
         assert_eq!(rc["allowsActivation"], true);
+
+        let forward = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.2", None);
+        assert_eq!(forward["class"], "forward_only");
+        assert_eq!(forward["allowsActivation"], true);
+        assert_eq!(forward["allowsAutomaticRollbackAfterDataTouch"], false);
+
+        let downgrade = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.3.0-rc.4", None);
+        assert_eq!(downgrade["class"], "incompatible_downgrade");
+        assert_eq!(downgrade["allowsActivation"], false);
+        assert_eq!(downgrade["allowsAutomaticRollbackAfterDataTouch"], false);
     }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -116,4 +116,190 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
       assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.4.0-alpha.2'),result.stderr);
     }
   }
+});
+
+describe('gen-preset：多种 DSH 安装形态兼容（离线）', () => {
+  const BASELINE = '0.4.0-alpha.2';
+
+  /** @param {string} webAppDir @param {string} [version] */
+  function seedWebApp(webAppDir, version = BASELINE) {
+    mkdirSync(join(webAppDir, 'presets'), { recursive: true });
+    writeFileSync(join(webAppDir, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-web-app',
+      version
+    }));
+    writeFileSync(join(webAppDir, 'presets', 'standard.patch.yml'), '[]\n');
+  }
+
+  /** @param {string} baseDir @param {string} [version] */
+  function seedBase(baseDir, version = BASELINE) {
+    mkdirSync(baseDir, { recursive: true });
+    writeFileSync(join(baseDir, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-base',
+      version
+    }));
+  }
+
+  it('npm 全局符号链接布局：--print-web-app --dsh-bin 定位同树 dsh-web-app', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-npm-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const scope = join(root, 'lib', 'node_modules', '@deepseek-ai');
+    const cliEntry = join(scope, 'dsh', 'lib', 'bin.js');
+    const webApp = join(scope, 'dsh-web-app');
+    const binDir = join(root, 'bin');
+    mkdirSync(join(scope, 'dsh', 'lib'), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(cliEntry, '#!/usr/bin/env node\n');
+    chmodSync(cliEntry, 0o755);
+    symlinkSync(cliEntry, join(binDir, 'dsh'));
+    seedWebApp(webApp);
+
+    const res = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--dsh-bin', join(binDir, 'dsh')
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), webApp);
+  });
+
+  it('pnpm 全局 shim 布局（NODE_PATH / cmd-shim-target）：--print-web-app --dsh-bin 定位同树 dsh-web-app', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-pnpm-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const storeModules = join(root, 'global', '5', 'node_modules', '.pnpm', `@deepseek-ai+dsh@${BASELINE}`, 'node_modules');
+    const webApp = join(storeModules, '@deepseek-ai', 'dsh-web-app');
+    const dshBin = join(root, 'bin', 'dsh');
+    mkdirSync(join(root, 'bin'), { recursive: true });
+    seedWebApp(webApp);
+    writeFileSync(dshBin, [
+      '#!/bin/sh',
+      `# cmd-shim-target=${join(storeModules, '@deepseek-ai', 'dsh', 'lib', 'bin.js')}`,
+      `NODE_PATH='${storeModules}'`,
+      'exec node "$0" "$@"',
+      ''
+    ].join('\n'));
+    chmodSync(dshBin, 0o755);
+
+    const res = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--dsh-bin', dshBin
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), webApp);
+  });
+
+  it('源码目录布局：--print-web-app --dsh-bin 与 DSH_SOURCE_DIR 自动发现均支持', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-src-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const cliEntry = join(root, 'apps', 'cli', 'lib', 'bin.js');
+    const webApp = join(root, 'packages', 'bundle', 'web-app');
+    mkdirSync(join(root, 'apps', 'cli', 'lib'), { recursive: true });
+    writeFileSync(cliEntry, '#!/usr/bin/env node\n');
+    chmodSync(cliEntry, 0o755);
+    seedWebApp(webApp);
+    seedBase(join(root, 'packages', 'bundle', 'base'));
+
+    const res = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--dsh-bin', cliEntry
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), webApp);
+
+    // DSH_SOURCE_DIR 自动发现：能定位到 webApp 并进入 declaredLayers 校验，而非报"找不到 dsh-web-app"。
+    const autoRes = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check'
+    ], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: join(root, 'empty-home'),
+        ASSISTANT_HOME: join(root, 'empty-assistant'),
+        DSH_SOURCE_DIR: root
+      }
+    });
+    assert.equal(autoRes.status, 1);
+    assert.match(autoRes.stderr, /无有效 dsh\.bundle\.patch 声明/u);
+    assert.ok(autoRes.stderr.includes(webApp), autoRes.stderr);
+  });
+
+  it('私有运行时布局：--print-web-app --runtime-root 仅接受同树包，且自动发现可命中 $ASSISTANT_HOME/runtimes/*', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-rt-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const assistantHome = join(root, 'assistant-home');
+    const runtimeRoot = join(assistantHome, 'runtimes', `dsh-${BASELINE}-linux-x86_64`);
+    const webApp = join(runtimeRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app');
+    seedWebApp(webApp);
+    seedBase(join(runtimeRoot, 'node_modules', '@deepseek-ai', 'dsh-base'));
+
+    const res = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--runtime-root', runtimeRoot
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), webApp);
+
+    // 树外软链应被 --runtime-root 拒绝。
+    const badRuntime = join(root, 'bad-runtime');
+    mkdirSync(join(badRuntime, 'node_modules', '@deepseek-ai'), { recursive: true });
+    symlinkSync(webApp, join(badRuntime, 'node_modules', '@deepseek-ai', 'dsh-web-app'), 'dir');
+    const badRes = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--runtime-root', badRuntime
+    ], { encoding: 'utf8' });
+    assert.equal(badRes.status, 1);
+    assert.match(badRes.stderr, /禁止跨树\/全局拼凑/u);
+
+    // 自动发现：PATH 仅含 AppImage 包装脚本时，仍能命中 $ASSISTANT_HOME/runtimes/*。
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'dsh'), '#!/bin/bash\nexec "$image" --appimage-mount\n');
+    chmodSync(join(binDir, 'dsh'), 0o755);
+    const autoRes = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check'
+    ], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: join(root, 'empty-home'),
+        ASSISTANT_HOME: assistantHome
+      }
+    });
+    assert.equal(autoRes.status, 1);
+    assert.match(autoRes.stderr, /无有效 dsh\.bundle\.patch 声明/u);
+    assert.ok(autoRes.stderr.includes(webApp), autoRes.stderr);
+  });
+
+  it('桌面 AppImage 包装脚本：--dsh-bin 与无其他运行时自动发现均给出清晰可操作提示', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gen-preset-appimage-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const dshBin = join(binDir, 'dsh');
+    writeFileSync(dshBin, [
+      '#!/bin/bash',
+      'image="/fake/deepseek-harness/launch"',
+      'coproc { exec /usr/bin/env -u APPIMAGE_EXTRACT_AND_RUN -- "$image" --appimage-mount; }',
+      'exec "$mount/resources/runtime/cli/bin/dsh" "$@"',
+      ''
+    ].join('\n'));
+    chmodSync(dshBin, 0o755);
+
+    const direct = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--print-web-app', '--dsh-bin', dshBin
+    ], { encoding: 'utf8' });
+    assert.equal(direct.status, 1);
+    assert.match(direct.stderr, /AppImage/u);
+    assert.match(direct.stderr, /--web-app/u);
+    assert.match(direct.stderr, /--runtime-root/u);
+
+    const autoRes = spawnSync(process.execPath, [
+      join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check'
+    ], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: join(root, 'empty-home'),
+        ASSISTANT_HOME: join(root, 'empty-assistant')
+      }
+    });
+    assert.equal(autoRes.status, 1);
+    assert.match(autoRes.stderr, /AppImage/u);
+    assert.match(autoRes.stderr, /--web-app/u);
+    assert.match(autoRes.stderr, /--runtime-root/u);
+  });
 });

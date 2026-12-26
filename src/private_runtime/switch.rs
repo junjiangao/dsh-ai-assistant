@@ -4,6 +4,7 @@
 use super::{repo, service};
 use crate::channel;
 use crate::private_runtime::hash::sha256_file;
+pub(crate) use crate::private_runtime::model::dsh_requires_im_sessions_v2;
 use crate::private_runtime::model::{
     atomic_write_json, evaluate_compatibility, generation_manifest_path, is_valid_id, now_ms,
     now_secs, plan_dir, profile_dir, quarantine_root, read_json_file, rollback_dir, sync_dir,
@@ -13,9 +14,10 @@ use crate::private_runtime::prepare::{compute_user_config_fingerprint, verify_pl
 use crate::private_runtime::resolver::{check_conflicting_dsh_overrides, resolve_managed_runtime};
 use crate::upgrade_transaction::UpgradeLock;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug)]
@@ -254,7 +256,26 @@ fn apply(
         return Err("旧版实例请使用 legacy adopt --prepare 接管".into());
     }
     if from_gen.is_some() {
-        resolve_managed_runtime(&home, None)?;
+        let current = resolve_managed_runtime(&home, None)?;
+        let live_compat = evaluate_compatibility(
+            Some(&current.runtime.version),
+            &target.runtime.version,
+            None,
+        );
+        if plan["compatibility"]["allowsActivation"] == false
+            || live_compat["allowsActivation"] != true
+        {
+            return Err(format!(
+                "拒绝将实例从 DSH {} 切换到 {}（目标代 {}）：{}；如需降级请使用升级前离线备份执行 restore",
+                current.runtime.version,
+                target.runtime.version,
+                target_gen,
+                live_compat["reason"]
+                    .as_str()
+                    .or_else(|| plan["compatibility"]["reason"].as_str())
+                    .unwrap_or("跨代际存储不兼容")
+            ));
+        }
     }
     if !opts.no_systemd
         && (!art.join("deploy/bin/doctor.sh").is_file()
@@ -513,6 +534,7 @@ pub fn arm_candidate_launch(
         0o600,
     )?;
     state["dataTouched"] = json!(true);
+    state["candidateLaunched"] = json!(true);
     atomic_write_json(&txn_state_path(home), &state, 0o600)?;
 
     let permit_path = t_dir.join(format!("candidate-permit-{txn_id}.json"));
@@ -620,6 +642,11 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
     // Check whether candidate touched real data (Section 7.1).
     let data_touched =
         state["dataTouched"].as_bool().unwrap_or(false) || data_touched_path(&home).exists();
+    let candidate_launched =
+        state["candidateLaunched"].as_bool().unwrap_or(false) || data_touched_path(&home).exists();
+    let auto_rollback_allowed = state["compatibility"]["allowsAutomaticRollbackAfterDataTouch"]
+        .as_bool()
+        .unwrap_or(true);
 
     if state["maintenance"] == true && phase == "restored" {
         service::restart_old(&home, &mut state)?;
@@ -631,6 +658,15 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
         if home.join("run/host.pid").exists() {
             let msg = "候选进程可能仍在运行（run/host.pid 存在），请先确认停止后再执行 --recover";
             return enter_needs_attention(&home, &mut state, &txn_id, msg);
+        }
+        if candidate_launched && !auto_rollback_allowed {
+            let reason = state["compatibility"]["reason"]
+                .as_str()
+                .unwrap_or("跨代际前向升级候选宿主已启动，可能已升级其他存储域");
+            let msg = format!(
+                "候选宿主已启动且不具备自动逆向回退保证（{reason}）：仅还原 im_sessions 无法保证旧版宿主安全读取已升级的 workspace/schedule/sessions 存储；已保留回滚材料与 data-backup 等待人工排查或离线备份恢复"
+            );
+            return enter_needs_attention(&home, &mut state, &txn_id, &msg);
         }
         // Candidate touched real data before failing: quarantine failed candidate profile
         // and restore the pre-upgrade snapshot so the service returns to a usable state.
@@ -865,6 +901,28 @@ pub fn execute_rollback(
         &target_resolved.runtime.version,
         None,
     );
+    if compat["allowsActivation"] != true {
+        let im_v2 = home.join("storages/im_sessions.json").is_file()
+            && read_json_file(&home.join("storages/im_sessions.json"))
+                .ok()
+                .and_then(|v| v["unit"]["version"].as_u64())
+                .is_some_and(|ver| ver >= 2);
+        let detail = if im_v2 {
+            format!(
+                "拒绝将实例从 DSH {} 降级回 {}（目标代 {}）：当前 storages/im_sessions.json 已升级至 v2 且升级事务备份已清理，旧宿主无法读取 v2 存储；如需降级请使用升级前离线备份执行 restore",
+                current_resolved.runtime.version, target_resolved.runtime.version, target_gen
+            )
+        } else {
+            format!(
+                "拒绝将实例从 DSH {} 降级回 {}（目标代 {}）：{}；如需降级请使用升级前离线备份执行 restore",
+                current_resolved.runtime.version,
+                target_resolved.runtime.version,
+                target_gen,
+                compat["reason"].as_str().unwrap_or("跨代际存储不兼容")
+            )
+        };
+        return Err(detail);
+    }
 
     crate::upgrade_transaction::require_clear_transaction(&home)?;
     if target_gen == active.generation_id {
@@ -1017,16 +1075,6 @@ pub fn record_preflight_failure(home: &Path) -> Result<(), String> {
         &json!({"status":"failed","logPath":log,"phase":"preflight"}), 0o600)
 }
 
-/// Returns true when the target DSH semver requires `im_sessions` storage v2 (`>= 0.4.0-0`).
-pub(crate) fn dsh_requires_im_sessions_v2(version: &str) -> bool {
-    let v = version.trim().trim_start_matches('v');
-    let core = v.split(['-', '+']).next().unwrap_or("");
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    major > 0 || minor >= 4
-}
-
 fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("无法读取迁移输出目录 {}：{e}", dir.display()))?;
@@ -1090,16 +1138,20 @@ pub(crate) fn maybe_migrate_im_sessions(
         .artifact_dir
         .as_ref()
         .ok_or("缺少目标助手制品，无法执行 im_sessions 自动迁移")?;
-    let tmp_out = std::env::temp_dir().join(format!(
-        "dsh-im-migrate-{txn_id}-{}",
-        std::process::id()
-    ));
+    let t_dir = txn_dir(home);
+    fs::create_dir_all(&t_dir)
+        .map_err(|e| format!("无法创建事务目录 {}：{e}", t_dir.display()))?;
+    let tmp_out = t_dir.join(format!("migrate-out-{txn_id}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_out);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp_out)
+        .map_err(|e| format!("创建迁移临时目录失败：{e}"))?;
 
     let rc4_script = art.join("deploy/migrate-rc4-snapshot.mjs");
     let simple_script = art.join("deploy/migrate-im-sessions.mjs");
     let output = if home.join("assistant/role-sessions.json").is_file() && rc4_script.is_file() {
-        Command::new("node")
+        Command::new(&target.runtime.node)
             .arg(&rc4_script)
             .arg(home)
             .arg("--output-dir")
@@ -1107,9 +1159,12 @@ pub(crate) fn maybe_migrate_im_sessions(
             .output()
             .map_err(|e| format!("启动 im_sessions 迁移脚本失败：{e}"))?
     } else if simple_script.is_file() {
-        fs::create_dir_all(tmp_out.join("storages"))
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(tmp_out.join("storages"))
             .map_err(|e| format!("创建迁移临时目录失败：{e}"))?;
-        Command::new("node")
+        Command::new(&target.runtime.node)
             .arg(&simple_script)
             .arg(home.join("storages"))
             .arg("--output")
@@ -1117,6 +1172,7 @@ pub(crate) fn maybe_migrate_im_sessions(
             .output()
             .map_err(|e| format!("启动 im_sessions 迁移脚本失败：{e}"))?
     } else {
+        let _ = fs::remove_dir_all(&tmp_out);
         return Err("目标制品缺少 im_sessions 迁移脚本，无法自动迁移 v1 存储".into());
     };
 
@@ -1144,6 +1200,7 @@ pub(crate) fn maybe_migrate_im_sessions(
     let backup_dir = txn_dir(home).join("data-backup");
     let mut overwritten: Vec<String> = Vec::new();
     let mut created: Vec<String> = Vec::new();
+    let mut created_dir_set: BTreeSet<PathBuf> = BTreeSet::new();
 
     for rel in &rel_files {
         let dst = home.join(rel);
@@ -1153,13 +1210,37 @@ pub(crate) fn maybe_migrate_im_sessions(
             overwritten.push(rel_str);
         } else {
             created.push(rel_str);
+            let mut ancestor = rel.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                if !home.join(dir).exists() {
+                    created_dir_set.insert(dir.to_path_buf());
+                }
+                ancestor = dir.parent();
+            }
         }
     }
+
+    // Sort newly created directories deepest-first so rollback removes child dirs before parents.
+    let mut created_dirs_vec: Vec<PathBuf> = created_dir_set.into_iter().collect();
+    created_dirs_vec.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    let created_dirs: Vec<String> = created_dirs_vec
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
 
     // Record backup metadata before mutating any live data files.
     state["dataBackupDir"] = json!(backup_dir.to_string_lossy());
     state["migratedOverwrittenFiles"] = json!(overwritten);
     state["migratedCreatedFiles"] = json!(created);
+    state["migratedCreatedDirs"] = json!(created_dirs);
     state["dataTouched"] = json!(true);
     atomic_write_json(&txn_state_path(home), state, 0o600)?;
 
@@ -1170,6 +1251,21 @@ pub(crate) fn maybe_migrate_im_sessions(
     Ok(())
 }
 
+fn is_safe_relative_path(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && rel.is_relative()
+        && rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn is_protected_migration_dir(rel: &Path) -> bool {
+    matches!(
+        rel.to_str(),
+        Some("" | "storages" | "assistant" | "memory" | "memory/agents")
+    )
+}
+
 fn restore_migrated_data(home: &Path, state: &Value) -> Result<(), String> {
     let Some(backup_str) = state["dataBackupDir"].as_str() else {
         return Ok(());
@@ -1178,9 +1274,13 @@ fn restore_migrated_data(home: &Path, state: &Value) -> Result<(), String> {
     if let Some(overwritten) = state["migratedOverwrittenFiles"].as_array() {
         for item in overwritten {
             if let Some(rel) = item.as_str() {
-                let src = backup_dir.join(rel);
+                let rel_path = Path::new(rel);
+                if !is_safe_relative_path(rel_path) {
+                    continue;
+                }
+                let src = backup_dir.join(rel_path);
                 if src.is_file() {
-                    atomic_copy_file(&src, &home.join(rel), 0o600)?;
+                    atomic_copy_file(&src, &home.join(rel_path), 0o600)?;
                 }
             }
         }
@@ -1188,7 +1288,48 @@ fn restore_migrated_data(home: &Path, state: &Value) -> Result<(), String> {
     if let Some(created) = state["migratedCreatedFiles"].as_array() {
         for item in created {
             if let Some(rel) = item.as_str() {
-                let _ = fs::remove_file(home.join(rel));
+                let rel_path = Path::new(rel);
+                if is_safe_relative_path(rel_path) {
+                    let _ = fs::remove_file(home.join(rel_path));
+                }
+            }
+        }
+    }
+    if let Some(created_dirs) = state["migratedCreatedDirs"].as_array() {
+        let mut dirs: Vec<PathBuf> = created_dirs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|p| is_safe_relative_path(p) && !is_protected_migration_dir(p))
+            .collect();
+        dirs.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        for rel_dir in dirs {
+            let _ = fs::remove_dir(home.join(rel_dir));
+        }
+    } else if let Some(created) = state["migratedCreatedFiles"].as_array() {
+        // Fallback for older transaction state files lacking `migratedCreatedDirs`:
+        // prune newly emptied parent directories without crossing protected roots.
+        for item in created {
+            if let Some(rel) = item.as_str() {
+                let rel_path = Path::new(rel);
+                if !is_safe_relative_path(rel_path) {
+                    continue;
+                }
+                let mut cur = rel_path.parent();
+                while let Some(dir) = cur {
+                    if !is_safe_relative_path(dir) || is_protected_migration_dir(dir) {
+                        break;
+                    }
+                    if fs::remove_dir(home.join(dir)).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
             }
         }
     }

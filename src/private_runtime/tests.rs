@@ -1372,3 +1372,364 @@ fn auto_im_sessions_migration_and_rollback_restore() {
     assert_eq!(restored["unit"]["version"], 1);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn auto_im_sessions_migration_uses_private_node_and_cleans_created_dirs_on_rollback() {
+    let root = temp_dir("auto-migrate-node-dirs");
+    let home = root.join("home");
+    let art = root.join("artifact");
+    // Create custom private node binary first (before other setup) to avoid parallel-test ETXTBSY.
+    let marker_file = root.join("private-node-called");
+    let private_node = root.join("private-node/custom-node");
+    fs::create_dir_all(private_node.parent().unwrap()).unwrap();
+    fs::write(
+        &private_node,
+        format!(
+            r#"#!/bin/sh
+set -eu
+echo "called" >> "{}"
+script="$1"
+home_dir="$2"
+# $3 is --output-dir, $4 is out_dir
+out_dir="$4"
+if [ -e "$home_dir/memory/agents/im-new-dest" ]; then
+  echo "目标记忆目录已存在" >&2
+  exit 1
+fi
+mkdir -p "$out_dir/storages" "$out_dir/memory/agents/im-new-dest"
+printf '{{"unit":{{"name":"im_sessions","version":2}},"tables":{{}}}}\n' > "$out_dir/storages/im_sessions.json"
+printf 'migrated-memory\n' > "$out_dir/memory/agents/im-new-dest/MEMORY.md"
+"#,
+            marker_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&private_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(home.join("storages")).unwrap();
+    fs::create_dir_all(home.join("assistant")).unwrap();
+    fs::create_dir_all(home.join("memory/agents/existing-src")).unwrap();
+    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
+    fs::create_dir_all(art.join("deploy")).unwrap();
+
+    // Seed v1 im_sessions, role-sessions, and existing agent memory directory.
+    atomic_write_json(
+        &home.join("storages/im_sessions.json"),
+        &json!({"unit": {"name": "im_sessions", "version": 1}, "tables": {}}),
+        0o600,
+    )
+    .unwrap();
+    atomic_write_json(&home.join("assistant/role-sessions.json"), &json!({}), 0o600).unwrap();
+    fs::write(home.join("memory/agents/existing-src/MEMORY.md"), "keep-me").unwrap();
+    fs::write(art.join("deploy/migrate-rc4-snapshot.mjs"), "// fake script\n").unwrap();
+
+    let resolved = super::resolver::ResolvedInstance {
+        home: home.clone(),
+        generation_id: "gen-target".into(),
+        runtime: super::runtime_store::VerifiedRuntime {
+            runtime_id: "rt-04".into(),
+            dir: home.join("runtimes/rt-04"),
+            version: "0.4.0-alpha.2".into(),
+            entry: home.join("runtimes/rt-04/bin.js"),
+            relative_entry: "bin.js".into(),
+            lock_digest: "0".repeat(64),
+            node: private_node.clone(),
+            node_abi: "147".into(),
+            web_version: None,
+            base_version: None,
+            record: json!({}),
+        },
+        profile_dir: home.join("profiles/assistant"),
+        artifact_dir: Some(art.clone()),
+        manifest: json!({}),
+        active_pointer: None,
+    };
+
+    let mut state = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "transactionId": "txn-mig-1",
+        "phase": "validating",
+        "fromGenerationId": null,
+        "toGenerationId": "gen-target",
+        "wasRunning": false,
+        "noSystemd": true,
+        "dataTouched": false
+    });
+    atomic_write_json(
+        &home.join("run/upgrade-transaction/private-state.json"),
+        &state,
+        0o600,
+    )
+    .unwrap();
+
+    // First migration succeeds using private_node and records newly created dir.
+    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state, "txn-mig-1").unwrap();
+    assert!(marker_file.is_file(), "expected target.runtime.node to be invoked");
+    assert_eq!(
+        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
+        2
+    );
+    assert!(home.join("memory/agents/im-new-dest/MEMORY.md").is_file());
+    let created_dirs = state["migratedCreatedDirs"].as_array().unwrap();
+    assert!(
+        created_dirs.iter().any(|v| v == "memory/agents/im-new-dest"),
+        "expected memory/agents/im-new-dest in migratedCreatedDirs: {created_dirs:?}"
+    );
+    assert!(
+        !created_dirs.iter().any(|v| v == "memory/agents"),
+        "pre-existing memory/agents must not be in migratedCreatedDirs"
+    );
+
+    // Rollback must restore v1, remove created file AND newly created empty dir,
+    // while keeping pre-existing memory/agents/existing-src intact.
+    let rec = super::switch::recover_transaction(&home).unwrap();
+    assert_eq!(rec.status, "rolled_back");
+    assert_eq!(
+        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
+        1
+    );
+    assert!(
+        !home.join("memory/agents/im-new-dest").exists(),
+        "rollback must remove newly created empty directory memory/agents/im-new-dest"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("memory/agents/existing-src/MEMORY.md")).unwrap(),
+        "keep-me"
+    );
+
+    // Retrying migration after rollback must succeed idempotently!
+    let mut state2 = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "transactionId": "txn-mig-2",
+        "phase": "validating",
+        "fromGenerationId": null,
+        "toGenerationId": "gen-target",
+        "wasRunning": false,
+        "noSystemd": true,
+        "dataTouched": false
+    });
+    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
+    atomic_write_json(
+        &home.join("run/upgrade-transaction/private-state.json"),
+        &state2,
+        0o600,
+    )
+    .unwrap();
+    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state2, "txn-mig-2").unwrap();
+    assert_eq!(
+        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
+        2
+    );
+    assert!(home.join("memory/agents/im-new-dest/MEMORY.md").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_epoch_rollback_rejected_and_post_launch_recovery_needs_attention() {
+    let root = temp_dir("cross-epoch-protect");
+    let home = root.join("home");
+    fs::create_dir_all(home.join("storages")).unwrap();
+
+    let node = create_fake_node(&root, "147");
+    let pnpm = create_fake_pnpm(&root);
+    let (rt_03, _) = seed_verified_runtime(&home, "0.3.0-rc.4", &node, &pnpm, "147");
+    let (rt_04, _) = seed_verified_runtime(&home, "0.4.0-alpha.2", &node, &pnpm, "147");
+
+    // Seed 0.3.0-rc.4 generation + rollback material.
+    let (gen_03, _) = seed_active_generation(&home, &rt_03, "0.3.0-rc.4", &node, &pnpm, "147", "art-03");
+    let rb_03 = rollback_dir(&home, &gen_03);
+    fs::create_dir_all(rb_03.join("profile")).unwrap();
+    fs::write(rb_03.join("profile/package.json"), r#"{"name":"old"}"#).unwrap();
+    let rb_digest = super::hash::sha256_dir(&rb_03.join("profile"), true).unwrap();
+    atomic_write_json(
+        &rb_03.join("rollback.json"),
+        &json!({"schemaVersion": 1, "generationId": gen_03, "profileDigest": rb_digest, "savedAt": 1}),
+        0o644,
+    )
+    .unwrap();
+
+    // Seed active 0.4.0-alpha.2 generation pointing previousGenerationId -> gen_03, with v2 im_sessions.
+    let (gen_04, digest_04) = seed_active_generation(&home, &rt_04, "0.4.0-alpha.2", &node, &pnpm, "147", "art-04");
+    ActivePointer {
+        schema_version: SCHEMA_VERSION,
+        transaction_id: "txn-commit-04".into(),
+        generation_id: gen_04.clone(),
+        manifest_digest: digest_04,
+        previous_generation_id: Some(gen_03.clone()),
+        committed_at: now_secs().unwrap(),
+        pending_first_start_verification: false,
+    }
+    .save_atomic(&home)
+    .unwrap();
+    atomic_write_json(
+        &home.join("storages/im_sessions.json"),
+        &json!({"unit": {"name": "im_sessions", "version": 2}, "tables": {}}),
+        0o600,
+    )
+    .unwrap();
+
+    // 1. Explicit `upgrade --rollback` from 0.4.x back to 0.3.x must be rejected cleanly.
+    let err = execute_rollback(&home, None, true).unwrap_err();
+    assert!(
+        err.contains("拒绝将实例从 DSH 0.4.0-alpha.2 降级回 0.3.0-rc.4") && err.contains("im_sessions.json"),
+        "unexpected rollback error: {err}"
+    );
+    assert_eq!(ActivePointer::load(&home).unwrap().unwrap().generation_id, gen_04);
+
+    // 2. Failure recovery after candidate 0.4.x host actually launched on a forward_only 0.3.x -> 0.4.x
+    //    transaction must enter `needs_attention` and preserve data-backup + rollback profile.
+    let t_dir = home.join("run/upgrade-transaction");
+    let backup_dir = t_dir.join("data-backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(backup_dir.join("sentinel"), "preserved").unwrap();
+    let compat = evaluate_compatibility(Some("0.3.0-rc.4"), "0.4.0-alpha.2", None);
+    assert_eq!(compat["class"], "forward_only");
+    assert_eq!(compat["allowsAutomaticRollbackAfterDataTouch"], false);
+
+    atomic_write_json(
+        &t_dir.join("private-state.json"),
+        &json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "transactionId": "txn-cross-fail",
+            "phase": "validating",
+            "fromGenerationId": gen_03,
+            "toGenerationId": gen_04,
+            "oldProfileMoved": true,
+            "newProfileMoved": true,
+            "dataTouched": true,
+            "dataBackupDir": backup_dir.to_string_lossy(),
+            "compatibility": compat,
+            "wasRunning": false,
+            "noSystemd": true,
+        }),
+        0o600,
+    )
+    .unwrap();
+    super::switch::arm_candidate_launch(&home, "txn-cross-fail", &gen_04).unwrap();
+
+    let rec = recover_transaction(&home).unwrap();
+    assert_eq!(rec.status, "needs_attention", "expected needs_attention, got: {}", rec.summary);
+    assert!(rec.summary.contains("workspace/schedule/sessions"));
+    assert!(backup_dir.join("sentinel").is_file(), "data-backup must be preserved");
+    assert!(rb_03.join("profile").is_dir(), "rollback profile must be preserved");
+
+    // 3. `prepare_upgrade` and `execute_plan_switch` must also reject cross-epoch 0.4.x -> 0.3.x
+    //    downgrade via local CLI (`upgrade --to <0.3.x>` / `--plan`).
+    let _ = fs::remove_dir_all(&t_dir);
+    let src_03 = root.join("src-03");
+    seed_fake_repo(&src_03, "0.3.0-rc.4", "downgrade-03");
+    let prep_err = prepare_upgrade(&PrepareRequest {
+        home: home.clone(),
+        source_repo: src_03,
+        source_kind: "local".into(),
+        commit: None,
+        tag: None,
+        repo_url: None,
+        tarball_sha256: None,
+        dirty: false,
+        bundle: "full".into(),
+        no_upgrade_dsh: false,
+        explicit_node: Some(node.clone()),
+        explicit_pnpm: Some(pnpm.clone()),
+        plan_ttl_secs: None,
+    })
+    .unwrap_err();
+    assert!(
+        prep_err.contains("拒绝准备从 DSH 0.4.0-alpha.2 降级到 0.3.0-rc.4") && prep_err.contains("restore"),
+        "unexpected prepare downgrade error: {prep_err}"
+    );
+
+    // 4. `UpgradePlan::plan_json` marks incompatible_downgrade as executable=false with reason,
+    //    and forward_only as executable=true with reason=null.
+    let probe_04 = crate::upgrade_target::Probe {
+        current: "0.4.0-alpha.2".into(),
+        source: "private".into(),
+        running: true,
+        current_generation_id: Some(gen_04.clone()),
+        runtime_reuse: Some(false),
+    };
+    let target_03 = crate::upgrade_target::Target::source("abc".into(), "0.3.0-rc.4".into(), true);
+    let plan_down = crate::upgrade_target::UpgradePlan {
+        target: &target_03,
+        probe: &probe_04,
+        active: Some("release:v0.2.1"),
+    }
+    .plan_json(None, Some("update"));
+    assert_eq!(plan_down["executable"], false);
+    assert!(plan_down["reason"].as_str().is_some_and(|s| s.contains("降级")));
+    assert_eq!(plan_down["compatibility"]["class"], "incompatible_downgrade");
+
+    let probe_03 = crate::upgrade_target::Probe {
+        current: "0.3.0-rc.4".into(),
+        source: "private".into(),
+        running: true,
+        current_generation_id: Some(gen_03.clone()),
+        runtime_reuse: Some(false),
+    };
+    let target_04 = crate::upgrade_target::Target::source("def".into(), "0.4.0-alpha.2".into(), true);
+    let plan_fwd = crate::upgrade_target::UpgradePlan {
+        target: &target_04,
+        probe: &probe_03,
+        active: Some("release:v0.2.0"),
+    }
+    .plan_json(None, Some("update"));
+    assert_eq!(plan_fwd["executable"], true);
+    assert!(plan_fwd["reason"].is_null());
+    assert_eq!(plan_fwd["compatibility"]["class"], "forward_only");
+
+    // 5. Defensive `execute_plan_switch` / `apply` also rejects a pre-existing tampered/legacy plan
+    //    attempting 0.4.x -> 0.3.x switch.
+    let plan_id = "plan-downgrade-03";
+    let p_dir = plan_dir(&home, plan_id);
+    let staged = p_dir.join("profile");
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(staged.join("package.json"), r#"{"name":"old"}"#).unwrap();
+    let cfg_fp = super::prepare::compute_user_config_fingerprint(&home).unwrap();
+    let staged_digest = super::hash::sha256_dir(&staged, true).unwrap();
+    let gen03_manifest_path = generation_manifest_path(&home, &gen_03);
+    let mut gen03_manifest = super::model::read_json_file(&gen03_manifest_path).unwrap();
+    gen03_manifest["profile"]["managedDigest"] = json!(staged_digest);
+    atomic_write_json(&gen03_manifest_path, &gen03_manifest, 0o644).unwrap();
+    let gen03_manifest_digest = super::hash::sha256_file(&gen03_manifest_path).unwrap();
+    let ch_state = crate::channel::load_state(&home);
+    atomic_write_json(
+        &p_dir.join("plan.json"),
+        &json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "planId": plan_id,
+            "home": home.canonicalize().unwrap().to_string_lossy(),
+            "status": "prepared",
+            "expiresAt": now_secs().unwrap() + 3600,
+            "fromGenerationId": gen_04,
+            "targetGenerationId": gen_03,
+            "targetManifestDigest": gen03_manifest_digest,
+            "assistant": gen03_manifest["assistant"],
+            "runtimeId": rt_03,
+            "userConfigFingerprint": cfg_fp,
+            "channel": ch_state.channel,
+            "envConstraints": {
+                "node": node.to_string_lossy(),
+                "nodeAbi": "147",
+            },
+            "compatibility": { "class": "bidirectional", "allowsActivation": true },
+        }),
+        0o600,
+    )
+    .unwrap();
+    let switch_err = execute_plan_switch(
+        &home,
+        plan_id,
+        &SwitchOptions {
+            no_systemd: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        switch_err.contains("拒绝将实例从 DSH 0.4.0-alpha.2 切换到 0.3.0-rc.4") && switch_err.contains("restore"),
+        "unexpected switch downgrade error: {switch_err}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

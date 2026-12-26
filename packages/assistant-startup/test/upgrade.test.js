@@ -468,6 +468,13 @@ test('A11: private runtime same-host plan confirms without forwarding DSH_BIN, c
   f.plan.compatibility='irreversible';
   assert.match(await f.command('check'),/\/upgrade confirm/u);
 
+  f.plan.compatibility={class:'forward_only',allowsActivation:true};
+  assert.deepEqual(maintenancePlan(line(f.plan)),{...f.plan,compatibility:{class:'forward_only'}});
+  assert.match(await f.command('check'),/\/upgrade confirm/u);
+
+  assert.equal(maintenancePlan(line({...f.plan,compatibility:{class:'incompatible_downgrade',allowsActivation:false}})),undefined);
+  assert.equal(maintenancePlan(line({...f.plan,compatibility:{class:'forward_only',allowsActivation:false}})),undefined);
+
   f.plan.compatibility='bidirectional';
   f.plan.runtimeReuse=false;
   assert.match(await f.command('check'),/\/upgrade confirm/u);

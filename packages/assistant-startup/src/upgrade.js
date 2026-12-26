@@ -17,7 +17,7 @@ const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const RELEASE = /^v[0-9][0-9A-Za-z.+-]{0,79}$/u;
 const ID = /^[a-f0-9]{24}$/u;
 const GEN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
-const COMPAT_CLASSES = new Set(['bidirectional', 'reversible', 'irreversible', 'unknown']);
+const COMPAT_CLASSES = new Set(['bidirectional', 'forward_only', 'reversible', 'irreversible', 'unknown']);
 const outcomes = new Map([
   ['committed','维护升级已提交。'], ['skipped','本次维护已跳过。'],
   ['rolled_back','维护未成功，助手已回滚。'], ['failed','维护失败，请在本机核对实际生效版本和日志。'],
@@ -65,7 +65,7 @@ export function maintenancePlan(output) {
     const compat = plan.compatibility;
     if (compat === null) extra.compatibility = null;
     else if (typeof compat === 'string' && COMPAT_CLASSES.has(compat)) extra.compatibility = compat;
-    else if (compat && typeof compat === 'object' && typeof compat.class === 'string' && COMPAT_CLASSES.has(compat.class)) {
+    else if (compat && typeof compat === 'object' && typeof compat.class === 'string' && COMPAT_CLASSES.has(compat.class) && compat.allowsActivation !== false) {
       extra.compatibility = { class: compat.class };
     } else return;
   }

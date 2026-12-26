@@ -62,6 +62,8 @@ describe('deploy/build-release.mjs', () => {
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
     assert.equal(result.manifest.profileInputs.schema, 1);
+    assert.ok(inputs.includes('deploy/migrate-im-sessions.mjs'), 'release-profile-inputs.json 应包含 migrate-im-sessions.mjs');
+    assert.ok(inputs.includes('deploy/migrate-rc4-snapshot.mjs'), 'release-profile-inputs.json 应包含 migrate-rc4-snapshot.mjs');
     assert.deepEqual(result.manifest.profileInputs.files,
       Object.fromEntries(inputs.map(/** @param {string} name */ name=>[name,sha256File(join(fakeRepo,name))])));
     assert.equal(result.manifest.cliAssets.length, 1);

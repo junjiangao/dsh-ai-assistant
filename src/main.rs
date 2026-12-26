@@ -661,12 +661,10 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             }
             self_update::maybe_update_cli_and_exec(
                 &home,
-                &selected_channel.channel,
                 source.kind,
                 &source.root,
                 source.tag.as_deref(),
                 source.url.as_deref(),
-                repo_ref.as_deref(),
                 explicit_repo,
                 &exec_args,
             )?;
@@ -749,7 +747,7 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
         if let Some(confirmed) = &expected {
             if confirmed["configuration"] != outcome.plan["userConfigFingerprint"]
                 || confirmed["dshPin"] != outcome.plan["dshVersion"]
-                || outcome.plan["compatibility"]["class"] != "bidirectional"
+                || outcome.plan["compatibility"]["allowsActivation"] != true
             {
                 return Err("已确认的维护计划发生变化，未切换".into());
             }

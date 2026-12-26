@@ -39,7 +39,7 @@ function runInstallInSandbox(options) {
 
     copyFileSync(join(REPO_ROOT, 'deploy', 'install.sh'), join(repo, 'deploy', 'install.sh'));
     chmodSync(join(repo, 'deploy', 'install.sh'), 0o755);
-    for (const file of ['local-packages.mjs', 'profile-bundles.mjs', 'upgrade-lib.mjs']) {
+    for (const file of ['local-packages.mjs', 'profile-bundles.mjs', 'runtime-utils.mjs', 'upgrade-lib.mjs']) {
       copyFileSync(join(REPO_ROOT, 'deploy', file), join(repo, 'deploy', file));
     }
     writeFileSync(join(repo,'deploy/profile-preflight.mjs'),'// preflight is independently tested\n');

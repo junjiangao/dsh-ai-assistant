@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -23,6 +24,14 @@ pub fn probe(args: &[OsString]) -> Result<(), String> {
     };
     let bin = Path::new(bin);
     let real = executable(bin).ok_or_else(|| format!("无法读取可执行文件 {}", bin.display()))?;
+    if crate::private_runtime::resolver::is_likely_appimage_wrapper(bin)
+        || crate::private_runtime::resolver::is_likely_appimage_wrapper(&real)
+    {
+        return Err(format!(
+            "检测到 {} 是桌面 AppImage 包装脚本，不支持通过旧版全局 npm/pnpm 升级路径直接修改；请使用私有运行时接管（dsh-assistant legacy adopt --prepare）或通过 --dsh-bin 指定 npm/pnpm 全局安装的 dsh",
+            bin.display()
+        ));
+    }
     let config = Config::read();
     let pnpm = config.pnpm_installations();
     let npm = config.npm_installations(bin, &real, Path::new(node));
@@ -191,10 +200,14 @@ impl Config {
             }));
         }
 
+        let mut seen_prefixes: BTreeSet<PathBuf> = BTreeSet::new();
         prefixes
             .into_iter()
             .filter_map(|prefix| {
                 let prefix = prefix.canonicalize().ok()?;
+                if !seen_prefixes.insert(prefix.clone()) {
+                    return None;
+                }
                 // 通过包内入口显式指定安装时，允许 npm 的顶层符号链接尚未恢复。
                 let entry = prefix
                     .join("bin/dsh")
@@ -209,20 +222,28 @@ impl Config {
 }
 
 fn find_pnpm_package(root: &Path, target: &Path, entry: &Path) -> Option<Installation> {
-    let global_v11 = root.join("v11");
-    // v11 的 shim 进入当前代次的符号链接，包本体可能在独立的全局虚拟 store。
+    // pnpm v11/v12+ 的 shim 进入 global/v<N>/<importer> 符号链接，包本体可能在独立的全局虚拟 store。
     // 从原始 target 的祖先找 import 记录，再用 realpath 比对实际入口。
     for importer in target.ancestors() {
-        if importer
-            .parent()
-            .and_then(|dir| dir.canonicalize().ok())
-            .as_deref()
-            != Some(&global_v11)
-        {
+        let Some(parent) = importer.parent().and_then(|dir| dir.canonicalize().ok()) else {
+            continue;
+        };
+        if parent.parent() != Some(root) {
+            continue;
+        }
+        let is_versioned_store = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with('v')
+                    && name.len() > 1
+                    && name[1..].bytes().all(|b| b.is_ascii_digit())
+            });
+        if !is_versioned_store {
             continue;
         }
         if let Some(mut install) = pnpm_package(importer, entry) {
-            install.global_root = Some(global_v11);
+            install.global_root = Some(parent);
             return Some(install);
         }
     }
@@ -329,4 +350,84 @@ fn utf8(path: &Path) -> Result<&str, String> {
     path.as_os_str()
         .to_str()
         .ok_or_else(|| format!("升级脚本需要 UTF-8 路径：{}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("dsh-upgrade-{tag}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn appimage_wrapper_is_detected_and_probe_gives_clear_guidance() {
+        let root = temp_dir("appimage");
+        let dsh_wrapper = root.join("dsh");
+        fs::write(
+            &dsh_wrapper,
+            r#"#!/bin/bash
+image='/home/user/.local/share/deepseek-harness/launch'
+coproc { exec /usr/bin/env -u APPIMAGE_EXTRACT_AND_RUN -u TARGET_APPIMAGE -- "$image" --appimage-mount; }
+exec "$mount/resources/runtime/cli/bin/dsh" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&dsh_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(crate::private_runtime::resolver::is_likely_appimage_wrapper(
+            &dsh_wrapper
+        ));
+
+        let err = probe(&[
+            dsh_wrapper.clone().into_os_string(),
+            OsString::from("/usr/bin/node"),
+            OsString::from("explicit"),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("AppImage") && err.contains("legacy adopt --prepare"),
+            "unexpected probe error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnpm_v12_global_layout_is_supported() {
+        let root = temp_dir("pnpm-v12");
+        let global_root = root.join("global");
+        let pkg_dir = global_root.join("v12/1/node_modules/@deepseek-ai/dsh");
+        fs::create_dir_all(pkg_dir.join("lib")).unwrap();
+        let entry = pkg_dir.join("lib/bin.js");
+        fs::write(&entry, "#!/usr/bin/env node\n").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            global_root.join("v12/1/package.json"),
+            r#"{"dependencies":{"@deepseek-ai/dsh":"0.4.0-alpha.2"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@deepseek-ai/dsh","version":"0.4.0-alpha.2","bin":{"dsh":"lib/bin.js"}}"#,
+        )
+        .unwrap();
+
+        let canonical_root = global_root.canonicalize().unwrap();
+        let canonical_entry = entry.canonicalize().unwrap();
+        let install = find_pnpm_package(&canonical_root, &canonical_entry, &canonical_entry)
+            .expect("should discover pnpm v12 global dsh");
+        assert_eq!(install.kind, "pnpm");
+        assert_eq!(install.version, "0.4.0-alpha.2");
+        assert_eq!(install.global_root, Some(canonical_root.join("v12")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

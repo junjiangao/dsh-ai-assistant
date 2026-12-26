@@ -114,13 +114,84 @@ function readPackageJson(file) {
 }
 
 /**
+ * 判断可执行文件是否为桌面 AppImage 动态挂载包装脚本（如 `--appimage-mount`）。
+ * 这类脚本在运行期临时挂载 FUSE，退出即卸载，不具备持久的同树 `dsh-web-app` 目录。
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function isAppImageWrapper(filePath) {
+  try {
+    const raw = readFileSync(filePath);
+    const slice = raw.subarray(0, 8192);
+    if (slice.includes(0)) return false;
+    const text = slice.toString('utf8');
+    return text.includes('--appimage-mount')
+      || text.includes('APPIMAGE_EXTRACT_AND_RUN')
+      || text.includes('TARGET_APPIMAGE')
+      || /\.AppImage\b/u.test(text)
+      || (text.startsWith('#!') && text.includes('AppImage'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从包内或源码树内的可执行文件路径向上推导同树 `dsh-web-app` 候选路径。
+ * 覆盖 npm/pnpm 安装树（`node_modules/@deepseek-ai/dsh/...`）与源码工作树（`apps/cli/...` → `packages/bundle/web-app`）。
+ * @param {string} filePath
+ * @param {string[]} candidates
+ * @returns {void}
+ */
+function addPackageScopeCandidates(filePath, candidates) {
+  let dir = dirname(filePath);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (dirname(dir).endsWith(join('node_modules', '@deepseek-ai'))) {
+      candidates.push(join(dirname(dir), 'dsh-web-app'));
+      break;
+    }
+    const sourceWebApp = join(dir, 'packages', 'bundle', 'web-app');
+    if (existsSync(join(sourceWebApp, 'presets', 'standard.patch.yml'))) {
+      candidates.push(sourceWebApp);
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+}
+
+/**
+ * 收集本机已安装的私有 DSH 运行时（`$ASSISTANT_HOME/runtimes/*`）中的 `dsh-web-app` 候选路径。
+ * @param {string[]} candidates
+ * @returns {void}
+ */
+function collectPrivateRuntimeCandidates(candidates) {
+  const assistantHome = process.env.ASSISTANT_HOME?.trim()
+    || (process.env.HOME ? join(process.env.HOME, '.dsh-assistant') : '');
+  if (!assistantHome) return;
+  const runtimesDir = join(assistantHome, 'runtimes');
+  for (const entry of safeReaddir(runtimesDir).sort()) {
+    if (entry.startsWith('.')) continue;
+    const runtimeRoot = join(runtimesDir, entry);
+    candidates.push(join(runtimeRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+    const pnpmDir = join(runtimeRoot, 'node_modules', '.pnpm');
+    for (const pkg of safeReaddir(pnpmDir)) {
+      if (pkg.startsWith('@deepseek-ai+dsh-web-app@') || pkg.startsWith('@deepseek-ai+dsh@')) {
+        candidates.push(join(pnpmDir, pkg, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+      }
+    }
+  }
+}
+
+/**
  * 找 `dsh-web-app` 包目录。找不到就报错并给出明确的解决方式，不做猜测。
  *
- * 定位顺序（与 DSH 自己的模块解析一致：先安装目录、再 profile）：
- *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT`（必须与基线一致）；
- *  2. `dsh` 可执行文件里的 `NODE_PATH`（pnpm/npm 的 shim 把它写死在脚本里）；
+ * 定位顺序（与 DSH 自己的模块解析一致：先显式指定、再安装目录与私有运行时）：
+ *  1. 显式 `--web-app` / `DSH_WEB_APP_DIR` / `DSH_INSTALL_ROOT` / `DSH_SOURCE_DIR`（必须与基线一致）；
+ *  2. `dsh` 可执行文件所属安装树（npm 全局符号链接、pnpm shim 的 `NODE_PATH`/`cmd-shim-target`、源码树）；
  *  3. pnpm 全局 store 里的 `@deepseek-ai+dsh-web-app@*`；
- *  4. 本机桌面版的固定位置（`app.asar.unpacked` 与旧的 `app` 布局）。
+ *  4. 本机已安装的私有 DSH 运行时（`$ASSISTANT_HOME/runtimes/*`）；
+ *  5. 桌面解包目录（`app.asar.unpacked` 与旧的 `app` 布局）。
  * 自动发现时**只接受与基线版本一致的那一份**：同机常同时存在多个 DSH 版本，混用会让
  * 快照与 patch 的依据不一致。
  * @param {string | undefined} explicit
@@ -143,22 +214,40 @@ function locateWebApp(explicit) {
   /** @type {string[]} */
   const candidates = [];
   if (process.env.DSH_INSTALL_ROOT) candidates.push(join(process.env.DSH_INSTALL_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+  if (process.env.DSH_SOURCE_DIR) candidates.push(join(process.env.DSH_SOURCE_DIR, 'packages', 'bundle', 'web-app'));
   candidates.push(join(repoRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
 
-  // `dsh` shim 里写死的 NODE_PATH 就是"DSH 自己怎么找插件"的答案。
+  // `dsh` shim / 符号链接里写死的线索就是"DSH 自己怎么找插件"的答案。
   /** @type {string[]} */
   const shimPaths = [];
+  /** @type {string | undefined} */
+  let appImageShim;
   try {
     const shim = execFileSync('sh', ['-c', 'command -v dsh'], { encoding: 'utf8' }).trim();
     if (shim !== '') {
-      const real = realpathSync(shim);
-      const text = readFileSync(real === '' ? shim : real, 'utf8');
-      const match = /NODE_PATH='([^']+)'/u.exec(text);
-      if (match?.[1]) for (const dir of match[1].split(':')) shimPaths.push(dir);
-      const target = /# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
-      if (target) shimPaths.push(join(dirname(target), '..'));
-      shimPaths.push(join(dirname(real), '..', 'node_modules'));
-      shimPaths.push(join(dirname(real), '..', '..', 'node_modules'));
+      const real = safeRealpath(shim);
+      if (isAppImageWrapper(real) || isAppImageWrapper(shim)) {
+        appImageShim = shim;
+      } else {
+        addPackageScopeCandidates(real, candidates);
+        addPackageScopeCandidates(shim, candidates);
+        const text = readFileSync(real, 'utf8');
+        for (const match of text.matchAll(/NODE_PATH=(?:'([^']+)'|"([^"]+)")/gu)) {
+          shimPaths.push(...(match[1] ?? match[2]).split(':'));
+        }
+        const target = /# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
+        if (target) {
+          const resolvedTarget = safeRealpath(resolve(dirname(real), target));
+          addPackageScopeCandidates(resolvedTarget, candidates);
+          shimPaths.push(join(dirname(resolvedTarget), '..'));
+        }
+        shimPaths.push(
+          join(dirname(real), 'node_modules'),
+          join(dirname(real), '..', 'node_modules'),
+          join(dirname(real), '..', 'lib', 'node_modules'),
+          join(dirname(real), '..', '..', 'node_modules')
+        );
+      }
     }
   } catch {
     /* 没有 dsh 就继续用其它线索 */
@@ -167,11 +256,11 @@ function locateWebApp(explicit) {
   for (const dir of shimPaths) candidates.push(join(dir, '@deepseek-ai', 'dsh-web-app'));
 
   // pnpm 全局 store 兜底：<pnpm home>/global/*/*/node_modules/.pnpm/@deepseek-ai+dsh-web-app@*/node_modules/@deepseek-ai/dsh-web-app
-  for (const pnpmHome of [process.env.PNPM_HOME, join(process.env.HOME ?? '', '.local', 'share', 'pnpm')]) {
+  for (const pnpmHome of [process.env.PNPM_HOME, process.env.HOME ? join(process.env.HOME, '.local', 'share', 'pnpm') : '']) {
     if (!pnpmHome) continue;
     for (const globalRoot of safeReaddir(join(pnpmHome, 'global'))) {
-      for (const store of safeReaddir(globalRoot)) {
-        const modules = join(globalRoot, store, 'node_modules', '.pnpm');
+      for (const store of safeReaddir(join(pnpmHome, 'global', globalRoot))) {
+        const modules = join(pnpmHome, 'global', globalRoot, store, 'node_modules', '.pnpm');
         for (const entry of safeReaddir(modules)) {
           if (entry.startsWith('@deepseek-ai+dsh-web-app@')) candidates.push(join(modules, entry, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
         }
@@ -179,10 +268,15 @@ function locateWebApp(explicit) {
     }
   }
 
-  // 本机桌面版：resources/app.asar.unpacked/dsh（当前布局）与 resources/app/dsh（旧布局）。
-  const desktopRoot = join(process.env.HOME ?? '', '.local', 'opt', 'deepseek-harness');
-  for (const layout of [join('current', 'resources', 'app.asar.unpacked', 'dsh'), join('resources', 'app', 'dsh')]) {
-    candidates.push(join(desktopRoot, layout, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+  // 本机已安装的私有 DSH 运行时（$ASSISTANT_HOME/runtimes/*）。
+  collectPrivateRuntimeCandidates(candidates);
+
+  // 桌面解包目录兜底：resources/app.asar.unpacked/dsh 与旧布局 resources/app/dsh。
+  if (process.env.HOME) {
+    const desktopRoot = join(process.env.HOME, '.local', 'opt', 'deepseek-harness');
+    for (const layout of [join('current', 'resources', 'app.asar.unpacked', 'dsh'), join('resources', 'app', 'dsh')]) {
+      candidates.push(join(desktopRoot, layout, 'node_modules', '@deepseek-ai', 'dsh-web-app'));
+    }
   }
 
   /** @type {{ dir: string, version: string | undefined }[]} */
@@ -194,9 +288,13 @@ function locateWebApp(explicit) {
   if (matched !== undefined) return matched.dir;
   throw new Error([
     '找不到 dsh-web-app@' + BASELINE_VERSION + '（接口基线见 docs/design/native-im-architecture.md）。',
-    '安装匹配版本：pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
-    '或显式指定（不校验版本）：',
-    '  node deploy/gen-preset.mjs --web-app /path/to/node_modules/@deepseek-ai/dsh-web-app',
+    ...(appImageShim
+      ? ['检测到 PATH 中的 dsh（' + appImageShim + '）是桌面 AppImage 包装脚本（运行期临时挂载 FUSE，不包含持久可读取的 dsh-web-app 目录）。']
+      : []),
+    '可选解决方式：',
+    '  1. 显式指定 dsh-web-app 目录：node deploy/gen-preset.mjs --check --web-app /path/to/dsh-web-app（或设置 DSH_WEB_APP_DIR / DSH_SOURCE_DIR）',
+    '  2. 指定私有 DSH 运行时目录：node deploy/gen-preset.mjs --check --runtime-root /path/to/runtime（或设置 DSH_RUNTIME_ROOT）',
+    '  3. 安装匹配版本的全局 DSH：pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
     '已找到的位置与版本：\n  ' + (found.length === 0
       ? '（没有可用目录）'
       : found.map((entry) => dsh_web_app_note(entry)).join('\n  '))
@@ -224,6 +322,16 @@ function locateWebAppForBin(dshBin) {
   if (!existsSync(bin)) throw new Error('--dsh-bin 指向的文件不存在：' + bin);
   const real = safeRealpath(bin);
 
+  if (isAppImageWrapper(real) || isAppImageWrapper(bin)) {
+    throw new Error([
+      'DSH_BIN=' + bin + ' 是桌面 AppImage 包装脚本（运行期通过 FUSE 临时挂载），无法提供持久的同树 dsh-web-app@' + BASELINE_VERSION + ' 目录，也不能直接作为受管服务运行时。',
+      '请改用以下方式之一：',
+      '  1. 仅做 preset 校验：node deploy/gen-preset.mjs --check --web-app /path/to/dsh-web-app',
+      '  2. 使用私有运行时：node deploy/gen-preset.mjs --check --runtime-root /path/to/runtime（安装请使用 dsh-assistant install）',
+      '  3. 安装标准 npm/pnpm 全局 DSH：pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION
+    ].join('\n'));
+  }
+
   /** @param {string} dir */
   const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
   /** @param {string} dir @returns {string | undefined} */
@@ -234,22 +342,9 @@ function locateWebAppForBin(dshBin) {
 
   /** @type {string[]} */
   const candidates = [];
-  // 1. 可执行文件就在 @deepseek-ai/dsh 包内：向上找到作用域目录。
-  /** @param {string} path */
-  const addPackageScope = (path) => {
-    let dir = dirname(path);
-    for (let depth = 0; depth < 6; depth += 1) {
-      if (dirname(dir).endsWith(join('node_modules', '@deepseek-ai'))) {
-        candidates.push(join(dirname(dir), 'dsh-web-app'));
-        break;
-      }
-      const parent = dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  };
-  addPackageScope(real);
-  addPackageScope(bin);
+  // 1. 可执行文件就在 @deepseek-ai/dsh 包内或源码工作树内：向上找到同树 dsh-web-app。
+  addPackageScopeCandidates(real, candidates);
+  addPackageScopeCandidates(bin, candidates);
   // 2. 从脚本内容里读"DSH 自己怎么找插件"。
   /** @type {string[]} */
   const searchPaths = [];
@@ -260,8 +355,9 @@ function locateWebAppForBin(dshBin) {
     }
     const target = /# cmd-shim-target=(.+)$/mu.exec(text)?.[1]?.trim();
     if (target) {
-      addPackageScope(safeRealpath(resolve(dirname(real), target)));
-      searchPaths.push(join(dirname(target), '..'));
+      const resolvedTarget = safeRealpath(resolve(dirname(real), target));
+      addPackageScopeCandidates(resolvedTarget, candidates);
+      searchPaths.push(join(dirname(resolvedTarget), '..'));
     }
     const runtime = /dsh_runtime="?\$\{?HOME\}?([^"\s]+)"?/u.exec(text)?.[1]
       ?? /dsh_runtime="([^"]+)"/u.exec(text)?.[1]
@@ -288,8 +384,13 @@ function locateWebAppForBin(dshBin) {
   } catch {
     /* 读不了脚本就只靠路径线索 */
   }
-  // 3. 可执行文件同级与上两级的 node_modules。
-  searchPaths.push(join(dirname(real), 'node_modules'), join(dirname(real), '..', 'node_modules'), join(dirname(real), '..', '..', 'node_modules'));
+  // 3. 可执行文件同级与上两级的 node_modules（含 npm 全局 ../lib/node_modules）。
+  searchPaths.push(
+    join(dirname(real), 'node_modules'),
+    join(dirname(real), '..', 'node_modules'),
+    join(dirname(real), '..', 'lib', 'node_modules'),
+    join(dirname(real), '..', '..', 'node_modules')
+  );
   for (const dir of searchPaths) candidates.push(join(dir, '@deepseek-ai', 'dsh-web-app'));
 
   /** @type {{ dir: string, version: string | undefined }[]} */
@@ -301,7 +402,7 @@ function locateWebAppForBin(dshBin) {
   if (matched !== undefined) return matched.dir;
   throw new Error([
     'DSH_BIN=' + bin + ' 所属安装树里没有 dsh-web-app@' + BASELINE_VERSION + '（接口基线）。',
-    '安装、校验与运行必须用同一份 DSH：把 DSH_BIN 指向匹配版本的 dsh，或先升级全局 dsh：',
+    '安装、校验与运行必须用同一份 DSH：把 DSH_BIN 指向匹配版本的 dsh，或使用 --web-app / --runtime-root，或先升级全局 dsh：',
     '  pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
     '该可执行文件附近找到的候选：\n  ' + (found.length === 0
       ? '（没有 dsh-web-app 目录）'
