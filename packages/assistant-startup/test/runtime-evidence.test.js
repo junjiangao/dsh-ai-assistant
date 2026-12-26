@@ -7,7 +7,7 @@ import { createAssistantRuntime } from '@junjiangao/assistant-runtime';
 import { Heartbeat } from '@junjiangao/assistant-runtime/heartbeat';
 import { runDoctor } from '../src/doctor.js';
 import { apply, internals } from '../src/index.js';
-import { computePackageDigest, createRuntimeEvidenceSampler } from '../src/runtime-evidence.js';
+import { computePackageDigest, createRuntimeEvidenceSampler, sampleWebListening } from '../src/runtime-evidence.js';
 import { capture, createStartupHost } from './support/fake.js';
 import { eventually } from './support/wait.js';
 
@@ -84,6 +84,18 @@ function seedPrivateInstance(home, {
 }
 
 describe('runtime evidence heartbeat', () => {
+  it('只采集宿主 webServer 已绑定的端口，区分未挂载、尚未绑定和已就绪', () => {
+    const services = { http: { listening: true }, webStartup: { port: 18080 } };
+    const ctx = { get: name => services[name] };
+    assert.equal(sampleWebListening(ctx), null);
+    services.webServer = { port: undefined };
+    assert.equal(sampleWebListening(ctx), false);
+    services.webServer.port = 0;
+    assert.equal(sampleWebListening(ctx), false);
+    services.webServer.port = 39123;
+    assert.equal(sampleWebListening(ctx), true);
+  });
+
   it('collects verified generation, runtime, IM bundle, assistant package digests, plugins, and webListening', (t) => {
     const home = mkdtempSync(join(tmpdir(), 'rt-evidence-'));
     t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -100,7 +112,7 @@ describe('runtime evidence heartbeat', () => {
             ]
           };
         }
-        if (name === 'server') return { listening: true };
+        if (name === 'webServer') return { port: 18080 };
         return undefined;
       }
     };

@@ -24,7 +24,8 @@ test('迁移前 25 个内置命令在原生 IM 和 Telegram 公开菜单中均�
   const host = core.find(row => row.id === 'im-session-commands').config.passthrough;
   const telegram = core.flatMap(row => row.insert ?? []).find(row => row.id === 'channel-telegram');
   const menu = commandMenu(menuCommands(telegram.config.passthrough)).map(row => row.command);
-  const available = new Set(['help','status','new','stop','clear',...host]);
+  assert.ok(host.includes('assistant-model') && !host.includes('model'));
+  const available = new Set(['help','status','new','stop','clear',...host.map(name=>name==='assistant-model'?'model':name)]);
   assert.deepEqual(original.filter(name => !available.has(name)), []);
   assert.deepEqual(original.filter(name => !menu.includes(name)), []);
   assert.deepEqual(menu.filter(name => name.startsWith('assistant-')), []);
@@ -52,7 +53,7 @@ test('core/full 只挂一个固定版本的原生 IM 层；全功能通道共用
     assert.ok(passthrough.includes(name), name + ' not wired through native IM commands');
   }
   assert.deepEqual(slots.find(row => row.id === 'channel-telegram').config.passthrough,
-    passthrough.filter(command => !command.startsWith('assistant-')));
+    passthrough.map(name=>name==='assistant-model'?'model':name).filter(command => !command.startsWith('assistant-')));
   assert.equal(slots.some(row => ['channel-core','assistant-ops-bridge'].includes(row.id)), false);
   for (const platform of ['telegram', 'discord', 'wecom']) {
     const id = 'channel-' + platform;

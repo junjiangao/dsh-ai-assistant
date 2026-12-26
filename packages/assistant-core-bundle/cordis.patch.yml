@@ -36,9 +36,9 @@
 # 新环境按 README「模型」一节填写。
 # base 的 llm-deepseek（DEEPSEEK_API_KEY）保留，未配置 profile 时直连官方 API。
 
-# ── 会话全文检索：web-app 默认只开一个内存索引，常驻助理需要跨重启可检索 ─────────
-#
-# `openAt: first-search` 让 sqlite 在第一次搜索时才打开，启动依旧安静。
+# Web 侧栏使用宿主 session-search-sqlite。它只索引来源为 user 的提示，
+# 私聊历史还需要 sessionQuery.searchEvents 的 IM 事件位置和 current 范围过滤。
+# 该索引在首次调用 session_history_search 时打开。
 - id: session-query-sqlite
   config:
     path: !!js "(process.env.DSH_HOME ?? ((process.env.HOME ?? '.') + '/.dsh-assistant')) + '/storages/session-query.sqlite'"
@@ -162,7 +162,7 @@
       - resume
       - assistant-stop
       - assistant-new
-      - model
+      - assistant-model
       - think
       - team_mode
       - permission

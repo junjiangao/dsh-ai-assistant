@@ -321,6 +321,28 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
 
     // Verify movability: zero temp/staging path leakage in candidate Profile.
     verify_profile_movability(&staged_profile, &p_dir)?;
+    // 由目标制品选择对应宿主 API，老制品沿用原预检。
+    let check_bundles = artifact_dir.join("deploy/check-profile-bundles.mjs");
+    if check_bundles.is_file() {
+        let check = Command::new(&toolchain.node)
+            .arg(check_bundles)
+            .arg(&runtime.entry)
+            .arg(&target_dsh)
+            .arg(&staged_profile)
+            .arg(&verify_home)
+            .arg(&home)
+            .current_dir(&verify_home)
+            .env("DSH_HOME", &verify_home)
+            .env("ASSISTANT_HOME", &verify_home)
+            .output()
+            .map_err(|e| format!("执行 Bundle 预检失败：{e}"))?;
+        if !check.status.success() {
+            return Err(format!(
+                "候选 Profile 装配失败：{}",
+                String::from_utf8_lossy(&check.stderr).trim()
+            ));
+        }
+    }
 
     let user_config_fingerprint = compute_user_config_fingerprint(&home)?;
     if user_config_fingerprint != initial_config {

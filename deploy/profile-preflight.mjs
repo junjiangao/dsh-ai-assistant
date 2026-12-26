@@ -116,9 +116,12 @@ export function measureManagedProfile(home,repo) {
       [IM+'/package.json']:digest(imManifest),[IM+'/cordis.patch.yml']:digest(imPatch)}};
 }
 
+/** 仅包含待迁移的声明名，不携带用户配置值。 */
+export class ProfileMigrationError extends Error {}
+
 /** @param {string} field */
 function migrationError(field) {
-  throw new Error('发现 DSH 旧版声明 ' + field + '，可能失效或被忽略；请先手动迁移（见 docs/install.md#跨基座迁移）');
+  throw new ProfileMigrationError('发现 DSH 旧版声明 ' + field + '，可能失效或被忽略；请先手动迁移（见 docs/install.md#跨基座迁移）');
 }
 
 /** @param {string} profile @param {string} [home] */
@@ -168,6 +171,23 @@ export function checkProfileRows(profile, home) {
       return;
     }
     if (retiredPackages.has(name) || (!name && retiredRows.has(id))) migrationError(name || id);
+    if ((id === 'im-session-commands' || name === '@deepseek-ai/dsh-im-session-commands')
+        && Array.isArray(config?.passthrough) && config.passthrough.includes('model')
+        && !config.passthrough.includes('assistant-model')) {
+      migrationError('im-session-commands.config.passthrough（请将 model 换为 assistant-model）');
+    }
+    // alpha.2 的 Node PTC 和 CUA 共用运行时字段。旧默认值兼容，表达式由宿主解析。
+    const ptc = name === '@deepseek-ai/dsh-ptc-runtime-node' || (!name && id === 'ptc-runtime');
+    const cua = name === '@deepseek-ai/dsh-cua' || (!name && id === 'ui-cua');
+    if (ptc || cua) {
+      const runtime = ptc ? config : config?.standaloneRunCode?.runtime;
+      const defaults = {executionMode:'persistent-in-memory', scriptPersistence:false, replScoped:true};
+      for (const [field, prior] of Object.entries(defaults)) {
+        const value = runtime?.[field];
+        if (typeof value === typeof prior && value !== prior)
+          migrationError((ptc ? 'ptc-runtime.config.' : 'ui-cua.config.standaloneRunCode.runtime.') + field);
+      }
+    }
     if (typeof id === 'string' && id.startsWith('preset-') && Array.isArray(config?.plugins)) {
       for (const plugin of config.plugins) {
         const key = typeof plugin === 'string' ? plugin : plugin?.id;

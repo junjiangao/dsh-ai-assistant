@@ -10,7 +10,7 @@ import { captureHome,currentDestination,notify,sameEntrance,sameHome,upgradeSche
 /** @typedef {NonNullable<ReturnType<typeof scheduleReceipt>>} Receipt */
 /** @typedef {{home:Home,originVersion?:number,targetId?:string,previousTargets?:string[],detachedIds?:string[]}} Creator */
 /** @typedef {{id:string,claims:Receipt[],text?:string,reason?:string,status:'waiting'|'review'|'confirmed'}} Result */
-/** @typedef {{claims:Receipt[],mixed?:boolean,sent?:boolean,text?:string,create:Set<string>}} Turn */
+/** @typedef {{sessionId:string,claims:Receipt[],mixed?:boolean,sent?:boolean,text?:string,create:Set<string>}} Turn */
 
 /**
  * DSH creates, schedules and delivers into the inbox. Record the creator
@@ -192,6 +192,10 @@ export function installScheduleNotifications(ctx,dir) {
         const [task,history]=await Promise.all([
           schedule.view({id:scheduleId}),schedule.history({id:scheduleId,limit:100})
         ]);
+        // 批量停止可以在等待宿主历史时到达。已转待核对的结果不得重新发送。
+        if(closed || results.get(key)!==result || result.status!=='waiting')return;
+        if(task.code==='schedule_not_found' || history.code==='schedule_not_found')
+          return review('调度已移除，无法核对投递历史');
         if(!task.involvedSessionIds?.includes(home.sessionId) ||
           (owner.targetId ? task.target?.sessionId!==owner.targetId ||
             (owner.targetId!==id && !owner.previousTargets?.includes(id)) : task.target?.kind!=='new'))return review();
@@ -272,6 +276,26 @@ export function installScheduleNotifications(ctx,dir) {
     finally {pending.delete(work);}
     return next();
   },{global:true,prepend:true});
+  // 强制归档和永久删除并行通知各提供方。任务由 DSH 移除，这里只终止
+  // 对应执行会话的未发通知，保留来源、隔离标记和已提交的发送回执。
+  ctx.on('workspace/session-stop',(/** @type {{sessionIds:readonly string[]}} */ {sessionIds})=>{
+    if(closed)return;
+    const stopped=new Set(sessionIds);
+    for(const [key,state] of turns) if(stopped.has(state.sessionId))turns.delete(key);
+    for(const key of targetIssues.keys()) {
+      const target=creators.get(key)?.targetId;
+      if(target && stopped.has(target))targetIssues.delete(key);
+    }
+    let changed=false;
+    for(const result of results.values()) {
+      if(result.status!=='waiting' || !stopped.has(result.id))continue;
+      result.status='review';
+      result.reason='执行会话已停止，未发送';
+      delete result.text;
+      changed=true;
+    }
+    if(changed)saveResults();
+  },{global:true});
   // DSH replaces a hosted session generation on reset. Its old session ID can
   // no longer run reminders, so move session targets before resuming delivery.
   ctx.on('im/session/reset',(/** @type {any} */ record)=>{
@@ -332,7 +356,7 @@ export function installScheduleNotifications(ctx,dir) {
   ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
     if(closed || data?.turn===undefined)return;
     const id=session.id,key=id+':'+data.turn;
-    if(type==='turn/start')turns.set(key,{claims:[],create:new Set()});
+    if(type==='turn/start')turns.set(key,{sessionId:id,claims:[],create:new Set()});
     const state=turns.get(key);
     if(!state)return;
     if(type==='tool/call') {

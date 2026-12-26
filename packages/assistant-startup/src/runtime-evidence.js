@@ -270,20 +270,14 @@ export function samplePlugins(ctx) {
   return plugins;
 }
 
-/** @param {any} ctx @returns {boolean | null} */
+/** DSH 的 webServer.port 在实际绑定后才有值，包括自动分配的端口。
+ * 仅报告监听状态，页面和登录仍需单独验收。
+ * @param {any} ctx @returns {boolean | null} */
 export function sampleWebListening(ctx) {
-  const server = ctx?.get?.('server') ?? ctx?.get?.('web') ?? ctx?.get?.('http');
+  const server = ctx?.get?.('webServer');
   if (!server) return null;
-  if (typeof server.listening === 'boolean') return server.listening;
-  if (typeof server.server?.listening === 'boolean') return server.server.listening;
-  if (typeof server.isListening === 'function') {
-    try {
-      return Boolean(server.isListening());
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  const port = server.port;
+  return Number.isInteger(port) && port > 0 && port <= 65535;
 }
 
 /**

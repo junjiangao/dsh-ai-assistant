@@ -39,7 +39,7 @@ const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', '
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
 
 /** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
-const BASELINE_VERSION = '0.4.0-alpha.1';
+const BASELINE_VERSION = '0.4.0-alpha.2';
 
 /** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
 const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
@@ -193,7 +193,7 @@ function locateWebApp(explicit) {
   const matched = found.find((entry) => entry.version === BASELINE_VERSION);
   if (matched !== undefined) return matched.dir;
   throw new Error([
-    '找不到 dsh-web-app@' + BASELINE_VERSION + '（接口基线，见 docs/design/v4-定稿与实施计划.md §2）。',
+    '找不到 dsh-web-app@' + BASELINE_VERSION + '（接口基线见 docs/design/native-im-architecture.md）。',
     '安装匹配版本：pnpm add -g @deepseek-ai/dsh@' + BASELINE_VERSION,
     '或显式指定（不校验版本）：',
     '  node deploy/gen-preset.mjs --web-app /path/to/node_modules/@deepseek-ai/dsh-web-app',

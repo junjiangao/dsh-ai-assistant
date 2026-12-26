@@ -39,7 +39,7 @@ describe('gen-preset：按同树校验给出的真实路径找 dsh-base', () => 
     const checked = execFileSync(process.execPath, [
       join(REPO_ROOT, 'deploy/gen-preset.mjs'), '--check', ...(web ? ['--web-app',web] : ['--dsh-bin',dsh])
     ], {encoding:'utf8',env:{...process.env,DSH_WEB_APP_DIR:join(REPO_ROOT,'not-the-selected-tree')}});
-    assert.match(checked,/dsh-web-app@0\.4\.0-alpha\.1.*核对均通过/u);
+    assert.match(checked,/dsh-web-app@0\.4\.0-alpha\.2.*核对均通过/u);
     const webapp = probeWeb.stdout.trim().split('\n').at(-1) ?? '';
     if (!existsSync(join(webapp, 'cordis.patch.yml'))) {
       t.skip('本机安装树里没有 dsh-web-app 的 cordis.patch.yml，跳过');
@@ -105,7 +105,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
   for (const [dir,name] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
     for (const [path,pkg] of [[web,'dsh-web-app'],[base,'dsh-base']]) {
       writeFileSync(join(path,'package.json'),JSON.stringify({
-        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.4.0-alpha.1'
+        name:'@deepseek-ai/'+pkg,version:path===dir?'0.3.0-rc.1':'0.4.0-alpha.2'
       }));
     }
     for (const args of [['--check'],['--strict'],[]]) {
@@ -113,7 +113,7 @@ it('安装与升级传入显式 Web 目录时，Web 和 Base 均须精确匹配 
         join(REPO_ROOT,'deploy/gen-preset.mjs'),...args,'--web-app',web
       ],{encoding:'utf8'});
       assert.equal(result.status,1);
-      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.4.0-alpha.1'),result.stderr);
+      assert.ok(result.stderr.includes('@deepseek-ai/'+name+' 版本是 0.3.0-rc.1，期望 0.4.0-alpha.2'),result.stderr);
     }
   }
 });

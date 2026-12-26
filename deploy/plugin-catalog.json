@@ -30,7 +30,7 @@
           "resume",
           "assistant-stop",
           "assistant-new",
-          "model",
+          "assistant-model",
           "think",
           "team_mode",
           "permission",

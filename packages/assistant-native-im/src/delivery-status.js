@@ -13,7 +13,8 @@ const done = new Set(['confirmed','received']);
 const outcomes = new Set(['confirmed','failed','partial','uncertain']);
 const maxReceipts = 160;
 
-/** @typedef {{body?:string, artifact?:{path:string,digest?:string}, attachment?:boolean, reason?:string, attempt:number, status:keyof typeof statusText}} Part */
+/** @typedef {import('./presented-files.js').Artifact} Artifact */
+/** @typedef {{body?:string, artifact?:Artifact, attachment?:boolean, reason?:string, attempt:number, status:keyof typeof statusText}} Part */
 /** @typedef {{id:string,sessionId:string,lane?:string,scopeKey?:string,origin:any,quote?:string,
  *  allQuotes?:boolean, parts:Part[], discarded?:boolean,lastRetry?:string}} Receipt */
 
@@ -153,6 +154,7 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
       if (!r.discarded && part) {
         if (part.status==='unavailable') {
           lines.push(part.reason==='oversize' ? '附件超过单文件 10 MiB 限制，请压缩或拆分后重新提交。'
+            : part.reason==='host' ? '无法核实附件的原执行主机或工作区，请在原会话重新提交。'
             : part.reason==='changed' ? '附件内容已变化，未补发。请确认版本后重新提交。'
             : part.reason==='inconsistent' ? '附件读取结果不一致，请等待文件写入完成后重新提交。'
             : '请检查原工作区中的文件是否仍可读取，再重新提交。');
@@ -210,7 +212,7 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     return reply('/delivery [status|retry] [核对码]，或 /delivery resolve <核对码> <段号> received|discard。');
   }, {global:true, prepend:true});
 
-  /** @param {{sessionId:string,turn:number,trigger:any,text:string,files?:readonly string[],quote?:string,referrer?:unknown}} input */
+  /** @param {{sessionId:string,turn:number,trigger:any,text:string,files?:readonly Artifact[],quote?:string,referrer?:unknown}} input */
   async function publish({sessionId,turn,trigger,text,files=[],quote,referrer}) {
     if (!canNotify(sessionId,trigger)) return;
     const id = createHash('sha256').update(JSON.stringify([sessionId,turn,trigger.key])).digest('hex');
@@ -242,7 +244,7 @@ export function installImDeliveryStatus(ctx, canNotify, acceptCommand=()=>true) 
     const allQuotes=!!quote && ctx.get?.('assistantNativeIm')?.effectiveDisplay?.(trigger,{})?.anchor==='all';
     /** @type {Receipt} */ const r = {id,sessionId,origin,quote,allQuotes,
       parts:[...plan.map((/** @type {string} */ body)=>({body,attempt:0,status:'ready'})),
-        ...files.map(path=>({artifact:{path},attachment:true,attempt:0,status:'ready'}))],
+        ...files.map(artifact=>({artifact:{...artifact},attachment:true,attempt:0,status:'ready'}))],
       ...(record?.owner==='assistant-native-im' && typeof record.key==='string' && typeof record.meta?.scopeKey==='string'
         ? {lane:record.key,scopeKey:record.meta.scopeKey} : {})};
     receipts.set(id,r);

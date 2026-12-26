@@ -1,6 +1,6 @@
 # 重构后续工作清单
 
-2026-12-24 · DSH `0.4.0-alpha.1` · 第 6 阶段进行中
+2026-12-26 · DSH `0.4.0-alpha.2` · 第 6 阶段进行中
 
 [原生 DSH 架构](native-im-architecture.md) · [下一步工作计划与验收标准](next-steps.md) · [历史归档](../archive/README.md)
 
@@ -9,6 +9,8 @@
 - [ ] [服务升级、旧实例接管与 repo 软链接实施计划](upgrade-convergence.md)（2026-12-25）。主流程已实施，隔离定向测试通过。继续按清单核实历史部署样本、真实用户单元和故障恢复。
 
 ## 近期已完成
+
+- [x] **DSH `0.4.0-alpha.2` 适配**。同步宿主、IM 与 Cordis 依赖，更新工作区附件、调度停止处理和候选 Profile 预检。已复核[宿主与扩展边界](native-im-architecture.md#040-alpha2-接口复核)，提供 [RC4 快照转换说明](../install.md#rc4-话题与投递记录)。
 
 - [x] **DSH `0.4.0-alpha.1` 适配**：完成原生 IM Thread-as-Chat 话题模型、工作区与升级兼容检查适配（提交 `d90cb5d`），并通过类型检查、preset 校验与全量离线回归。
 - [x] **清理偏离主线的实验代码与历史文档**：移除未合入上游的常驻无损交接栈（`resident-*`、`native-handover`、`externalTransport`）、Web 根会话接管（`adopt-root`）、上游候选补丁及历史草稿文档，并将历史设计归档至 [docs/archive/](../archive/README.md)。
@@ -24,7 +26,6 @@ T06～T10 方案已确定，待用户明确恢复。按[三层验证与集中验
 - [ ] T08 · P0 验证重启后任务、产物与分段回执分别恢复。
 - [ ] T09 · P1 明确 Web 接续已有 IM 工作时可用的操作及回传范围。
 - [ ] T10 · P1 核对定时工作、宿主重试和模型回退的执行次数。
-- [ ] 对照 DSH `0.4.0-alpha.1` 更新能力对照和保留扩展清单（如评估 `session-title.js` 等扩展的收缩空间）。
 
 ## 等待上游能力或实际需求
 

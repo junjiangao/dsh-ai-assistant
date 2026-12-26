@@ -85,7 +85,8 @@ function host(t) {
   }
   async function call(line,additions) {
     const {command:{name,rawInput}}=prepare(line,additions);
-    const result=await commands.get(name).handler({agent,rawInput,signal:new AbortController().signal});
+    const result=await commands.get(name==='model' ? 'assistant-model' : name)
+      .handler({agent,rawInput,signal:new AbortController().signal});
     return result.text;
   }
   return {agent,ctx,services,record,source,bot,admin,base,deploy,choices,flushes,modes,commands,rows,reads,events,
@@ -94,7 +95,8 @@ function host(t) {
 
 test('DSH command registry: no duplicate builtins or last-speaker fallback for Web, wrong actor or wrong scope',async t=>{
   const {commands,call,agent,choices}=host(t);
-  for(const name of ['plan','goal','compact','status','permission','agent','upgrade']) assert.ok(!commands.has(name));
+  for(const name of ['plan','goal','compact','status','permission','agent','upgrade','model']) assert.ok(!commands.has(name));
+  assert.ok(commands.has('assistant-model'));
   assert.equal(commands.size,13);
   const rejected=await commands.get('think').handler({agent,rawInput:' high'});
   assert.match(rejected.text,/消息入口/);
@@ -384,13 +386,15 @@ test('帮助只补充宿主未列出的交互命令，权限详情说明原生�
   const h=host(t);
   async function help(line) {
     const message=h.prepare(line);
-    const original='/answer — 回答\n/skip\n/permission — permission preset';
+    const original='/answer — 回答\n/skip\n/assistant-model — 查看模型\n/permission — permission preset';
     const outgoing={chat:message.chat.key,original,content:original,
       options:{operationId:'session-commands:reply:'+message.key}};
     await h.events.get('im/publish')(outgoing,async()=>{});
     return contentText(outgoing.content);
   }
   const text=await help('/help');
+  assert.match(text,/\/model — 查看模型/u);
+  assert.doesNotMatch(text,/assistant-model/u);
   assert.match(text,/【模型与权限】[\s\S]*\/permission/u);
   assert.match(text,/【输入与交互】[\s\S]*\/answer[\s\S]*\/skip/u);
   assert.match(text,/【展示与投递】[\s\S]*\/delivery/u);

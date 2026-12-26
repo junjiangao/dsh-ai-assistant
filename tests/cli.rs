@@ -29,6 +29,14 @@ impl Fixture {
             .env_remove("DSH_ASSISTANT_REPO")
             .env("ASSISTANT_HOME", self.0.join("assistant data"))
             .env("ASSISTANT_CONFIG_DIR", "local config");
+        let probes = self.0.join("fixture-bin");
+        if probes.is_dir() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(probes).chain(std::env::split_paths(&path));
+            command
+                .env_remove("DSH_BIN")
+                .env("PATH", std::env::join_paths(paths).unwrap());
+        }
         command
     }
 }
@@ -1967,6 +1975,8 @@ fn git_stdout(checkout: &Path, args: &[&str]) -> String {
 /// 最小可回滚的升级夹具：只提供 checkpoint 需要的 unit/pid/心跳桩，脚本内容由调用方给。
 fn app_commit_fixture(name: &str, script: &str) -> Fixture {
     let fixture = Fixture::new(name);
+    // 默认无可用的全局 DSH。版本专测单独指定 DSH_BIN，不调用开发机的桌面启动器。
+    write_executable(&fixture, "fixture-bin/dsh", "#!/bin/sh\nexit 1\n");
     fixture.file("assistant data/profiles/assistant/package.json", "previous-profile");
     fixture.file("service", "inactive");
     fixture.file("unit", "previous-unit");
@@ -3010,8 +3020,8 @@ fn retired_intake_cannot_run_as_a_maintenance_install_or_resume_as_local() {
 }
 
 #[test]
-fn upgrade_rc1_to_alpha1_requires_local_maintenance_and_an_exact_target() {
-    let f = Fixture::new("upgrade-alpha1");
+fn upgrade_rc1_to_alpha2_requires_local_maintenance_and_an_exact_target() {
+    let f = Fixture::new("upgrade-alpha2");
     prepare_upgrade_checkout(&f);
     let remote = f.0.join("repo");
     let home = f.0.join("assistant data");
@@ -3023,7 +3033,7 @@ fn upgrade_rc1_to_alpha1_requires_local_maintenance_and_an_exact_target() {
     run_git(&f.0, &["clone", "--quiet", remote.to_str().unwrap(), cache.to_str().unwrap()]);
     let previous = git_stdout(&cache, &["rev-parse", "HEAD"]);
     f.file("repo/deploy/gen-preset.mjs", include_str!("../deploy/gen-preset.mjs"));
-    commit_all(&remote, "target alpha1");
+    commit_all(&remote, "target alpha2");
     let package = "npm/lib/node_modules/@deepseek-ai/dsh";
     write_dsh(&f, package);
     f.file(&format!("{package}/package.json"),
@@ -3042,7 +3052,7 @@ fn upgrade_rc1_to_alpha1_requires_local_maintenance_and_an_exact_target() {
     let plan: serde_json::Value = serde_json::from_str(stdout.lines()
         .find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap();
     assert_eq!(plan["currentDsh"], "0.3.0-rc.1");
-    assert_eq!(plan["dshPin"], "0.4.0-alpha.1");
+    assert_eq!(plan["dshPin"], "0.4.0-alpha.2");
     assert_eq!(plan["mode"], "maintenance");
     assert_eq!(plan["target"]["commit"], git_stdout(&remote, &["rev-parse", "HEAD"]));
     let blocked = check(&["--no-upgrade-dsh"]);

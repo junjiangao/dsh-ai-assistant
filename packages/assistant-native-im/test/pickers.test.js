@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { apply } from '../src/index.js';
 
 // Run the plugin's real IM waterfall, hosted routing, registered commands and
 // action elements. Only DSH storage, registry dispatch and platform I/O are local fixtures.
-function host() {
+function host(installCommands) {
   const rows = new Map(), agents = new Map(), history = new Map(), registry = new Map(), events = new Map();
   const sent = [], calls = [], flush = [];
   const chat = {key:'telegram:a|42',bot:'telegram:a',source:'im-connector:bot',ref:{id:'42',type:'direct'}};
   const source = {id:chat.source,bot:chat.bot,writable:true,users:['42'],dispatch:{cwd:'/work',agentPreset:'standard'}};
-  const policy = {allow:'all',passthrough:['model','think','sessions','resume']};
+  const policy = {allow:'all',passthrough:['assistant-model','think','sessions','resume']};
   const sessions = {
     list:({owner}={})=>[...rows.values()].filter(row=>!owner || row.owner===owner),
     forChat:key=>[...rows.values()].filter(row=>row.chat===key),
@@ -62,7 +64,7 @@ function host() {
         return {status:ctx.status ?? 'confirmed',message};
       }}
   };
-  ctx.on('im/message',async ({message})=>{
+  const ready = installCommands ? installCommands(ctx) : ctx.on('im/message',async ({message})=>{
     const homes = sessions.forChat(chat.key);
     assert.equal(homes.length,1);
     const agent = await sessions.agent(homes[0].sessionId);
@@ -70,14 +72,17 @@ function host() {
     return (await commands.execute(agent,'/'+name+rawInput,[],new AbortController().signal)).result.text;
   });
   apply(ctx);
-  async function run(line) {
+  async function run(line,key='input-'+history.size,reply=undefined) {
+    await ready;
     const [,name,rawInput] = /^\/(\S+)(.*)$/u.exec(line);
-    const message = {key:'input-'+history.size,chat,sender:{id:'42'},via:'platform',
+    const message = {key,chat,sender:{id:'42'},via:'platform',
       command:{name,rawInput},addressed:true};
     history.set(message.key,message);
     let index = 0;
-    const next = ()=>events.get('im/message')[index++]({message,source},next);
-    return await next();
+    const next = ()=>events.get('im/message')[index++]({message,source,reply},next);
+    const result=await next();
+    assert.deepEqual(message.command,{name,rawInput});
+    return result;
   }
   async function choose(label,card=sent.at(-1)) {
     const button = card.content.children[1].children.find(b=>b.children[0].attrs.content===label);
@@ -85,8 +90,43 @@ function host() {
     const event = {id:button.attrs.id,chat,bot:{id:chat.bot},session:card.options.session,user:{id:'42'},message:card.message};
     for (const handler of events.get('im/button')) await handler(event);
   }
-  return {run,choose,sent,calls,flush,ctx,policy,agents};
+  return {run,choose,sent,calls,flush,ctx,policy,agents,
+    publish:outgoing=>events.get('im/publish')[0](outgoing,async()=>{})};
 }
+
+test('DSH 原生命令插件通过内部注册名执行 /model，同一消息重投只返回原回执',
+  {skip:!process.env.DSH_SOURCE_DIR},async t=>{
+  const native=await import(resolve(process.env.DSH_SOURCE_DIR,'packages/experimental/im-session-commands/lib/index.js'));
+  const catalog=JSON.parse(readFileSync(new URL('../../../deploy/plugin-catalog.json',import.meta.url),'utf8'));
+  const policy=native.Config(catalog.nativeIm.find(row=>row.id==='im-session-commands').config);
+  const receipts=new Map(),replies=[];
+  const h=host(ctx=>native.apply({
+    ...ctx,commands:ctx.get('commands'),fiber:{uid:1},effect:open=>t.after(open()),
+    storageDomain:{open:async()=>({close:async()=>{},table:()=>({
+      entries:()=>receipts.entries(),get:key=>receipts.get(key),put:async(key,row)=>{receipts.set(key,row);}
+    })})}
+  },policy));
+  const reply=async(content,options)=>{replies.push({content,options});};
+  for(let i=0;i<2;i++) {
+    const result=await h.run('/model test/m2','incoming',reply);
+    assert.deepEqual(result,{kind:'handled',by:'session-commands',sessions:['s-1']});
+  }
+  assert.deepEqual(h.calls,['/assistant-model test/m2']);
+  assert.deepEqual(h.flush,['s-1']);
+  assert.equal(receipts.get('incoming').status,'done');
+  assert.equal(replies.length,2);
+  assert.match(replies[0].content,/已切换.*test\/m2/u);
+  assert.equal(replies[0].options.operationId,'session-commands:reply:incoming');
+  assert.deepEqual(replies[1],replies[0]);
+  let help;
+  await h.run('/help','help',async(content,options)=>{
+    const outgoing={chat:'telegram:a|42',content,options};
+    await h.publish(outgoing);
+    help=String(outgoing.content);
+  });
+  assert.match(help,/\/model — 在 IM 中/u);
+  assert.doesNotMatch(help,/assistant-model/u);
+});
 
 test('Telegram /model pages retain the original catalog, /think applies once to the selected session through DSH',async()=>{
   const h=host();
@@ -102,7 +142,7 @@ test('Telegram /model pages retain the original catalog, /think applies once to 
   const effort = h.sent.at(-1);
   await h.choose('high',effort);
   await h.choose('high',effort);
-  assert.deepEqual(h.calls,['/model','/model test/m10','/think','/think high']);
+  assert.deepEqual(h.calls,['/assistant-model','/assistant-model test/m10','/think','/think high']);
   assert.deepEqual(h.flush,['s-1','s-1']);
   assert.deepEqual(h.agents.get('s-1').model.current(),{provider:'test',model:'m10',reasoningEffort:'high'});
 });
@@ -153,5 +193,5 @@ test('pagination keeps the five minute lifetime of the original offer',async t=>
   now += 61000;
   await h.choose('test/m10');
   assert.match(h.sent.at(-1).content,/已失效/);
-  assert.deepEqual(h.calls,['/model']);
+  assert.deepEqual(h.calls,['/assistant-model']);
 });

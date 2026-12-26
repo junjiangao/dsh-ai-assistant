@@ -14,7 +14,7 @@
 
 ## 场景对照
 
-验收以 [重构前的设计](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/upstream-alignment.md#L27-L40) 和 [原工作流](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/README.md#L119-L175) 为准。当前代码基线为 DSH `0.4.0-alpha.1`（`e018ed8b99eca2bef24dcd5299146e4e9ab002c4`，含 Thread-as-Chat 话题模型适配）。只按明确决定取消 Assistant 自有设备配对及权限层；会话、工具权限、审批、调度、发布和原生存储仍由 DSH 管理。
+验收以 [重构前的设计](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/upstream-alignment.md#L27-L40) 和 [原工作流](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/README.md#L119-L175) 为准。当前代码基线为 DSH `0.4.0-alpha.2`（`22f5e5ba5fe4990824a6d5101e75d752763d9ac0`，含 Thread-as-Chat 话题模型适配）。只按明确决定取消 Assistant 自有设备配对及权限层；会话、工具权限、审批、调度、发布和原生存储仍由 DSH 管理。
 
 | 原场景 | 复用和补足的边界 |
 | --- | --- |
@@ -44,7 +44,7 @@
 ## 验收证据与限制
 
 - 源码、固定 Profile 装配、离线回归不等于真实平台或部署验收；不运行热重载实机联调。
-- [DSH IM 的已知限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.1/packages/experimental/im/README.zh.md#known-limitations-and-deferred-work)明确同一 IM 存储单进程独占，同进程适配器停止后无法保持连接。没有跨进程排空、栅栏和持久回执的原生支持时，不恢复旧网关，也不把正常重连当成无损交接。
+- [DSH IM 的已知限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.2/packages/experimental/im/README.zh.md#known-limitations-and-deferred-work)明确同一 IM 存储单进程独占，同进程适配器停止后无法保持连接。没有跨进程排空、栅栏和持久回执的原生支持时，不恢复旧网关，也不把正常重连当成无损交接。
 - DSH 一次 `im_send_file` 只发送一个文件。Telegram 只能合并同一个原生发布中的同类相册，不合并独立的工具调用。
 - Telegram 和 Discord 的可再解析媒体引用绑定到机器人身份和凭据；企微机器人临时媒体在 DSH 已导入前仍受原连接及素材有效期限制。
 - 平台只在 DSH 产生真实回执后报告已确认。不要把预览、审批卡或平台请求 ID 当成最终送达。

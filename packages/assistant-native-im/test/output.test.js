@@ -275,14 +275,34 @@ test('只有原生认领回合的 DSH 交付物声明才随原入口终稿发布
     const h=host(),run=h.connect('a').begin();
     const bytes=Buffer.from('ready');
     h.services.workspaceFiles={
-      async scopeOf(sessionId){return {sessionId,workspaceRoot:'/work/a'};},
-      async stat(_scope,absolutePath){return {absolutePath,version:'v1',bytes:bytes.length};},
-      async readBytes(_scope,absolutePath){return {absolutePath,version:'v1',bytes:bytes.length,offset:0,data:bytes,eof:true};}
+      async scopeOf(sessionId){return {sessionId,roots:[{host:{kind:'local'},rootDir:'/work/a'}]};},
+      async stat(_scope,{path}){return {absolutePath:path,version:'v1',bytes:bytes.length};},
+      async readBytes(_scope,{path}){return {absolutePath:path,version:'v1',bytes:bytes.length,offset:0,data:bytes,eof:true};}
     };
     run.claim(kind);
     run.event('deliverables/presented',{callId:'present-1',files:[{path:'/work/a/notes.md'}]});
     await run.end('这里是结果');
     assert.equal(h.sent.length,kind==='im' ? 2 : 0);
     if (kind==='im') assert.equal(h.sent[1].text.children[0].attrs.name,'notes.md');
+  }
+});
+
+test('主机在声明后发生变化或多个主机都能匹配时，保留正文，不猜测附件来源',async()=>{
+  const local={host:{kind:'local'},rootDir:'/work/a'};
+  const remote={host:{kind:'exec-host',id:'remote'},rootDir:'/work/a'};
+  for (const initial of [[remote],[local,remote],[]]) {
+    const h=host(),run=h.connect('a').begin();
+    let roots=initial,stats=0;
+    h.services.workspaceFiles={
+      scopeOf:sessionId=>({sessionId,roots}),
+      stat(){stats++;}
+    };
+    run.claim();
+    run.event('deliverables/presented',{callId:'p',files:[{path:'/work/a/notes.md'}]});
+    roots=[local];
+    await run.end('完成');
+    assert.equal(stats,0);
+    assert.deepEqual(h.sent.map(item=>item.text),['完成']);
+    assert.ok(h.warnings.some(row=>row.includes('unavailable')));
   }
 });

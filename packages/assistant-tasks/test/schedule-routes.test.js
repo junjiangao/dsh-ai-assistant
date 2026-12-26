@@ -195,6 +195,59 @@ test('普通归档前保留实际工作区和挂载预设，CAS 转到 new_once�
   assert.equal(sent[1].options.session,parent.id);
 });
 
+test('强制归档和批量永久删除只停止对应待发结果，重启、调度变更都不重发',async t=>{
+  for(const batch of [false,true]) {
+    const {create,finish,services,events,target,ctx,native,sent,tasks,trigger,parent}=schedule(t);
+    create();
+    native.connectorReady=()=>false;
+    await finish();
+    const dir=join(services.assistantRuntime.dshHome,'assistant');
+    const result=()=>JSON.parse(readFileSync(join(dir,'schedule-results.json'),'utf8'))[0][1];
+    services.schedule.edit=()=>assert.fail('停止不应迁移任务');
+    events['workspace/session-stop']({sessionIds:['other']});
+    assert.equal(result().status,'waiting');
+    events['workspace/session-stop']({sessionIds:batch ? ['another',target] : [target]});
+    assert.equal(result().status,'review');
+    assert.equal(result().text,undefined);
+    native.connectorReady=()=>true;
+    events['schedule/changed']();
+    await tasks.stop();
+    const restored=installScheduleNotifications(ctx,dir);
+    await settled();
+    assert.match(restored.reviewIssues({sessionId:parent.id,trigger}).get('schedule-one'),/执行会话已停止/);
+    assert.equal(sent.length,0);
+    await restored.stop();
+  }
+});
+
+test('停止与历史核对并发时，已取得的旧快照不能恢复发送',async t=>{
+  const {create,finish,services,events,target,sent,record}=schedule(t);
+  create();
+  const pending=Promise.withResolvers();
+  services.schedule.history=()=>pending.promise;
+  await finish();
+  events['workspace/session-stop']({sessionIds:[target]});
+  pending.resolve({records:[record]});
+  await settled();
+  assert.equal(sent.length,0);
+});
+
+test('宿主只广播 schedule/changed 时，已移除的任务停止等待历史',async t=>{
+  const {create,finish,services,events,native,sent}=schedule(t);
+  create();
+  native.connectorReady=()=>false;
+  await finish();
+  services.schedule.history=()=>({code:'schedule_not_found'});
+  native.connectorReady=()=>true;
+  events['schedule/changed']();
+  await settled();
+  const path=join(services.assistantRuntime.dshHome,'assistant','schedule-results.json');
+  const [[,result]]=JSON.parse(readFileSync(path,'utf8'));
+  assert.equal(result.status,'review');
+  assert.match(result.reason,/调度已移除/);
+  assert.equal(sent.length,0);
+});
+
 test('归档遇到用户已修改的任务，不覆盖其目标、不宣称已迁移',async t=>{
   const {create,services,events,parent,sent,tasks,target}=schedule(t);
   create({kind:'session',sessionId:parent.id});

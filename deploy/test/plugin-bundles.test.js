@@ -98,6 +98,10 @@ test('RC 预检按 Profile 与实例覆盖顺序检查实际声明，不执行�
   assert.equal(readFileSync(patch, 'utf8'), retired);
   writeFileSync(overlay, "- id: agent-loop\n  config: { maxParallelToolCalls: 2 }\n");
   check();
+  writeFileSync(patch, "- id: im-session-commands\n  config: { passthrough: [model] }\n");
+  assert.throws(check, /passthrough.*assistant-model/u);
+  writeFileSync(overlay, "- id: im-session-commands\n  config: { passthrough: [think] }\n");
+  check();
   writeFileSync(overlay, "- id: environment-ssh-config\n  config: {}\n");
   writeFileSync(patch, "- id: assistant-runtime\n  config: { agents: {} }\n- id: environment\n  name: custom-plugin\n  config: !!js ctx.custom\n");
   assert.throws(check, /environment-ssh-config/u);
@@ -130,6 +134,29 @@ test('工作区锁文件覆盖拆包后的每个内部依赖声明',()=>{
      if(/^(file|link):/u.test(spec))assert.equal(entry.dependencies[name].version,'link:'+spec.replace(/^(file|link):/u,''));
    }
  }
+});
+
+test('alpha.2 只对明确停用的 PTC 配置提示迁移，保留默认值和其他插件配置',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'assistant-ptc-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const check=patch=>{
+    writeFileSync(join(dir,'cordis.patch.yml'),patch);
+    checkProfileRows(dir);
+  };
+  for (const setting of ['executionMode: per-call','scriptPersistence: true','replScoped: false']) {
+    assert.throws(()=>check('- id: ptc-runtime\n  config: {'+setting+'}'),/ptc-runtime\.config\./u);
+    assert.throws(()=>check('- id: ui-cua\n  config: {standaloneRunCode: {runtime: {'+setting+'}}}'),
+      /ui-cua\.config\.standaloneRunCode\.runtime\./u);
+  }
+  check(`- id: ptc-runtime
+  config: {executionMode: persistent-in-memory, scriptPersistence: false, replScoped: true}
+- id: ui-cua
+  disabled: true
+  config: {standaloneRunCode: {runtime: {executionMode: per-call}}}
+- name: custom
+  config: {executionMode: per-call}
+- name: '@deepseek-ai/dsh-ptc-runtime-node'
+  config: {replScoped: !!js ctx.method()}`);
 });
 
 test('0.4 预检识别旧预设和辅助模型配置，保留禁用行', t => {

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { allowsImPassthrough } from '@junjiangao/assistant-runtime/im-admin';
+import { registryCommandName } from './command-names.js';
 
 const size = 8;
 /** @typedef {'model'|'think'|'resume'} Name */
@@ -29,7 +30,7 @@ export function installPickers(ctx,commandTrigger,current,execute) {
   /** @param {Offer} offer @param {any} content @param {string} operationId */
   async function publish({id,message,name},content,operationId) {
     if (signal.aborted || !ctx.get('assistantNativeIm')?.canNotify(id,message) ||
-        !allowsImPassthrough(ctx,message,name)) return;
+        !allowsImPassthrough(ctx,message,registryCommandName(name))) return;
     return await ctx.im.send(message.chat.key,content,{session:id,
       quote:message.key,operationId:'assistant-picker:'+operationId,signal});
   }
@@ -101,7 +102,7 @@ export function installPickers(ctx,commandTrigger,current,execute) {
         const live = current(message);
         return !signal.aborted && expires > Date.now() && live?.sessionId === id && live.key === lane &&
           live.generation === generation && live.meta.scopeKey === scopeKey && live.meta.focus === focus &&
-          ctx.get('assistantNativeIm')?.canNotify(id,message) && allowsImPassthrough(ctx,message,name);
+          ctx.get('assistantNativeIm')?.canNotify(id,message) && allowsImPassthrough(ctx,message,registryCommandName(name));
       };
       const items = values.filter(item=>typeof item==='string' && item && !/\s/u.test(item));
       await show({id,message,name,items,expires,valid,expected},0,'start:'+key);

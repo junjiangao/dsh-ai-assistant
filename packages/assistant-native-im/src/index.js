@@ -144,7 +144,7 @@ function sameOrigin(first,next) {
  * @param {(input:Parameters<ReturnType<typeof installImDeliveryStatus>>[0])=>ReturnType<ReturnType<typeof installImDeliveryStatus>>} publish
  * @param {ReturnType<typeof installGoalOrigin>} findGoal */
 function observeTurns(ctx,publish,findGoal) {
-  /** @typedef {{turn:number, preview?:{turn:number,cancel:()=>void}, origin?:any, current?:any, events:any[], incomplete?:boolean, mixed?:boolean, goalClaim?:{id:string,source:any,origin:any}, publications:ReturnType<typeof observePublications>, files:Set<string>, text?:string, reason?:string}} Turn */
+  /** @typedef {{turn:number, preview?:{turn:number,cancel:()=>void}, origin?:any, current?:any, events:any[], incomplete?:boolean, mixed?:boolean, goalClaim?:{id:string,source:any,origin:any}, publications:ReturnType<typeof observePublications>, files:import('./presented-files.js').PresentedFiles, text?:string, reason?:string}} Turn */
   /** @type {Map<string,Turn>} */
   const active = new Map();
   /** @type {Map<string,Turn>} */
@@ -224,7 +224,7 @@ function observeTurns(ctx,publish,findGoal) {
       const trigger = ctx.im.sessions.trigger(session.id);
       // RC1 opens the renderer before inbox.claim. Its targetOf falls back
       // to a writable home when restarting with no in-memory trigger.
-      const state = {turn:data.turn,publications:observePublications(),files:new Set(),events:[{type,data:{turn:data.turn}}]};
+      const state = {turn:data.turn,publications:observePublications(),files:new Map(),events:[{type,data:{turn:data.turn}}]};
       active.set(session.id, state);
       if (record.output === OUTPUT && record.chat && (!trigger || record.chat === trigger.chat.key)) turns.set(key,state);
       return;
@@ -233,7 +233,7 @@ function observeTurns(ctx,publish,findGoal) {
     const state = turns.get(key);
     if (!state) return;
     state.publications.observe(type,data);
-    if(type==='deliverables/presented') collectPresented(data,state.files);
+    if(type==='deliverables/presented') collectPresented(ctx,session.id,data,state.files);
     if (type === 'assistant/message') state.text = data.interrupted ? '' : visibleText(data.message.content);
     if (type === 'turn/end') {
       state.reason = data.reason.kind;
@@ -334,7 +334,8 @@ function observeTurns(ctx,publish,findGoal) {
             const terminal = state.reason === 'completed' ? ((!state.incomplete && renderTurn(state.events,policy)) || state.text) : state.reason && stopNotice(state.reason);
             const text=outcomePolicy.send==='suppress' ? '' : outcomePolicy.send==='notice' ? outcomePolicy.notice ?? '' :
               [terminal,outcomePolicy.notice].filter(Boolean).join('\n\n');
-            const files=state.reason==='completed' && outcomePolicy.send!=='notice' && !state.publications.attemptedFile() ? [...state.files] : [];
+            const files=state.reason==='completed' && outcomePolicy.send!=='notice' && !state.publications.attemptedFile()
+              ? await Promise.all(state.files.values()) : [];
             if (!text?.trim() && !files.length) return await renderer?.cancel?.(trigger,previewTurn,id);
             const preview=outcomePolicy.send==='notice' || !text?.trim() ? (await renderer?.cancel?.(trigger,previewTurn,id), undefined)
               : await renderer?.finish?.(trigger,previewTurn,id);

@@ -29,19 +29,19 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 fn compatibility_evidence_must_match_both_dsh_versions() {
     let evidence = json!({
         "fromDsh": "0.3.0-rc.4",
-        "toDsh": "0.4.0-alpha.1",
+        "toDsh": "0.4.0-alpha.2",
         "workspaceRegistry": "reversible"
     });
     assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.1"
+        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.2"
     ).is_ok());
     assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.3"), "0.4.0-alpha.1"
+        Some(&evidence), Some("0.3.0-rc.3"), "0.4.0-alpha.2"
     ).is_err());
     assert!(validate_compatibility_evidence(
-        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.2"
+        Some(&evidence), Some("0.3.0-rc.4"), "0.4.0-alpha.1"
     ).is_err());
-    assert!(validate_compatibility_evidence(Some(&evidence), None, "0.4.0-alpha.1").is_err());
+    assert!(validate_compatibility_evidence(Some(&evidence), None, "0.4.0-alpha.2").is_err());
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -678,7 +678,7 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
     let home = root.join("home");
     let repo = root.join("remote");
     fs::create_dir_all(&home).unwrap();
-    let version = "0.4.0-alpha.1";
+    let version = "0.4.0-alpha.2";
     let node = create_fake_node(&root, "147");
     let pnpm = create_fake_pnpm(&root);
     let (rt, _) = seed_verified_runtime(&home, version, &node, &pnpm, "147");
@@ -863,9 +863,9 @@ fn repo_repair_only_replaces_managed_links_and_recovers_after_commit() {
     fs::create_dir_all(&home).unwrap();
     let node = create_fake_node(&root, "147");
     let pnpm = create_fake_pnpm(&root);
-    let (rt, _) = seed_verified_runtime(&home, "0.4.0-alpha.1", &node, &pnpm, "147");
+    let (rt, _) = seed_verified_runtime(&home, "0.4.0-alpha.2", &node, &pnpm, "147");
     let (gen, _) =
-        seed_active_generation(&home, &rt, "0.4.0-alpha.1", &node, &pnpm, "147", "current");
+        seed_active_generation(&home, &rt, "0.4.0-alpha.2", &node, &pnpm, "147", "current");
     let link = home.join("repo");
     let old = home.join("assistant-releases/previous/repo");
     fs::create_dir_all(old.join("deploy/bin")).unwrap();
@@ -903,7 +903,7 @@ fn offline_native_legacy_adoption_preserves_data_and_extras() {
     let home = root.join("home");
     let src = root.join("legacy");
     let profile = profile_dir(&home);
-    let version = "0.4.0-alpha.1";
+    let version = "0.4.0-alpha.2";
     fs::create_dir_all(&home).unwrap();
     let node = create_fake_node(&root, "147");
     let pnpm = create_fake_pnpm(&root);
@@ -1022,7 +1022,7 @@ fn running_upgrade_and_doctor_failure_restore_service() {
         return;
     }
     fs::create_dir_all(&home).unwrap();
-    let version = "0.4.0-alpha.1";
+    let version = "0.4.0-alpha.2";
     let node = create_fake_node(&root, "147");
     let pnpm = create_fake_pnpm(&root);
     let (rt, entry) = seed_verified_runtime(&home, version, &node, &pnpm, "147");
@@ -1031,7 +1031,7 @@ fn running_upgrade_and_doctor_failure_restore_service() {
     fs::write(root.join("cli"), cli.as_os_str().as_encoded_bytes()).unwrap();
     fs::write(&entry,r#"#!/bin/sh
 echo 202 > "$DSH_HOME/run/host.pid"
-echo "{\"ts\":$(date +%s%3N),\"pid\":202,\"runtime\":{\"generationId\":\"$DSH_ASSISTANT_GENERATION_ID\",\"runtimeId\":\"$DSH_ASSISTANT_RUNTIME_ID\",\"dshVersion\":\"0.4.0-alpha.1\",\"dshEntry\":\"$0\",\"plugins\":[{\"name\":\"assistant-startup\",\"status\":\"loaded\"}]}}" > "$DSH_HOME/run/heartbeat.json"
+echo "{\"ts\":$(date +%s%3N),\"pid\":202,\"runtime\":{\"generationId\":\"$DSH_ASSISTANT_GENERATION_ID\",\"runtimeId\":\"$DSH_ASSISTANT_RUNTIME_ID\",\"dshVersion\":\"0.4.0-alpha.2\",\"dshEntry\":\"$0\",\"plugins\":[{\"name\":\"assistant-startup\",\"status\":\"loaded\"}]}}" > "$DSH_HOME/run/heartbeat.json"
 "#).unwrap();
     fs::write(home.join("run/host.pid"), "101").unwrap();
     let ctl = root.join("systemctl");
@@ -1132,7 +1132,7 @@ fn first_install_and_managed_restore_bind_the_new_home() {
         return;
     };
     let root = PathBuf::from(dir);
-    let version = "0.4.0-alpha.1";
+    let version = "0.4.0-alpha.2";
     let node = create_fake_node(&root, "147");
     let pnpm = create_fake_pnpm(&root);
     symlink(&node, root.join("node")).unwrap();

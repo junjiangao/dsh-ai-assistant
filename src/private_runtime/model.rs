@@ -391,6 +391,26 @@ mod tests {
     }
 
     #[test]
+    fn alpha2_requires_delivery_evidence_even_with_the_same_store_versions() {
+        let from = Some("0.4.0-alpha.1");
+        let to = "0.4.0-alpha.2";
+        let mut domains = json!({});
+        for &domain in REQUIRED_DATA_DOMAINS {
+            if domain != "assistantDeliveryState" {
+                domains[domain] = json!("bidirectional");
+            }
+        }
+        let missing = evaluate_compatibility(from, to, Some(&domains));
+        assert_eq!(missing["allowsActivation"], false);
+        // 新回执固定原执行主机。旧代码直接读取新版回执会忽略主机信息。
+        domains["assistantDeliveryState"] = json!("irreversible");
+        let assessed = evaluate_compatibility(from, to, Some(&domains));
+        assert_eq!(assessed["allowsActivation"], true);
+        assert_eq!(assessed["allowsAutomaticRollbackAfterDataTouch"], false);
+        assert_eq!(assessed["class"], "irreversible");
+    }
+
+    #[test]
     fn dsh_04_domains_require_explicit_rollback_evidence() {
         let incomplete = json!({
             "profileRewrite": "bidirectional",

@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { imDeliveryScope as scopeKey, legacyDeliveryScope } from '@junjiangao/assistant-runtime/im-origin';
 import { describeRole } from '@junjiangao/assistant-runtime/role-types';
 import { readSessionMetadata } from '@junjiangao/assistant-runtime/session-metadata';
 import { createSessionModel } from '@junjiangao/assistant-runtime/session-model';
 import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace';
 import { ImError } from '@deepseek-ai/dsh-im';
 import { installPickers } from './pickers.js';
+import { registryCommandName } from './command-names.js';
 
 export const OWNER = 'assistant-native-im';
 // RC1 tools.ts:112–209,344–363: an omitted binding.thread means *any*
@@ -23,7 +25,8 @@ function restrictReaders(message,restriction) {
   return {...restriction,deny:[...new Set([...(restriction?.deny ?? []),...readTools])]};
 }
 
-const aliases = new Map([['new','assistant-new'], ['clear','assistant-new'], ['stop','assistant-stop']]);
+const aliases = new Map([['new','assistant-new'], ['clear','assistant-new'], ['stop','assistant-stop'],
+  ['model',registryCommandName('model')]]);
 /** @param {string} text */
 const success = text => ({kind:'success', text});
 /** @param {string} text */
@@ -60,13 +63,6 @@ export function matches(record, message) {
   return sameChat(record,message);
 }
 
-/** Stable across a new session, not across topic transfer, role or workspace change.
- * @param {any} message @param {string} roleId @param {string} cwd */
-function scopeKey(message,roleId,cwd) {
-  return digest([message.chat.source,message.chat.bot,message.sender.id,message.chat.key,message.chat.ref.parent?.id,
-    message.chat.ref.rootMessageId,roleId,cwd]);
-}
-
 /**
  * 只用于定时任务的旧来源转换。用候选会话的角色和目录重算旧作用域，
  * 同时核对宿主聊天表及当前作用域。调用者还须核对写权限和候选唯一性。
@@ -95,7 +91,7 @@ export function scheduleOriginCandidates(ctx,home) {
     const role=row.meta?.roleId,cwd=row.composition?.cwd;
     if (!role || !cwd || !matches(row,message)) continue;
     const current=scopeKey(message,role,cwd);
-    const prior=digest([old.source,old.bot,sender.id,old.key,thread?.id,role,cwd]);
+    const prior=legacyDeliveryScope(trigger,role,cwd);
     if (row.meta.scopeKey!==current || (scope!==prior && (thread || scope!==current))) continue;
     candidates.push({sessionId:row.sessionId,message});
   }
@@ -188,12 +184,13 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
   const offer = installPickers(ctx,commandTrigger,message=>lane(message)[0],async (choice,agent,value,signal)=>{
     const {name,id,valid,message} = choice;
     const registry = ctx.get('commands');
-    if (!registry.list(agent).some((/** @type {any} */ item)=>item.name === name))
+    const registered = registryCommandName(name);
+    if (!registry.list(agent).some((/** @type {any} */ item)=>item.name === registered))
       return '命令当前不可用，请重新查询。';
     const rawInput = ' '+value;
     const frame = {id,open:true,valid,message:{...message,command:{name,rawInput,picker:true}}};
     try {
-      const result = await commands.run(frame,()=>registry.execute(agent,'/'+name+rawInput,[],signal));
+      const result = await commands.run(frame,()=>registry.execute(agent,'/'+registered+rawInput,[],signal));
       return result?.result.text ?? '命令未获确认，请核对原会话。';
     } finally { frame.open = false; }
   });

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { installImDeliveryStatus } from '../src/delivery-status.js';
+import { collectPresented } from '../src/presented-files.js';
 import { splitMarkdown } from '../../channel-telegram/src/markdown.js';
 
 const trigger = {key:'telegram:42|1:8',chat:{source:'source-a',bot:'telegram:42',key:'telegram:42|1#9',ref:{id:'9',type:'thread'},parent:'telegram:42|1'},
@@ -110,15 +111,16 @@ test('已声明的工作区交付物沿原生 IM 独立发送；失败后不读�
   const path='/work/project/notes.md';
   const stat=content=>({absolutePath:path,version:'same-version',bytes:Buffer.byteLength(content)});
   const workspace=content=>({
-    async scopeOf(sessionId){return {sessionId,workspaceRoot:'/work/project'};},
-    async stat(scope,file){assert.equal(scope.sessionId,input.sessionId);assert.equal(file,path);return stat(content);},
+    async scopeOf(sessionId){return {sessionId,roots:[{host:{kind:'local'},rootDir:'/work/project'}]};},
+    async stat(scope,file){assert.equal(scope.sessionId,input.sessionId);assert.deepEqual(file,{path});return stat(content);},
     async readBytes(scope,file,{range}){
+      assert.deepEqual(file,{path});
       assert.deepEqual(range,{offset:0,length:Buffer.byteLength(content)});
       return {...stat(content),offset:0,data:Buffer.from(content),eof:true};
     }
   });
   const f=fixture(home,['confirmed','failed'],{workspace:workspace('original')});
-  assert.equal(await f.publish({...input,files:[path]}),'partial');
+  assert.equal(await f.publish({...input,files:[{path,hostId:null}]}),'partial');
   assert.equal(f.sends.length,2);
   assert.equal(f.sends[1].text.children[0].attrs.name,'notes.md');
   assert.equal(f.sends[1].chat,trigger.chat.key);
@@ -130,17 +132,113 @@ test('已声明的工作区交付物沿原生 IM 独立发送；失败后不读�
   assert.match(next.replies.at(-1),/附件内容已变化/u);
 });
 
+test('正文先失败也持久化远端主机，重启后只用原坐标分块续发',async t=>{
+  const home=instance(t),path='D:\\work\\report.pdf',hostId='build';
+  const roots=[{host:{kind:'exec-host',id:hostId},rootDir:'D:\\work'}];
+  const size=1024*1024+17,info={absolutePath:path,version:'v1',bytes:size},calls=[];
+  const workspace={
+    scopeOf:sessionId=>({sessionId,roots}),
+    stat(scope,location){calls.push([scope.sessionId,location]);return info;},
+    readBytes(scope,location,{range:{offset,length}}) {
+      calls.push([scope.sessionId,location,offset,length]);
+      return {...info,offset,data:Buffer.alloc(length),eof:offset+length===size};
+    }
+  };
+  const declared=new Map();
+  collectPresented({get:()=>workspace},input.sessionId,{callId:'p',files:[{path},{path}]},declared);
+  const files=await Promise.all(declared.values());
+  assert.deepEqual(files,[{path,hostId}]);
+  const f=fixture(home,['failed'],{workspace});
+  assert.equal(await f.publish({...input,files}),'failed');
+  assert.deepEqual(calls,[]);
+  const [saved]=JSON.parse(readFileSync(join(home,'run/native-im-final-receipts.json'),'utf8'));
+  assert.deepEqual(saved.parts[1].artifact,{path,hostId});
+  const retry=fixture(home,['confirmed','confirmed'],{workspace});
+  await retry.command('retry');
+  assert.deepEqual(calls,[[input.sessionId,{path,hostId}],
+    [input.sessionId,{path,hostId},0,1024*1024],[input.sessionId,{path,hostId},1024*1024,17]]);
+  assert.equal(retry.sends[1].text.children[0].attrs.name,'report.pdf');
+});
+
+test('远端附件明确失败后，重启只补发原主机相同内容，保留已确认正文',async t=>{
+  const home=instance(t),rootDir=String.raw`\\share\docs\work`,path=rootDir+'\\notes.md',hostId='worker';
+  const data=Buffer.from('same bytes'),info={absolutePath:path,version:'v1',bytes:data.length};
+  const roots=[{host:{kind:'exec-host',id:hostId},rootDir}];
+  const calls=[];
+  const workspace={
+    scopeOf:sessionId=>({sessionId,roots}),
+    stat(_scope,location){calls.push(location);return info;},
+    readBytes(_scope,location){calls.push(location);return {...info,offset:0,data,eof:true};}
+  };
+  const declared=new Map();
+  collectPresented({get:()=>workspace},input.sessionId,{callId:'p',files:[{path}]},declared);
+  const first=fixture(home,['confirmed','failed'],{workspace});
+  assert.equal(await first.publish({...input,files:await Promise.all(declared.values())}),'partial');
+  const retry=fixture(home,['confirmed'],{workspace});
+  await retry.command('retry');
+  assert.deepEqual(calls,Array(4).fill({path,hostId}));
+  assert.equal(retry.sends.length,1);
+  assert.equal(retry.sends[0].text.children[0].attrs.src,first.sends[1].text.children[0].attrs.src);
+  assert.notEqual(retry.sends[0].options.operationId,first.sends[1].options.operationId);
+});
+
+test('读取分块时版本、位置、长度或结束标记不一致，禁止上传拼接结果',async t=>{
+  const path='/work/a',bytes=1024*1024+1,info={absolutePath:path,version:'v1',bytes};
+  for (const change of [{version:'v2'},{absolutePath:'/work/b'},{offset:0},{data:Buffer.alloc(0)},{eof:false}]) {
+    const workspace={
+      scopeOf:sessionId=>({sessionId,roots:[{host:{kind:'local'},rootDir:'/work'}]}),
+      stat:()=>info,
+      readBytes(_scope,_location,{range:{offset,length}}) {
+        return {...info,offset,data:Buffer.alloc(length),eof:offset+length===bytes,...(offset ? change : {})};
+      }
+    };
+    const f=fixture(instance(t),[],{workspace});
+    assert.equal(await f.publish({...input,files:[{path,hostId:null}]}),'unavailable');
+    assert.equal(f.sends.length,1);
+    await f.command('status');
+    assert.match(f.replies.at(-1),/附件读取结果不一致/u);
+  }
+});
+
+test('最多登记十六个不同的附件，同一声明只解析一次授权范围',async()=>{
+  let count=0;
+  const scopeOf=sessionId=>{count++;return {sessionId,roots:[{host:{kind:'local'},rootDir:'/work'}]};};
+  const files=Array.from({length:18},(_,i)=>({path:'/work/'+i}));
+  const declared=new Map();
+  collectPresented({get:()=>({scopeOf})},input.sessionId,{callId:'p',files:[files[0],...files]},declared);
+  assert.deepEqual(await Promise.all(declared.values()),files.slice(0,16).map(file=>({...file,hostId:null})));
+  assert.equal(count,1);
+});
+
+test('旧回执缺少主机，或原主机不再授权时，不改从同路径的本机读取',async t=>{
+  for(const artifact of [{path:'/work/report'},{path:'/work/report',hostId:'remote'}]) {
+    const home=instance(t);
+    const first=fixture(home,['failed']);
+    await first.publish({...input,files:[artifact]});
+    let stats=0;
+    const workspace={
+      scopeOf:sessionId=>({sessionId,roots:[{host:{kind:'local'},rootDir:'/work'}]}),
+      stat(){stats++;}
+    };
+    const next=fixture(home,['confirmed'],{workspace});
+    await next.command('retry');
+    assert.equal(stats,0);
+    assert.equal(next.sends.length,1);
+    assert.match(next.replies.at(-1),/原执行主机/u);
+  }
+});
+
 test('超限附件不读取或上传，重启后仍可查看原因和处理建议',async t=>{
   const home=instance(t);
   const path='/work/private/report.zip';
   let reads=0;
   const workspace={
-    scopeOf:sessionId=>({sessionId,workspaceRoot:'/work'}),
+    scopeOf:sessionId=>({sessionId,roots:[{host:{kind:'local'},rootDir:'/work'}]}),
     stat:()=>({absolutePath:path,version:'v1',bytes:10*1024*1024+1}),
     readBytes(){reads++;}
   };
   const f=fixture(home,[],{workspace});
-  assert.equal(await f.publish({...input,files:[path]}),'unavailable');
+  assert.equal(await f.publish({...input,files:[{path,hostId:null}]}),'unavailable');
   assert.equal(reads,0);
   assert.equal(f.sends.length,1);
   const next=fixture(home,[]);

@@ -24,7 +24,7 @@ const [entry,im,cli,pnpm,store,cache]=process.argv.slice(2).map(p=>realpathSync(
 const root=realpathSync(join(import.meta.dirname,'../../..'));
 assert.equal(process.platform,'linux');
 assert.ok(!/^\/(?:tmp|var\/tmp|run\/user)\//u.test(root),'use a persistent path as required by install.sh');
-const pin='0.4.0-alpha.1', version='v0.0.1';
+const pin='0.4.0-alpha.2', version='v0.0.1';
 const core='@junjiangao/assistant-core-bundle', full='@junjiangao/assistant-bundle', official='@deepseek-ai/dsh-im-bundle';
 const base='@deepseek-ai/dsh-base', web='@deepseek-ai/dsh-web-app';
 for (const [name,path] of [['@deepseek-ai/dsh',join(dirname(entry),'../package.json')],[official,join(im,'package.json')],
@@ -131,12 +131,16 @@ esac`);
   assert.deepEqual([state.installMode,state.channel,state.currentCommit,state.currentVersion,state.currentSha256],
     ['cli','stable',commit,version,tarball.sha256]);
   assert.ok(!existsSync(join(repo,'.git')));
+  for (const name of ['check-profile-bundles.mjs','migrate-im-sessions.mjs','migrate-rc4-snapshot.mjs']) {
+    assert.equal(sha(join(repo,'deploy',name)),sha(join(source,'deploy',name)),name);
+  }
   assert.ok(existsSync(join(profile,'cordis.patch.yml')) && existsSync(join(profile,'pnpm-workspace.yaml')));
   const pkg=json(join(profile,'package.json'));
   assert.deepEqual(pkg.dsh.profile.bundles,[base,web,official,core,full]);
   assert.deepEqual(pkg.dependencies,{[official]:pin,[core]:'file:'+join(repo,'packages/assistant-core-bundle'),
     [full]:'file:'+join(repo,'packages/assistant-bundle')});
   if(pnpm) {
+    run(process.execPath,join(repo,'deploy/check-profile-bundles.mjs'),entry,pin,profile,tmp);
     const proof=measureManagedProfile(home,repo);
     assert.deepEqual([proof.dsh,proof.flavor],[pin,'full']);
     assert.equal(bundleFreshness({home,repoRoot:repo}).state,'fresh');
@@ -152,7 +156,7 @@ esac`);
     assert.equal(matched,8);
   }
   const units=join(env.XDG_CONFIG_HOME,'systemd/user'), unit=read(join(units,'dsh-assistant.service')).split('\n');
-  assert.deepEqual(unit.filter(row=>row.startsWith('ExecStart=')),['ExecStart='+dsh+' --profile assistant']);
+  assert.deepEqual(unit.filter(row=>row.startsWith('ExecStart=')),['ExecStart="'+assistant+'" run --home "'+home+'"']);
   for (const line of ['ExecStartPre='+repo+'/deploy/bin/identity-snapshot.sh','WorkingDirectory='+home+'/workspace',
     'Environment=DSH_HOME='+home,'Environment=ASSISTANT_HOME='+home,'Restart=on-failure']) assert.ok(unit.includes(line),line);
   assert.match(read(join(units,'dsh-assistant.service.d/50-upgrade-gate.conf')),/__upgrade-admit/u);
@@ -162,6 +166,8 @@ esac`);
   for (const id of ['im','im-connector','assistant-native-im','channel-telegram','channel-wecom','channel-discord',
     'im-connector-lark','im-connector-qq','session-persistence-jsonl']) unique(id);
   assert.equal(unique('storage-domain').config.backend,'json');
+  assert.equal(unique('session-search-sqlite').config.warmup,true);
+  assert.equal(unique('workspace-files').name,'@deepseek-ai/dsh-api-workspace-files');
   assert.equal(unique('session-query-sqlite').config.openAt,'first-search');
   assert.match(unique('session-query-sqlite').config.path.__jsExpr,/\/storages\/session-query\.sqlite/u);
   assert.doesNotMatch(dump,/^\s*startHeldForHandover:/mu);
@@ -188,7 +194,7 @@ esac`);
     assert.ok(!existsSync(join(home,'run',file)),file);
   }
   console.log('PASS: local release '+commit+' / '+tarball.sha256+'; stock DSH '+pin+
-    ' config only, rendered direct service, maintenance preflight, online refused. '+
+    ' config only, rendered managed service, maintenance preflight, online refused. '+
     (pnpm ? 'Real offline Profile dependencies, 8 actual installed files match the release.' : 'Mock Profile materialization.')+
     ' Mock curl and systemctl.');
 } finally {

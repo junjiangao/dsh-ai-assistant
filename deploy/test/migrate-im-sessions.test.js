@@ -1,9 +1,34 @@
 import {test} from 'node:test';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync,statSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {migrateImSessions} from '../migrate-im-sessions.mjs';
+
+test('有角色的私聊仅在旧作用域匹配时转换投递键，保留原会话',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'assistant-direct-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const out=join(dir,'candidate.json');
+  const write=(name,tables)=>writeFileSync(join(dir,name+'.json'),JSON.stringify({unit:{name,version:1},tables}));
+  const chat={key:'bot|room',source:'src',bot:'bot',ref:{id:'room',type:'direct'}};
+  write('im_messages',{chats:{[chat.key]:chat}});
+  const hash=fields=>createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+  const meta={bot:'bot',source:'src',chatId:'room',chatType:'direct',senderId:'me',roleId:'work',scopeKey:'stale'};
+  const sessions={a:{owner:'assistant-native-im',key:'a',sessionId:'session',generation:0,createdAt:1,
+    lastActiveAt:1,meta,bindings:[{chat:chat.key,home:true,writable:true}],
+    composition:{agentPreset:'standard',cwd:'/work',provider:'p',model:'m'}}};
+  write('im_sessions',{sessions});
+  assert.throws(()=>migrateImSessions(dir,out),/旧会话作用域/);
+  assert.equal(existsSync(out),false);
+  meta.scopeKey=hash(['src','bot','me',chat.key,null,'work','/work']);
+  write('im_sessions',{sessions});
+  migrateImSessions(dir,out);
+  const row=JSON.parse(readFileSync(out,'utf8')).tables.sessions.a;
+  assert.equal(row.sessionId,'session');
+  assert.equal(row.meta.scopeVersion,2);
+  assert.equal(row.meta.scopeKey,hash(['src','bot','me',chat.key,null,null,'work','/work']));
+});
 
 test('离线转换只创建新文件，保留停机快照及非活动会话，拒绝无法确认的路由',t=>{
   const dir=mkdtempSync(join(tmpdir(),'assistant-v2-'));

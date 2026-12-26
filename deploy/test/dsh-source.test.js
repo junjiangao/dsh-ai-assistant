@@ -6,6 +6,7 @@ import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {normalizeProfileBundles} from '../profile-bundles.mjs';
 import {checkNativeBundle} from '../profile-preflight.mjs';
+import {checkProfileBundles} from '../check-profile-bundles.mjs';
 
 const root=resolve(import.meta.dirname,'../..');
 const source=process.env.DSH_SOURCE_DIR;
@@ -41,6 +42,15 @@ test('通过已构建的 DSH 组合 core / full 的最终 Profile 行', {skip:!s
       assert.equal(runInNewContext(gate,{process:{argv:['dsh',arg],env:{}}}),arg!=='--profile');
     }
     assert.equal(get('session-log-deepseek').config.enabled,false);
+    assert.equal(get('workspace-files').name,'@deepseek-ai/dsh-api-workspace-files');
+    assert.equal(get('ui-model-selection').name,'@deepseek-ai/dsh-client-ui-model-selection');
+    const pass=get('im-session-commands').config.passthrough;
+    assert.ok(pass.includes('assistant-model') && !pass.includes('model'));
+    assert.equal(get('session-search-sqlite').config.warmup,true);
+    assert.equal(get('session-query-sqlite').config.openAt,'first-search');
+    for (const [service,client] of [['client-commands','ui-commands'],['input-trigger','ui-input-trigger']]) {
+      assert.ok(rows.indexOf(get(service))<rows.indexOf(get(client)));
+    }
     assert.equal(get('auxiliary-model-session-title').config.model,'primary');
     assert.equal(get('tool-session-control').disabled,true);
     const plugins=get('preset-standard').config.plugins;
@@ -51,6 +61,65 @@ test('通过已构建的 DSH 组合 core / full 的最终 Profile 行', {skip:!s
       assert.deepEqual(get(id).disabled,flavor==='core'?true:get('assistant-native-im').disabled);
     }
   }
+});
+
+test('预检使用目标宿主的版本判断并报告被跳过的额外 Bundle，不改写清单', {skip:!source},async t=>{
+  const {mkdtempSync,mkdirSync,writeFileSync,rmSync,readdirSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const dir=mkdtempSync(join(tmpdir(),'assistant-bundles-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const entry=resolve(source,'apps/cli/package.json');
+  const version=JSON.parse(read(entry)).version;
+  const pkg=join(dir,'node_modules/test-provider');
+  mkdirSync(pkg,{recursive:true});
+  const bundles=['@deepseek-ai/dsh-base','test-provider'];
+  const manifest=JSON.stringify({name:'assistant',dsh:{profile:{bundles}}});
+  writeFileSync(join(dir,'package.json'),manifest);
+  writeFileSync(join(pkg,'cordis.patch.yml'),'[]\n');
+  const provider=range=>writeFileSync(join(pkg,'package.json'),JSON.stringify({
+    name:'test-provider',version:'1.0.0',engines:{dsh:range},dsh:{bundle:{patch:'./cordis.patch.yml'}}
+  }));
+  provider('<0.3.0');
+  await assert.rejects(checkProfileBundles(entry,version,dir,dir),/跳过.*test-provider/u);
+  provider(version);
+  assert.deepEqual(await checkProfileBundles(entry,version,dir,dir),bundles);
+  assert.equal(read(join(dir,'package.json')),manifest);
+  assert.deepEqual(readdirSync(dir).sort(),['node_modules','package.json']);
+  const home=join(dir,'instance');
+  mkdirSync(home);
+  const patch=join(home,'cordis.patch.yml');
+  const previous='- id: im-session-commands\n  config: {passthrough: [model, think]}\n';
+  writeFileSync(patch,previous);
+  await assert.rejects(checkProfileBundles(entry,version,dir,dir,home),/passthrough.*assistant-model/u);
+  assert.equal(read(patch),previous);
+  writeFileSync(patch,previous.replace('model','assistant-model'));
+  assert.deepEqual(await checkProfileBundles(entry,version,dir,dir,home),bundles);
+});
+
+test('宿主 WorkspaceFiles 在原会话授权范围读取呈交文件', {skip:!source},async t=>{
+  const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {collectPresented,preparePresented}=await import('../../packages/assistant-native-im/src/presented-files.js');
+  const {Context}=await import(resolve(source,'vendor/cordis/lib/index.js'));
+  const {LocalFileSystem}=await import(resolve(source,'packages/fs/fs-local/lib/index.js'));
+  const {WorkspaceFiles}=await import(resolve(source,'packages/api/workspace-files/lib/index.js'));
+  const workspaceRoot=mkdtempSync(join(tmpdir(),'assistant-present-'));
+  const ctx=new Context();
+  t.after(async()=>{await ctx.fiber.dispose();rmSync(workspaceRoot,{recursive:true,force:true});});
+  await ctx.plugin(LocalFileSystem,{cwd:workspaceRoot});
+  ctx.provide('sandboxPolicy',{workspaceRoot,resolve:()=>({workspaceRoot,mode:'workspace-write'})});
+  ctx.provide('sessions',{get:id=>id==='original'?{id,seq:1}:undefined});
+  ctx.provide('workingDirectory',{host:()=>undefined});
+  new WorkspaceFiles(ctx,new WorkspaceFiles.Config());
+  const path=join(workspaceRoot,'成果.txt'),files=new Map();
+  writeFileSync(path,'离线验证');
+  collectPresented(ctx,'original',{callId:'present',files:[{path}]},files);
+  const artifact=await files.get(path);
+  assert.deepEqual(artifact,{path,hostId:null});
+  const prepared=await preparePresented(ctx,'original',artifact);
+  const {src,name}=prepared.content.children[0].attrs;
+  assert.equal(name,'成果.txt');
+  assert.equal(Buffer.from(src.split(',')[1],'base64').toString(),'离线验证');
 });
 
 test('停机快照经 DSH JSON 后端重开，原目录保留旧格式', {skip:!source},async t=>{

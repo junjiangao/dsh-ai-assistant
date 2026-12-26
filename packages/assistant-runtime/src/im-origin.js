@@ -1,4 +1,19 @@
+import { createHash } from 'node:crypto';
 import { canonicalWorkspacePath } from './workspace.js';
+
+/** 终稿和调度共用原始工作区路径，区别于记忆库使用的规范路径。
+ * @param {any} message @param {string} roleId @param {string} cwd */
+export function imDeliveryScope({chat,sender},roleId,cwd) {
+  return createHash('sha256').update(JSON.stringify([chat.source,chat.bot,sender.id,chat.key,
+    chat.ref.parent?.id,chat.ref.rootMessageId,roleId,cwd])).digest('hex');
+}
+
+/** 只用于核对旧入口，不能生成新投递。
+ * @param {any} message @param {string} roleId @param {string} cwd */
+export function legacyDeliveryScope({chat,sender,thread},roleId,cwd) {
+  return createHash('sha256').update(JSON.stringify([chat.source,chat.bot,sender.id,chat.key,
+    thread?.id,roleId,cwd])).digest('hex');
+}
 
 /** Build the stable identity of one admitted IM message for task and memory scope.
  * @param {{chat:{key:string,source:string,bot:string,ref:{type?:string},parent?:string,rootMessage?:string},senderId:string,roleId:string,cwd:string}} input

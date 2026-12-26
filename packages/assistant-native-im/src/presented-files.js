@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { basename, extname, isAbsolute, relative, sep } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { h } from '@deepseek-ai/cordis-plugin-im-core';
 
-const MAX_BYTES=10*1024*1024; // Same default bound as DSH rc.1 IM send.
+const MAX_BYTES=10*1024*1024;
 const MAX_FILES=16;
 /** @type {Map<string, ['img'|'audio'|'video',string]>} */
 const types=new Map([
@@ -12,24 +12,55 @@ const types=new Map([
   ['.webm',['video','video/webm']]
 ]);
 
-/** @param {unknown} path @returns {path is string} */
-const isPath=path=>typeof path==='string' && path.length>0 && path.length<=4096 && !path.includes('\0');
+/** @param {unknown} value @returns {value is string} */
+const validString=value=>typeof value==='string' && value.length>0 && value.length<=4096 && !value.includes('\0');
+
+/** 本机用 null 明确标记。旧回执未记录主机，不能按当前工作区推断。
+ * @typedef {{path:string,hostId?:string|null,digest?:string}} Artifact
+ * @typedef {Map<string,Promise<Artifact>>} PresentedFiles */
+
+/** @param {string} path */
+function pathApi(path) {
+  if (posix.isAbsolute(path)) return posix;
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/u.test(path)) return win32;
+}
 
 /** @param {string} root @param {string} path */
 function within(root,path) {
-  const rel=relative(root,path);
-  return isAbsolute(root) && isAbsolute(path) && rel!=='' && rel!=='..' &&
-    !rel.startsWith('..'+sep) && !isAbsolute(rel);
+  const api=pathApi(root);
+  if (!api || api!==pathApi(path)) return false;
+  const rel=api.relative(root,path);
+  return rel!=='' && rel!=='..' && !rel.startsWith('..'+api.sep) && !api.isAbsolute(rel);
 }
 
-/** Only consume the first-party DSH deliverables/presented event in the
- * owner turn. Do not extract paths from assistant prose or tool arguments.
- * @param {any} data @param {Set<string>} files */
-export function collectPresented(data,files) {
+/** @param {any} scope @param {string} sessionId @param {string} path */
+function hostsFor(scope,sessionId,path) {
+  /** @type {Set<string|null>} */
+  const ids=new Set();
+  if (scope?.sessionId!==sessionId || !Array.isArray(scope.roots)) return ids;
+  for (const binding of scope.roots) {
+    if (!validString(binding?.rootDir) || !within(binding.rootDir,path)) continue;
+    const {host}=binding;
+    if (host?.kind==='local') ids.add(null);
+    if (host?.kind==='exec-host' && validString(host.id)) ids.add(host.id);
+  }
+  return ids;
+}
+
+/** present 事件只给路径。在声明时向原会话取授权范围，先固定主机再排队发送正文。
+ * @param {any} ctx @param {string} sessionId @param {any} data @param {PresentedFiles} files */
+export function collectPresented(ctx,sessionId,data,files) {
   if(typeof data?.callId!=='string' || !data.callId || !Array.isArray(data.files)) return;
-  for (const file of data.files.slice(0,MAX_FILES)) {
+  let scope;
+  for (const file of data.files) {
     if (files.size>=MAX_FILES) return;
-    if(isPath(file?.path) && isAbsolute(file.path)) files.add(file.path);
+    const path=file?.path;
+    if(!validString(path) || !pathApi(path) || files.has(path)) continue;
+    scope??=(async()=>ctx.get?.('workspaceFiles')?.scopeOf(sessionId,AbortSignal.timeout(15_000)))();
+    files.set(path,scope.then(value=>{
+      const hosts=hostsFor(value,sessionId,path);
+      return hosts.size===1 ? {path,hostId:[...hosts][0]} : {path};
+    }).catch(()=>({path})));
   }
 }
 
@@ -37,23 +68,25 @@ export function collectPresented(data,files) {
  * session's file scope; do not use the Dot's local filesystem or the
  * successor session's cwd to guess an execution host. Retry only the same
  * verified bytes from the original declaration.
- * @param {any} ctx @param {string} sessionId @param {{path:string,digest?:string}} artifact */
+ * @param {any} ctx @param {string} sessionId @param {Artifact} artifact */
 export async function preparePresented(ctx,sessionId,artifact) {
   const workspace=ctx.get?.('workspaceFiles');
-  if(!workspace || !isPath(artifact.path)) return;
+  if(!workspace || !validString(artifact.path)) return;
+  const {path,hostId}=artifact;
+  if(hostId!==null && !validString(hostId)) return {reason:'host'};
+  const location=hostId===null ? {path} : {path,hostId};
   const signal=AbortSignal.timeout(15_000);
   const scope=await workspace.scopeOf(sessionId,signal);
-  if(!scope || scope.sessionId!==sessionId || !isPath(scope.workspaceRoot) ||
-    !within(scope.workspaceRoot,artifact.path)) return;
-  const before=await workspace.stat(scope,artifact.path,signal);
-  if(!isPath(before?.absolutePath) || !within(scope.workspaceRoot,before.absolutePath) ||
+  if(!hostsFor(scope,sessionId,path).has(hostId)) return {reason:'host'};
+  const before=await workspace.stat(scope,location,signal);
+  if(!validString(before?.absolutePath) || !hostsFor(scope,sessionId,before.absolutePath).has(hostId) ||
     typeof before.version!=='string' || !Number.isSafeInteger(before.bytes) || before.bytes<0) return;
   if(before.bytes>MAX_BYTES) return {reason:'oversize'};
   const bytes=Buffer.alloc(before.bytes);
   const window=1024*1024;
   for(let offset=0;offset===0 || offset<before.bytes;offset+=window) {
     const length=Math.min(window,before.bytes-offset);
-    const file=await workspace.readBytes(scope,artifact.path,{range:{offset,length:Math.max(1,length)}},signal);
+    const file=await workspace.readBytes(scope,location,{range:{offset,length:Math.max(1,length)}},signal);
     if(file?.absolutePath!==before.absolutePath || file.version!==before.version || file.bytes!==before.bytes ||
       file.offset!==offset || file.eof!==(offset+length===before.bytes) ||
       !(file.data instanceof Uint8Array) || file.data.length!==length) return {reason:'inconsistent'};
@@ -61,8 +94,9 @@ export async function preparePresented(ctx,sessionId,artifact) {
   }
   const digest=createHash('sha256').update(bytes).digest('hex');
   if(artifact.digest && artifact.digest!==digest) return {reason:'changed'};
-  const name=basename(before.absolutePath);
-  const [tag,mime]=types.get(extname(name).toLowerCase()) ?? /** @type {const} */ (['file','application/octet-stream']);
+  const name=pathApi(before.absolutePath)?.basename(before.absolutePath);
+  if(!name) return;
+  const [tag,mime]=types.get(posix.extname(name).toLowerCase()) ?? /** @type {const} */ (['file','application/octet-stream']);
   const src='data:'+mime+';base64,'+bytes.toString('base64');
   return {digest, content:h('message',h(tag,tag==='img' ? {src,alt:name} : {src,name}))};
 }

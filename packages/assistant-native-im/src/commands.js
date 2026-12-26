@@ -5,6 +5,7 @@ import { connector, effectiveDisplay, entryCommand, inputMode, isDirectChat, not
 import { connectorSnapshot } from './connector-health.js';
 import { connectorLabel } from '@junjiangao/assistant-runtime/state-files';
 import { usageText } from './commands-usage.js';
+import { publicCommandName, registryCommandName } from './command-names.js';
 
 export { effectiveDisplay, inputMode, notifyDefault } from './commands-settings.js';
 export { renderTurn, usageFooter } from './commands-usage.js';
@@ -12,7 +13,7 @@ export { renderTurn, usageFooter } from './commands-usage.js';
 // /status, /plan, /goal, /compact, /permission and approval handling already belong to DSH.
 const descriptions = {
   think:'查看推理档，或 /think <档位|reset> 调整当前会话',
-  model:'查看模型，或 /model <模型> [档位] 切换当前会话',
+  model:'在 IM 中用 /model 查看模型，或 /model <模型> [档位] 切换当前会话',
   team_mode:'当前会话智能体团队 [on|off|status]',
   preset:'查看预设或在首轮前切换 [id]',
   whoami:'当前入口、角色、模型和会话 [full]',
@@ -58,10 +59,10 @@ function formatHelp(original) {
   const entries = new Map();
   for (const rawLine of original.split('\n')) {
     const line = rawLine.trim();
-    if (!line || /^\s*\/assistant-(new|stop|plan-input)\b/u.test(line)) continue;
     const match = /^\/([A-Za-z0-9_-]+)(?:\s*(?:[—–\-:]\s*)?(.*))?$/u.exec(line);
     if (!match) continue;
-    const cmd = match[1];
+    const cmd = publicCommandName(match[1]);
+    if (!cmd) continue;
     const desc = (match[2] ?? '').trim();
     if (!entries.has(cmd) || (!entries.get(cmd) && desc)) entries.set(cmd,desc);
   }
@@ -465,7 +466,7 @@ export function installImCommands(ctx) {
   ctx.inject?.(['commands'],(/** @type {any} */ child) => {
     for (const [name,description] of Object.entries(descriptions)) {
       child.effect(() => child.get('commands').register({
-        name, description, recordInput:!['queue','steer','assistant-plan-input'].includes(name),
+        name:registryCommandName(name), description, recordInput:!['queue','steer','assistant-plan-input'].includes(name),
         async handler(/** @type {any} */ invocation) {
           try { return {kind:'success',text:await run(ctx,name,invocation)}; }
           catch {

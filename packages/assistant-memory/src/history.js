@@ -23,8 +23,8 @@ function originals(ctx,{record,message}) {
 }
 
 /**
- * Use the Web profile's existing DSH index, never a second corpus. The upstream
- * cross-session tool permits same-cwd reads, which are not an IM audience.
+ * 使用宿主 sessionQuery 的逐事件过滤。alpha.2 的 sessionSearch 不索引
+ * source.kind=im 的入站消息，按工作目录检索也不能替代原会话授权。
  * @param {any} ctx
  * @param {(id:string)=>Audience} audience
  */

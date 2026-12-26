@@ -13,13 +13,13 @@
 
 ## 从当前源码开始
 
-本分支锁定[预发布版 DSH 0.4.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-alpha.1)（`@deepseek-ai/dsh@0.4.0-alpha.1`）。适用于新的独立实例，已有部署请先阅读[切换说明](docs/install.md#从旧版切换)。源码说明不代表最新稳定包已经包含这些变化。
+本分支锁定[预发布版 DSH 0.4.0-alpha.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-alpha.2)（`@deepseek-ai/dsh@0.4.0-alpha.2`）。适用于新的独立实例，已有部署请先阅读[切换说明](docs/install.md#从旧版切换)。源码说明不代表最新稳定包已经包含这些变化。
 
 在本仓库根目录，以运行服务的普通用户执行。准备好 Node.js `^24.22.3 || >=26.13.1`、pnpm 12+、Rust 1.74+ 及 systemd 用户会话。
 
 ```sh
 # 若还没有安装对应版本的 DSH
-pnpm add -g @deepseek-ai/dsh@0.4.0-alpha.1
+pnpm add -g @deepseek-ai/dsh@0.4.0-alpha.2
 
 export PATH="$HOME/.local/bin:$PATH"
 cargo install --root "$HOME/.local" --path . --locked
