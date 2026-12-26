@@ -131,7 +131,7 @@ esac`);
   assert.deepEqual([state.installMode,state.channel,state.currentCommit,state.currentVersion,state.currentSha256],
     ['cli','stable',commit,version,tarball.sha256]);
   assert.ok(!existsSync(join(repo,'.git')));
-  for (const name of ['check-profile-bundles.mjs','migrate-im-sessions.mjs','migrate-rc4-snapshot.mjs']) {
+  for (const name of ['check-profile-bundles.mjs','runtime-utils.mjs']) {
     assert.equal(sha(join(repo,'deploy',name)),sha(join(source,'deploy',name)),name);
   }
   assert.ok(existsSync(join(profile,'cordis.patch.yml')) && existsSync(join(profile,'pnpm-workspace.yaml')));

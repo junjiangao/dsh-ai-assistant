@@ -167,7 +167,7 @@ pub fn evaluate_compatibility(
             "class": "forward_only",
             "allowsAutomaticRollbackAfterDataTouch": false,
             "allowsActivation": true,
-            "reason": "跨存储代际升级（DSH <0.4.0 → >=0.4.0）：支持自动迁移 im_sessions，但候选宿主启动触达其他存储域后不支持自动回退到 0.3.x",
+            "reason": "跨存储代际升级（DSH <0.4.0 → >=0.4.0）：需先手动迁移旧 v1 im_sessions 存储或全新重装；候选宿主启动触达其他存储域后不支持自动回退到 0.3.x",
         }),
         (Some(true), false) => json!({
             "fromDsh": from_dsh,

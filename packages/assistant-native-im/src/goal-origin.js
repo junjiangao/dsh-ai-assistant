@@ -45,6 +45,16 @@ export function installGoalOrigin(ctx,commandTrigger,canNotify) {
       save();
     } else if(previously) save();
   },{global:true});
+  const onDeleted=()=>ctx.on('workspace/session-deleted',(/** @type {{sessionIds?:readonly string[]}} */ {sessionIds}={})=>{
+    if(!Array.isArray(sessionIds) || !sessionIds.length) return;
+    let changed=false;
+    for(const id of sessionIds) {
+      if(typeof id==='string' && origins.delete(id)) changed=true;
+    }
+    if(changed) save();
+  },{global:true});
+  if(typeof ctx.effect==='function') ctx.effect(onDeleted,'assistant-native-im: goal origin session deleted');
+  else onDeleted();
 
   /** @param {any} agent @param {any} source */
   return function find(agent,source) {

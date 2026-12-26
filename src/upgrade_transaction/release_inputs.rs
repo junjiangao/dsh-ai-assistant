@@ -1,6 +1,6 @@
 //! Release Profile input evidence. This is NOT an installed dependency
 //! graph or authority to activate a Profile.
-use super::channel;
+use crate::channel;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;

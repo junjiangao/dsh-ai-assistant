@@ -132,7 +132,24 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     present(req, next, true), {global:true, prepend:true});
   ctx.on('user-questions/request', (/** @type {Request} */ req, /** @type {()=>any} */ next) =>
     present(req, next, false), {global:true, prepend:true});
-  ctx.effect(() => () => { disposed=true; for (const stop of withdraw) stop(); }, 'assistant-im-interactions: dispose');
+  ctx.effect(() => {
+    const offDeleted = ctx.on('workspace/session-deleted', (/** @type {{sessionIds?:readonly string[]}} */ {sessionIds}={}) => {
+      if (disposed || !Array.isArray(sessionIds) || !sessionIds.length) return;
+      const deleted = new Set(sessionIds.filter(id => typeof id === 'string' && id));
+      if (!deleted.size) return;
+      let changed = false;
+      for (const [id, row] of continued) {
+        if (deleted.has(row.sessionId)) {
+          continued.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) {
+        try { save(); } catch { ctx.logger.warn('无法清理已删除会话的 IM 迟到提问路由。'); }
+      }
+    }, {global:true});
+    return () => { disposed=true; offDeleted?.(); for (const stop of withdraw) stop(); };
+  }, 'assistant-im-interactions: dispose');
 
   /** @param {Continued} row */
   function mayContinue(row) {

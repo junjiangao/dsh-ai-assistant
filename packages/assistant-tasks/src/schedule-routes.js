@@ -296,6 +296,51 @@ export function installScheduleNotifications(ctx,dir) {
     }
     if(changed)saveResults();
   },{global:true});
+  ctx.effect(()=>ctx.on('workspace/session-deleted',(/** @type {{sessionIds?:readonly string[]}} */ {sessionIds}={})=>{
+    if(closed || !Array.isArray(sessionIds) || !sessionIds.length)return;
+    const deleted=new Set(sessionIds.filter(id=>typeof id==='string' && id));
+    if(!deleted.size)return;
+    for(const id of deleted)isolated.delete(id);
+    for(const [key,state] of turns) if(deleted.has(state.sessionId))turns.delete(key);
+    let creatorsChanged=false;
+    for(const [key,owner] of [...creators]) {
+      const targetDeleted=Boolean(owner.targetId && deleted.has(owner.targetId));
+      const homeDeleted=deleted.has(owner.home.sessionId);
+      if(targetDeleted || (!owner.targetId && homeDeleted)) {
+        creators.delete(key);
+        targetIssues.delete(key);
+        creatorsChanged=true;
+        continue;
+      }
+      if(owner.previousTargets?.some(id=>deleted.has(id))) {
+        const kept=owner.previousTargets.filter(id=>!deleted.has(id));
+        if(kept.length)owner.previousTargets=kept;
+        else delete owner.previousTargets;
+        creatorsChanged=true;
+      }
+      if(owner.detachedIds?.some(id=>deleted.has(id))) {
+        const kept=owner.detachedIds.filter(id=>!deleted.has(id));
+        if(kept.length)owner.detachedIds=kept;
+        else delete owner.detachedIds;
+        creatorsChanged=true;
+      }
+    }
+    if(creatorsChanged) {
+      try {writeJsonAtomicSync(path,[...creators]);}
+      catch {ctx.logger.warn('定时任务来源清理未能落盘，请核对磁盘。');}
+    }
+    let resultsChanged=false;
+    for(const [key,row] of [...results]) {
+      if(deleted.has(row.id)) {
+        results.delete(key);
+        resultsChanged=true;
+      }
+    }
+    if(resultsChanged) {
+      try {saveResults();}
+      catch {ctx.logger.warn('定时任务结果清理未能落盘，请核对磁盘。');}
+    }
+  },{global:true}),'assistant-tasks: schedule session deleted');
   // DSH replaces a hosted session generation on reset. Its old session ID can
   // no longer run reminders, so move session targets before resuming delivery.
   ctx.on('im/session/reset',(/** @type {any} */ record)=>{

@@ -32,12 +32,12 @@
 | 实例 Profile | IM Bundle RC2，助手包来自本地 `file:` 快照 | checkout 更新不会证明快照或进程已更新 |
 | 上次维护记录 | 源码安装，助手 `9fe627a`，DSH RC2 | 当前仓库已要求 RC4，历史记录不能单独证明正在执行的代码 |
 
-现有实现已具备安装来源核验、升级锁、目标绑定、回滚点、故障恢复和终态记录。保留这些能力，调整以下边界。
+历史旧实现中存在以下问题（旧全局升级脚本 `deploy/upgrade.sh` 与 `deploy/upgrade-lib.mjs` 现已彻底退场）：
 
-- [安装脚本](../../deploy/install.sh)和 [Doctor](../../deploy/bin/doctor.sh)可回退到 PATH。[升级计划](../../deploy/upgrade-lib.mjs)还会检查生效的 systemd 单元。[Rust 来源探测](../../src/upgrade.rs)面向 npm/pnpm 全局安装。不同入口可能得到不同的宿主。
-- [升级脚本](../../deploy/upgrade.sh)在建立回滚点并停服后升级全局 DSH、安装 Profile。下载、构建和同路径 `file:` 快照刷新会延长停机。
-- [事务恢复](../../src/upgrade_transaction.rs)恢复助手和 Profile 后会验证旧 DSH。全局安装已被替换时，旧宿主可能不可用，必须人工处理。
-- [发布清单](../../deploy/build-release.mjs)已经包含 `dshBaseline`、制品摘要和 `profileInputs`。这些信息与实际解析的依赖树、持久数据兼容性分别核验。
+- 旧版[安装脚本](../../deploy/install.sh)和 [Doctor](../../deploy/bin/doctor.sh)曾回退到 PATH，而旧升级探测面向 npm/pnpm 全局安装，不同入口可能得到不同的宿主。
+- 旧版升级流程在建立回滚点并停服后升级全局 DSH、安装 Profile，下载、构建和同路径 `file:` 快照刷新会延长停机。
+- [事务恢复](../../src/upgrade_transaction.rs)恢复助手和 Profile 后若全局安装已被替换，旧宿主可能不可用。
+- [发布清单](../../deploy/build-release.mjs)包含 `dshBaseline`、制品摘要和 `profileInputs`，现与私有运行时实际解析的依赖树及跨存储代际策略分别核验。
 
 ## 3. 管理对象与不变量
 
@@ -163,7 +163,8 @@
 | `install` | 解析助手目标，准备私有运行时和 Profile，首次成功后写入活动选择。失败时保留诊断，不生成虚假活动记录 |
 | `run`、`service start/restart` | 使用已提交代。发现未决切换时进入事务启动判定，不能绕过恢复锁直接启动 |
 | `doctor`、一次性执行 | 使用与服务相同的解析器及同代工具。诊断模式不启用机器人或调度 |
-| `health --json` | 分列已提交代、运行进程报告代、服务下次启动目标、宿主版本、心跳新鲜度及不一致原因 |
+| `channel [status\|set <stable\|dev\|local>]` | 查看或切换更新通道（`stable` 追踪 Release、`dev` 追踪远端 `main`、`local` 绑定独立本地源码工作区） |
+| `health --json` | 分列已提交代、运行进程报告代、服务下次启动目标、宿主版本、心跳新鲜度、不一致原因，以及结构化 `diagnostics`（区分本地 `plugins` 装配故障与外部 `im` 平台连接状态） |
 | `upgrade --dry-run --check-target` | 展示来源、固定目标、当前及目标 DSH、复用或下载项、冲突、停机条件和恢复资格。不安装、不停服、不启动候选 |
 | `upgrade --prepare` | 新增。只生成候选和准备报告，返回 `planId`。不得移动活动指针或启动候选业务 |
 | `upgrade --maintenance --plan <planId>` | 新增计划选择。复验已准备目标并切换。保留现有单次维护入口，内部先准备再切换 |
@@ -223,22 +224,24 @@ CLI 使用同一套解析结果生成计划、启动命令、诊断及维护记�
 | --- | --- | --- |
 | 文件 | 运行时入口、锁、助手包、IM Bundle、受管 Profile、插件加载路径 | 版本串一致但字节或装配不一致仍失败 |
 | 进程 | 启动后新心跳、匹配的持锁 PID、启动代、实际宿主与加载包、单元有效配置 | 旧心跳、旧进程、反复重启或超时均不能提交为健康 |
-| 功能 | 按配置检查 Web 监听、调度装配、必需插件及启用的 Connector | 必需能力缺失阻止健康提交，未启用项跳过 |
-| 外部依赖 | 比较维护前后的连接状况，区分持续离线、平台故障和本地装配错误 | 外部状态未知标为降级，避免反复自动回滚；本地必需能力不可用仍失败 |
+| 功能 | 按配置检查 Web 监听、调度装配与插件激活状态：`failed` 插件始终阻断，核心必需插件（`@junjiangao/assistant-startup`、`@junjiangao/assistant-runtime`、`@junjiangao/assistant-native-im`、`@deepseek-ai/dsh-im`、`@deepseek-ai/dsh-im-connector` 及存在的 `always` 插件）缺失或未 `loaded` 阻断；无关可选插件处于 `pending` 时记入 `pendingOptionalPlugins` 诊断而不误阻断候选提交 | 必需能力缺失阻止健康提交，未启用项跳过 |
+| 外部依赖 | 比较维护前后的连接状况，`health --json` 通过 `diagnostics`（`localOk`/`externalOk`、`plugins.{status,failed,requiredNotLoaded,optionalPending}`、`im.{status,online,unhealthy}`）明确区分本地装配错误与外部平台连接瞬断 | 外部状态瞬断标为 `localOk: true, externalOk: false, status: "degraded"`，避免反复自动回滚；本地必需能力不可用仍失败 |
 | 真实业务 | IM 收发、模型调用、产物交付和回执 | 独立授权验收，不作为默认健康探针 |
 
 新心跳由运行实例报告实际加载证据。只有控制器注入的期望代、HTTP 200 或服务处于 active 均不充分。维护结果在现有字段之外记录计划、起始代、目标代、实际代、工具链、验证项、分阶段耗时、恢复范围和未验证项。缺少证据时保留未知状态。
 
 ## 7. 数据兼容与恢复
 
-### 7.1 数据兼容与升级策略（2026-12-26 简化）
+### 7.1 跨存储代际兼容与升级策略
 
 > [!NOTE]
-> 已移除原有的 11 域 `REQUIRED_DATA_DOMAINS` 兼容性矩阵、手工 `--compatibility-evidence` JSON 声明及默认 `unknown` 阻断逻辑。助手新版本变更 `dshBaseline` 本身代表开发阶段已完成新版本 DSH 适配；实例升级不再因基座版本变化而阻断激活或阻断 IM `/upgrade confirm`。
+> 已移除原有的 11 域 `REQUIRED_DATA_DOMAINS` 兼容性矩阵与手工 `--compatibility-evidence` JSON 声明，收敛为清晰的跨存储代际策略（`bidirectional` / `forward_only` / `incompatible_downgrade`）。
 
-- DSH 原生存储交由宿主读取与迁移；助手自有数据如确有迁移需求，随制品自动幂等执行。
-- 候选启动前仍先完成隔离 Profile 装配与 Bundle/插件检查，只有真实冲突（依赖缺失、插件不兼容、磁盘不足等）才在停服前阻断。
-- 升级失败或候选健康检查未通过时，停稳候选、隔离失败候选 Profile，并恢复升级前快照与原服务状态。
+- **`bidirectional`**（同存储代际，如 `0.4.x ↔ 0.4.x`，`allowsActivation: true`）：允许前进升级与显式 `--rollback` 回退。
+- **`forward_only`**（跨存储代际向前升级，如 `0.3.x → 0.4.x`，`allowsActivation: true`）：允许向前切换（本机 CLI 与 IM `/upgrade confirm` 均放行）；升级后不可直接在线回退到旧代。
+- **`incompatible_downgrade`**（跨存储代际降级，如 `0.4.x → 0.3.x`，`allowsActivation: false`）：在目标计划、准备、切换与 IM 确认阶段均拦截，需使用停服离线备份配合 `dsh-assistant restore` 恢复。
+- **旧 v1 `im_sessions.json` 手动退场**：`deploy/migrate-rc4-snapshot.mjs` 与 `deploy/migrate-im-sessions.mjs` 已从默认升级热路径退场，保留为独立手动一次性运维工具；升级到 DSH `>= 0.4.0` 且检测到旧 v1 `storages/im_sessions.json` 时，切换前阻断并给出手动迁移或重新安装指引。
+- 候选启动前仍先完成隔离 Profile 装配与 Bundle/插件检查，只有真实冲突（依赖缺失、插件不兼容、磁盘不足等）才在停服前阻断。升级失败或候选健康检查未通过时，停稳候选、隔离失败候选 Profile，并恢复升级前快照与原服务状态。
 
 ### 7.2 中断恢复决策
 
@@ -290,16 +293,16 @@ CLI 使用同一套解析结果生成计划、启动命令、诊断及维护记�
 
 ## 10. 实施顺序与交付门槛
 
-以下阶段仅规划本设计，不改变 [T06～T10](next-steps.md) 的暂缓状态。P0～P3 可在隔离环境开发和演练，生产跨版本切换须通过 P4 数据门禁。
+以下阶段记录本设计的实施与交付证据：
 
 | 阶段 | 主要改动 | 完成证据 |
 | --- | --- | --- |
-| P0 统一识别 | [CLI](../../src/main.rs)、[来源探测](../../src/upgrade.rs)、[健康检查](../../src/health.rs)统一解析实例和运行证据 | 多个 DSH 并存时能明确解释服务、终端和目标差异，旧实例只读盘点不改文件 |
+| P0 统一识别 | [CLI](../../src/main.rs)、[来源探测](../../src/upgrade.rs)、[健康检查](../../src/health.rs)统一解析实例和运行证据 | 多个 DSH 并存（私有运行时 / npm / pnpm / 桌面 AppImage）时能明确解释差异，旧实例只读盘点不改文件 |
 | P1 私有安装 | Rust 运行时管理、[安装脚本](../../deploy/install.sh)、启动入口、[发布声明](../../deploy/build-release.mjs) | 无全局 DSH 可新装，两个版本能共存，损坏时不会误选，全局环境不变 |
 | P2 在线准备 | [目标解析](../../src/upgrade_target.rs)、[制品输入](../../src/upgrade_transaction/release_inputs.rs)、Profile 装配及隔离验证 | 网络与依赖失败不影响旧实例，候选换位后离线可用 |
-| P3 联合切换 | [升级事务](../../src/upgrade_transaction.rs)、[部署脚本](../../deploy/upgrade.sh)、恢复单元、结果与心跳 | 各断点恢复幂等，无双写，无联网安装，用户停止状态保留 |
-| P4 数据迁移 | 兼容记录、备份与恢复、每次上游升级的适配检查 | 有数据往返证据，未知和不可逆情况被正确拦截，旧版接管可演练 |
-| P5 运维收口 | 管理员计划、保留策略、可恢复清理、安装指南和旧路径退役 | 计划不漂移，旧记录可解释，释放空间不破坏活动代和恢复点 |
+| P3 联合切换 | [升级事务](../../src/upgrade_transaction.rs)、[私有运行时切换](../../src/private_runtime/switch.rs)、恢复单元、结果与心跳 | 各断点恢复幂等，无双写，无联网安装，必需插件健康门控与用户停止状态保留 |
+| P4 跨代际策略 | 跨存储代际策略（`bidirectional` / `forward_only` / `incompatible_downgrade`）、备份与恢复、手动迁移脚本退场 | 向前升级放行、不兼容降级拦截、旧 v1 `im_sessions.json` 明确提示手动迁移或重装 |
+| P5 运维收口 | `channel [status\|set <stable\|dev\|local>]`、管理员计划、保留策略、可恢复清理、安装指南和旧全局升级脚本退役 | 计划不漂移，`deploy/upgrade.sh` / `upgrade-lib.mjs` 退场，释放空间不破坏活动代和恢复点 |
 | P6 后续研究 | 复核上游原生 IM 交接与停派接口 | 只有真实能力覆盖后才另行决定无损切换，不阻塞维护升级 |
 
 Rust 负责版本选择、锁、日志、提交与恢复。Shell 负责明确的系统步骤；JavaScript 复用 Profile、预设和插件检查。三者传递同一份解析结果，不各自选择 DSH。私有运行时稳定后将全局探测收缩到旧实例导入，移除受管路径中的全局安装、停机下载和重复版本判断。上游提供可固定版本的官方隔离安装或事务接口后，按下列相同场景复核并收缩自研实现。

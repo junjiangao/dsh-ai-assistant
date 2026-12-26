@@ -17,6 +17,41 @@ const HELP: &str = "\
 
 const HEARTBEAT_STALE_SECS: u64 = 90;
 
+/// Core daemon plugins that MUST be present and `loaded` in `runtime.plugins`.
+pub(crate) const CORE_REQUIRED_PLUGINS: &[(&str, &str)] = &[
+    ("@junjiangao/assistant-startup", "assistant-startup"),
+    ("@junjiangao/assistant-runtime", "assistant-runtime"),
+    ("@junjiangao/assistant-native-im", "assistant-native-im"),
+    ("@deepseek-ai/dsh-im", "im"),
+    ("@deepseek-ai/dsh-im-connector", "im-connector"),
+];
+
+/// Additional `always` plugins from `deploy/plugin-catalog.json`: if reported in
+/// `runtime.plugins`, they must be `loaded` (cannot stay `pending` or `disabled`).
+const ALWAYS_REQUIRED_PLUGINS: &[(&str, &str)] = &[
+    ("@junjiangao/assistant-roles", "assistant-roles"),
+    ("@junjiangao/assistant-memory", "assistant-memory"),
+    (
+        "@junjiangao/assistant-startup/model-fallback",
+        "assistant-model-fallback",
+    ),
+    (
+        "@junjiangao/assistant-native-im/provision",
+        "assistant-im-provision",
+    ),
+];
+
+pub(crate) fn matches_plugin_entry(name: &str, canonical: &str, alias: &str) -> bool {
+    name == canonical || name == alias
+}
+
+pub(crate) fn is_required_plugin(name: &str) -> bool {
+    CORE_REQUIRED_PLUGINS
+        .iter()
+        .chain(ALWAYS_REQUIRED_PLUGINS.iter())
+        .any(|(canonical, alias)| matches_plugin_entry(name, canonical, alias))
+}
+
 pub fn run(args: &[OsString]) -> Result<u8, String> {
     let mut json_output = false;
     let mut home_args: Vec<OsString> = Vec::new();
@@ -67,54 +102,58 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
     let unit_path = check_unit_path(service.environment.as_deref());
     let deployment = build_deployment_evidence(&home, &heartbeat);
 
-    let mut issues: Vec<String> = Vec::new();
+    let mut local_issues: Vec<String> = Vec::new();
+    let mut external_issues: Vec<String> = Vec::new();
+    let mut plugin_diag = PluginDiagnostics::unknown();
+    let mut im_diag = ImDiagnostics::empty();
     let is_active = service.available && service.active_state == "active" && service.main_pid > 0;
 
     if !service.available {
-        issues.push(format!(
+        local_issues.push(format!(
             "systemd 用户服务不可查询：{}",
             service.error.as_deref().unwrap_or("未知错误")
         ));
     } else if service.active_state != "active" {
-        issues.push(format!(
+        local_issues.push(format!(
             "服务未运行（ActiveState={}, SubState={}）",
             service.active_state, service.sub_state
         ));
     } else if service.main_pid == 0 {
-        issues.push("服务处于 active 但 MainPID 为 0".into());
+        local_issues.push("服务处于 active 但 MainPID 为 0".into());
     }
 
     if !heartbeat.present {
-        issues.push("缺少 run/heartbeat.json".into());
+        local_issues.push("缺少 run/heartbeat.json".into());
+    } else if let Some(err) = &heartbeat.parse_error {
+        local_issues.push(format!("heartbeat.json 无法解析：{err}"));
     } else {
-        if let Some(err) = &heartbeat.parse_error {
-            issues.push(format!("heartbeat.json 无法解析：{err}"));
-        } else {
-            if heartbeat.stale {
-                issues.push(format!(
-                    "心跳已过期（{}s 前，超过 {}s）",
-                    heartbeat.age_seconds.unwrap_or(0),
-                    HEARTBEAT_STALE_SECS
-                ));
-            }
-            if service.main_pid > 0 && !heartbeat.pid_matches {
-                issues.push(format!(
-                    "心跳 PID（{:?}）与 MainPID（{}）不一致",
-                    heartbeat.pid, service.main_pid
-                ));
-            }
-            if let Some(last_err) = heartbeat.last_error.as_deref().filter(|s| !s.is_empty()) {
-                issues.push(format!("心跳记录最近错误：{last_err}"));
-            }
-            check_heartbeat_plugins_and_im(&heartbeat, &mut issues);
+        if heartbeat.stale {
+            local_issues.push(format!(
+                "心跳已过期（{}s 前，超过 {}s）",
+                heartbeat.age_seconds.unwrap_or(0),
+                HEARTBEAT_STALE_SECS
+            ));
         }
+        if service.main_pid > 0 && !heartbeat.pid_matches {
+            local_issues.push(format!(
+                "心跳 PID（{:?}）与 MainPID（{}）不一致",
+                heartbeat.pid, service.main_pid
+            ));
+        }
+        if let Some(last_err) = heartbeat.last_error.as_deref().filter(|s| !s.is_empty()) {
+            local_issues.push(format!("心跳记录最近错误：{last_err}"));
+        }
+        let (p_diag, i_diag) =
+            diagnose_heartbeat_plugins_and_im(&heartbeat, &mut local_issues, &mut external_issues);
+        plugin_diag = p_diag;
+        im_diag = i_diag;
     }
 
     if is_active {
         match host_pid {
-            None => issues.push("缺少 run/host.pid".into()),
+            None => local_issues.push("缺少 run/host.pid".into()),
             Some(pid) if pid != service.main_pid => {
-                issues.push(format!(
+                local_issues.push(format!(
                     "host.pid（{pid}）与 MainPID（{}）不一致",
                     service.main_pid
                 ));
@@ -124,14 +163,14 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
     }
 
     if !listeners.non_loopback.is_empty() {
-        issues.push(format!(
+        local_issues.push(format!(
             "检测到未授权的非 loopback 监听端口：{}",
             listeners.non_loopback.join(", ")
         ));
     }
 
     if service.available && !unit_path.ok {
-        issues.push(format!(
+        local_issues.push(format!(
             "systemd 单元有效 PATH 缺少：{}",
             unit_path.missing.join(", ")
         ));
@@ -140,14 +179,21 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
     if let Some(mismatches) = deployment["mismatches"].as_array() {
         for m in mismatches {
             if let Some(msg) = m.as_str() {
-                issues.push(msg.to_owned());
+                local_issues.push(msg.to_owned());
             }
         }
     }
 
+    let mut issues: Vec<String> = Vec::with_capacity(local_issues.len() + external_issues.len());
+    issues.extend(local_issues.iter().cloned());
+    issues.extend(external_issues.iter().cloned());
+
+    let local_ok = local_issues.is_empty();
+    let external_ok = external_issues.is_empty();
+
     let status = if !is_active {
         "down"
-    } else if issues.is_empty() {
+    } else if local_ok && external_ok {
         "healthy"
     } else {
         "degraded"
@@ -193,6 +239,23 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 "hasPnpm": unit_path.has_pnpm,
                 "hasLocalBin": unit_path.has_local_bin,
                 "missing": unit_path.missing,
+            },
+            "diagnostics": {
+                "localOk": local_ok,
+                "externalOk": external_ok,
+                "localIssues": local_issues,
+                "externalIssues": external_issues,
+                "plugins": {
+                    "status": plugin_diag.status,
+                    "failed": plugin_diag.failed,
+                    "requiredNotLoaded": plugin_diag.required_not_loaded,
+                    "optionalPending": plugin_diag.optional_pending,
+                },
+                "im": {
+                    "status": im_diag.status,
+                    "online": im_diag.online,
+                    "unhealthy": im_diag.unhealthy,
+                },
             },
             "issues": issues,
         });
@@ -279,9 +342,26 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 println!("IM 通道：{}", summary.join(", "));
             }
         }
-        if !issues.is_empty() {
-            println!("问题：");
-            for issue in &issues {
+        if !plugin_diag.optional_pending.is_empty() {
+            let names: Vec<&str> = plugin_diag
+                .optional_pending
+                .iter()
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            println!(
+                "可选插件诊断（pending，不影响核心装配）：{}",
+                names.join(", ")
+            );
+        }
+        if !local_issues.is_empty() {
+            println!("本地问题（服务/装配/插件）：");
+            for issue in &local_issues {
+                println!("  - {issue}");
+            }
+        }
+        if !external_issues.is_empty() {
+            println!("外部 IM 异常（平台连接瞬断/未就绪，非本地装配故障）：");
+            for issue in &external_issues {
                 println!("  - {issue}");
             }
         }
@@ -477,68 +557,175 @@ fn read_heartbeat(path: &Path, main_pid: u32, now_ms: u64) -> HeartbeatInfo {
     }
 }
 
-fn check_heartbeat_plugins_and_im(heartbeat: &HeartbeatInfo, issues: &mut Vec<String>) {
+struct PluginDiagnostics {
+    status: &'static str,
+    failed: Vec<Value>,
+    required_not_loaded: Vec<Value>,
+    optional_pending: Vec<Value>,
+}
+
+impl PluginDiagnostics {
+    fn unknown() -> Self {
+        Self {
+            status: "unknown",
+            failed: Vec::new(),
+            required_not_loaded: Vec::new(),
+            optional_pending: Vec::new(),
+        }
+    }
+}
+
+struct ImDiagnostics {
+    status: &'static str,
+    online: Vec<String>,
+    unhealthy: Vec<Value>,
+}
+
+impl ImDiagnostics {
+    fn empty() -> Self {
+        Self {
+            status: "ok",
+            online: Vec::new(),
+            unhealthy: Vec::new(),
+        }
+    }
+}
+
+fn diagnose_heartbeat_plugins_and_im(
+    heartbeat: &HeartbeatInfo,
+    local_issues: &mut Vec<String>,
+    external_issues: &mut Vec<String>,
+) -> (PluginDiagnostics, ImDiagnostics) {
+    let mut plugin_diag = PluginDiagnostics::unknown();
+
     if let Some(plugins) = heartbeat
         .runtime
         .as_ref()
         .and_then(|rt| rt["plugins"].as_array())
     {
-        let mut failed: Vec<String> = Vec::new();
-        let mut pending: Vec<String> = Vec::new();
+        let mut failed_labels: Vec<String> = Vec::new();
+        let mut req_labels: Vec<String> = Vec::new();
+
         for plugin in plugins {
             let name = plugin["name"].as_str().unwrap_or("unknown");
-            match plugin["status"].as_str() {
-                Some("failed") => {
-                    let detail = plugin["error"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
+            let status = plugin["status"].as_str().unwrap_or("unknown");
+            let err = plugin["error"].as_str().filter(|s| !s.is_empty());
+
+            match status {
+                "failed" => {
+                    let detail = err
                         .map(|e| format!("{name}（{e}）"))
                         .unwrap_or_else(|| name.to_owned());
-                    failed.push(detail);
+                    failed_labels.push(detail);
+                    plugin_diag.failed.push(json!({
+                        "name": name,
+                        "error": err,
+                    }));
                 }
-                Some("pending") => {
-                    pending.push(name.to_owned());
+                "loaded" => {}
+                other => {
+                    if is_required_plugin(name) {
+                        let detail = err
+                            .map(|e| format!("{name}（{other}：{e}）"))
+                            .unwrap_or_else(|| format!("{name}（{other}）"));
+                        req_labels.push(detail);
+                        plugin_diag.required_not_loaded.push(json!({
+                            "name": name,
+                            "status": other,
+                            "error": err,
+                        }));
+                    } else if other == "pending" {
+                        plugin_diag.optional_pending.push(json!({
+                            "name": name,
+                            "error": err,
+                        }));
+                    }
                 }
-                _ => {}
             }
         }
-        if !failed.is_empty() {
-            let preview: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
-            let suffix = if failed.len() > 3 {
-                format!(" 等共 {} 个", failed.len())
-            } else {
-                String::new()
-            };
-            issues.push(format!("插件加载失败：{}{}", preview.join(", "), suffix));
+
+        for &(canonical, alias) in CORE_REQUIRED_PLUGINS {
+            let present = plugins.iter().any(|p| {
+                p["name"]
+                    .as_str()
+                    .is_some_and(|n| matches_plugin_entry(n, canonical, alias))
+            });
+            if !present {
+                req_labels.push(format!("{canonical}（missing）"));
+                plugin_diag.required_not_loaded.push(json!({
+                    "name": canonical,
+                    "status": "missing",
+                    "error": Value::Null,
+                }));
+            }
         }
-        if !pending.is_empty() {
-            let preview: Vec<&str> = pending.iter().take(3).map(String::as_str).collect();
-            let suffix = if pending.len() > 3 {
-                format!(" 等共 {} 个", pending.len())
+
+        if !failed_labels.is_empty() {
+            let preview: Vec<&str> = failed_labels.iter().take(3).map(String::as_str).collect();
+            let suffix = if failed_labels.len() > 3 {
+                format!(" 等共 {} 个", failed_labels.len())
             } else {
                 String::new()
             };
-            issues.push(format!(
-                "插件未激活（pending）：{}{}",
+            local_issues.push(format!("本地插件加载失败：{}{}", preview.join(", "), suffix));
+        }
+        if !req_labels.is_empty() {
+            let preview: Vec<&str> = req_labels.iter().take(3).map(String::as_str).collect();
+            let suffix = if req_labels.len() > 3 {
+                format!(" 等共 {} 个", req_labels.len())
+            } else {
+                String::new()
+            };
+            local_issues.push(format!(
+                "本地必需插件未就绪：{}{}",
                 preview.join(", "),
                 suffix
             ));
         }
+
+        plugin_diag.status = if !plugin_diag.failed.is_empty()
+            || !plugin_diag.required_not_loaded.is_empty()
+        {
+            "failed"
+        } else if !plugin_diag.optional_pending.is_empty() {
+            "degraded"
+        } else {
+            "ok"
+        };
     }
 
+    let mut im_diag = ImDiagnostics::empty();
     if let Some(im_list) = heartbeat.adapters.get("im").and_then(Value::as_array) {
-        let mut unhealthy: Vec<String> = Vec::new();
+        let mut unhealthy_labels: Vec<String> = Vec::new();
         for row in im_list {
+            let platform = row["platform"].as_str().unwrap_or("unknown");
             let state = row["state"].as_str().unwrap_or("unknown");
-            if state != "online" {
-                let platform = row["platform"].as_str().unwrap_or("unknown");
-                unhealthy.push(format!("{platform}={state}"));
+            if state == "online" {
+                im_diag.online.push(platform.to_owned());
+            } else {
+                let err = row["error"].as_str().filter(|s| !s.is_empty());
+                let label = match err {
+                    Some(e) => format!("{platform}={state}（{e}）"),
+                    None => format!("{platform}={state}"),
+                };
+                unhealthy_labels.push(label);
+                im_diag.unhealthy.push(json!({
+                    "platform": platform,
+                    "state": state,
+                    "error": err,
+                }));
             }
         }
-        if !unhealthy.is_empty() {
-            issues.push(format!("IM 通道未就绪或异常：{}", unhealthy.join(", ")));
+        if !unhealthy_labels.is_empty() {
+            im_diag.status = "degraded";
+            external_issues.push(format!(
+                "外部 IM 平台连接异常：{}",
+                unhealthy_labels.join(", ")
+            ));
         }
     }
+
+    (plugin_diag, im_diag)
 }
 
 pub(crate) fn build_deployment_evidence(home: &Path, heartbeat: &HeartbeatInfo) -> Value {
@@ -912,36 +1099,82 @@ LISTEN 0 511 [::1]:18081 [::]:* users:((\"node\",pid=4242,fd=22))
             parse_error: None,
         };
 
-        // 1. Healthy: all loaded & IM online
-        let mut issues = Vec::new();
-        check_heartbeat_plugins_and_im(
+        let core_loaded = || {
+            vec![
+                json!({"name": "@junjiangao/assistant-startup", "status": "loaded", "error": null}),
+                json!({"name": "@junjiangao/assistant-runtime", "status": "loaded", "error": null}),
+                json!({"name": "@junjiangao/assistant-native-im", "status": "loaded", "error": null}),
+                json!({"name": "@deepseek-ai/dsh-im", "status": "loaded", "error": null}),
+                json!({"name": "@deepseek-ai/dsh-im-connector", "status": "loaded", "error": null}),
+            ]
+        };
+
+        // 1. Healthy: all core loaded, optional disabled/pending, IM online
+        let mut plugins_1 = core_loaded();
+        plugins_1.push(json!({"name": "@deepseek-ai/dsh-tool-bash", "status": "disabled", "error": null}));
+        plugins_1.push(json!({"name": "@junjiangao/assistant-stt", "status": "pending", "error": "waiting for optional stt"}));
+        let mut local_issues = Vec::new();
+        let mut external_issues = Vec::new();
+        let (p_diag, i_diag) = diagnose_heartbeat_plugins_and_im(
             &make_hb(
-                json!([
-                    {"name": "@deepseek-ai/dsh-im", "status": "loaded", "error": null},
-                    {"name": "@deepseek-ai/dsh-tool-bash", "status": "disabled", "error": null}
-                ]),
+                Value::Array(plugins_1),
                 json!({"im": [{"platform": "telegram", "state": "online"}, {"platform": "wecom", "state": "online"}]}),
             ),
-            &mut issues,
+            &mut local_issues,
+            &mut external_issues,
         );
-        assert!(issues.is_empty(), "expected no issues, got {issues:?}");
+        assert!(local_issues.is_empty(), "expected no local issues, got {local_issues:?}");
+        assert!(external_issues.is_empty(), "expected no external issues, got {external_issues:?}");
+        assert_eq!(p_diag.status, "degraded");
+        assert_eq!(p_diag.optional_pending.len(), 1);
+        assert_eq!(i_diag.status, "ok");
+        assert_eq!(i_diag.online, vec!["telegram", "wecom"]);
 
-        // 2. Degraded: failed plugin + pending plugins + unavailable IM
-        let mut issues = Vec::new();
-        check_heartbeat_plugins_and_im(
+        // 2. External IM transient disconnect only: local_issues stays empty, external_issues populated
+        let mut local_issues = Vec::new();
+        let mut external_issues = Vec::new();
+        let (p_diag, i_diag) = diagnose_heartbeat_plugins_and_im(
+            &make_hb(
+                Value::Array(core_loaded()),
+                json!({"im": [{"platform": "telegram", "state": "reconnecting"}, {"platform": "wecom", "state": "online"}]}),
+            ),
+            &mut local_issues,
+            &mut external_issues,
+        );
+        assert!(local_issues.is_empty(), "external IM blip must not pollute local_issues: {local_issues:?}");
+        assert_eq!(external_issues.len(), 1);
+        assert!(external_issues[0].contains("telegram=reconnecting"));
+        assert_eq!(p_diag.status, "ok");
+        assert_eq!(i_diag.status, "degraded");
+        assert_eq!(i_diag.unhealthy.len(), 1);
+
+        // 3. Local fault: failed plugin + required pending plugin + missing required plugin + unavailable IM
+        let mut local_issues = Vec::new();
+        let mut external_issues = Vec::new();
+        let (p_diag, i_diag) = diagnose_heartbeat_plugins_and_im(
             &make_hb(
                 json!([
+                    {"name": "@junjiangao/assistant-startup", "status": "loaded", "error": null},
+                    {"name": "@junjiangao/assistant-runtime", "status": "loaded", "error": null},
+                    {"name": "@junjiangao/assistant-native-im", "status": "loaded", "error": null},
                     {"name": "@deepseek-ai/dsh-im", "status": "failed", "error": "fiber state 3"},
                     {"name": "@deepseek-ai/dsh-im-connector", "status": "pending", "error": "waiting for services: im"},
                     {"name": "@junjiangao/channel-telegram/native", "status": "pending", "error": "waiting for services: imConnector"}
                 ]),
                 json!({"im": [{"platform": "telegram", "state": "unavailable"}, {"platform": "wecom", "state": "online"}]}),
             ),
-            &mut issues,
+            &mut local_issues,
+            &mut external_issues,
         );
-        assert_eq!(issues.len(), 3, "expected 3 issues, got {issues:?}");
-        assert!(issues[0].contains("插件加载失败") && issues[0].contains("@deepseek-ai/dsh-im"));
-        assert!(issues[1].contains("插件未激活") && issues[1].contains("@deepseek-ai/dsh-im-connector"));
-        assert!(issues[2].contains("IM 通道未就绪或异常") && issues[2].contains("telegram=unavailable"));
+        assert_eq!(local_issues.len(), 2, "expected 2 local issues, got {local_issues:?}");
+        assert!(local_issues[0].contains("本地插件加载失败") && local_issues[0].contains("@deepseek-ai/dsh-im"));
+        assert!(local_issues[1].contains("本地必需插件未就绪") && local_issues[1].contains("@deepseek-ai/dsh-im-connector"));
+        assert_eq!(external_issues.len(), 1, "expected 1 external issue, got {external_issues:?}");
+        assert!(external_issues[0].contains("外部 IM 平台连接异常") && external_issues[0].contains("telegram=unavailable"));
+        assert_eq!(p_diag.status, "failed");
+        assert_eq!(p_diag.failed.len(), 1);
+        assert_eq!(p_diag.required_not_loaded.len(), 1);
+        assert_eq!(p_diag.optional_pending.len(), 1);
+        assert_eq!(i_diag.status, "degraded");
     }
 }

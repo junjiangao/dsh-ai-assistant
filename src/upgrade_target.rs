@@ -1,9 +1,7 @@
 //! 精确预检协议：展示短标识，但确认、传递与校验都使用完整标识。
-use crate::channel::{self, ReleaseBundle};
+use crate::channel::ReleaseBundle;
 use serde_json::{json, Value};
-use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -19,12 +17,6 @@ impl Target {
             docs_only: false,
             pin: bundle.dsh_baseline.clone(),
         }
-    }
-
-    pub fn git(repo: &Path, reference: &str, local: bool) -> Result<Self, String> {
-        let commit = channel::read_git_commit(repo, reference)?;
-        let pin = channel::read_git_ref_baseline(repo, &commit)?;
-        Ok(Self::source(commit, pin, local))
     }
 
     pub fn source(commit: String, pin: String, local: bool) -> Self {
@@ -57,13 +49,6 @@ impl Target {
 
     pub fn commit(&self) -> Option<&str> {
         self.identity["commit"].as_str()
-    }
-
-    pub fn verify(&self, expected: &Value) -> Result<(), String> {
-        if self.identity != expected["target"] || self.pin != expected["dshPin"] {
-            return Err("助手升级目标已变化，未应用升级；请重新预检并确认".into());
-        }
-        Ok(())
     }
 }
 
@@ -101,9 +86,6 @@ pub(crate) struct UpgradePlan<'a> {
 }
 
 impl UpgradePlan<'_> {
-    pub fn report(&self) {
-        self.report_with_config(None, None);
-    }
     pub fn report_with_config(&self, config: Option<&str>, change: Option<&str>) {
         let plan = self.plan_json(config, change);
         println!("upgrade: target-plan {plan}");
@@ -142,46 +124,6 @@ impl UpgradePlan<'_> {
             "runtimeReuse": self.probe.runtime_reuse.unwrap_or(self.probe.current == self.target.pin),
             "downtimeRequired": true,
         })
-    }
-}
-
-/// 复用部署脚本的本地只读预检，确保读取的是服务绑定的安装而非任意 PATH 启动器。
-pub(crate) fn inspect(
-    repo: &Path, args: &[OsString], pin: &str, print_output: bool,
-) -> Result<Probe, String> {
-    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    crate::require_native_checkout(repo)?;
-    let result = Command::new("bash")
-        .arg(repo.join("deploy/upgrade.sh")).args(args)
-        .args(["--check-target-baseline", pin, "--report-probe-v1"])
-        .env("DSH_ASSISTANT_UPGRADE_PROBE", &current_exe)
-        .env_remove("DSH_ASSISTANT_UPGRADE_TRANSACTION")
-        .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN")
-        .output().map_err(|e| format!("无法执行部署脚本预检：{e}"))?;
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    const PREFIX: &str = "upgrade: probe-v1\t";
-    if print_output {
-        for line in stdout.lines().filter(|line| !line.starts_with(PREFIX)) { println!("{line}"); }
-    }
-    if !result.status.success() {
-        return Err(format!("升级预检未通过：{}", stderr.trim()));
-    }
-    if print_output { eprint!("{stderr}"); }
-    let mut records = stdout.lines().filter_map(|line| line.strip_prefix(PREFIX));
-    let fields = records.next().unwrap_or_default().split('\t').collect::<Vec<_>>();
-    match fields.as_slice() {
-        [version, baseline, source @ ("private" | "npm" | "pnpm"), running @ ("0" | "1")]
-            if records.next().is_none() && *baseline == pin && !version.is_empty()
-                && !version.contains(char::is_whitespace) =>
-            Ok(Probe {
-                current: version.to_string(),
-                source: source.to_string(),
-                running: *running == "1",
-                current_generation_id: None,
-                runtime_reuse: None,
-            }),
-        _ => Err("部署脚本没有返回唯一、有效的 DSH 目标预检记录".into()),
     }
 }
 

@@ -6,7 +6,7 @@ import { AuditLog } from '@junjiangao/assistant-runtime/audit';
 import { isImAdmin } from '@junjiangao/assistant-runtime/im-admin';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 
-const LOCAL = '未执行升级。可在本机执行 dsh-assistant upgrade --maintenance --sync，期间服务会短暂停止。';
+const LOCAL = '未执行升级。可在本机执行 dsh-assistant upgrade，期间服务会短暂停止。';
 const USAGE = '用法：/upgrade check、/upgrade confirm、/upgrade cancel 或 /upgrade status。仅支持停机维护，不支持在线热切换。';
 const WARNING = '这是停机维护，消息通道会短暂断开，期间可能收不到消息。';
 const TTL = 5 * 60_000;
@@ -176,7 +176,7 @@ function connected(ctx,{trigger}) {
   const connector = ctx.get('imConnector');
   const bot = connector?.list().find((/** @type {any} */ row) => row.enabled && row.satoriId === trigger.chat.bot);
   const state = bot && connector.state(bot.id);
-  // @deepseek-ai/cordis-plugin-im-core 5.0.1 public Status.ONLINE.
+  // @deepseek-ai/cordis-plugin-im-core public Status.ONLINE.
   return state?.kind === 'running' && state.status === 1;
 }
 

@@ -86,3 +86,44 @@ test('无提交凭据、已有 Web 答案、混合回合、已主动发送及授
     assert.equal(f.sent.length,0,mode);
   }
 });
+
+test('workspace/session-deleted 清理迟到答复持久化凭据，支持单条/批量删除与幂等',t=>{
+  const dir=home(t);
+  const file=join(dir,'run','native-im-late-answers.json');
+  const handlers=new Map(),disposers=[];
+  const origin={key:'bot|10',sender:{id:'user'},chat:{key:'bot|chat#topic',source:'src',bot:'bot',ref:{id:'topic',type:'thread'},parent:'bot|chat'}};
+  const ctx={
+    assistantStartup:{config:{dshHome:dir}},
+    logger:{warn(){}},
+    effect(factory){const off=factory();if(off)disposers.push(off);},
+    on(name,handler,options){
+      assert.equal(options?.global,true);
+      handlers.set(name,handler);
+      return ()=>handlers.delete(name);
+    }
+  };
+  const answer=installLateQuestionDelivery(ctx,()=>true,/** @type {any} */ (async()=>'confirmed'));
+  for(const [sessionId,callId,msgId] of [['im-a','call-1','msg-a'],['im-b','call-2','msg-b'],['im-c','call-3','msg-c']]) {
+    const agent={session:{id:sessionId},inbox:{nextStep:[],nextTurn:[]}};
+    const route={sessionId,callId,origin,expires:Date.now()+60_000};
+    assert.equal(answer(agent,route,()=>{
+      agent.inbox.nextTurn.push({id:msgId,source:{kind:'user-question-reply',outcome:'answered',callId}});
+      return true;
+    }),true);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')).map(r=>r.sessionId),['im-a','im-b','im-c']);
+
+  // 单条删除
+  handlers.get('workspace/session-deleted')({sessionIds:['im-a']});
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')).map(r=>r.sessionId),['im-b','im-c']);
+
+  // 批量删除 + 幂等重放
+  handlers.get('workspace/session-deleted')({sessionIds:['im-b','unknown']});
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')).map(r=>r.sessionId),['im-c']);
+  handlers.get('workspace/session-deleted')({sessionIds:['im-a','im-b']});
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')).map(r=>r.sessionId),['im-c']);
+
+  // ctx.effect 清理注销监听
+  disposers.forEach(off=>off());
+  assert.equal(handlers.has('workspace/session-deleted'),false);
+});

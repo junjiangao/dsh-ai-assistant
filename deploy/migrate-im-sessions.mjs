@@ -1,3 +1,7 @@
+/**
+ * 独立手动一次性迁移工具：将 0.3.x v1 `storages/im_sessions.json` 转为 0.4.x v2。
+ * 已从默认升级热路径退场；仅在需要保留旧历史会话时停服手动执行。
+ */
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';

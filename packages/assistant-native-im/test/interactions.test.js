@@ -198,3 +198,48 @@ test('single unrestricted questions keep numeric text verbatim; approval still r
   assert.deepEqual(parseAnswers([{id:'room',question:'房间编号？'}],'1,2'),{answers:[{id:'room',selected:[],custom:'1,2'}]});
   assert.equal(parseAnswers([{id:'ask',question:'批准？',options:[{label:'允许一次'}],intent:{kind:'approval'}}],'0032'),undefined);
 });
+
+test('workspace/session-deleted cleans persisted continued question routes (single, batch, idempotent)', async t => {
+  const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsh-interactions-del-'));
+  t.after(() => rmSync(dshHome, { recursive: true, force: true }));
+  mkdirSync(join(dshHome, 'run'), { recursive: true });
+  const file = join(dshHome, 'run', 'native-im-question-routes.json');
+  const future = Date.now() + 3_600_000;
+  writeFileSync(file, JSON.stringify([
+    { id: 'q-1', callId: 'c1', sessionId: 'sess-1', origin, questions: [{ id: 'a', question: '' }], expires: future },
+    { id: 'q-2', callId: 'c2', sessionId: 'sess-2', origin, questions: [{ id: 'b', question: '' }], expires: future },
+    { id: 'q-3', callId: 'c3', sessionId: 'sess-3', origin, questions: [{ id: 'c', question: '' }], expires: future }
+  ]));
+  const listeners = new Map();
+  let dispose;
+  const ctx = {
+    assistantStartup: { config: { dshHome } },
+    on(name, fn, opts) { listeners.set(name, { fn, opts }); return () => listeners.delete(name); },
+    effect(start) { dispose = start(); },
+    logger: { warn() {} }
+  };
+  const hasUnsettled = installImInteractions(ctx, () => origin, () => true);
+  const deleted = listeners.get('workspace/session-deleted');
+  assert.ok(deleted);
+  assert.equal(deleted.opts?.global, true);
+  assert.equal(hasUnsettled('sess-1'), true);
+
+  // single delete
+  deleted.fn({ sessionIds: ['sess-1'] });
+  assert.equal(hasUnsettled('sess-1'), false);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(r => r.sessionId), ['sess-2', 'sess-3']);
+
+  // batch delete + idempotent replay
+  deleted.fn({ sessionIds: ['sess-2', 'missing'] });
+  assert.equal(hasUnsettled('sess-2'), false);
+  assert.equal(hasUnsettled('sess-3'), true);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(r => r.sessionId), ['sess-3']);
+  deleted.fn({ sessionIds: ['sess-1', 'sess-2'] });
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(r => r.sessionId), ['sess-3']);
+
+  dispose();
+  assert.equal(listeners.has('workspace/session-deleted'), false);
+});

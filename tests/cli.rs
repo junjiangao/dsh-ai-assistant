@@ -3,9 +3,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[path = "cli/install_intent.rs"]
-mod install_intent;
-
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -224,13 +221,13 @@ fn deployment_subcommands_forward_arguments_and_status() {
     fixture.file("instance with spaces/profiles/assistant/package.json", "{}");
     for script in [
         "deploy/install.sh",
-        "deploy/upgrade.sh",
+        "deploy/runtime-utils.mjs",
         "deploy/bin/doctor.sh",
     ] {
         fixture.file(script, "printf '%s\n' \"$@\"\nexit 12\n");
     }
     let checkout: &Path = &fixture.0;
-    for command in ["install", "upgrade", "doctor"] {
+    for command in ["install", "doctor"] {
         let output = fixture
             .cli()
             .arg("--repo")
@@ -241,6 +238,20 @@ fn deployment_subcommands_forward_arguments_and_status() {
         assert_eq!(output.status.code(), Some(12));
         assert_eq!(output.stdout, b"--home\ninstance with spaces\n");
     }
+    // Unmanaged instance running `upgrade` must guide to private runtime adoption / reinstall.
+    let unmanaged = fixture
+        .cli()
+        .arg("--repo")
+        .arg(checkout)
+        .args(["upgrade", "--home", "instance with spaces"])
+        .output()
+        .unwrap();
+    assert!(!unmanaged.status.success());
+    let stderr = String::from_utf8_lossy(&unmanaged.stderr);
+    assert!(
+        stderr.contains("legacy adopt --prepare") && stderr.contains("dsh-assistant install"),
+        "unexpected stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -248,7 +259,7 @@ fn deployment_subcommands_use_the_home_repo_cache_without_a_checkout() {
     let fixture = Fixture::new("repo-cache");
     for script in [
         "deploy/install.sh",
-        "deploy/upgrade.sh",
+        "deploy/runtime-utils.mjs",
         "deploy/bin/doctor.sh",
     ] {
         fixture.file(
@@ -300,7 +311,7 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
         "source/deploy/install.sh",
         "printf '%s\n' \"$@\" \"SKIP=${DSH_ASSISTANT_SKIP_REPO_SYNC:-0}\"\nexit 12\n",
     );
-    fixture.file("source/deploy/upgrade.sh", "");
+    fixture.file("source/deploy/runtime-utils.mjs", "");
     fixture.file("source/deploy/bin/doctor.sh", "");
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -343,247 +354,6 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
 }
 
 #[test]
-fn upgrade_restores_previous_profile_and_unit_after_failed_start_or_interruption() {
-    for scenario in ["prepare", "start", "doctor", "interrupt", "success"] {
-        let fixture = Fixture::new(scenario);
-        fixture.file(
-            "assistant data/profiles/assistant/package.json",
-            "previous-profile",
-        );
-        fixture.file("assistant data/sessions/conversation", "persistent-session");
-        fixture.file("service", "active");
-        fixture.file("unit", "previous-unit");
-        if scenario == "prepare" {
-            fixture.file("assistant data/run/upgrade-result.json", r#"{"effectiveAppCommit":"last-working"}"#);
-        }
-        fixture.file("deploy/install.sh", "");
-        fixture.file("deploy/bin/doctor.sh", "");
-        fixture.file("deploy/upgrade-lib.mjs", r#"
-import { readFileSync } from 'node:fs';
-if (process.argv[2] === 'unit-state') {
-  const state = readFileSync('service','utf8');
-  console.log(state === 'active' ? 'activeState\tactive\nmainPid\t401' : 'activeState\tinactive\nsafe\tyes');
-} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#);
-        fixture.file(
-            "systemctl",
-            r#"#!/bin/sh
-printf '%s\n' "$2" >> calls
-case "$2" in
-  stop) printf inactive > service ;;
-  start)
-    if [ "$SCENARIO" = start ] && [ "$(cat unit)" = target-unit ]; then exit 1; fi
-    printf active > service ;;
-esac
-"#,
-        );
-        fs::set_permissions(
-            fixture.0.join("systemctl"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        fixture.file(
-            "deploy/upgrade.sh",
-            r#"
-set -eu
-if [ "$SCENARIO" = prepare ]; then printf '%s' missing > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/pnpm-preflight"; exit 11; fi
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes yes 3
-printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
-printf target-unit > unit
-if [ "$SCENARIO" = interrupt ]; then kill -KILL "$PPID"; exit 13; fi
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-start
-if [ "$SCENARIO" = doctor ]; then exit 14; fi
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
-"#,
-        );
-        let path = std::env::join_paths(
-            std::iter::once(fixture.0.clone())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        let result = fixture
-            .cli()
-            .env("PATH", &path)
-            .env("SCENARIO", scenario)
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap();
-        if scenario == "success" {
-            assert_success(result);
-            assert_eq!(
-                fs::read_to_string(fixture.0.join("unit")).unwrap(),
-                "target-unit"
-            );
-        } else {
-            assert!(!result.status.success());
-        }
-        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
-        if scenario == "interrupt" {
-            assert!(journal.is_dir());
-            assert_success(
-                fixture
-                    .cli()
-                    .env("PATH", &path)
-                    .args(["upgrade", "--recover"])
-                    .output()
-                    .unwrap(),
-            );
-        }
-        assert!(!journal.exists(), "遗留事务：{scenario}");
-        assert_eq!(
-            fs::read_to_string(fixture.0.join("service")).unwrap(),
-            "active"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.0.join("assistant data/sessions/conversation")).unwrap(),
-            "persistent-session"
-        );
-        let profile = fs::read_to_string(
-            fixture
-                .0
-                .join("assistant data/profiles/assistant/package.json"),
-        )
-        .unwrap();
-        if scenario == "success" {
-            assert_eq!(profile, "target-profile");
-        } else {
-            assert_eq!(profile, "previous-profile", "{scenario}");
-            assert_eq!(
-                fs::read_to_string(fixture.0.join("unit")).unwrap(),
-                "previous-unit"
-            );
-        }
-        if scenario == "prepare" {
-            assert!(!fixture.0.join("calls").exists());
-            let result = read_upgrade_result(&fixture);
-            assert_eq!(result["status"], "failed");
-            assert_eq!(result["effectiveAppCommit"], "last-working");
-            assert!(result["summary"].as_str().unwrap().contains("找不到 pnpm"));
-            assert!(!fixture.0.join("assistant data/run/upgrade-transaction").exists());
-        }
-    }
-}
-
-#[test]
-fn upgrade_dry_run_reads_npm_and_pnpm_without_running_them() {
-    for layout in ["npm", "pnpm10", "pnpm11"] {
-        let fixture = Fixture::new(layout);
-        prepare_upgrade_checkout(&fixture);
-        let home = fixture.0.join("user");
-        fs::create_dir(&home).unwrap();
-        fixture.file(
-            "assistant data/profiles/assistant/package.json",
-            r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/checkout/bundle"}}"#,
-        );
-        for name in ["npm", "pnpm", "corepack"] {
-            write_executable(
-                &fixture,
-                &format!("tools/{name}"),
-                "#!/bin/sh\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
-            );
-        }
-        write_executable(&fixture, "tools/systemctl", "#!/bin/sh\nexit 1\n");
-
-        let (bin, expected) = match layout {
-            "npm" => {
-                write_dsh(&fixture, "npm/lib/node_modules/@deepseek-ai/dsh");
-                fs::create_dir(fixture.0.join("npm/bin")).unwrap();
-                std::os::unix::fs::symlink(
-                    "../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
-                    fixture.0.join("npm/bin/dsh"),
-                )
-                .unwrap();
-                ("npm/bin/dsh", "npm")
-            }
-            "pnpm10" => {
-                let pkg = "pnpm/global/5/node_modules/@deepseek-ai/dsh";
-                write_dsh(&fixture, pkg);
-                fixture.file(
-                    "pnpm/global/5/package.json",
-                    r#"{"dependencies":{"@deepseek-ai/dsh":"1.0.0"}}"#,
-                );
-                write_executable(
-                    &fixture,
-                    "pnpm/dsh",
-                    "#!/bin/sh\nexec node  \"$basedir/global/5/node_modules/@deepseek-ai/dsh/lib/bin.js\" \"$@\"\n",
-                );
-                ("pnpm/dsh", "pnpm")
-            }
-            _ => {
-                let pkg = "shared store/v11/links/@deepseek-ai/dsh/1.0.0/hash/node_modules/@deepseek-ai/dsh";
-                write_dsh(&fixture, pkg);
-                fixture.file(
-                    "pnpm/global/v11/generation/package.json",
-                    r#"{"dependencies":{"@deepseek-ai/dsh":"1.0.0"}}"#,
-                );
-                let scope = fixture
-                    .0
-                    .join("pnpm/global/v11/generation/node_modules/@deepseek-ai");
-                fs::create_dir_all(&scope).unwrap();
-                std::os::unix::fs::symlink(fixture.0.join(pkg), scope.join("dsh")).unwrap();
-                std::os::unix::fs::symlink("generation", fixture.0.join("pnpm/global/v11/current"))
-                    .unwrap();
-                let target = fixture
-                    .0
-                    .join("pnpm/global/v11/current/node_modules/@deepseek-ai/dsh/lib/bin.js");
-                write_executable(
-                    &fixture,
-                    "pnpm/bin/dsh",
-                    &format!(
-                        "#!/bin/sh\n# cmd-shim-target={}\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
-                        target.display()
-                    ),
-                );
-                ("pnpm/bin/dsh", "pnpm")
-            }
-        };
-
-        let mut paths = vec![fixture.0.join("tools")];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let unexpected_call = fixture.0.join("unexpected-call");
-        let result = fixture
-            .cli()
-            .arg("--repo")
-            .arg(fixture.0.join("repo"))
-            .args(["upgrade", "--dry-run", "--no-systemd", "--dsh-bin"])
-            .arg(fixture.0.join(bin))
-            .env("PATH", std::env::join_paths(paths).unwrap())
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("PNPM_HOME", fixture.0.join("pnpm"))
-            .env("npm_config_cache", home.join("cache"))
-            .env("UNEXPECTED_CALL", &unexpected_call)
-            .env_remove("npm_config_global_dir")
-            .env_remove("npm_config_global_bin_dir")
-            .env_remove("NPM_CONFIG_GLOBAL_DIR")
-            .env_remove("NPM_CONFIG_GLOBAL_BIN_DIR")
-            .env_remove("DSH_SOURCE_DIR")
-            .output()
-            .unwrap();
-
-        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
-        assert_success(result);
-        assert!(
-            stdout.contains(&format!("DSH 来源    {expected}")),
-            "{stdout}"
-        );
-        assert!(stdout.contains("当前版本    1.0.0"), "{stdout}");
-        assert!(stdout.contains("[dry-run] 计划如上"), "{stdout}");
-        assert!(
-            !unexpected_call.exists(),
-            "{layout} executed a package manager or dsh"
-        );
-        assert_eq!(
-            home.read_dir().unwrap().count(),
-            0,
-            "{layout} wrote to HOME"
-        );
-    }
-}
-
-#[test]
 fn upgrade_help_lists_cli_target_options_before_install() {
     let f = Fixture::new("upgrade-help");
     let out = f.cli().args(["upgrade", "--help"]).output().unwrap();
@@ -596,249 +366,6 @@ fn upgrade_help_lists_cli_target_options_before_install() {
     }
     assert_success(out);
     assert!(!f.0.join("assistant data").exists());
-}
-
-#[test]
-fn upgrade_check_target_compares_remote_pin_without_changing_checkout() {
-    let f = Fixture::new("check-target");
-    prepare_upgrade_checkout(&f);
-    let remote = f.0.join("repo");
-    let cache = f.0.join("assistant data/repo");
-    f.file("assistant data/profiles/assistant/package.json",
-           r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
-    // old source pin and generator; the generator must NOT run against a different pin.
-    f.file("repo/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.9.0';\nprocess.exit(77);\n");
-    run_git(&remote,&["-c","user.email=test@example.invalid","-c","user.name=fixture","commit","-qam","old"]);
-    run_git(&f.0,&["clone","--quiet",remote.to_str().unwrap(),cache.to_str().unwrap()]);
-    let old_head = git_stdout(&cache, &["rev-parse", "HEAD"]);
-    let update = |pin: &str| {
-        f.file("repo/deploy/gen-preset.mjs",&format!("const BASELINE_VERSION = '{pin}';\n"));
-        run_git(&remote,&["-c","user.email=test@example.invalid","-c","user.name=fixture","commit","-qam",pin]);
-    };
-    write_dsh(&f, "npm/lib/node_modules/@deepseek-ai/dsh");
-    fs::create_dir(f.0.join("npm/bin")).unwrap();
-    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",f.0.join("npm/bin/dsh")).unwrap();
-    for tool in ["pnpm","npm","corepack"] {
-        write_executable(&f,&format!("tools/{tool}"),"#!/bin/sh\ntouch \"$ASSISTANT_HOME/unexpected-call\"\nexit 72\n");
-    }
-    let mut paths=vec![f.0.join("tools")];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let check = |extra: &[&str]| {
-        f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-            .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
-            .args(["upgrade","--dry-run","--no-systemd"]).args(extra).output().unwrap()
-    };
-    let plan_from = |stdout: &str| -> serde_json::Value {
-        serde_json::from_str(stdout.lines().find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap()
-    };
-    let mut git_plan = serde_json::Value::Null;
-    for (pin, flag, result) in [("1.0.0","--check-target","跳过 DSH 包安装"),("2.0.0","--sync","升级至 2.0.0")] {
-        update(pin);
-        let out=check(&[flag,"--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","master"]);
-        let stdout=String::from_utf8_lossy(&out.stdout).to_string();
-        assert_success(out);
-        let short=git_stdout(&remote,&["rev-parse","--short=12","HEAD"]);
-        assert!(stdout.contains(&format!("目标助手    Git {}",short.trim())), "{stdout}");
-        let plan = plan_from(&stdout);
-        assert_eq!(plan["target"]["commit"], git_stdout(&remote,&["rev-parse","HEAD"]).trim());
-        assert_eq!(plan["dshPin"], pin);
-        assert_eq!(plan["currentDsh"], "1.0.0");
-        assert_eq!(plan["mode"], "maintenance");
-        assert_eq!(plan["executable"], true);
-        assert!(plan["reason"].is_null());
-        assert_eq!(plan["source"], "npm");
-        assert_eq!(plan["unitRunning"], false);
-        assert!(!stdout.contains("probe-v1"));
-        git_plan = plan;
-        assert!(stdout.contains(result), "{stdout}");
-        assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-        assert!(!cache.join(".git/FETCH_HEAD").exists());
-        assert!(!f.0.join("assistant data/unexpected-call").exists());
-    }
-    // 有 manifest、无 tarball：检查只能读 manifest，既不能下载发布包，也不能回退 Git。
-    let manifest = f.0.join("manifest.json");
-    f.file("manifest.json", &serde_json::json!({"version":"v1","dshBaseline":"1.0.0",
-        "tarball":{"name":"assistant.tar.gz","sha256":"0".repeat(64)}}).to_string());
-    let api = f.0.join("release.json");
-    f.file("release.json", &serde_json::json!({"tag_name":"v1","assets":[
-        {"name":"release-manifest.json","browser_download_url":format!("file://{}",manifest.display())},
-        {"name":"assistant.tar.gz","browser_download_url":"file:///not-downloaded/assistant.tar.gz"}
-    ]}).to_string());
-    let stable = f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-        .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
-        .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",api.display()))
-        .args(["upgrade","--dry-run","--check-target","--channel","stable","--no-systemd"]).output().unwrap();
-    let stdout = String::from_utf8_lossy(&stable.stdout).to_string();
-    assert_success(stable);
-    assert!(stdout.contains("目标助手    Release v1") && stdout.contains("跳过 DSH 包安装"), "{stdout}");
-    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-    let stable_plan = plan_from(&stdout);
-    assert_eq!(stable_plan["target"]["tag"], "v1");
-    assert_eq!(stable_plan["target"]["sha256"], "0".repeat(64));
-    // 不执行老版本内置脚本兜底，部署预检失败原样返回。
-    let script = cache.join("deploy/upgrade.sh");
-    let original = fs::read(&script).unwrap();
-    fs::rename(cache.join(".git"), f.0.join("saved-git")).unwrap();
-    let legacy_check = || f.cli().env("PATH", std::env::join_paths(&paths).unwrap())
-        .env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
-        .env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", api.display()))
-        .args(["upgrade", "--dry-run", "--check-target", "--channel", "stable", "--no-systemd"])
-        .output().unwrap();
-    let legacy = "echo 'upgrade: 未知参数 --check-target-baseline' >&2; exit 2\n";
-    fs::write(&script, legacy).unwrap();
-    let hop = legacy_check();
-    assert!(!hop.status.success());
-    assert!(String::from_utf8_lossy(&hop.stderr).contains("未知参数"));
-    assert!(!String::from_utf8_lossy(&hop.stdout).contains("target-plan"));
-    fs::write(&script, String::from_utf8_lossy(&original).replace("当前版本", "installed version")).unwrap();
-    let localized = legacy_check();
-    assert_eq!(plan_from(&String::from_utf8_lossy(&localized.stdout)), stable_plan);
-    assert_success(localized);
-    fs::write(&script, "echo 'upgrade: 当前版本    1.0.0'\n").unwrap();
-    let missing = legacy_check();
-    assert!(!missing.status.success());
-    assert!(!String::from_utf8_lossy(&missing.stdout).contains("target-plan"));
-    fs::write(&script, "echo 'upgrade: 服务未就绪' >&2; exit 2\n").unwrap();
-    let refused = legacy_check();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("服务未就绪"));
-    fs::write(&script, original).unwrap();
-    fs::rename(f.0.join("saved-git"), cache.join(".git")).unwrap();
-    // 指定一次性发布标签时，即使旧缓存是 Git、通道为 dev 也不能改用分支。
-    let check_tag = |tag: &str| {
-        f.cli().env("PATH", std::env::join_paths(&paths).unwrap())
-            .env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
-            .env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", api.display()))
-            .args(["upgrade", "--dry-run", "--to", tag, "--channel", "dev",
-                "--no-systemd", "--repo-url", remote.to_str().unwrap()]).output().unwrap()
-    };
-    let tagged = check_tag("v1");
-    let tagged_stdout = String::from_utf8_lossy(&tagged.stdout).into_owned();
-    assert_success(tagged);
-    assert_eq!(plan_from(&tagged_stdout)["target"], stable_plan["target"]);
-    let wrong_tag = check_tag("v2");
-    assert!(!wrong_tag.status.success());
-    assert!(String::from_utf8_lossy(&wrong_tag.stderr).contains("请求的版本"));
-    let unavailable=check(&["--check-target","--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","unknown-fixture-ref"]);
-    assert!(!unavailable.status.success());
-    assert!(!String::from_utf8_lossy(&unavailable.stdout).contains("已匹配"));
-    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-    assert!(!f.0.join("assistant data/run").exists());
-
-    let apply = |plan: &serde_json::Value, extra: &[&str]| {
-        f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-            .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
-            .args(["upgrade","--maintenance","--sync","--no-systemd","--expect-target"])
-            .arg(plan.to_string()).args(extra).output().unwrap()
-    };
-    let git_args = ["--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","master"];
-    // A different commit with the same DSH pin still requires confirmation.
-    f.file("repo/notes.md", "new assistant code");
-    run_git(&remote,&["add","notes.md"]);
-    run_git(&remote,&["-c","user.email=test@example.invalid","-c","user.name=fixture","commit","-qm","new target"]);
-    let drift = apply(&git_plan, &git_args);
-    assert!(!drift.status.success());
-    assert!(String::from_utf8_lossy(&drift.stderr).contains("助手升级目标已变化"));
-    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-
-    // A republished same-tag Release with a replaced asset isn't the confirmed release.
-    f.file("manifest.json", &serde_json::json!({"version":"v1","dshBaseline":"1.0.0",
-        "tarball":{"name":"assistant.tar.gz","sha256":"1".repeat(64)}}).to_string());
-    let drift = f.cli().env("PATH",std::env::join_paths(&paths).unwrap())
-        .env("HOME",f.0.join("user")).env("DSH_BIN",f.0.join("npm/bin/dsh"))
-        .env("DSH_ASSISTANT_RELEASE_API_URL",format!("file://{}",api.display()))
-        .args(["upgrade","--maintenance","--sync","--channel","stable","--no-systemd","--expect-target"])
-        .arg(stable_plan.to_string()).output().unwrap();
-    assert!(!drift.status.success());
-    assert!(String::from_utf8_lossy(&drift.stderr).contains("助手升级目标已变化"));
-    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-
-    // A normal local DSH or effective Assistant upgrade invalidates the old confirmation.
-    let new = check(&["--check-target","--channel","dev","--repo-url",remote.to_str().unwrap(),"--ref","master"]);
-    let plan = plan_from(&String::from_utf8_lossy(&new.stdout));
-    assert_success(new);
-    f.file("npm/lib/node_modules/@deepseek-ai/dsh/package.json",r#"{"name":"@deepseek-ai/dsh","version":"1.0.1","bin":{"dsh":"lib/bin.js"}}"#);
-    let local = apply(&plan, &git_args);
-    assert!(!local.status.success());
-    assert!(String::from_utf8_lossy(&local.stderr).contains("DSH 版本已变化"));
-    f.file("assistant data/run/channel.json",r#"{"currentCommit":"recorded-active-assistant-after-upgrade"}"#);
-    let active = apply(&plan, &git_args);
-    assert!(!active.status.success());
-    assert!(String::from_utf8_lossy(&active.stderr).contains("已生效的助手版本已变化"));
-    assert_eq!(git_stdout(&cache,&["rev-parse","HEAD"]),old_head);
-    assert!(!f.0.join("assistant data/unexpected-call").exists());
-
-}
-
-#[test]
-fn verified_release_uses_generator_without_requiring_a_git_worktree() {
-    let f = Fixture::new("verified-release-shell");
-    prepare_upgrade_checkout(&f);
-    fs::rename(f.0.join("repo/.git"),f.0.join("fixture-git")).unwrap();
-    f.file("assistant data/profiles/assistant/package.json", r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
-    f.file("repo/deploy/gen-preset.mjs","const BASELINE_VERSION = '1.0.0';\nif (process.argv.includes('--check')) { console.error('fixture-generator-checked'); process.exit(1); }\n");
-    write_dsh(&f, "npm/lib/node_modules/@deepseek-ai/dsh");
-    write_executable(&f, "npm/lib/node_modules/@deepseek-ai/dsh/lib/bin.js", "#!/bin/sh\necho 1.0.0\n");
-    fs::create_dir(f.0.join("npm/bin")).unwrap();
-    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js",f.0.join("npm/bin/dsh")).unwrap();
-    write_executable(&f, "tools/pnpm", "#!/bin/sh\nexit 73\n");
-    let mut paths=vec![f.0.join("tools")];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    for verified in [false, true] {
-        let mut cmd = Command::new("bash");
-        cmd.current_dir(&f.0).arg("repo/deploy/upgrade.sh").args(["--dry-run", "--no-systemd", "--home"])
-            .arg(f.0.join("assistant data")).arg("--dsh-bin").arg(f.0.join("npm/bin/dsh"))
-            .env("HOME",f.0.join("user")).env("PATH",std::env::join_paths(&paths).unwrap())
-            .env_remove("DSH_ASSISTANT_VERIFIED_RELEASE_PIN");
-        if verified { cmd.env("DSH_ASSISTANT_VERIFIED_RELEASE_PIN","1.0.0"); }
-        let result=cmd.output().unwrap();
-        assert!(!result.status.success());
-        let stderr=String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains(if verified { "fixture-generator-checked" } else { "git status 失败" }), "{stderr}");
-    }
-}
-
-fn write_executable(fixture: &Fixture, path: &str, content: &str) {
-    fixture.file(path, content);
-    fs::set_permissions(fixture.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn write_dsh(fixture: &Fixture, path: &str) {
-    fixture.file(
-        &format!("{path}/package.json"),
-        r#"{"name":"@deepseek-ai/dsh","version":"1.0.0","bin":{"dsh":"lib/bin.js"}}"#,
-    );
-    write_executable(
-        fixture,
-        &format!("{path}/lib/bin.js"),
-        "#!/bin/sh\ntouch \"$UNEXPECTED_CALL\"\nexit 98\n",
-    );
-}
-
-fn prepare_upgrade_checkout(fixture: &Fixture) {
-    // upgrade-lib.mjs 顶层 import ./local-packages.mjs：少了它，dry-run 里连 pid 锁都读不出来。
-    for script in ["upgrade.sh", "upgrade-lib.mjs", "local-packages.mjs"] {
-        fixture.file(
-            &format!("repo/deploy/{script}"),
-            &fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("deploy")
-                    .join(script),
-            )
-            .unwrap(),
-        );
-    }
-    fixture.file("repo/deploy/install.sh", "");
-    fixture.file("repo/deploy/bin/doctor.sh", "");
-    fixture.file(
-        "repo/deploy/gen-preset.mjs",
-        "const BASELINE_VERSION = '1.0.0';\n",
-    );
-    fixture.file(
-        "repo/packages/assistant-bundle/generated/preset-standard.patch.yml",
-        "# fixture\n",
-    );
-    init_git(&fixture.0.join("repo"));
 }
 
 fn init_git(checkout: &Path) {
@@ -1037,6 +564,40 @@ fn health_aggregates_service_heartbeat_listeners_and_unit_path() {
     assert_eq!(parsed["heartbeat"]["stale"], false);
     assert_eq!(parsed["unitPath"]["ok"], true);
     assert_eq!(parsed["process"]["loopbackOnly"], true);
+    assert_eq!(parsed["diagnostics"]["localOk"], true);
+    assert_eq!(parsed["diagnostics"]["externalOk"], true);
+
+    // 1b. degraded due to external IM transient disconnect ONLY (localOk stays true)
+    fixture.file(
+        "assistant data/run/heartbeat.json",
+        &format!(
+            r#"{{"ts":{},"pid":4242,"inFlight":0,"queueDepth":0,"lastError":null,"adapters":{{"im":[{{"platform":"telegram","state":"reconnecting"}},{{"platform":"wecom","state":"online"}}]}},"runtime":{{"plugins":[{{"name":"@junjiangao/assistant-startup","status":"loaded","error":null}},{{"name":"@junjiangao/assistant-runtime","status":"loaded","error":null}},{{"name":"@junjiangao/assistant-native-im","status":"loaded","error":null}},{{"name":"@deepseek-ai/dsh-im","status":"loaded","error":null}},{{"name":"@deepseek-ai/dsh-im-connector","status":"loaded","error":null}},{{"name":"@junjiangao/assistant-stt","status":"pending","error":"optional"}}]}}}}"#,
+            now_ms - 5000
+        ),
+    );
+    let ext_degraded = fixture
+        .cli()
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .args(["health", "--home"])
+        .arg(&data_home)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!ext_degraded.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&ext_degraded.stdout).unwrap();
+    assert_eq!(parsed["status"], "degraded");
+    assert_eq!(parsed["diagnostics"]["localOk"], true);
+    assert_eq!(parsed["diagnostics"]["externalOk"], false);
+    assert_eq!(parsed["diagnostics"]["im"]["status"], "degraded");
+    assert_eq!(parsed["diagnostics"]["plugins"]["status"], "degraded");
+    assert_eq!(
+        parsed["diagnostics"]["plugins"]["optionalPending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 2. degraded (stale heartbeat)
     fixture.file(
@@ -1076,82 +637,6 @@ fn health_aggregates_service_heartbeat_listeners_and_unit_path() {
     assert!(!down.status.success());
     let parsed: serde_json::Value = serde_json::from_slice(&down.stdout).unwrap();
     assert_eq!(parsed["status"], "down");
-}
-
-#[test]
-fn upgrade_sync_syncs_cache_protects_local_and_writes_upgrade_result() {
-    let fixture = Fixture::new("upgrade-sync");
-    // 创建“远端”仓库
-    fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
-    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file(
-        "remote/deploy/upgrade.sh",
-        "#!/usr/bin/env bash\nset -euo pipefail\n\"$DSH_ASSISTANT_UPGRADE_PROBE\" __upgrade-checkpoint \"$(dirname \"$0\")/..\" \"$ASSISTANT_HOME\" /tmp/unused no no 5\n\"$DSH_ASSISTANT_UPGRADE_PROBE\" __upgrade-commit\n",
-    );
-    fs::set_permissions(
-        fixture.0.join("remote/deploy/upgrade.sh"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    // upgrade_transaction::checkpoint 调用 node deploy/upgrade-lib.mjs pid --file ...
-    fixture.file(
-        "remote/deploy/upgrade-lib.mjs",
-        "console.log('state\\tgone');\n",
-    );
-    init_git(&fixture.0.join("remote"));
-
-    // 准备目标数据根 + 假 dsh
-    fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
-    fixture.file("bin/dsh", "#!/bin/sh\necho '0.2.3-alpha.4'\n");
-    fs::set_permissions(
-        fixture.0.join("bin/dsh"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-
-    // 1. --sync 从空缓存克隆并执行升级，写入 upgrade-result.json
-    let outcome = fixture
-        .cli()
-        .env("DSH_BIN", fixture.0.join("bin/dsh"))
-        .env("DSH_ASSISTANT_UPGRADE_LOG", "/tmp/test-upgrade.log")
-        .args(["upgrade", "--sync", "--repo-url"])
-        .arg(fixture.0.join("remote"))
-        .args(["--ref", "master"])
-        .output()
-        .unwrap();
-    assert_success(outcome);
-    assert!(fixture.0.join("assistant data/repo/.git").is_dir());
-
-    let result_json: serde_json::Value = serde_json::from_slice(
-        &fs::read(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(result_json["status"], "committed");
-    assert_eq!(result_json["fromDshVersion"], "0.2.3-alpha.4");
-    assert_eq!(result_json["toDshVersion"], "0.2.3-alpha.4");
-    assert_eq!(result_json["logPath"], "/tmp/test-upgrade.log");
-    assert!(result_json["finishedAt"].as_u64().unwrap_or(0) > 0);
-    assert!(!result_json["summary"].as_str().unwrap_or("").is_empty());
-
-    // 2. 本地脏开发仓库传 --sync 时必须拒绝覆盖
-    fixture.file("local-dev/deploy/install.sh", "#!/bin/sh\n");
-    fixture.file("local-dev/deploy/upgrade.sh", "#!/bin/sh\n");
-    fixture.file("local-dev/deploy/bin/doctor.sh", "#!/bin/sh\n");
-    init_git(&fixture.0.join("local-dev"));
-    fixture.file("local-dev/dirty.txt", "uncommitted\n");
-
-    let refused = fixture
-        .cli()
-        .args(["--repo"])
-        .arg(fixture.0.join("local-dev"))
-        .args(["upgrade", "--sync", "--repo-url"])
-        .arg(fixture.0.join("remote"))
-        .args(["--ref", "master"])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("未提交改动"));
 }
 
 #[test]
@@ -1218,7 +703,7 @@ fn self_update_from_release_and_from_source() {
     // --from-source 调用 cargo install --root <parent_of_bin_dir> --path <repo> --locked
     fixture.file("src-repo/Cargo.toml", "[package]\nname=\"dsh-assistant\"\n");
     fixture.file("src-repo/deploy/install.sh", "");
-    fixture.file("src-repo/deploy/upgrade.sh", "");
+    fixture.file("src-repo/deploy/runtime-utils.mjs", "");
     fixture.file("src-repo/deploy/bin/doctor.sh", "");
     fixture.file(
         "mock-bin/cargo",
@@ -1255,7 +740,7 @@ fn release_with_new_source(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     let home = fixture.0.join("assistant data");
     for (path, text) in [
         ("deploy/install.sh", "exit 12\n"),
-        ("deploy/upgrade.sh", ""),
+        ("deploy/runtime-utils.mjs", ""),
         ("deploy/bin/doctor.sh", ""),
         ("Cargo.toml", "[package]\nname = \"dsh-assistant\"\n"),
         ("identity", "A\n"),
@@ -1351,8 +836,10 @@ exit 1
 
 #[test]
 fn native_restore_preserves_dsh_storage_without_importing_retired_credentials() {
-    let f = app_commit_fixture("restore-native", "exit 0");
+    let f = Fixture::new("restore-native");
     f.file("deploy/install.sh", "exit 0");
+    f.file("deploy/runtime-utils.mjs", "export {};\n");
+    f.file("deploy/bin/doctor.sh", "exit 0");
     f.file("data/storages/im/records", "dsh-native");
     f.file("data/im-gateway/deploy/im-gateway.mjs", "retired");
     f.file("data/channels/device-required.json", r#"{"version":1}"#);
@@ -1404,7 +891,7 @@ fn restore_round_trip_validates_archive_and_protects_env() {
             fixture.0.join("install-args.txt").display()
         ),
     );
-    fixture.file("mock-repo/deploy/upgrade.sh", "");
+    fixture.file("mock-repo/deploy/runtime-utils.mjs", "");
     fixture.file("mock-repo/deploy/bin/doctor.sh", "");
 
     // 3. 恢复到新目录，已有 env 时无 --force 应拒绝覆盖
@@ -1589,382 +1076,6 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
 }
 
 
-/// 冷重建的两个中断断点：都在事务里留下"做了一半"的状态，都必须能纯离线恢复。
-///
-///   before-rename：journal 已写 coldRebuild.state=moving，node_modules 还在原位
-///   after-rename ：node_modules 已在 <journal>/stale-node-modules，journal 仍停 moving
-#[test]
-fn upgrade_cold_rebuild_interruptions_recover_offline() {
-    for scenario in ["before-rename", "after-rename"] {
-        let fixture = Fixture::new(&format!("cold-recover-{scenario}"));
-        fixture.file(
-            "assistant data/profiles/assistant/package.json",
-            "previous-profile",
-        );
-        fixture.file(
-            "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
-            "previous-modules",
-        );
-        fixture.file("assistant data/sessions/conversation", "persistent-session");
-        fixture.file("service", "inactive");
-        fixture.file("unit", "previous-unit");
-        fixture.file("deploy/install.sh", "");
-        fixture.file("deploy/bin/doctor.sh", "");
-        fixture.file("deploy/upgrade-lib.mjs", r#"
-if (process.argv[2] === 'unit-state') {
-  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
-} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#);
-        fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
-        fs::set_permissions(
-            fixture.0.join("systemctl"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        let mutate = r#"
-node -e '
-const fs = require("node:fs");
-const journal = process.argv[1];
-const file = journal + "/state.json";
-const record = JSON.parse(fs.readFileSync(file, "utf8"));
-record.coldRebuild = { attempted: true, state: "moving", backupPath: journal + "/stale-node-modules", reason: "test", moved: false };
-fs.writeFileSync(file, JSON.stringify(record));
-' "$DSH_ASSISTANT_UPGRADE_TRANSACTION"
-"#;
-        let prepare = if scenario == "before-rename" {
-            ""
-        } else {
-            r#"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale missing=src/schedule-routes.js"
-"#
-        };
-        fixture.file(
-            "deploy/upgrade.sh",
-            &format!(
-                r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
-{prepare}{mutate}
-kill -KILL "$PPID"
-exit 13
-"#
-            ),
-        );
-        let result = fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap();
-        assert!(!result.status.success(), "{scenario}");
-        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
-        assert!(journal.is_dir(), "{scenario} 没有留下事务目录");
-        let modules = fixture
-            .0
-            .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js");
-        if scenario == "before-rename" {
-            assert!(modules.is_file(), "{scenario}: rename 还没发生，node_modules 必须还在原位");
-            assert!(!journal.join("stale-node-modules").exists(), "{scenario}");
-        } else {
-            assert!(
-                journal.join("stale-node-modules").is_dir(),
-                "{scenario}: 旧 node_modules 应已在事务目录"
-            );
-            assert!(!modules.exists(), "{scenario}");
-        }
-
-        assert_success(
-            fixture
-                .cli()
-                .args(["upgrade", "--recover"])
-                .output()
-                .unwrap(),
-        );
-        assert!(!journal.exists(), "{scenario}: 恢复后不应留下事务目录");
-        assert_eq!(
-            fs::read_to_string(
-                fixture
-                    .0
-                    .join("assistant data/profiles/assistant/package.json")
-            )
-            .unwrap(),
-            "previous-profile",
-            "{scenario}"
-        );
-        assert_eq!(
-            fs::read_to_string(modules).unwrap(),
-            "previous-modules",
-            "{scenario}: 恢复必须把旧 node_modules 一起带回来（不联网、不调 pnpm）"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.0.join("assistant data/sessions/conversation")).unwrap(),
-            "persistent-session"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.0.join("service")).unwrap(),
-            "inactive",
-            "{scenario}: 原实例本来就没运行，恢复后必须仍是停止状态"
-        );
-    }
-}
-
-/// 结果路径写入失败时，Profile 只恢复一次，原请求和结果凭据仍在。
-#[test]
-fn interrupted_upgrade_recovery_retains_notice_and_does_not_repeat_restore() {
-    let fixture = app_commit_fixture(
-        "recover-terminal-write-fails",
-        r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
-kill -KILL "$PPID"
-exit 13
-"#,
-    );
-    let result_path = fixture.0.join("assistant data/run/upgrade-result.json");
-    let log_path = fixture.0.join("original-telegram-thread.log");
-    let interrupted = fixture
-        .cli()
-        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!interrupted.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs::read(journal_state_path(&fixture)).unwrap()).unwrap()["phase"],
-        "protected",
-    );
-
-    // 让结果的原子 rename 失败，但允许恢复 Profile 本身。
-    fs::create_dir(&result_path).unwrap();
-    let recover = || fixture
-        .cli()
-        .env_remove("DSH_ASSISTANT_UPGRADE_LOG")
-        .args(["upgrade", "--recover"])
-        .output()
-        .unwrap();
-    let output = recover();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("写入升级结果失败"));
-    let journal = journal_state_path(&fixture);
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
-    assert_eq!(record["phase"], "recovered");
-    let profile = fixture.0.join("assistant data/profiles/assistant/package.json");
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "previous-profile");
-
-    // 第一次恢复之后的本地变动不会被「仅补结果」的下一次恢复覆盖。
-    fs::write(&profile, "edited-after-recovery").unwrap();
-    fs::remove_dir(&result_path).unwrap();
-    assert_success(recover());
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "rolled_back");
-    assert_eq!(result["logPath"], log_path.to_str().unwrap());
-    assert_eq!(result["toDshVersion"], "", "未验证旧全局 DSH 的版本不能假报");
-    assert!(!journal.exists());
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "edited-after-recovery");
-    assert_success(recover());
-    assert_eq!(read_upgrade_result(&fixture), result);
-}
-
-#[test]
-fn interrupted_upgrade_before_checkpoint_reports_failure_without_claiming_rollback() {
-    let fixture = app_commit_fixture("recover-preparing", "kill -KILL \"$PPID\"\nexit 13\n");
-    let log_path = fixture.0.join("original-upgrade.log");
-    let interrupted = fixture
-        .cli()
-        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!interrupted.status.success());
-    assert!(!journal_state_path(&fixture).exists());
-    assert_success(fixture.cli()
-        .env_remove("DSH_ASSISTANT_UPGRADE_LOG")
-        .args(["upgrade", "--recover"])
-        .output().unwrap());
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "failed");
-    assert_eq!(result["logPath"], log_path.to_str().unwrap());
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("assistant data/profiles/assistant/package.json")).unwrap(),
-        "previous-profile",
-    );
-}
-
-/// 冷重建成功路径：提交后事务目录（含 stale-node-modules）不留残留，
-/// 升级结果要能区分 repo 已同步的 commit 与 Profile 实际生效的 commit。
-#[test]
-fn upgrade_cold_rebuild_commits_and_records_app_commits() {
-    let fixture = Fixture::new("cold-commit");
-    fixture.file(
-        "assistant data/profiles/assistant/package.json",
-        "previous-profile",
-    );
-    fixture.file(
-        "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
-        "previous-modules",
-    );
-    fixture.file("service", "inactive");
-    fixture.file("unit", "previous-unit");
-    fixture.file("deploy/install.sh", "");
-    fixture.file("deploy/bin/doctor.sh", "");
-    fixture.file("deploy/upgrade-lib.mjs", r#"
-if (process.argv[2] === 'unit-state') {
-  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
-} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#);
-    fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
-    fs::set_permissions(
-        fixture.0.join("systemctl"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    fixture.file(
-        "deploy/upgrade.sh",
-        r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale missing=src/schedule-routes.js"
-mkdir -p "$ASSISTANT_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle"
-printf rebuilt > "$ASSISTANT_HOME/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-done
-printf target-profile > "$ASSISTANT_HOME/profiles/assistant/package.json"
-git -c user.name=Test -c user.email=test@example.invalid add -A > /dev/null
-git -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m "app next"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
-"#,
-    );
-    init_git(&fixture.0);
-    let from_commit = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_success(
-        fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap(),
-    );
-    let journal = fixture.0.join("assistant data/run/upgrade-transaction");
-    assert!(!journal.exists(), "提交后不应留下事务目录");
-    assert_eq!(
-        fs::read_to_string(
-            fixture
-                .0
-                .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js")
-        )
-        .unwrap(),
-        "rebuilt",
-        "冷重建后的新 node_modules 必须保留"
-    );
-    let to_commit = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_ne!(from_commit, to_commit);
-    let result: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(result["status"], "committed");
-    assert_eq!(result["fromAppCommit"], from_commit.as_str());
-    assert_eq!(result["toAppCommit"], to_commit.as_str());
-    assert_eq!(
-        result["effectiveAppCommit"],
-        to_commit.as_str(),
-        "提交后生效的是装完的代码，而不是 repo 同步前的 commit"
-    );
-    assert_eq!(result["coldRebuild"]["state"], "rebuilt");
-    assert_eq!(result["coldRebuild"]["attempted"], true);
-}
-
-/// 冷重建绝不"删了再装"：备份位置不可用或本次已尝试过时直接失败，旧 node_modules 保持不动。
-#[test]
-fn upgrade_cold_rebuild_refuses_to_retry_or_overwrite() {
-    for scenario in ["backup-exists", "second-attempt"] {
-        let fixture = Fixture::new(&format!("cold-guard-{scenario}"));
-        fixture.file(
-            "assistant data/profiles/assistant/package.json",
-            "previous-profile",
-        );
-        fixture.file(
-            "assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js",
-            "previous-modules",
-        );
-        fixture.file("service", "inactive");
-        fixture.file("unit", "previous-unit");
-        fixture.file("deploy/install.sh", "");
-        fixture.file("deploy/bin/doctor.sh", "");
-        fixture.file("deploy/upgrade-lib.mjs", r#"
-if (process.argv[2] === 'unit-state') {
-  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
-} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#);
-        fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
-        fs::set_permissions(
-            fixture.0.join("systemctl"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        let body = if scenario == "backup-exists" {
-            r#"
-mkdir -p "$DSH_ASSISTANT_UPGRADE_TRANSACTION/stale-node-modules/filled"
-printf stale > "$DSH_ASSISTANT_UPGRADE_TRANSACTION/stale-node-modules/filled/file"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "state=stale"
-"#
-        } else {
-            r#"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "first"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-cold-rebuild-prepare "second"
-"#
-        };
-        fixture.file(
-            "deploy/upgrade.sh",
-            &format!(
-                r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-{body}
-exit 0
-"#
-            ),
-        );
-        let result = fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        assert!(!result.status.success(), "{scenario} 应当失败：{stderr}");
-        // 失败原因必须来自冷重建自身的保护，而不是"根本没跑到"。
-        let needle = if scenario == "backup-exists" { "拒绝覆盖" } else { "拒绝重试" };
-        assert!(stderr.contains(needle), "{scenario}: {stderr}");
-        let journal = fixture.0.join("assistant data/run/upgrade-transaction");
-        assert!(!journal.exists(), "{scenario}: 失败后应回滚并清掉事务目录");
-        assert_eq!(
-            fs::read_to_string(
-                fixture
-                    .0
-                    .join("assistant data/profiles/assistant/node_modules/@junjiangao/assistant-bundle/index.js")
-            )
-            .unwrap(),
-            "previous-modules",
-            "{scenario}: 旧代码不能被删除，必须离线恢复"
-        );
-        assert_eq!(
-            fs::read_to_string(
-                fixture
-                    .0
-                    .join("assistant data/profiles/assistant/package.json")
-            )
-            .unwrap(),
-            "previous-profile",
-            "{scenario}"
-        );
-    }
-}
-
 fn git_stdout(checkout: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(checkout)
@@ -1973,44 +1084,6 @@ fn git_stdout(checkout: &Path, args: &[&str]) -> String {
         .unwrap();
     assert_success(output.clone());
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
-
-/// 最小可回滚的升级夹具：只提供 checkpoint 需要的 unit/pid/心跳桩，脚本内容由调用方给。
-fn app_commit_fixture(name: &str, script: &str) -> Fixture {
-    let fixture = Fixture::new(name);
-    // 默认无可用的全局 DSH。版本专测单独指定 DSH_BIN，不调用开发机的桌面启动器。
-    write_executable(&fixture, "fixture-bin/dsh", "#!/bin/sh\nexit 1\n");
-    fixture.file("assistant data/profiles/assistant/package.json", "previous-profile");
-    fixture.file("service", "inactive");
-    fixture.file("unit", "previous-unit");
-    fixture.file("deploy/install.sh", "");
-    fixture.file("deploy/bin/doctor.sh", "");
-    fixture.file(
-        "deploy/upgrade-lib.mjs",
-        r#"
-if (process.argv[2] === 'unit-state') {
-  console.log('activeState\tinactive\nmainPid\t0\ncontrolPid\t0\nsafe\tyes');
-} else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#,
-    );
-    fixture.file("deploy/upgrade.sh", script);
-    fixture.file("systemctl", "#!/bin/sh\nexit 0\n");
-    fs::set_permissions(
-        fixture.0.join("systemctl"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    init_git(&fixture.0);
-    fixture
-}
-
-fn read_upgrade_result(fixture: &Fixture) -> serde_json::Value {
-    serde_json::from_str(
-        &fs::read_to_string(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap(),
-    )
-    .unwrap()
 }
 
 fn commit_all(checkout: &Path, message: &str) {
@@ -2030,949 +1103,6 @@ fn commit_all(checkout: &Path, message: &str) {
             message,
         ],
     );
-}
-
-const UPDATE_OK_SCRIPT: &str = r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
-"#;
-
-const UPDATE_FAIL_SCRIPT: &str = r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf broken > "$ASSISTANT_HOME/profiles/assistant/package.json"
-exit 1
-"#;
-
-/// 没有历史记录时，升级失败回滚后不能声称"Profile 生效的是某个 commit"。
-#[test]
-fn failed_upgrade_without_history_reports_null_effective_commit() {
-    let fixture = app_commit_fixture("app-commit-null", UPDATE_FAIL_SCRIPT);
-    let head = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    let outcome = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "rolled_back");
-    assert_eq!(result["fromAppCommit"], head.as_str());
-    assert_eq!(result["toAppCommit"], head.as_str());
-    assert_eq!(
-        result["effectiveAppCommit"],
-        serde_json::Value::Null,
-        "首次升级没有可继承的历史，生效版本必须写 null 而不是拿 repo HEAD 顶上"
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("assistant data/profiles/assistant/package.json")).unwrap(),
-        "previous-profile"
-    );
-}
-
-/// 连续两次失败回滚：repo 已经跟着 --sync/git pull 走到 B，但 Profile 里生效的仍是上次提交的 A。
-#[test]
-fn consecutive_failed_upgrades_keep_previous_effective_commit() {
-    let fixture = app_commit_fixture("app-commit-chain", UPDATE_OK_SCRIPT);
-    let commit_a = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_success(
-        fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap(),
-    );
-    let first = read_upgrade_result(&fixture);
-    assert_eq!(first["status"], "committed");
-    assert_eq!(first["effectiveAppCommit"], commit_a.as_str());
-
-    // 仓库前进到 B（等同运维先 git pull / --sync 到新 commit）。
-    fixture.file("marker.txt", "b\n");
-    commit_all(&fixture.0, "app next");
-    let commit_b = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_ne!(commit_a, commit_b);
-    // 之后两次升级都失败并回滚（repo 停在 B）。
-    fixture.file("deploy/upgrade.sh", UPDATE_FAIL_SCRIPT);
-    for attempt in ["first", "second"] {
-        let outcome = fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap();
-        assert!(!outcome.status.success(), "{attempt} 次应当失败");
-        let result = read_upgrade_result(&fixture);
-        assert_eq!(result["status"], "rolled_back");
-        assert_eq!(result["fromAppCommit"], commit_b.as_str(), "{attempt}");
-        assert_eq!(result["toAppCommit"], commit_b.as_str(), "{attempt}");
-        assert_eq!(
-            result["effectiveAppCommit"],
-            commit_a.as_str(),
-            "{attempt} 次回滚后 Profile 里生效的仍是上次提交的 A，不能跟着 repo HEAD 变成 B"
-        );
-    }
-}
-
-/// 回滚本身失败时，Profile 里是什么内容没人知道：生效版本必须是 null。
-#[test]
-fn failed_rollback_reports_null_effective_commit() {
-    let fixture = app_commit_fixture(
-        "app-commit-rb-fail",
-        r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-rm -rf "$DSH_ASSISTANT_UPGRADE_TRANSACTION/previous-profile"
-exit 1
-"#,
-    );
-    write_executable(
-        &fixture,
-        "bin/global-dsh",
-        "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n",
-    );
-    let head = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    let outcome = fixture
-        .cli()
-        // 全局安装上有一个无关版本：回滚都失败时绝不能把它写成"已恢复到的版本"。
-        .env("DSH_BIN", fixture.0.join("bin/global-dsh"))
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "failed");
-    assert_eq!(
-        result["toDshVersion"], "",
-        "回滚失败时状态未定，不写版本（更不盲探 DSH_BIN/PATH）"
-    );
-    assert_eq!(result["fromAppCommit"], head.as_str());
-    assert_eq!(result["toAppCommit"], head.as_str());
-    assert_eq!(
-        result["effectiveAppCommit"],
-        serde_json::Value::Null,
-        "回滚失败不能声称 Profile 已恢复到某个 commit"
-    );
-    assert!(
-        result["summary"]
-            .as_str()
-            .unwrap_or("")
-            .contains("回滚失败"),
-        "{}",
-        result["summary"]
-    );
-}
-
-/// --sync 已经把缓存 checkout 到 B 但后续校验失败：结束时 HEAD 是 B，不能写"三个都一样"。
-#[test]
-fn sync_failure_after_candidate_checkout_preserves_active_cache() {
-    let fixture = Fixture::new("sync-app-commit");
-    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file("remote/deploy/upgrade.sh", "#!/bin/sh\nexit 0\n");
-    init_git(&fixture.0.join("remote"));
-    let commit_a = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
-
-    // 缓存先停在 A（等同上一次升级留下的状态）。
-    let cache = fixture.0.join("assistant data/repo");
-    fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    assert_success(
-        Command::new("git")
-            .args(["clone", "--depth", "1", "--branch", "master"])
-            .arg(fixture.0.join("remote"))
-            .arg(&cache)
-            .output()
-            .unwrap(),
-    );
-    fs::create_dir_all(fixture.0.join("assistant data/profiles/assistant")).unwrap();
-    fs::write(
-        fixture.0.join("assistant data/profiles/assistant/package.json"),
-        "{}\n",
-    )
-    .unwrap();
-
-    // 远端前进到 B，但 B 缺部署脚本：checkout 成功、仓库校验失败。
-    fs::remove_file(fixture.0.join("remote/deploy/bin/doctor.sh")).unwrap();
-    commit_all(&fixture.0.join("remote"), "broken checkout");
-    let commit_b = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
-    assert_ne!(commit_a, commit_b);
-
-    let outcome = fixture
-        .cli()
-        .args(["upgrade", "--sync", "--repo-url"])
-        .arg(fixture.0.join("remote"))
-        .args(["--ref", "master"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    assert!(
-        String::from_utf8_lossy(&outcome.stderr).contains("不是有效的项目 checkout"),
-        "{}",
-        String::from_utf8_lossy(&outcome.stderr)
-    );
-    assert_eq!(
-        git_stdout(&cache, &["rev-parse", "HEAD"]),
-        commit_a,
-        "坏候选 B 不得替换活动代码 A"
-    );
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "failed");
-    assert_eq!(result["fromAppCommit"], commit_a.as_str());
-    assert_eq!(
-        result["toAppCommit"],
-        commit_b.as_str(),
-        "报告已下载到暂存目录的 B，不得误认为它已生效"
-    );
-    assert_eq!(
-        result["effectiveAppCommit"],
-        serde_json::Value::Null,
-        "同步失败没碰 Profile，也没有历史生效版本可继承"
-    );
-}
-
-fn write_upgrade_result_stub(fixture: &Fixture, effective: &str) {
-    fixture.file(
-        "assistant data/run/upgrade-result.json",
-        &format!("{{\"status\":\"committed\",\"effectiveAppCommit\":\"{effective}\"}}\n"),
-    );
-}
-
-/// 制造"提交阶段写完 journal 却没能落盘结果"的残留事务（提交与清理之间崩溃）。
-fn write_committed_journal(fixture: &Fixture, app_commit: &str) {
-    let repo = fixture.0.display().to_string();
-    fixture.file(
-        "assistant data/run/upgrade-transaction/state.json",
-        &format!(
-            "{{\"phase\":\"committed\",\"appCommit\":\"{app_commit}\",\"repo\":\"{repo}\",\"managed\":false,\"running\":false,\"wait\":5}}\n"
-        ),
-    );
-}
-
-fn journal_state_path(fixture: &Fixture) -> std::path::PathBuf {
-    fixture
-        .0
-        .join("assistant data/run/upgrade-transaction/state.json")
-}
-
-/// 残留 committed journal 时 --recover 必须先补齐结果再清理事务目录；之后的回滚继承它。
-#[test]
-fn recover_fills_result_from_committed_journal_before_cleanup() {
-    let fixture = app_commit_fixture("recover-committed", UPDATE_FAIL_SCRIPT);
-    write_upgrade_result_stub(&fixture, "commit-old-a");
-    write_committed_journal(&fixture, "commit-new-b");
-    assert_success(
-        fixture
-            .cli()
-            .args(["upgrade", "--recover"])
-            .output()
-            .unwrap(),
-    );
-    let recovered = read_upgrade_result(&fixture);
-    assert_eq!(recovered["status"], "committed");
-    assert_eq!(
-        recovered["effectiveAppCommit"],
-        "commit-new-b",
-        "已提交事务的 appCommit 才是 Profile 实际内容"
-    );
-    assert!(
-        !journal_state_path(&fixture).exists(),
-        "结果补齐并落盘后才允许清理事务目录"
-    );
-
-    // 之后一次失败回滚：生效版本继承 B，不退回旧的 A。
-    let failed = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    let rolled_back = read_upgrade_result(&fixture);
-    assert_eq!(rolled_back["status"], "rolled_back");
-    assert_eq!(rolled_back["effectiveAppCommit"], "commit-new-b");
-}
-
-/// 新一次 --sync 先结算残留的 committed journal；准备失败仍须继承先前已提交版本。
-#[test]
-fn sync_failure_prefers_residual_committed_journal_over_stale_result() {
-    let fixture = Fixture::new("sync-residual-committed");
-    fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
-    fixture.file("remote/deploy/upgrade.sh", "#!/bin/sh\nexit 0\n");
-    init_git(&fixture.0.join("remote"));
-    let commit_a = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
-
-    let cache = fixture.0.join("assistant data/repo");
-    fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    assert_success(
-        Command::new("git")
-            .args(["clone", "--depth", "1", "--branch", "master"])
-            .arg(fixture.0.join("remote"))
-            .arg(&cache)
-            .output()
-            .unwrap(),
-    );
-    fixture.file("assistant data/profiles/assistant/package.json", "{}\n");
-    // 残留 committed journal（B）压着旧结果（A）。
-    write_upgrade_result_stub(&fixture, "commit-old-a");
-    write_committed_journal(&fixture, "commit-new-b");
-
-    fs::remove_file(fixture.0.join("remote/deploy/bin/doctor.sh")).unwrap();
-    commit_all(&fixture.0.join("remote"), "broken checkout");
-    let commit_b = git_stdout(&fixture.0.join("remote"), &["rev-parse", "HEAD"]);
-    assert_ne!(commit_a, commit_b);
-
-    let outcome = fixture
-        .cli()
-        .args(["upgrade", "--sync", "--repo-url"])
-        .arg(fixture.0.join("remote"))
-        .args(["--ref", "master"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "failed");
-    assert_eq!(result["toAppCommit"], commit_b.as_str());
-    assert_eq!(
-        result["effectiveAppCommit"],
-        "commit-new-b",
-        "Profile 里装的仍是残留事务提交的代码，不能报成旧的 A"
-    );
-    assert!(
-        !journal_state_path(&fixture).exists(),
-        "已持久化上一笔结果后才能准备新候选，继承旧事务版本，无须保留旧日志"
-    );
-}
-
-/// 提交阶段写 upgrade-result.json 失败：命令必须失败，且 committed journal 留在磁盘上。
-#[test]
-fn commit_keeps_journal_when_result_write_fails() {
-    let fixture = app_commit_fixture("commit-result-fail", UPDATE_OK_SCRIPT);
-    // 把结果路径占成目录：原子的 rename 一定失败。
-    fs::create_dir_all(fixture.0.join("assistant data/run/upgrade-result.json")).unwrap();
-    let outcome = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(
-        !outcome.status.success(),
-        "结果写不进去不能宣告升级成功"
-    );
-    assert!(
-        String::from_utf8_lossy(&outcome.stderr).contains("写入升级结果失败"),
-        "{}",
-        String::from_utf8_lossy(&outcome.stderr)
-    );
-    let journal: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(journal_state_path(&fixture))
-            .expect("写结果失败时必须保留 committed journal 作为恢复依据"),
-    )
-    .unwrap();
-    assert_eq!(journal["phase"], "committed");
-    assert!(
-        journal["appCommit"].as_str().unwrap_or("").len() > 0,
-        "journal 里要留着这次装进去的 HEAD"
-    );
-}
-
-/// 脚本在 __upgrade-commit 之后才失败（例如最后一行输出/收尾出错）：
-/// Profile 已经是新内容，不能当"回滚成功"把生效版本写回上一版。
-#[test]
-fn post_commit_script_failure_keeps_effective_commit_and_skips_rollback() {
-    let fixture = app_commit_fixture("commit-then-exit", UPDATE_OK_SCRIPT);
-    let commit_a = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_success(
-        fixture
-            .cli()
-            .args(["upgrade", "--maintenance"])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(
-        read_upgrade_result(&fixture)["effectiveAppCommit"],
-        commit_a.as_str()
-    );
-
-    fixture.file(
-        "deploy/upgrade.sh",
-        r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
-git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m "app b"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit
-exit 1
-"#,
-    );
-    let outcome = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!outcome.status.success());
-    assert_eq!(outcome.status.code(), Some(1), "原样返回脚本的退出码");
-    let commit_b = git_stdout(&fixture.0, &["rev-parse", "HEAD"]);
-    assert_ne!(commit_a, commit_b);
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(
-        result["status"], "failed",
-        "已提交生效就不能写成 rolled_back"
-    );
-    assert!(
-        result["summary"]
-            .as_str()
-            .unwrap_or("")
-            .contains("升级已提交生效，但提交后收尾失败"),
-        "{}",
-        result["summary"]
-    );
-    assert_eq!(
-        result["effectiveAppCommit"],
-        commit_b.as_str(),
-        "Profile 里装的就是这次提交的 B"
-    );
-    assert_eq!(result["fromAppCommit"], commit_a.as_str());
-    assert!(
-        !journal_state_path(&fixture).exists(),
-        "结果落盘之后才允许清理事务目录"
-    );
-
-    // 紧接着一次普通失败回滚：仍继承 B，而不是退回 A。
-    fixture.file("deploy/upgrade.sh", UPDATE_FAIL_SCRIPT);
-    let failed = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    let rolled_back = read_upgrade_result(&fixture);
-    assert_eq!(rolled_back["status"], "rolled_back");
-    assert_eq!(rolled_back["effectiveAppCommit"], commit_b.as_str());
-}
-
-/// 目标运行时（隔离暂存/源码产物）与 DSH_BIN 不是同一份时：结果文件必须写核实过的目标版本与路径。
-///
-/// 实测场景：受管升级把 0.2.3-alpha.4 装进 <home>/dsh-releases，而 DSH_BIN/PATH 上仍是全局安装的
-/// 0.2.3-alpha.3。提交时盲探 DSH_BIN 会把 toDshVersion 写成旧版本（"升级完成"却说没升级）。
-#[test]
-fn commit_records_the_verified_target_runtime_instead_of_dsh_bin() {
-    let fixture = app_commit_fixture("app-commit-target-runtime", "");
-    write_executable(&fixture, "bin/old-dsh", "#!/bin/sh\nprintf '0.2.3-alpha.3\\n'\n");
-    write_executable(
-        &fixture,
-        "bin/target-dsh",
-        "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n",
-    );
-    let target = fixture.0.join("bin/target-dsh");
-    fixture.file(
-        "deploy/upgrade.sh",
-        &format!(
-            r#"
-set -eu
-export DSH_ASSISTANT_UPGRADE_FROM_VERSION=0.2.3-alpha.3
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-printf upgraded > "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "{target}" --target-dsh-version 0.2.3-alpha.4
-"#,
-            target = target.display()
-        ),
-    );
-    let outcome = fixture
-        .cli()
-        // DSH_BIN 指向旧的那一份：提交若盲探它，toDshVersion 就会写成 0.2.3-alpha.3。
-        .env("DSH_BIN", fixture.0.join("bin/old-dsh"))
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert_success(outcome);
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "committed");
-    assert_eq!(
-        result["fromDshVersion"], "0.2.3-alpha.3",
-        "from 取预检核实过的当前版本"
-    );
-    assert_eq!(
-        result["toDshVersion"], "0.2.3-alpha.4",
-        "to 必须是 commit 时核实过的目标运行时版本，不能跟着 DSH_BIN 走"
-    );
-    assert_eq!(
-        result["effectiveDshBin"].as_str().map(Path::new),
-        Some(target.as_path()),
-        "结果要能复现当时实际跑的是哪份 dsh"
-    );
-}
-
-/// channel / pin / unpin 控制更新通道与锁定跳过逻辑。
-#[test]
-fn channel_pin_and_unpin_control_upgrade_skipping() {
-    let fixture = app_commit_fixture(
-        "channel-pin-skip",
-        r#"
-set -eu
-touch "$ASSISTANT_HOME/upgrade-ran"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" no no 3
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$PWD/dsh" --target-dsh-version 0.2.3-alpha.4
-"#,
-    );
-    // 默认 stable，切换为 dev 再检查 status
-    let set_dev = fixture
-        .cli()
-        .args(["channel", "set", "dev"])
-        .output()
-        .unwrap();
-    assert_success(set_dev);
-    let status = fixture.cli().args(["channel", "status"]).output().unwrap();
-    let status_out = String::from_utf8_lossy(&status.stdout).into_owned();
-    assert_success(status);
-    assert!(status_out.contains("更新通道：dev"), "{status_out}");
-
-    // 锁定版本后 upgrade 直接跳过，不执行 deploy/upgrade.sh
-    let pin = fixture
-        .cli()
-        .args(["pin", "v2026.12.07"])
-        .output()
-        .unwrap();
-    assert_success(pin);
-    write_upgrade_result_stub(&fixture, "last-active-commit");
-    let log_path = fixture.0.join("assistant data/logs/upgrade-pinned.log");
-    let skipped = fixture
-        .cli()
-        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
-        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh"])
-        .output()
-        .unwrap();
-    let skipped_out = String::from_utf8_lossy(&skipped.stdout).into_owned();
-    assert_success(skipped);
-    assert!(skipped_out.contains("跳过升级"), "{skipped_out}");
-    let receipt = read_upgrade_result(&fixture);
-    assert_eq!(receipt["status"], "skipped");
-    assert_eq!(receipt["logPath"].as_str().map(Path::new), Some(log_path.as_path()));
-    assert_eq!(receipt["effectiveAppCommit"], "last-active-commit");
-    assert!(receipt["summary"].as_str().unwrap().contains("v2026.12.07"));
-    assert!(
-        !fixture.0.join("assistant data/upgrade-ran").exists(),
-        "锁定版本时不得执行升级脚本"
-    );
-    let plan = serde_json::json!({
-        "schema": 1, "mode": "maintenance", "executable": true, "reason": null,
-        "target": {"kind": "git", "commit": "a".repeat(40)},
-        "activeAssistant": null,
-        "currentDsh": "0.2.3-alpha.4",
-        "dshPin": "0.2.3-alpha.4"
-    });
-    let confirmed = fixture.cli()
-        .env("DSH_ASSISTANT_UPGRADE_LOG", &log_path)
-        .args(["upgrade", "--maintenance", "--sync", "--no-upgrade-dsh", "--expect-target"])
-        .arg(plan.to_string())
-        .output().unwrap();
-    assert!(!confirmed.status.success(), "版本锁在预检后出现，已确认的计划必须拒绝");
-    let receipt = read_upgrade_result(&fixture);
-    assert_eq!(receipt["status"], "skipped");
-    assert_eq!(receipt["logPath"].as_str().map(Path::new), Some(log_path.as_path()));
-    assert!(receipt["summary"].as_str().unwrap().contains("重新预检"));
-    assert!(!fixture.0.join("assistant data/upgrade-ran").exists());
-
-    // 用户在自管 checkout 内点名 Release 时，不能绕过锁后改装本地 HEAD。
-    let local = fixture.cli()
-        .args(["upgrade", "--maintenance", "--to", "v2026.12.08"])
-        .output().unwrap();
-    assert!(!local.status.success());
-    assert!(String::from_utf8_lossy(&local.stderr).contains("自管"));
-    assert!(!fixture.0.join("assistant data/upgrade-ran").exists());
-
-    assert_eq!(read_upgrade_result(&fixture)["status"], "failed");
-    let conflict = fixture.cli()
-        .args(["upgrade", "--dry-run", "--to=v1", "--ref=main"])
-        .output().unwrap();
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--ref"));
-
-    // 解除锁定后 upgrade 正常执行
-    let unpin = fixture.cli().args(["unpin"]).output().unwrap();
-    assert_success(unpin);
-    let ran = fixture
-        .cli()
-        .args(["upgrade", "--maintenance"])
-        .output()
-        .unwrap();
-    assert_success(ran);
-    assert!(
-        fixture.0.join("assistant data/upgrade-ran").exists(),
-        "解除锁定后必须正常执行升级"
-    );
-}
-
-/// 稳定版 Release 升级：先校验 DSH 版本门禁（不匹配则拒绝，不覆盖本地 repo），
-/// 匹配时校验 tarball sha256 并解压替换后执行升级。
-#[test]
-fn upgrade_stable_release_checks_dsh_gate_and_verifies_tarball() {
-    stable_release_upgrade(false, false, true, false);
-}
-
-#[test]
-fn upgrade_to_release_does_not_create_a_pin() {
-    stable_release_upgrade(true, false, true, false);
-}
-
-#[test]
-fn recover_committed_release_does_not_create_or_replace_a_pin() {
-    stable_release_upgrade(true, true, true, true);
-    stable_release_upgrade(true, true, false, false);
-}
-
-fn stable_release_upgrade(explicit_target: bool, interrupt_after_commit: bool, manifest_has_commit: bool, already_pinned: bool) {
-    let fixture = Fixture::new(match (explicit_target, interrupt_after_commit, manifest_has_commit) {
-        (false, _, _) => "stable-release-upgrade",
-        (true, false, _) => "stable-release-explicit-target",
-        (true, true, true) => "stable-release-recover-commit",
-        (true, true, false) => "stable-release-recover-digest",
-    });
-    let home = fixture.0.join("assistant data");
-    fs::create_dir_all(home.join("profiles/assistant")).unwrap();
-    fs::write(home.join("profiles/assistant/package.json"), "old").unwrap();
-
-    // 构建一份模拟的稳定版源码压缩包
-    let pkg_root = fixture.0.join("release-src/dsh-ai-assistant-v2026.12.07");
-    fs::create_dir_all(pkg_root.join("deploy/bin")).unwrap();
-    fs::write(pkg_root.join("deploy/gen-preset.mjs"), "const BASELINE_VERSION = '0.2.3-alpha.4';\n").unwrap();
-    fs::write(
-        pkg_root.join("deploy/install.sh"),
-        "#!/bin/sh\nexit 0\n",
-    )
-    .unwrap();
-    fs::write(
-        pkg_root.join("deploy/bin/doctor.sh"),
-        "#!/bin/sh\nexit 0\n",
-    )
-    .unwrap();
-    fs::write(
-        pkg_root.join("deploy/upgrade-lib.mjs"),
-        "process.stdout.write('state\\tgone\\n');\n",
-    )
-    .unwrap();
-    fs::write(
-        pkg_root.join("deploy/upgrade.sh"),
-        r#"#!/bin/sh
-set -eu
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$REPO_DIR" "$ASSISTANT_HOME" "$REPO_DIR/unit" no no 3
-[ "$DSH_ASSISTANT_VERIFIED_RELEASE_PIN" = "0.2.3-alpha.4" ]
-printf 'from-release-v2026.12.07' > "$ASSISTANT_HOME/profiles/assistant/package.json"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-commit --target-dsh-bin "$DSH_BIN" --target-dsh-version 0.2.3-alpha.4
-if [ "${RELEASE_FIXTURE_INTERRUPT:-}" = yes ]; then kill -KILL "$PPID"; fi
-"#,
-    )
-    .unwrap();
-    for rel in ["deploy/install.sh", "deploy/bin/doctor.sh", "deploy/upgrade.sh"] {
-        let mut perms = fs::metadata(pkg_root.join(rel)).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(pkg_root.join(rel), perms).unwrap();
-    }
-    let tarball = fixture.0.join("dsh-ai-assistant-v2026.12.07.tar.gz");
-    let tar_status = Command::new("tar")
-        .args(["-czf"])
-        .arg(&tarball)
-        .args(["-C"])
-        .arg(fixture.0.join("release-src"))
-        .arg("dsh-ai-assistant-v2026.12.07")
-        .status()
-        .unwrap();
-    assert!(tar_status.success());
-
-    let sha_out = Command::new("sha256sum").arg(&tarball).output().unwrap();
-    let sha = String::from_utf8_lossy(&sha_out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_owned();
-
-    let release_commit = "1111111111111111111111111111111111111111";
-    let manifest_commit = serde_json::json!(manifest_has_commit.then_some(release_commit));
-    let manifest_path = fixture.0.join("release-manifest.json");
-    fs::write(
-        &manifest_path,
-        format!(
-            r#"{{
-  "schemaVersion": 1,
-  "version": "v2026.12.07",
-  "commit": {manifest_commit},
-  "dshBaseline": "0.2.3-alpha.4",
-  "dshChannel": "alpha",
-  "engines": {{ "node": "^24.22.3 || >=26.13.1" }},
-  "tarball": {{
-    "name": "dsh-ai-assistant-v2026.12.07.tar.gz",
-    "sha256": "{sha}"
-  }}
-}}"#
-        ),
-    )
-    .unwrap();
-    let release_json_path = fixture.0.join("release.json");
-    fs::write(
-        &release_json_path,
-        format!(
-            r#"{{
-  "tag_name": "v2026.12.07",
-  "assets": [
-    {{
-      "name": "release-manifest.json",
-      "browser_download_url": "file://{}"
-    }},
-    {{
-      "name": "dsh-ai-assistant-v2026.12.07.tar.gz",
-      "browser_download_url": "file://{}"
-    }}
-  ]
-}}"#,
-            manifest_path.display(),
-            tarball.display()
-        ),
-    )
-    .unwrap();
-
-    // 1) DSH 版本不匹配 + --no-upgrade-dsh：必须被门禁拦截，不解压 repo
-    write_executable(&fixture, "bin/dsh-old", "#!/bin/sh\nprintf '0.2.3-alpha.3\\n'\n");
-    let blocked = fixture
-        .cli()
-        .env(
-            "DSH_ASSISTANT_RELEASE_API_URL",
-            format!("file://{}", release_json_path.display()),
-        )
-        .env("DSH_BIN", fixture.0.join("bin/dsh-old"))
-        .args(["upgrade", "--sync", "--no-upgrade-dsh", "--maintenance"])
-        .output()
-        .unwrap();
-    assert!(!blocked.status.success(), "DSH 不匹配时必须拒绝升级");
-    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(
-        blocked_err.contains("DSH 版本门禁未通过"),
-        "{blocked_err}"
-    );
-    assert!(
-        !home.join("repo").exists(),
-        "门禁未通过时不得下载或解压稳定版压缩包"
-    );
-
-    // 2) DSH 版本匹配：校验 sha256、解压并提交升级，channel.json 记录版本号
-    write_executable(&fixture, "bin/dsh-new", "#!/bin/sh\nprintf '0.2.3-alpha.4\\n'\n");
-    if interrupt_after_commit {
-        fixture.file("assistant data/run/channel.json", r#"{"currentVersion":"v2026.12.06"}"#);
-        write_upgrade_result_stub(&fixture, "old-installed-commit");
-    }
-    if already_pinned {
-        assert_success(fixture.cli().args(["channel", "set", "dev"]).output().unwrap());
-        assert_success(fixture.cli().args(["pin", "--current"]).output().unwrap());
-    }
-    let mut perform = fixture.cli();
-    perform.env("DSH_ASSISTANT_RELEASE_API_URL", format!("file://{}", release_json_path.display()))
-        .env("DSH_BIN", fixture.0.join("bin/dsh-new"))
-        .args(["upgrade", "--sync", "--maintenance"]);
-    if interrupt_after_commit { perform.env("RELEASE_FIXTURE_INTERRUPT", "yes"); }
-    if explicit_target { perform.args(["--to", "v2026.12.07"]); }
-    if already_pinned {
-        // 即使错误地选择 Git，也只会访问夹具内的本地路径。
-        perform.arg("--repo-url").arg(fixture.0.join("no-git-repo"));
-    }
-    let outcome = perform.output().unwrap();
-    if interrupt_after_commit {
-        assert!(!outcome.status.success());
-        assert!(journal_state_path(&fixture).exists());
-        assert_eq!(read_upgrade_result(&fixture)["effectiveAppCommit"], "old-installed-commit");
-        let pre_recover: serde_json::Value = serde_json::from_slice(&fs::read(home.join("run/channel.json")).unwrap()).unwrap();
-        assert_eq!(pre_recover["currentVersion"], "v2026.12.06");
-        // A committed journal left behind by an older CLI must not restore its implicit pin.
-        let request_path = home.join("run/upgrade-transaction/request.json");
-        let mut request: serde_json::Value = serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
-        request["targetRelease"]["pin"] = serde_json::json!(true);
-        fs::write(&request_path, request.to_string()).unwrap();
-        assert_success(fixture.cli().args(["upgrade", "--recover"]).output().unwrap());
-        assert!(!journal_state_path(&fixture).exists());
-    } else {
-        assert_success(outcome);
-    }
-    assert_eq!(
-        fs::read_to_string(home.join("profiles/assistant/package.json")).unwrap(),
-        "from-release-v2026.12.07"
-    );
-    let channel_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(home.join("run/channel.json")).unwrap()).unwrap();
-    assert_eq!(channel_json["currentVersion"], "v2026.12.07");
-    assert_eq!(channel_json["currentCommit"], manifest_commit);
-    assert_eq!(channel_json["currentSha256"], sha);
-    let pin = serde_json::json!(already_pinned.then_some("v2026.12.06"));
-    assert_eq!(channel_json["pinned"], pin);
-    if already_pinned { assert_eq!(channel_json["channel"], "dev"); }
-    let result = read_upgrade_result(&fixture);
-    assert_eq!(result["status"], "committed");
-    assert_eq!(result["effectiveAppCommit"], manifest_commit);
-    assert_eq!(result["toAppCommit"], manifest_commit);
-    assert_eq!(result["effectiveAssistant"], format!("release:v2026.12.07@sha256:{sha}"));
-    assert!(!home.join("repo/.git").exists());
-}
-
-#[test]
-fn managed_sync_failure_keeps_old_cache_and_only_recovers_with_compatible_dsh() {
-    for drift in [false, true] {
-        let fixture = Fixture::new(if drift { "candidate-dsh-drift" } else { "candidate-rollback" });
-        let home = fixture.0.join("assistant data");
-        fixture.file("assistant data/repo/deploy/install.sh", "#!/bin/sh\nexit 0\n");
-        fixture.file("assistant data/repo/deploy/upgrade.sh", "#!/bin/sh\nexit 0\n");
-        fixture.file("assistant data/repo/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
-        fixture.file("assistant data/repo/old-source", "previous-cache");
-        init_git(&home.join("repo"));
-        let old_commit = git_stdout(&home.join("repo"), &["rev-parse", "HEAD"]);
-        write_upgrade_result_stub(&fixture, &old_commit);
-        fixture.file("assistant data/profiles/assistant/package.json", "old-profile");
-        fixture.file("assistant data/sessions/conversation", "existing data");
-        fixture.file("remote/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.2.3-alpha.4';\n");
-        fixture.file("remote/deploy/install.sh", "#!/bin/sh\nexit 0\n");
-        fixture.file("remote/deploy/bin/doctor.sh", "#!/bin/sh\nexit 0\n");
-        fixture.file("remote/deploy/upgrade-lib.mjs", "console.log('state\\tgone');\n");
-        fixture.file("remote/deploy/upgrade.sh", r#"
-set -eu
-repo="$(cd "$(dirname "$0")/.." && pwd)"
-test -f "$ASSISTANT_HOME/repo/old-source"
-test ! -f "$ASSISTANT_HOME/repo/new-source"
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$repo" "$ASSISTANT_HOME" /tmp/unused no no 5
-test -f "$ASSISTANT_HOME/repo/new-source"
-test ! -f "$ASSISTANT_HOME/repo/old-source"
-printf partial > "$ASSISTANT_HOME/profiles/assistant/package.json"
-if [ "$FIXTURE_DSH_DRIFT" = "yes" ]; then printf 0.2.3-alpha.5 > "$FIXTURE_DSH_VERSION"; fi
-exit 17
-"#);
-        fixture.file("remote/new-source", "next-cache");
-        init_git(&fixture.0.join("remote"));
-        fixture.file("dsh-version", "0.2.3-alpha.4");
-        write_executable(&fixture, "bin/dsh", "#!/bin/sh\ncat \"$FIXTURE_DSH_VERSION\"\n");
-        let run = |args: &[&str]| {
-            let mut command = fixture.cli();
-            command.env("DSH_BIN", fixture.0.join("bin/dsh"))
-                .env("FIXTURE_DSH_VERSION", fixture.0.join("dsh-version"))
-                .env("FIXTURE_DSH_DRIFT", if drift { "yes" } else { "no" })
-                .args(args);
-            command
-        };
-        let result = run(&["upgrade", "--sync", "--maintenance", "--ref", "master", "--repo-url"])
-            .arg(fixture.0.join("remote"))
-            .output().unwrap();
-        assert!(!result.status.success());
-        let journal = home.join("run/upgrade-transaction");
-        assert_eq!(fs::read_to_string(home.join("repo/old-source")).unwrap(), "previous-cache");
-        assert_eq!(fs::read_to_string(home.join("profiles/assistant/package.json")).unwrap(), "old-profile");
-        assert_eq!(fs::read_to_string(home.join("sessions/conversation")).unwrap(), "existing data");
-        if drift {
-            assert!(String::from_utf8_lossy(&result.stderr).contains("无法验证原全局 DSH"));
-            assert_eq!(read_upgrade_result(&fixture)["status"], "failed");
-            assert!(journal.is_dir());
-            assert_eq!(fs::read_to_string(fixture.0.join("dsh-version")).unwrap(), "0.2.3-alpha.5");
-            // Only an operator can put the compatible global DSH back.
-            fixture.file("dsh-version", "0.2.3-alpha.4");
-            assert_success(run(&["upgrade", "--recover"]).output().unwrap());
-        } else {
-            assert_eq!(read_upgrade_result(&fixture)["status"], "rolled_back", "{:?}", result);
-            assert_eq!(read_upgrade_result(&fixture)["effectiveAppCommit"], old_commit);
-        }
-        assert!(!journal.exists());
-        assert_eq!(fs::read_dir(home.join("assistant-releases")).unwrap().count(), 0);
-    }
-}
-
-/// The CLI which a nonblocking user-manager job would launch is a separate
-/// process. The fake systemctl only records/authorizes jobs; no host D-Bus.
-#[test]
-fn supervised_recovery_waits_for_worker_and_respects_stop_and_start_gate() {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    let wait_file = |p: &Path| {
-        let limit = Instant::now() + Duration::from_secs(5);
-        while !p.exists() { assert!(Instant::now() < limit, "waiting for {}", p.display()); std::thread::sleep(Duration::from_millis(10)); }
-    };
-    for scenario in ["resume", "operator-stop", "originally-stopped", "wrong-dsh"] {
-        let f = app_commit_fixture(&format!("supervised-{scenario}"), r#"
-set -eu
-"$DSH_ASSISTANT_UPGRADE_PROBE" __upgrade-checkpoint "$PWD" "$ASSISTANT_HOME" "$PWD/unit" yes "$WAS_RUNNING" 2
-printf candidate > "$ASSISTANT_HOME/profiles/assistant/package.json"
-touch protected
-while [ ! -f interrupt ]; do sleep 0.02; done
-kill -KILL "$PPID"
-"#);
-        let home = f.0.join("assistant data");
-        let cfg = f.0.join("xdg");
-        let journal = home.join("run/upgrade-transaction");
-        f.file("xdg/systemd/user/dsh-assistant-reconcile.service", &format!(
-            "[Unit]\nConditionDirectoryNotEmpty={}/run/upgrade-transaction\n", home.display()
-        ));
-        f.file("service", if scenario == "originally-stopped" { "inactive" } else { "active" });
-        f.file("version", "v1");
-        f.file("dsh", "#!/bin/sh\ncat version\n");
-        f.file("deploy/upgrade-lib.mjs", r#"
-import { readFileSync } from 'node:fs';
-if (process.argv[2] === 'unit-state') console.log(readFileSync('service','utf8') === 'active' ? 'activeState\tactive\nmainPid\t101' : 'activeState\tinactive\nsafe\tyes');
-else if (process.argv[2] === 'unit-binding') console.log('exists\tyes');
-else if (process.argv[2] === 'pid') console.log('state\tgone');
-else if (process.argv[2] === 'heartbeat') console.log('state\tok');
-"#);
-        f.file("systemctl", r#"#!/bin/sh
-set -eu
-printf '%s\n' "$*" >> calls
-case "$2" in
-  --no-block) test "$3" = restart && test "$4" = dsh-assistant-reconcile.service; touch queued;;
-  start) "$TEST_CLI" __upgrade-admit; printf active > service;;
-  stop) printf inactive > service;;
-esac
-"#);
-        for executable in ["dsh", "systemctl"] {
-            fs::set_permissions(f.0.join(executable), fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let path = std::env::join_paths(std::iter::once(f.0.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-        let cli = || {
-            let mut c = f.cli();
-            c.env("XDG_CONFIG_HOME", &cfg).env("TEST_CLI", env!("CARGO_BIN_EXE_dsh-assistant"))
-                .env("DSH_ASSISTANT_UPGRADE_FROM_BIN", f.0.join("dsh"))
-                .env("DSH_ASSISTANT_UPGRADE_FROM_VERSION", "v1")
-                .env("WAS_RUNNING", if scenario == "originally-stopped" { "no" } else { "yes" })
-                .env("PATH", &path);
-            c
-        };
-        let mut worker = cli().env("DSH_ASSISTANT_UPGRADE_LOG", "original-request.log")
-            .args(["upgrade", "--maintenance"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        wait_file(&f.0.join("queued"));
-        let mut guard = cli().env("DSH_ASSISTANT_AUTO_RECOVER", "1").args(["upgrade", "--recover"])
-            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        wait_file(&f.0.join("protected"));
-        assert!(guard.try_wait().unwrap().is_none(), "must wait for live worker lock");
-        // Simulate stale permit files from a previous boot and a dead helper on this boot.
-        fs::write(journal.join("allow-start-prior-boot"), "").unwrap();
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        fs::write(journal.join(format!("allow-start-{}", boot.trim())), "").unwrap();
-        assert!(!cli().arg("__upgrade-admit").status().unwrap().success(), "no unverified boot");
-        if scenario == "operator-stop" {
-            assert_success(cli().args(["service", "stop"]).output().unwrap());
-            assert!(journal.join("operator-stop").exists());
-        }
-        if scenario == "wrong-dsh" { f.file("version", "v2"); }
-        f.file("interrupt", "worker exits");
-        assert!(!worker.wait().unwrap().success());
-        let result = guard.wait_with_output().unwrap();
-        if scenario == "wrong-dsh" {
-            assert!(!result.status.success());
-            assert!(journal.exists());
-            assert_eq!(read_upgrade_result(&f)["status"], "failed");
-            assert_eq!(read_upgrade_result(&f)["logPath"], "original-request.log");
-            assert_eq!(fs::read_to_string(f.0.join("service")).unwrap(), "inactive");
-            // No package manager or automatic retries: repair the pin then use the public entry point.
-            f.file("version", "v1");
-            assert_success(cli().args(["upgrade", "--recover"]).output().unwrap());
-        } else { assert_success(result); }
-        assert!(!journal.exists());
-        assert_eq!(read_upgrade_result(&f)["status"], "rolled_back");
-        assert_eq!(read_upgrade_result(&f)["logPath"], "original-request.log");
-        assert_eq!(fs::read_to_string(home.join("profiles/assistant/package.json")).unwrap(), "previous-profile");
-        assert_eq!(fs::read_to_string(f.0.join("service")).unwrap(),
-            if matches!(scenario, "resume" | "wrong-dsh") { "active" } else { "inactive" });
-        assert!(!fs::read_to_string(f.0.join("calls")).unwrap().contains("reset-failed"));
-    }
 }
 
 #[test]
@@ -3001,67 +1131,74 @@ fn native_im_rejects_online_preflight_and_execution_before_any_mutation() {
     }
 }
 
+
 #[test]
-fn retired_intake_cannot_run_as_a_maintenance_install_or_resume_as_local() {
-    let f = app_commit_fixture("native-only", "exit 0");
+fn channel_pin_and_unpin_state_cli() {
+    let fixture = Fixture::new("channel-pin-state");
+
+    let set_dev = fixture
+        .cli()
+        .args(["channel", "set", "dev"])
+        .output()
+        .unwrap();
+    assert_success(set_dev);
+    let status = fixture.cli().args(["channel", "status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_success(status);
+    assert!(status_out.contains("更新通道：dev"), "{status_out}");
+
+    let pin = fixture
+        .cli()
+        .args(["pin", "v2026.12.07"])
+        .output()
+        .unwrap();
+    assert_success(pin);
+    let status = fixture.cli().args(["channel", "status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_success(status);
+    assert!(status_out.contains("v2026.12.07"), "{status_out}");
+
+    let conflict = fixture
+        .cli()
+        .args(["upgrade", "--dry-run", "--to=v1", "--ref=main"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--ref"));
+
+    let unpin = fixture.cli().args(["unpin"]).output().unwrap();
+    assert_success(unpin);
+    let status = fixture.cli().args(["channel", "status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_success(status);
+    assert!(!status_out.contains("v2026.12.07"), "{status_out}");
+}
+
+#[test]
+fn retired_intake_cannot_run_as_install_and_legacy_txn_fails_cleanly() {
+    let f = Fixture::new("native-only");
+    f.file("assistant data/profiles/assistant/package.json", "{}");
     f.file("deploy/install.sh", "exit 0");
+    f.file("deploy/runtime-utils.mjs", "export {};\n");
+    f.file("deploy/bin/doctor.sh", "exit 0");
     f.file("deploy/im-gateway.mjs", "// retired");
-    for args in [
-        &["install", "--local", "--no-systemd"][..],
-        &["upgrade", "--maintenance", "--no-systemd"],
-    ] {
-        let out = f.cli().args(args).output().unwrap();
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("旧消息栈"));
-    }
+    let out = f
+        .cli()
+        .args(["install", "--local", "--no-systemd"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("旧消息栈"), "unexpected stderr: {stderr}");
+
     let journal = "assistant data/run/upgrade-transaction/relay.json";
     f.file(journal, "{}");
     let out = f.cli().args(["upgrade", "--recover"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("保留恢复点"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("private-state.json") && stderr.contains("legacy adopt --prepare"),
+        "unexpected stderr: {stderr}"
+    );
     assert!(f.0.join(journal).exists());
-}
-
-#[test]
-fn upgrade_rc1_to_alpha2_requires_local_maintenance_and_an_exact_target() {
-    let f = Fixture::new("upgrade-alpha2");
-    prepare_upgrade_checkout(&f);
-    let remote = f.0.join("repo");
-    let home = f.0.join("assistant data");
-    let cache = home.join("repo");
-    f.file("assistant data/profiles/assistant/package.json",
-        r#"{"dependencies":{"@junjiangao/assistant-bundle":"file:/bundle"}}"#);
-    f.file("repo/deploy/gen-preset.mjs", "const BASELINE_VERSION = '0.3.0-rc.1';\n");
-    commit_all(&remote, "active RC1");
-    run_git(&f.0, &["clone", "--quiet", remote.to_str().unwrap(), cache.to_str().unwrap()]);
-    let previous = git_stdout(&cache, &["rev-parse", "HEAD"]);
-    f.file("repo/deploy/gen-preset.mjs", include_str!("../deploy/gen-preset.mjs"));
-    commit_all(&remote, "target alpha2");
-    let package = "npm/lib/node_modules/@deepseek-ai/dsh";
-    write_dsh(&f, package);
-    f.file(&format!("{package}/package.json"),
-        r#"{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.1","bin":{"dsh":"lib/bin.js"}}"#);
-    fs::create_dir(f.0.join("npm/bin")).unwrap();
-    std::os::unix::fs::symlink("../lib/node_modules/@deepseek-ai/dsh/lib/bin.js", f.0.join("npm/bin/dsh")).unwrap();
-    let check = |extra: &[&str]| {
-        f.cli().env("HOME", f.0.join("user")).env("DSH_BIN", f.0.join("npm/bin/dsh"))
-            .env("UNEXPECTED_CALL", f.0.join("unexpected"))
-            .args(["upgrade", "--dry-run", "--check-target", "--no-systemd", "--channel", "dev", "--ref", "master", "--repo-url"])
-            .arg(&remote).args(extra).output().unwrap()
-    };
-    let out = check(&[]);
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert_success(out);
-    let plan: serde_json::Value = serde_json::from_str(stdout.lines()
-        .find_map(|line| line.strip_prefix("upgrade: target-plan ")).unwrap()).unwrap();
-    assert_eq!(plan["currentDsh"], "0.3.0-rc.1");
-    assert_eq!(plan["dshPin"], "0.4.0-alpha.2");
-    assert_eq!(plan["mode"], "maintenance");
-    assert_eq!(plan["target"]["commit"], git_stdout(&remote, &["rev-parse", "HEAD"]));
-    let blocked = check(&["--no-upgrade-dsh"]);
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("--no-upgrade-dsh"));
-    assert_eq!(previous, git_stdout(&cache, &["rev-parse", "HEAD"]));
-    assert!(!home.join("run/upgrade-transaction").exists());
-    assert!(!f.0.join("unexpected").exists());
 }

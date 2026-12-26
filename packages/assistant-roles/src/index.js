@@ -29,6 +29,13 @@ export function apply(ctx,rawConfig={}) {
     match(event){return matchRoleBinding(event,settings.routing().bindings);}
   };
   const workspaces=createRoleWorkspaces({dshHome,dir,workspaceDir,registry:()=>ctx.get('workspaceRegistry'),roles:()=>routing.roles,warn});
+  if(typeof ctx.on==='function') {
+    ctx.effect(()=>ctx.on('workspace/session-deleted',(/** @type {{sessionIds?:readonly string[]}} */ {sessionIds}={})=>{
+      if(!Array.isArray(sessionIds) || !sessionIds.length)return;
+      try {workspaces.remove(sessionIds);}
+      catch {warn('删除会话角色索引失败');}
+    },{global:true}),'assistant-roles: session deleted');
+  }
 
   /** A role switch affects the entire DSH session. Never change a multi-chat
    * dispatcher in response to one room. The native passthrough authorizes the command.

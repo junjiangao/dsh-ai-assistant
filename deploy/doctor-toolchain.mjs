@@ -118,7 +118,7 @@ function check(stage, env, directDsh, managedInstance = false) {
     dsh: managedInstance && !directDsh ? '' : findTool(dsh, path),
     'dsh-assistant': findTool(cli || 'dsh-assistant', path),
     npm: findTool('npm', path) };
-  // upgrade.sh 只在服务 PATH 中完全找不到 pnpm 时使用这个旧单元兼容分支。
+  // 兼容旧单元：服务 PATH 中完全找不到 pnpm 时回退到 PNPM_HOME/XDG 默认位置。
   if (results.pnpm === '') {
     const userHome = env.get('HOME');
     const data = env.get('XDG_DATA_HOME') || (userHome && join(userHome, '.local', 'share'));

@@ -1,5 +1,5 @@
-// DSH rc.1 vendor/cordis/src/fiber.ts:177,220,681–688. config is raw
-// candidate input. Only effectiveConfig of the active fiber was applied.
+// Cordis Fiber: config is raw candidate input; only effectiveConfig of the
+// active fiber was applied (FiberState.ACTIVE === 2).
 const ACTIVE = 2;
 
 /** @param {any} ctx */

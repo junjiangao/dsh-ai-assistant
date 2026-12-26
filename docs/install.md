@@ -19,7 +19,9 @@ pnpm --version
 ```
 
 - Linux 普通用户，Bash、Git、GNU tar；常驻部署推荐 `systemd --user`。注销后常驻需要用户管理器支持 lingering。
-- Node.js `^24.22.3 || >=26.13.1`、pnpm 12+。私有运行时模式下**无需另装全局 DSH**；助手 CLI 会在实例数据根内安装精确版本的官方 `@deepseek-ai/dsh`，与桌面 AppImage 及全局 npm/pnpm 隔离。旧全局实例可通过 `dsh-assistant legacy inventory` 盘点并按需接管。
+- Node.js `^24.22.3 || >=26.13.1`、pnpm 12+。私有运行时模式下**无需另装全局 DSH**；助手 CLI 会在实例数据根内安装精确版本的官方 `@deepseek-ai/dsh`，与桌面 AppImage 及全局 npm/pnpm 隔离。
+  - **多种 DSH 安装形态支持**：受管实例默认使用私有运行时（`<实例根>/runtimes/<runtimeId>/`）；离线预检与 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs) 同时兼容 npm/pnpm 全局安装（自动发现或 `--dsh-bin`）、DSH 源码目录（`DSH_SOURCE_DIR`）与私有运行时（`--runtime-root`）。若终端默认 `dsh` 为桌面 AppImage 包装脚本，因无法定位同树 `dsh-web-app`，工具会给出明确提示引导指定私有运行时、全局包或源码目录。
+  - 旧非受管全局实例不再支持旧版全局升级脚本，请通过 `dsh-assistant legacy inventory` 盘点并按需执行 `dsh-assistant legacy adopt --prepare` 接管或重新安装。
 - 通过 fnm、nvm 等管理 Node 时，先在安装终端选择对应版本，确保 `node`、`pnpm` 和 CLI 在持久有效的目录。自定义 `PNPM_HOME` 用绝对路径。用户服务不会加载交互式 shell 初始化脚本。
 - 仅在编译 CLI 时需要 Rust / Cargo 1.74+。源码基线见 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs)。
 - 仓库根目录的 [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) 与私有运行时安装器已内置 `minimumReleaseAgeExclude: ["@deepseek-ai/*"]`，官方预发布包无需手工放宽全局 pnpm 策略即可安装。
@@ -82,7 +84,7 @@ dsh-assistant web
 - 运行中心跳的 `runtime.webListening` 按宿主 [`webServer.port`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.2/packages/host/webserver/src/index.ts) 采样。未挂载时为 `null`，尚未绑定时为 `false`，绑定端口后为 `true`。实际登录和页面加载需另行核对。
 - 先在 DSH 配置模型、工作区和原生权限。只使用 Web 时无需添加机器人。接入 Telegram、企业微信、Discord、飞书 / Lark、QQ 时，按[原生 IM 配置](notes/native-im.md)决定准入、回复与语音策略。
 - `doctor` 核对基座、目录、心跳、运行中进程与下次启动单元的工具搜索路径；不登录机器人、不验证端到端收发。工具缺失时分别检查运行进程和单元 PATH。systemd 的环境文件不展开 `$HOME`、`$PATH`；如需覆盖，写完整绝对路径列表。
-- `doctor` 与 `health --json` 分列已提交代（`run/active.json`）、运行进程通过 `heartbeat.json` 报告的实际加载证据（代、运行时入口与版本、IM Bundle、助手包摘要及插件状态）、下次启动目标及不一致原因。安装文件相同只能证明磁盘内容一致，运行健康需同时核对新心跳与进程 PID。维护未结束时不沿用旧的版本记录。
+- `doctor` 与 `health --json` 分列已提交代（`run/active.json`）、运行进程通过 `heartbeat.json` 报告的实际加载证据（代、运行时入口与版本、IM Bundle、助手包摘要及插件状态）、下次启动目标及不一致原因。`health --json` 同时通过 `diagnostics` 明确区分本地 `plugins` 装配/激活故障与外部 `im` 平台连接瞬断。安装文件相同只能证明磁盘内容一致，运行健康需同时核对新心跳与进程 PID。维护未结束时不沿用旧的版本记录。
 - 默认模型按 DSH 当前提供方和原生凭据状态检查。未配置 API 密钥会报错，无法读取状态或需要账号登录时给出提示。已配置不代表模型调用成功。诊断不再通过旧环境变量访问网关。DSH 默认模型与机器人、角色和当前会话实际选择的模型可能不同。
 - `--once` 和 `--doctor` 不启动 Web、IM 或定时调度。常驻进程随心跳记录已启用机器人的平台与连接状态。Doctor 只展示来自当前存活锁持有者且未过期的快照。重连、账号冲突和启动失败会提示，旧版本无快照时请查看 DSH Web。连接状态不能证明消息已送达。
 
@@ -92,7 +94,7 @@ dsh-assistant web
 
 DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check`（或 `/upgrade`）只读检查计划、`/upgrade confirm` 确认执行（支持跨基座升级，本机 `local` 工作区除外）、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
 
-日常升级只需一条命令（会自动按当前通道完成 CLI 自更新、准备候选运行时与可移动 Profile、停服备份与必要数据迁移、切换并启动、插件激活与 `doctor` 验收；任一步失败自动回滚到升级前快照）：
+日常升级只需一条命令（会自动按当前通道完成 CLI 自更新、准备候选运行时与可移动 Profile、停服备份、切换并启动、必需插件激活与 `doctor` 验收；任一步失败自动回滚到升级前快照）：
 
 ```sh
 # 1. 可选：只读检查当前状态与目标版本
@@ -122,19 +124,25 @@ dsh-assistant --repo <checkout> upgrade
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
-- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、迁移、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。
+- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。旧的非受管全局升级脚本（`deploy/upgrade.sh` / `deploy/upgrade-lib.mjs`）已退场。
 
 ## 跨基座迁移
 
-私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH：在线准备阶段完成下载、依赖安装与候选 Profile 隔离预检；停机窗口内完成备份、切换、必要数据迁移（如 `im_sessions` v1 → v2）并原子替换 `run/active.json`；随后启动新服务并校验运行代、插件激活状态（含 `failed`/`pending`）与 `doctor` 复验。若启动或验收失败，自动隔离失败候选、恢复旧 Profile 与迁移前备份数据，重启旧服务。`stable` / `dev` 通道支持在 IM 管理员聊天中通过 `/upgrade` + `/upgrade confirm` 确认跨基座升级（`local` 本地工作区仅限本机终端执行）。
+私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH：在线准备阶段完成下载、依赖安装与候选 Profile 隔离预检；停机窗口内完成备份、切换并原子替换 `run/active.json`；随后启动新服务并校验运行代、插件激活门控（`failed` 始终阻断，核心必需插件缺失或未 `loaded` 阻断，无关可选插件 `pending` 记录诊断而不误阻断）与 `doctor` 复验。若启动或验收失败，自动隔离失败候选、恢复旧 Profile 与原服务状态。`stable` / `dev` 通道支持在 IM 管理员聊天中通过 `/upgrade` + `/upgrade confirm` 确认跨基座升级（`local` 本地工作区仅限本机终端执行）。
+
+### 跨存储代际策略
+
+| 兼容分类 | 场景示例 | 允许激活 | 行为说明 |
+| --- | --- | --- | --- |
+| `bidirectional` | 同存储代际（如 `0.4.x ↔ 0.4.x`） | 是 | 正常前进升级与显式 `--rollback` 回退 |
+| `forward_only` | 跨存储代际向前升级（如 `0.3.x → 0.4.x`） | 是 | 允许向前切换；升级后不可直接在线回退到旧代 |
+| `incompatible_downgrade` | 跨存储代际降级（如 `0.4.x → 0.3.x`） | 否 | 准备、切换与 IM 确认阶段均拦截，需使用停服离线备份配合 `dsh-assistant restore` 恢复 |
 
 检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。若第三方插件的 `engines.dsh` 不兼容目标版本，准备阶段会在停服前拦截并提示。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.2/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
 
-### `im_sessions` 自动迁移与离线演练
+### `im_sessions` 手动迁移与离线演练
 
-升级到 DSH `>= 0.4.0` 且实例存在 v1 `storages/im_sessions.json` 时，`dsh-assistant upgrade` 会在停服后的维护窗口内**自动备份原文件并运行迁移**（完整 RC4 实例调用 [migrate-rc4-snapshot.mjs](../deploy/migrate-rc4-snapshot.mjs)，精简实例调用 [migrate-im-sessions.mjs](../deploy/migrate-im-sessions.mjs)），并在升级失败回滚时自动还原 v1 备份；已是 `im_sessions` v2 的实例自动跳过。若存在无法自动判定的历史冲突（如未决消息、未受理投递等），会在改动任何实例文件前中止并保持原服务运行，提示人工介入。
-
-如需提前在冷备副本上手工演练迁移，也可直接离线运行检查脚本（只读检查或输出到快照外目录，不改原快照）：
+`deploy/migrate-rc4-snapshot.mjs` 与 `deploy/migrate-im-sessions.mjs` 已从默认升级热路径退场，保留为独立的手动一次性运维工具。升级到 DSH `>= 0.4.0` 时，若实例仍存在旧 v1 `storages/im_sessions.json`，`dsh-assistant upgrade` 会在切换前阻断并给出明确指引：既可在新数据根重新安装，也可停服后先在冷备副本上手工运行迁移脚本（只读检查或输出到快照外目录，不直接改写原快照）：
 
 ```bash
 # 完整 0.3.0-rc.4 实例快照（含角色、Telegram 话题、投递与定时来源）

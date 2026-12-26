@@ -58,7 +58,8 @@ describe('assistant-startup 插件', () => {
     } });
     const result = await commands.get('upgrade').handler({ rawInput: ' check' });
     assert.equal(result.kind, 'error');
-    assert.match(result.text, /未执行升级.*dsh-assistant upgrade --maintenance --sync/u);
+    assert.match(result.text, /未执行升级.*dsh-assistant upgrade，/u);
+    assert.doesNotMatch(result.text, /--maintenance|--sync/u);
     assert.deepEqual(host.prompts, []);
   });
 

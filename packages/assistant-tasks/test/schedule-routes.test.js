@@ -461,3 +461,74 @@ test('执行目标迁移不丢失旧目标上已完成的待发结果，回执�
   assert.equal(sent[0].content,'time');
   assert.equal(sent[0].options.session,parent.id);
 });
+
+test('workspace/session-deleted 清理调度孤儿索引与结果，支持单条/批量删除且幂等',async t=>{
+  const {create,finish,services,target,parent,events,native,tasks}=schedule(t);
+  const assistantDir=join(services.assistantRuntime.dshHome,'assistant');
+  const originsPath=join(assistantDir,'schedule-origins.json');
+  const resultsPath=join(assistantDir,'schedule-results.json');
+  // 创建两个调度：一个绑定 target，一个为 kind:'new' 并带 detachedIds，再留一个未删除的对照项
+  create({kind:'new_once',sessionId:target});
+  native.connectorReady=()=>false;
+  await finish();
+  assert.equal(tasks.isScheduleSession(target),true);
+  assert.equal(JSON.parse(readFileSync(originsPath,'utf8')).length,1);
+  assert.equal(JSON.parse(readFileSync(resultsPath,'utf8')).length,1);
+
+  // 单条删除 target：清理 creator、isolated 与关联结果
+  events['workspace/session-deleted']({sessionIds:[target]});
+  assert.equal(tasks.isScheduleSession(target),false);
+  assert.deepEqual(JSON.parse(readFileSync(originsPath,'utf8')),[]);
+  assert.deepEqual(JSON.parse(readFileSync(resultsPath,'utf8')),[]);
+  // 幂等重放
+  events['workspace/session-deleted']({sessionIds:[target,'never-existed']});
+  assert.deepEqual(JSON.parse(readFileSync(originsPath,'utf8')),[]);
+
+  // 批量删除：同时清理 detachedIds 与另一个 target，保留无关调度
+  const origins=[
+    ['sched-keep',{home:{sessionId:'keep-home',trigger:{}},targetId:'keep-target',detachedIds:['keep-det','drop-det'],previousTargets:['drop-prev','keep-prev']}],
+    ['sched-drop-target',{home:{sessionId:'keep-home',trigger:{}},targetId:'drop-target'}],
+    ['sched-drop-new',{home:{sessionId:'drop-home',trigger:{}}}]
+  ];
+  writeFileSync(originsPath,JSON.stringify(origins));
+  writeFileSync(resultsPath,JSON.stringify([
+    ['res-keep',{id:'keep-target',claims:[],status:'waiting',text:'keep'}],
+    ['res-drop-1',{id:'drop-target',claims:[],status:'review'}],
+    ['res-drop-2',{id:'drop-det',claims:[],status:'confirmed'}]
+  ]));
+  const registered=[];
+  const mockCtx={
+    ...services,
+    get:key=>services[key],
+    logger:{warn(){}},
+    inject(){},
+    effect(factory){const off=factory();if(off)registered.push(off);},
+    on(name,fn,opts){
+      if(name==='workspace/session-deleted'){
+        assert.equal(opts?.global,true);
+        events['workspace/session-deleted:fresh']=fn;
+        return ()=>{events['workspace/session-deleted:fresh']=undefined;};
+      }
+      return ()=>{};
+    }
+  };
+  const fresh=installScheduleNotifications(mockCtx,assistantDir);
+  t.after(async()=>{registered.forEach(off=>off());await fresh.stop();});
+  assert.equal(fresh.hasSession('drop-det'),true);
+  assert.equal(fresh.hasSession('drop-target'),true);
+  events['workspace/session-deleted:fresh']({sessionIds:['drop-target','drop-det','drop-prev','drop-home']});
+  assert.equal(fresh.hasSession('drop-det'),false);
+  assert.equal(fresh.hasSession('drop-target'),false);
+  assert.equal(fresh.hasSession('keep-target'),true);
+  assert.equal(fresh.hasSession('keep-det'),true);
+  const remainingOrigins=JSON.parse(readFileSync(originsPath,'utf8'));
+  assert.deepEqual(remainingOrigins.map(([k])=>k),['sched-keep']);
+  assert.deepEqual(remainingOrigins[0][1].detachedIds,['keep-det']);
+  assert.deepEqual(remainingOrigins[0][1].previousTargets,['keep-prev']);
+  const remainingResults=JSON.parse(readFileSync(resultsPath,'utf8'));
+  assert.deepEqual(remainingResults.map(([k])=>k),['res-keep']);
+  // 再次批量重放幂等
+  events['workspace/session-deleted:fresh']({sessionIds:['drop-target','drop-det','drop-prev','drop-home']});
+  assert.deepEqual(JSON.parse(readFileSync(originsPath,'utf8')).map(([k])=>k),['sched-keep']);
+  assert.deepEqual(JSON.parse(readFileSync(resultsPath,'utf8')).map(([k])=>k),['res-keep']);
+});

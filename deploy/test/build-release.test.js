@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { buildRelease, dshDistTag, sha256File } from '../build-release.mjs';
-import { checkDshAlphaChannel, verifyNodeEngines } from '../upgrade-lib.mjs';
+import { verifyNodeEngines } from '../runtime-utils.mjs';
 
 /** @type {string[]} */
 const cleanup = [];
@@ -62,8 +62,11 @@ describe('deploy/build-release.mjs', () => {
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
     assert.equal(result.manifest.profileInputs.schema, 1);
-    assert.ok(inputs.includes('deploy/migrate-im-sessions.mjs'), 'release-profile-inputs.json 应包含 migrate-im-sessions.mjs');
-    assert.ok(inputs.includes('deploy/migrate-rc4-snapshot.mjs'), 'release-profile-inputs.json 应包含 migrate-rc4-snapshot.mjs');
+    assert.ok(inputs.includes('deploy/runtime-utils.mjs'), 'release-profile-inputs.json 应包含 runtime-utils.mjs');
+    assert.ok(!inputs.includes('deploy/upgrade.sh'), 'release-profile-inputs.json 不应再包含已退场的 upgrade.sh');
+    assert.ok(!inputs.includes('deploy/upgrade-lib.mjs'), 'release-profile-inputs.json 不应再包含已退场的 upgrade-lib.mjs');
+    assert.ok(!inputs.includes('deploy/migrate-im-sessions.mjs'), 'release-profile-inputs.json 不应再包含已退场的 migrate-im-sessions.mjs');
+    assert.ok(!inputs.includes('deploy/migrate-rc4-snapshot.mjs'), 'release-profile-inputs.json 不应再包含已退场的 migrate-rc4-snapshot.mjs');
     assert.deepEqual(result.manifest.profileInputs.files,
       Object.fromEntries(inputs.map(/** @param {string} name */ name=>[name,sha256File(join(fakeRepo,name))])));
     assert.equal(result.manifest.cliAssets.length, 1);
@@ -78,7 +81,7 @@ describe('deploy/build-release.mjs', () => {
   });
 });
 
-describe('verifyNodeEngines 与 checkDshAlphaChannel', () => {
+describe('verifyNodeEngines', () => {
   it('按 DSH engines.node 复合范围校验当前 Node 版本', () => {
     const ok24 = verifyNodeEngines({ requiredRange: '^24.22.3 || >=26.13.1', nodeVersion: '24.23.0' });
     assert.equal(ok24.ok, 'yes');
@@ -88,11 +91,5 @@ describe('verifyNodeEngines 与 checkDshAlphaChannel', () => {
       () => verifyNodeEngines({ requiredRange: '^24.22.3 || >=26.13.1', nodeVersion: '22.18.0' }),
       /不满足 DSH 最低要求/u
     );
-  });
-
-  it('dry-run 时跳过 alpha 通道联网查询', () => {
-    const res = checkDshAlphaChannel({ kind: 'pnpm', dryRun: true });
-    assert.equal(res.channel, 'alpha');
-    assert.equal(res.status, 'skipped');
   });
 });

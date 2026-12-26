@@ -1,3 +1,7 @@
+/**
+ * 独立手动一次性迁移工具：将完整 0.3.0-rc.4 停机快照迁移到 0.4.x 格式。
+ * 已从默认升级热路径退场；仅在需要保留旧历史会话时停服手动执行。
+ */
 import {createHash} from 'node:crypto';
 import {existsSync,lstatSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {basename,dirname,join,resolve,sep} from 'node:path';

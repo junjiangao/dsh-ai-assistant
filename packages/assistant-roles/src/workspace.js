@@ -101,6 +101,21 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
       }
       await attach(sessionId);
     },
+    /** @param {readonly string[]} sessionIds */
+    remove(sessionIds) {
+      let changed = false;
+      const next = { ...records };
+      for (const id of sessionIds) {
+        if (typeof id === 'string' && Object.hasOwn(next, id)) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      if (!changed) return false;
+      writeJsonAtomicSync(file, next);
+      records = next;
+      return true;
+    },
     /** @param {Record<string,string>} workspaces */
     status(workspaces) {
       const paths = new Map(Object.entries(workspaces).map(([id, cwd]) => [id, canonicalWorkspacePath(cwd)]));

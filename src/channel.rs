@@ -79,16 +79,6 @@ impl ReleaseBundle {
         Ok(json!({"dev":meta.dev(), "ino":meta.ino(), "tag":self.version,
             "commit":self.commit, "sha256":self.tarball_sha256, "pin":self.dsh_baseline}))
     }
-
-    pub(crate) fn verified_inputs(&self, dir: &Path) -> Result<Option<&Value>, String> {
-        if let Some(inputs) = &self.profile_inputs {
-            if self.extracted.as_ref() != Some(&self.source_binding(dir)?) {
-                return Err("候选目录不属于已校验的 Release 归档".into());
-            }
-            upgrade_transaction::release_inputs::verify(dir, inputs)?;
-        }
-        Ok(self.profile_inputs.as_ref())
-    }
 }
 
 pub fn state_path(home: &Path) -> PathBuf {
@@ -649,13 +639,6 @@ impl SourceStage {
         }
         Ok(commit)
     }
-}
-
-pub fn read_remote_git_target(url: &str, reference: &str) -> Result<(String, String), String> {
-    let stage = SourceStage::new()?;
-    let commit = stage.fetch(url, reference, false)?;
-    let baseline = read_git_ref_baseline(&stage.0, &commit)?;
-    Ok((commit, baseline))
 }
 
 pub fn read_git_commit(repo: &Path, reference: &str) -> Result<String, String> {

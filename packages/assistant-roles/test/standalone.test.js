@@ -74,3 +74,59 @@ test('角色固定预设必须存在，Web 创建会话不得指定其他预设'
   const ctx = {get:()=>({create:()=>assert.fail('不应创建不匹配的会话')})};
   await assert.rejects(createRoleSession(ctx,{agentPreset:'other'},role),{code:'role/preset'});
 });
+
+test('workspace/session-deleted 通过 ctx.effect 全局监听清理角色会话索引，支持单条/批量删除且幂等',async t=>{
+  const dshHome=mkdtempSync(join(tmpdir(),'dsh-role-del-'));
+  t.after(()=>rmSync(dshHome,{recursive:true,force:true}));
+  const cwd=join(dshHome,'workspace');
+  mkdirSync(cwd,{recursive:true});
+  const services={
+    assistantRuntime:{dshHome,mode:'daemon'},
+    sessionController:{create(){return {sessionId:'s'};}}
+  };
+  /** @type {Map<string,{fn:Function,opts:any}>} */
+  const listeners=new Map();
+  const disposers=[];
+  const ctx={
+    get:key=>services[key],provide(key,value){services[key]=value;},logger:{warn(){}},
+    effect(factory){const off=factory();if(off)disposers.push(off);},
+    inject(){},
+    on(name,fn,opts){
+      listeners.set(name,{fn,opts});
+      return ()=>{listeners.delete(name);};
+    }
+  };
+  apply(ctx,{agents:{ops:{persona:'运维'}}});
+  const entry=listeners.get('workspace/session-deleted');
+  assert.ok(entry,'应注册 workspace/session-deleted 监听');
+  assert.equal(entry.opts?.global,true);
+  const {workspaces}=services.assistantRoles;
+  const role={id:'ops',persona:'运维'};
+  await workspaces.record('sess-1',role,cwd,{linked:true});
+  await workspaces.record('sess-2',role,cwd,{linked:true});
+  await workspaces.record('sess-3',role,cwd,{linked:true});
+
+  // 单条删除
+  entry.fn({sessionIds:['sess-1']});
+  assert.equal(workspaces.get('sess-1'),undefined);
+  assert.ok(workspaces.get('sess-2'));
+  assert.ok(workspaces.get('sess-3'));
+
+  // 批量删除 + 重载核对持久化
+  entry.fn({sessionIds:['sess-2','unknown-id']});
+  assert.equal(workspaces.get('sess-2'),undefined);
+  assert.ok(workspaces.get('sess-3'));
+  const reloaded=createRoleWorkspaces({dshHome,dir:join(dshHome,'assistant'),registry:()=>undefined,roles:()=>new Map(),warn:assert.fail});
+  assert.equal(reloaded.get('sess-1'),undefined);
+  assert.equal(reloaded.get('sess-2'),undefined);
+  assert.ok(reloaded.get('sess-3'));
+
+  // 幂等重放
+  entry.fn({sessionIds:['sess-1','sess-2']});
+  entry.fn({sessionIds:[]});
+  assert.ok(workspaces.get('sess-3'));
+
+  // ctx.effect 清理注销监听
+  disposers.forEach(off=>off());
+  assert.equal(listeners.has('workspace/session-deleted'),false);
+});

@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 
 /**
  * doctor.sh 的"检查哪一个实例"：显式传入的数据根与 dsh 必须锁定，
- * 不能被 env 文件里的另一套值覆盖 —— 否则验收（upgrade.sh 的最后一步）会去检查另一个实例。
+ * 不能被 env 文件里的另一套值覆盖 —— 否则验收阶段会去检查另一个实例。
  */
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');

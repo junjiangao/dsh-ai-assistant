@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 运行时与 Profile 校验工具（从 legacy upgrade-lib.mjs 抽离的精简公共模块）。
+ * 运行时与 Profile 校验工具（供安装、预检与私有运行时共用）。
  * 供 install.sh、doctor.sh、gen-preset.mjs、build-release.mjs、profile-bundles.mjs、
  * profile-preflight.mjs 与 doctor-version.mjs 共用。
  */
@@ -596,7 +596,7 @@ function requireSourceManifest(name, source) {
  * （assistant-native-im / channel-telegram / … 各自也是一份 file: 快照）仍停在旧代码，都会让旧代码被当成已升级。
  * 所以这里逐文件比内容哈希，并同时比对 bundle 声明为本地依赖的那些同级包。
  *
- * 结论分三类，供 upgrade.sh 决定能不能动 node_modules：
+ * 结论分三类，用于判断 Profile 快照是否新鲜：
  *   fresh          —— 一致；
  *   stale/missing  —— **明确**认得出旧内容（含"本地子包整个没装上"，记在 absent 里）；
  *   其它读取错误   —— 直接失败（readJsonStrict / pathPresence / collectFiles 抛出），不当成 stale。
@@ -917,7 +917,7 @@ export function parseCli(argv) {
 }
 
 /**
- * CLI 入口：给 upgrade.sh 用。所有输出都是 key<TAB>value。
+ * CLI 入口：供部署脚本与诊断工具调用。所有输出都是 key<TAB>value。
  * @param {string[]} argv
  * @returns {number} 退出码
  */

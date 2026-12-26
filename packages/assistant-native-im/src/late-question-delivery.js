@@ -54,6 +54,22 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
     if(proofs.get(message.id)?.sessionId===agent.session.id && proofs.delete(message.id))save();
   },{global:true});
 
+  const onDeleted=()=>ctx.on('workspace/session-deleted',(/** @type {{sessionIds?:readonly string[]}} */ {sessionIds}={})=>{
+    if(!Array.isArray(sessionIds) || !sessionIds.length)return;
+    const deleted=new Set(sessionIds.filter(id=>typeof id==='string' && id));
+    if(!deleted.size)return;
+    let changed=false;
+    for(const [id,row] of proofs) {
+      if(deleted.has(row.sessionId)) {
+        proofs.delete(id);
+        changed=true;
+      }
+    }
+    if(changed)save();
+  },{global:true});
+  if(typeof ctx.effect==='function')ctx.effect(onDeleted,'assistant-native-im: late answer session deleted');
+  else onDeleted();
+
   ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
     if(type==='turn/start') {
       turns.set(session,{turn:data.turn});

@@ -505,7 +505,7 @@ fn a07_runtime_heartbeat_evidence_and_single_use_candidate_permit() {
     .unwrap();
     assert!(validate_runtime_heartbeat(&home, "gen-target", "0.3.0-rc.4", &entry, Some(1234), launch_ms).is_err());
 
-    // Valid runtime evidence accepted.
+    // Missing required plugin rejected.
     atomic_write_json(
         &home.join("run/heartbeat.json"),
         &json!({
@@ -521,7 +521,36 @@ fn a07_runtime_heartbeat_evidence_and_single_use_candidate_permit() {
         0o644,
     )
     .unwrap();
-    assert!(validate_runtime_heartbeat(&home, "gen-target", "0.3.0-rc.4", &entry, Some(1234), launch_ms).is_ok());
+    let err = validate_runtime_heartbeat(&home, "gen-target", "0.3.0-rc.4", &entry, Some(1234), launch_ms).unwrap_err();
+    assert!(err.contains("必需插件缺失"), "unexpected err: {err}");
+
+    // Valid runtime evidence accepted even when an optional plugin is pending.
+    atomic_write_json(
+        &home.join("run/heartbeat.json"),
+        &json!({
+            "ts": launch_ms + 100,
+            "pid": 1234,
+            "runtime": {
+                "generationId": "gen-target",
+                "dshVersion": "0.3.0-rc.4",
+                "dshEntry": entry.to_string_lossy(),
+                "plugins": [
+                    { "name": "@junjiangao/assistant-startup", "status": "loaded", "error": Value::Null },
+                    { "name": "@junjiangao/assistant-runtime", "status": "loaded", "error": Value::Null },
+                    { "name": "@junjiangao/assistant-native-im", "status": "loaded", "error": Value::Null },
+                    { "name": "@deepseek-ai/dsh-im", "status": "loaded", "error": Value::Null },
+                    { "name": "@deepseek-ai/dsh-im-connector", "status": "loaded", "error": Value::Null },
+                    { "name": "@junjiangao/assistant-stt", "status": "pending", "error": "waiting for optional stt" }
+                ]
+            }
+        }),
+        0o644,
+    )
+    .unwrap();
+    let evidence = validate_runtime_heartbeat(&home, "gen-target", "0.3.0-rc.4", &entry, Some(1234), launch_ms).unwrap();
+    assert_eq!(evidence["heartbeatVerified"], true);
+    assert_eq!(evidence["pendingOptionalPlugins"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence["pendingOptionalPlugins"][0]["name"], "@junjiangao/assistant-stt");
 
     // arm_candidate_launch persists data-touched BEFORE candidate runs.
     atomic_write_json(
@@ -664,7 +693,7 @@ fn managed_dev_upgrade_uses_remote_commit_and_private_runtime() {
     fs::create_dir_all(repo.join("deploy/bin")).unwrap();
     for file in [
         "deploy/install.sh",
-        "deploy/upgrade.sh",
+        "deploy/runtime-utils.mjs",
         "deploy/bin/doctor.sh",
     ] {
         fs::write(repo.join(file), "exit 1").unwrap();
@@ -847,7 +876,7 @@ fn repo_repair_only_replaces_managed_links_and_recovers_after_commit() {
     fs::create_dir_all(old.join("deploy/bin")).unwrap();
     for f in [
         "deploy/install.sh",
-        "deploy/upgrade.sh",
+        "deploy/runtime-utils.mjs",
         "deploy/bin/doctor.sh",
     ] {
         fs::write(old.join(f), "old").unwrap();
@@ -888,7 +917,7 @@ fn offline_native_legacy_adoption_preserves_data_and_extras() {
     fs::create_dir_all(src.join("deploy/bin")).unwrap();
     for f in [
         "deploy/install.sh",
-        "deploy/upgrade.sh",
+        "deploy/runtime-utils.mjs",
         "deploy/bin/doctor.sh",
     ] {
         fs::write(src.join(f), "exit 1").unwrap();
@@ -1006,7 +1035,7 @@ fn running_upgrade_and_doctor_failure_restore_service() {
     fs::write(root.join("cli"), cli.as_os_str().as_encoded_bytes()).unwrap();
     fs::write(&entry,r#"#!/bin/sh
 echo 202 > "$DSH_HOME/run/host.pid"
-echo "{\"ts\":$(date +%s%3N),\"pid\":202,\"runtime\":{\"generationId\":\"$DSH_ASSISTANT_GENERATION_ID\",\"runtimeId\":\"$DSH_ASSISTANT_RUNTIME_ID\",\"dshVersion\":\"0.4.0-alpha.2\",\"dshEntry\":\"$0\",\"plugins\":[{\"name\":\"assistant-startup\",\"status\":\"loaded\"}]}}" > "$DSH_HOME/run/heartbeat.json"
+echo "{\"ts\":$(date +%s%3N),\"pid\":202,\"runtime\":{\"generationId\":\"$DSH_ASSISTANT_GENERATION_ID\",\"runtimeId\":\"$DSH_ASSISTANT_RUNTIME_ID\",\"dshVersion\":\"0.4.0-alpha.2\",\"dshEntry\":\"$0\",\"plugins\":[{\"name\":\"@junjiangao/assistant-startup\",\"status\":\"loaded\"},{\"name\":\"@junjiangao/assistant-runtime\",\"status\":\"loaded\"},{\"name\":\"@junjiangao/assistant-native-im\",\"status\":\"loaded\"},{\"name\":\"@deepseek-ai/dsh-im\",\"status\":\"loaded\"},{\"name\":\"@deepseek-ai/dsh-im-connector\",\"status\":\"loaded\"}]}}" > "$DSH_HOME/run/heartbeat.json"
 "#).unwrap();
     fs::write(home.join("run/host.pid"), "101").unwrap();
     let ctl = root.join("systemctl");
@@ -1119,7 +1148,7 @@ fn first_install_and_managed_restore_bind_the_new_home() {
         "test \"$DSH_ASSISTANT_BOOTSTRAP_ONLY\" = 1",
     )
     .unwrap();
-    fs::write(src.join("deploy/upgrade.sh"), "exit 1").unwrap();
+    fs::write(src.join("deploy/runtime-utils.mjs"), "export {};\n").unwrap();
     fs::write(src.join("deploy/bin/doctor.sh"), "exit 0").unwrap();
     let backup = root.join("data.tar.gz");
     for mode in ["install", "restore"] {
@@ -1210,7 +1239,7 @@ fn first_install_and_managed_restore_bind_the_new_home() {
             seed_fake_repo(&other, version, "other");
             for name in [
                 "deploy/install.sh",
-                "deploy/upgrade.sh",
+                "deploy/runtime-utils.mjs",
                 "deploy/bin/doctor.sh",
             ] {
                 fs::create_dir_all(other.join(name).parent().unwrap()).unwrap();
@@ -1313,216 +1342,37 @@ fn dsh_v2_detection_and_pending_plugin_validation() {
 }
 
 #[test]
-fn auto_im_sessions_migration_and_rollback_restore() {
-    let home = temp_dir("auto-migrate-im");
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+fn legacy_im_sessions_v1_blocks_upgrade_with_manual_guidance() {
+    let home = temp_dir("legacy-v1-guard");
     fs::create_dir_all(home.join("storages")).unwrap();
-    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
-    // Minimal v1 im_sessions storage (empty sessions table, valid for migrate-im-sessions.mjs).
+
+    // No im_sessions.json -> allowed on 0.4.x
+    super::switch::check_legacy_im_sessions_v1(&home, "0.4.0-alpha.2").unwrap();
+
+    // v1 im_sessions.json -> allowed on 0.3.x, blocked with manual guidance on 0.4.x
     let v1_json = json!({
         "unit": {"name": "im_sessions", "version": 1},
         "tables": {"sessions": {}, "deliveries": {}, "resets": {}}
     });
     atomic_write_json(&home.join("storages/im_sessions.json"), &v1_json, 0o600).unwrap();
+    super::switch::check_legacy_im_sessions_v1(&home, "0.3.0-rc.4").unwrap();
+    let err = super::switch::check_legacy_im_sessions_v1(&home, "0.4.0-alpha.2").unwrap_err();
+    assert!(
+        err.contains("migrate-rc4-snapshot.mjs")
+            && err.contains("migrate-im-sessions.mjs")
+            && err.contains("dsh-assistant install"),
+        "expected manual migration or reinstall guidance, got: {err}"
+    );
 
-    let resolved = super::resolver::ResolvedInstance {
-        home: home.clone(),
-        generation_id: "gen-target".into(),
-        runtime: super::runtime_store::VerifiedRuntime {
-            runtime_id: "rt-04".into(),
-            dir: home.join("runtimes/rt-04"),
-            version: "0.4.0-alpha.2".into(),
-            entry: home.join("runtimes/rt-04/bin.js"),
-            relative_entry: "bin.js".into(),
-            lock_digest: "0".repeat(64),
-            node: PathBuf::from("node"),
-            node_abi: "147".into(),
-            web_version: None,
-            base_version: None,
-            record: json!({}),
-        },
-        profile_dir: home.join("profiles/assistant"),
-        artifact_dir: Some(repo_root),
-        manifest: json!({}),
-        active_pointer: None,
-    };
-    let mut state = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "transactionId": "txn-mig-test",
-        "phase": "validating",
-        "fromGenerationId": null,
-        "toGenerationId": "gen-target",
-        "wasRunning": false,
-        "noSystemd": true,
-        "dataTouched": false
+    // v2 im_sessions.json -> allowed on 0.4.x
+    let v2_json = json!({
+        "unit": {"name": "im_sessions", "version": 2},
+        "tables": {"sessions": {}, "deliveries": {}, "resets": {}}
     });
-    atomic_write_json(&home.join("run/upgrade-transaction/private-state.json"), &state, 0o600).unwrap();
+    atomic_write_json(&home.join("storages/im_sessions.json"), &v2_json, 0o600).unwrap();
+    super::switch::check_legacy_im_sessions_v1(&home, "0.4.0-alpha.2").unwrap();
 
-    // Run automatic migration: v1 -> v2
-    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state, "txn-mig-test").unwrap();
-    let migrated = super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap();
-    assert_eq!(migrated["unit"]["version"], 2);
-    assert_eq!(state["dataTouched"], true);
-    assert!(state["dataBackupDir"].as_str().is_some());
-
-    // Simulate rollback recovery: should restore original v1 im_sessions.json!
-    let rec = super::switch::recover_transaction(&home).unwrap();
-    assert_eq!(rec.status, "rolled_back");
-    let restored = super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap();
-    assert_eq!(restored["unit"]["version"], 1);
     fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn auto_im_sessions_migration_uses_private_node_and_cleans_created_dirs_on_rollback() {
-    let root = temp_dir("auto-migrate-node-dirs");
-    let home = root.join("home");
-    let art = root.join("artifact");
-    // Create custom private node binary first (before other setup) to avoid parallel-test ETXTBSY.
-    let marker_file = root.join("private-node-called");
-    let private_node = root.join("private-node/custom-node");
-    fs::create_dir_all(private_node.parent().unwrap()).unwrap();
-    fs::write(
-        &private_node,
-        format!(
-            r#"#!/bin/sh
-set -eu
-echo "called" >> "{}"
-script="$1"
-home_dir="$2"
-# $3 is --output-dir, $4 is out_dir
-out_dir="$4"
-if [ -e "$home_dir/memory/agents/im-new-dest" ]; then
-  echo "目标记忆目录已存在" >&2
-  exit 1
-fi
-mkdir -p "$out_dir/storages" "$out_dir/memory/agents/im-new-dest"
-printf '{{"unit":{{"name":"im_sessions","version":2}},"tables":{{}}}}\n' > "$out_dir/storages/im_sessions.json"
-printf 'migrated-memory\n' > "$out_dir/memory/agents/im-new-dest/MEMORY.md"
-"#,
-            marker_file.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&private_node, fs::Permissions::from_mode(0o755)).unwrap();
-
-    fs::create_dir_all(home.join("storages")).unwrap();
-    fs::create_dir_all(home.join("assistant")).unwrap();
-    fs::create_dir_all(home.join("memory/agents/existing-src")).unwrap();
-    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
-    fs::create_dir_all(art.join("deploy")).unwrap();
-
-    // Seed v1 im_sessions, role-sessions, and existing agent memory directory.
-    atomic_write_json(
-        &home.join("storages/im_sessions.json"),
-        &json!({"unit": {"name": "im_sessions", "version": 1}, "tables": {}}),
-        0o600,
-    )
-    .unwrap();
-    atomic_write_json(&home.join("assistant/role-sessions.json"), &json!({}), 0o600).unwrap();
-    fs::write(home.join("memory/agents/existing-src/MEMORY.md"), "keep-me").unwrap();
-    fs::write(art.join("deploy/migrate-rc4-snapshot.mjs"), "// fake script\n").unwrap();
-
-    let resolved = super::resolver::ResolvedInstance {
-        home: home.clone(),
-        generation_id: "gen-target".into(),
-        runtime: super::runtime_store::VerifiedRuntime {
-            runtime_id: "rt-04".into(),
-            dir: home.join("runtimes/rt-04"),
-            version: "0.4.0-alpha.2".into(),
-            entry: home.join("runtimes/rt-04/bin.js"),
-            relative_entry: "bin.js".into(),
-            lock_digest: "0".repeat(64),
-            node: private_node.clone(),
-            node_abi: "147".into(),
-            web_version: None,
-            base_version: None,
-            record: json!({}),
-        },
-        profile_dir: home.join("profiles/assistant"),
-        artifact_dir: Some(art.clone()),
-        manifest: json!({}),
-        active_pointer: None,
-    };
-
-    let mut state = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "transactionId": "txn-mig-1",
-        "phase": "validating",
-        "fromGenerationId": null,
-        "toGenerationId": "gen-target",
-        "wasRunning": false,
-        "noSystemd": true,
-        "dataTouched": false
-    });
-    atomic_write_json(
-        &home.join("run/upgrade-transaction/private-state.json"),
-        &state,
-        0o600,
-    )
-    .unwrap();
-
-    // First migration succeeds using private_node and records newly created dir.
-    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state, "txn-mig-1").unwrap();
-    assert!(marker_file.is_file(), "expected target.runtime.node to be invoked");
-    assert_eq!(
-        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
-        2
-    );
-    assert!(home.join("memory/agents/im-new-dest/MEMORY.md").is_file());
-    let created_dirs = state["migratedCreatedDirs"].as_array().unwrap();
-    assert!(
-        created_dirs.iter().any(|v| v == "memory/agents/im-new-dest"),
-        "expected memory/agents/im-new-dest in migratedCreatedDirs: {created_dirs:?}"
-    );
-    assert!(
-        !created_dirs.iter().any(|v| v == "memory/agents"),
-        "pre-existing memory/agents must not be in migratedCreatedDirs"
-    );
-
-    // Rollback must restore v1, remove created file AND newly created empty dir,
-    // while keeping pre-existing memory/agents/existing-src intact.
-    let rec = super::switch::recover_transaction(&home).unwrap();
-    assert_eq!(rec.status, "rolled_back");
-    assert_eq!(
-        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
-        1
-    );
-    assert!(
-        !home.join("memory/agents/im-new-dest").exists(),
-        "rollback must remove newly created empty directory memory/agents/im-new-dest"
-    );
-    assert_eq!(
-        fs::read_to_string(home.join("memory/agents/existing-src/MEMORY.md")).unwrap(),
-        "keep-me"
-    );
-
-    // Retrying migration after rollback must succeed idempotently!
-    let mut state2 = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "transactionId": "txn-mig-2",
-        "phase": "validating",
-        "fromGenerationId": null,
-        "toGenerationId": "gen-target",
-        "wasRunning": false,
-        "noSystemd": true,
-        "dataTouched": false
-    });
-    fs::create_dir_all(home.join("run/upgrade-transaction")).unwrap();
-    atomic_write_json(
-        &home.join("run/upgrade-transaction/private-state.json"),
-        &state2,
-        0o600,
-    )
-    .unwrap();
-    super::switch::maybe_migrate_im_sessions(&home, &resolved, &mut state2, "txn-mig-2").unwrap();
-    assert_eq!(
-        super::model::read_json_file(&home.join("storages/im_sessions.json")).unwrap()["unit"]["version"],
-        2
-    );
-    assert!(home.join("memory/agents/im-new-dest/MEMORY.md").is_file());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
