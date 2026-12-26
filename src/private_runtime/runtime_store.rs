@@ -417,7 +417,7 @@ pub fn install_private_runtime(
         });
         atomic_write_json(&tmp_dir.join("package.json"), &pkg_manifest, 0o644)?;
         let ws_yaml = format!(
-            "packages:\n  - .\n\nnodeLinker: hoisted\nallowBuilds:\n  '@deepseek-ai/dsh-subprocess-local': true\n  koffi: true\n  node-pty: true\n  protobufjs: true\n  esbuild: true\n  better-sqlite3: true\n  sharp: true\nminimumReleaseAgeExclude:\n  - '@deepseek-ai/*@{dsh_version}'\n"
+            "packages:\n  - .\n\nnodeLinker: hoisted\nallowBuilds:\n  '@deepseek-ai/dsh-subprocess-local': true\n  koffi: true\n  node-pty: true\n  protobufjs: true\n  esbuild: true\n  better-sqlite3: true\n  sharp: true\nminimumReleaseAgeExclude:\n  - '@deepseek-ai/*'\n"
         );
         fs::write(tmp_dir.join("pnpm-workspace.yaml"), ws_yaml)
             .map_err(|e| format!("写入私有运行时 pnpm-workspace.yaml 失败：{e}"))?;

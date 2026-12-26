@@ -728,7 +728,7 @@ fn prepare_isolated_profile(
     atomic_write_json(&pkg_path, &profile_pkg, 0o600)?;
 
     let ws_yaml = format!(
-        "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\nallowBuilds:\n  '@deepseek-ai/dsh-subprocess-local': true\n  koffi: true\n  node-pty: true\n  protobufjs: true\n  esbuild: true\n  better-sqlite3: true\n  sharp: true\nminimumReleaseAgeExclude:\n  - '@deepseek-ai/*@{target_dsh}'\n"
+        "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\nallowBuilds:\n  '@deepseek-ai/dsh-subprocess-local': true\n  koffi: true\n  node-pty: true\n  protobufjs: true\n  esbuild: true\n  better-sqlite3: true\n  sharp: true\nminimumReleaseAgeExclude:\n  - '@deepseek-ai/*'\n"
     );
     fs::write(staged_profile.join("pnpm-workspace.yaml"), ws_yaml)
         .map_err(|e| format!("写入候选 Profile pnpm-workspace.yaml 失败：{e}"))?;
