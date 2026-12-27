@@ -91,6 +91,13 @@ pub fn sync_dir(dir: &Path) -> Result<(), String> {
 
 /// Atomically writes JSON to `target` via a same-directory temp file + `fsync` + `rename` + parent dir `fsync`.
 pub fn atomic_write_json(target: &Path, value: &Value, mode: u32) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("序列化 JSON 失败：{e}"))?;
+    bytes.push(b'\n');
+    atomic_write_bytes(target, &bytes, mode)
+}
+
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| format!("路径 {} 缺少父目录", target.display()))?;
@@ -105,16 +112,14 @@ pub fn atomic_write_json(target: &Path, value: &Value, mode: u32) -> Result<(), 
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let tmp = parent.join(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| format!("序列化 JSON 失败：{e}"))?;
     let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.write_all(b"\n")?;
+        f.write_all(bytes)?;
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
         f.sync_all()?;
         fs::rename(&tmp, target)?;
         Ok(())

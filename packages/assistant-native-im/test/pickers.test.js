@@ -91,7 +91,11 @@ function host(installCommands) {
     for (const handler of events.get('im/button')) await handler(event);
   }
   return {run,choose,sent,calls,flush,ctx,policy,agents,
-    publish:outgoing=>events.get('im/publish')[0](outgoing,async()=>{})};
+    publish:(outgoing,send=async()=>{})=>{
+      let i=0;
+      const next=()=>events.get('im/publish')[i++]?.(outgoing,next)??send();
+      return next();
+    }};
 }
 
 test('DSH 原生命令插件通过内部注册名执行 /model，同一消息重投只返回原回执',
@@ -118,6 +122,21 @@ test('DSH 原生命令插件通过内部注册名执行 /model，同一消息重
   assert.match(replies[0].content,/已切换.*test\/m2/u);
   assert.equal(replies[0].options.operationId,'session-commands:reply:incoming');
   assert.deepEqual(replies[1],replies[0]);
+  const order=[];
+  h.ctx.get('commands').register({name:'upgrade',handler:async({agent})=>{
+    assert.ok(h.ctx.get('assistantNativeIm').afterCommandReply(agent.id,async status=>order.push(status)));
+    return {kind:'success',text:'预检说明'};
+  }});
+  const receipt={status:'confirmed'};
+  await h.run('/upgrade','upgrade-1',async(content,options)=>{
+    assert.equal(content,'预检说明');
+    const chat='telegram:a|42';
+    await h.publish({chat,content,options:{operationId:'session-commands:reply:other'}},async()=>receipt);
+    const result=await h.publish({chat,content,options},async()=>{order.push('sent'); return receipt;});
+    assert.equal(result,receipt);
+    order.push('returned');
+  });
+  assert.deepEqual(order,['sent','returned','confirmed']);
   let help;
   await h.run('/help','help',async(content,options)=>{
     const outgoing={chat:'telegram:a|42',content,options};

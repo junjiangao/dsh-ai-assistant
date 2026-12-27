@@ -24,7 +24,7 @@ function fixture(t) {
     enabled:true,online:true,receipt:'confirmed',units:'',clock:12345678,plan:{...plan}};
   const services = {
     loader:{entries:()=>[{options:{name:'@deepseek-ai/dsh-im-session-commands'},fiber:{state:2,effectiveConfig:policy}}]},
-    assistantNativeIm:{commandTrigger:id=>id===f.session ? f.message : undefined,
+    assistantNativeIm:{afterCommandReply:(id,fn)=>{f.after=fn;return true;},commandTrigger:id=>id===f.session ? f.message : undefined,
       canNotify:(_id,trigger)=>f.enabled && !f.readOnly && (trigger.chat.ref.type!=='thread' || (trigger.chat.ref.parent?.id==='chat' && trigger.chat.ref.rootMessageId==='root:'+trigger.chat.ref.id)),
       actionCard:(text,buttons)=>({text,buttons})},
     imConnector:{list:()=>[{id:'entry',satoriId:'bot',enabled:f.enabled,platform:f.platform}],state:()=>({kind:'running',status:f.online?1:0})},
@@ -64,6 +64,12 @@ function fixture(t) {
     f.message=message;
     history.set(message.key,message);
     const result=await f.manager.handler({agent:{id:f.session},rawInput,signal:new AbortController().signal});
+    const after = f.after;
+    f.after = undefined;
+    if (after) {
+      if (f.holdReply) f.release=after;
+      else await after(f.replyStatus??'confirmed');
+    }
     return result.text;
   };
   f.check = async ()=>{
@@ -92,6 +98,28 @@ test('only a unique, executable Rust maintenance plan is accepted',()=>{
     {...plan,target:{kind:'release',tag:'v1'}},{...plan,activeAssistant:undefined}]) {
     assert.equal(maintenancePlan(line(value)),undefined);
   }
+});
+
+test('同一条预检消息重投不再发卡，也不会替换原计划',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  await f.check();
+  const replay=await f.manager.handler({agent:{id:f.session},rawInput:' check',signal:new AbortController().signal});
+  assert.match(replay.text,/已处理/u);
+  assert.equal(f.sent.length,1);
+  assert.match(await f.command('cancel'),/已取消/u);
+});
+
+test('缺少 Rust 工具链只给出诊断，无可确认计划',async t=>{
+  const f=fixture(t);
+  f.platform='telegram';
+  Object.assign(f.plan,{executable:false,reason:'rust_toolchain_unavailable'});
+  assert.match(await f.command(''),/Cargo.*服务未停止/u);
+  assert.equal(f.sent.length,0);
+  assert.match(await f.command('confirm'),/没有待确认/u);
+  Object.assign(f.plan,{executable:true,reason:null,cliMethod:'source',cliVersion:'0.2.3'});
+  assert.match(await f.command(''),/源码更新 CLI 至 0\.2\.3/u);
+  assert.equal(f.sent.length,1);
 });
 
 test('registry handler requires a current DSH IM command, not a Web command or ambient user',async t=>{
@@ -249,6 +277,37 @@ test('terminal skipped and failed reports without restart remain distinct; never
   }
 });
 
+test('说明先确认，迟到、部分送达和未知结果均不能激活旧计划',async t=>{
+  for (const status of ['failed','partial','uncertain',undefined]) {
+    const f=fixture(t);
+    f.platform='telegram'; f.holdReply=true;
+    await f.check();
+    assert.equal(f.sent.length,0);
+    assert.match(await f.command('confirm'),/没有待确认/u);
+    await f.release(status);
+    assert.match(await f.command('confirm'),/没有待确认/u);
+    assert.equal(f.sent.length,0);
+  }
+  const f=fixture(t);
+  f.platform='telegram'; f.holdReply=true;
+  await f.command('');
+  const late=f.release;
+  await f.check();
+  await late('confirmed');
+  assert.equal(f.sent.length,0);
+  await f.release('confirmed');
+  assert.equal(f.sent.length,1);
+});
+
+test('维护单元只转发需要的工具链目录',async t=>{
+  const f=fixture(t);
+  Object.assign(f.env,{CARGO_HOME:'/custom/cargo',RUSTUP_HOME:'/custom/rustup'});
+  await f.run();
+  assert.ok(f.started.args.includes('--setenv=CARGO_HOME=/custom/cargo'));
+  assert.ok(f.started.args.includes('--setenv=RUSTUP_HOME=/custom/rustup'));
+  assert.ok(!f.started.args.some(a=>a.includes('OTHER=')));
+});
+
 test('native Telegram card uses the checked plan, own message and original session, shares one-use state with text',async t=>{
   const f=fixture(t);
   f.platform='telegram';
@@ -258,7 +317,7 @@ test('native Telegram card uses the checked plan, own message and original sessi
   assert.equal(card.options.quote,f.message.key);
   assert.equal(card.options.thread,undefined);
   assert.equal(card.options.operationId,'assistant-upgrade:controls:'+f.message.key);
-  assert.match(card.text.text,/目标 v2026.12.07.1.*\n.*停机维护/u);
+  assert.equal(card.text.text,'确认本次停机升级？');
   assert.deepEqual(card.text.buttons.map(b=>b.label),['确认停机升级','取消']);
   assert.ok(!JSON.stringify(card.text).includes(code));
   const click=f.click(0);

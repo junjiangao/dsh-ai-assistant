@@ -123,6 +123,16 @@ dsh-assistant --repo <checkout> upgrade
 
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。
+
+### IM 升级与服务环境
+
+`/upgrade` 先发送说明，收到原生投递确认后才开放操作。卡片缺失时可在原聊天发送 `/upgrade confirm`。未收到说明时先查 `/upgrade status`，过期或无可用计划时重新预检。终态送达不明时不自动重发。
+
+主服务读取安装时配置的环境文件，默认是 `~/.config/dsh-assistant/env`。PATH 整项覆盖，需要写完整绝对路径，保留 Node、pnpm、CLI 及系统工具目录。修改后重启主服务。IM 维护单元只转发所需的路径等变量，不加载整份环境文件。外部工具的登录凭据和非交互认证须单独核实。
+
+CLI 0.2.3 从源码更新自身时按 PATH、`CARGO_HOME/bin`、`~/.cargo/bin` 查找 Cargo 和 rustc。旧 CLI 缺 Cargo 时，先在可用工具链的终端按当前来源执行 `dsh-assistant upgrade`。需要单独过渡时使用 `dsh-assistant self-update --from-source --repo-url <仓库地址> --ref <分支>`，核对版本后重新预检。0.1.0 缺少该命令，须按安装流程接管。
+
+正常切换会同步主单元、维护门禁、恢复单元和启动覆盖项，保留 env、独立用户 drop-in 和原启用状态。手工修改放在独立 drop-in 中。若受管文件归属不明，先备份并核对差异。恢复失败时保留事务目录，处理冲突后再运行 `upgrade --recover`。回滚恢复已记录的服务配置，CLI 二进制单独维护。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
 - 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。旧的非受管全局升级脚本（`deploy/upgrade.sh` / `deploy/upgrade-lib.mjs`）已退场。源码保留 `deploy/upgrade.sh` 供 CLI 0.2.1 自更新前识别目录，直接调用该文件会退出，不执行升级。
 

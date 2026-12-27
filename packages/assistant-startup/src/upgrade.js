@@ -26,12 +26,16 @@ const outcomes = new Map([
 
 /** Only Rust's unique target-plan v1 record is authoritative. No stdout diagnostics reach chat.
  * @param {string} output */
-export function maintenancePlan(output) {
+function planRecord(output) {
   const prefix = 'upgrade: target-plan ';
   const lines = output.split(/\r?\n/u).filter(line => line.startsWith(prefix));
   if (lines.length !== 1) return;
-  let plan;
-  try { plan = JSON.parse(lines[0].slice(prefix.length)); } catch { return; }
+  try { return JSON.parse(lines[0].slice(prefix.length)); } catch { return; }
+}
+
+/** @param {string} output */
+export function maintenancePlan(output) {
+  const plan = planRecord(output);
   if (plan?.schema !== 1 || plan.mode !== 'maintenance' || plan.executable !== true || plan.reason !== null ||
       typeof plan.unitRunning !== 'boolean' || !['private', 'pnpm', 'npm'].includes(plan.source) ||
       typeof plan.currentDsh !== 'string' || !VERSION.test(plan.currentDsh) ||
@@ -49,6 +53,12 @@ export function maintenancePlan(output) {
 
   /** @type {Record<string, unknown>} */
   const extra = {};
+  if ('cliMethod' in plan) {
+    if (!['source','release','none'].includes(plan.cliMethod) || typeof plan.cliVersion!=='string' ||
+        !VERSION.test(plan.cliVersion.replace(/^v/u,''))) return;
+    extra.cliMethod=plan.cliMethod;
+    extra.cliVersion=plan.cliVersion;
+  }
   if (plan.change != null) {
     if (!['current','docs','local','different'].includes(plan.change)) return;
     extra.change = plan.change;
@@ -200,7 +210,9 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
   const lifetime = new AbortController();
   /** @type {Map<string,Pending>} */
   const plans = new Map();
-  let launching = false, reporting = false, closed = false;
+  /** @type {Map<string,number>} */
+  const handled = new Map();
+  let acknowledging = 0, launching = false, reporting = false, closed = false;
 
   /** @param {string} id */
   const logPath = id => join(dshHome,'logs','upgrade-'+id+'.log');
@@ -242,7 +254,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
   /** One durable notice tracks a single maintenance. Delayed results use DSH receipts.
    * Do not retry unknown/partial sends; defer without sending while the connector is offline. */
   async function report() {
-    if (closed || launching || reporting || !existsSync(noticePath)) return;
+    if (closed || acknowledging || launching || reporting || !existsSync(noticePath)) return;
     reporting = true;
     try {
       const current = notice();
@@ -277,8 +289,8 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
   /** RC.1 session-commands replies have no session attribution. Keep their
    * text/receipt intact. Only the exact, checked invocation may add a separate
    * session-owned card. Missing confirmation leaves text as the sole option.
-   * @param {Origin} origin @param {Pending} entry @param {string} text @param {AbortSignal} signal */
-  async function controls(origin,entry,text,signal) {
+   * @param {Origin} origin @param {Pending} entry @param {AbortSignal} signal */
+  async function controls(origin,entry,signal) {
     const {sessionId,trigger} = origin;
     const native = ctx.get('assistantNativeIm');
     const input = native?.commandTrigger(sessionId);
@@ -288,7 +300,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
           row.platform === 'telegram' && row.satoriId === trigger.chat.bot && 'im-connector:'+row.id === trigger.chat.source) ||
         !connected(ctx,origin)) return;
     const token = randomBytes(12).toString('hex');
-    const card = native.actionCard(text+'\n'+WARNING+'按钮限发起人在 5 分钟内使用。',[
+    const card = native.actionCard('确认本次停机升级？',[
       {id:'assistant-upgrade:run:'+token,label:'确认停机升级'},
       {id:'assistant-upgrade:cancel:'+token,label:'取消'}
     ]);
@@ -315,17 +327,20 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
         !ownCard(ctx.get('im').history.get(card.key),card.origin,card.key) || !allowed(ctx,card.origin) ||
         !connected(ctx,card.origin)) return;
     audit.record('upgrade-button',{action,origin:card.origin});
-    let text;
-    if (entry.expires <= now() || action === 'cancel') {
-      plans.delete(key);
-      text = entry.expires <= now() ? '确认已过期，请重新 /upgrade check。' : '已取消待确认的升级计划。';
-    } else {
-      // run() consumes the same plan as text, synchronously before its first await.
-      text = await run(card.origin,entry.code,lifetime.signal);
-    }
-    if (!closed && allowed(ctx,card.origin) && connected(ctx,card.origin)) {
-      await publish(ctx,card.origin,text,'assistant-upgrade:choice:'+token);
-    }
+    acknowledging++;
+    try {
+      let text;
+      if (entry.expires <= now() || action === 'cancel') {
+        plans.delete(key);
+        text = entry.expires <= now() ? '确认已过期，请重新 /upgrade check。' : '已取消待确认的升级计划。';
+      } else {
+        // run() consumes the same plan as text, synchronously before its first await.
+        text = await run(card.origin,entry.code,lifetime.signal);
+      }
+      if (!closed && allowed(ctx,card.origin) && connected(ctx,card.origin)) {
+        await publish(ctx,card.origin,text,'assistant-upgrade:choice:'+token);
+      }
+    } finally { acknowledging--; }
   }
 
   /** @param {Origin} origin @param {AbortSignal} signal */
@@ -344,11 +359,21 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       return '无法核实精确升级计划。'+LOCAL;
     }
     const plan = result.ok && maintenancePlan(result.stdout);
+    if (!plan && !closed && !signal.aborted && allowed(ctx,origin)) {
+      const blocked=planRecord(result.stdout);
+      if (blocked?.schema===1 && blocked.mode==='maintenance' && blocked.executable===false) {
+        if (blocked.reason==='rust_toolchain_unavailable') return '本次需要从源码更新 CLI，维护环境无法使用 Cargo 或 rustc。服务未停止，请检查 Rust 工具链和服务 PATH。';
+        if (blocked.reason==='cli_version_unknown') return '无法确认目标 CLI 版本，服务未停止，请核对升级来源。';
+        if (blocked.reason==='assistant_tools_unavailable') return 'assistant 角色无法执行 Node 或 pnpm，请在本机核对部署工具路径。服务未停止。';
+      }
+    }
     if (!plan || closed || signal.aborted || !allowed(ctx,origin)) return '无法核实精确升级计划。'+LOCAL;
     const target = plan.target.kind === 'release' ? plan.target.tag+' '+plan.target.sha256?.slice(0,12)
       : (plan.target.kind === 'git' ? 'Git ' : '本地源码 ')+plan.target.commit?.slice(0,12);
     const genSuffix = plan.currentGenerationId ? '，当前代 '+plan.currentGenerationId : '';
-    const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。';
+    const cliNote=plan.cliMethod==='source' ? '将从源码更新 CLI 至 '+plan.cliVersion+'。' :
+      plan.cliMethod==='release' ? '将使用发布版 CLI。' : plan.cliMethod==='none' ? 'CLI 无需更新。' : '';
+    const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。'+cliNote;
     if (plan.source === 'private' && plan.target.kind !== 'local' && plan.currentDsh === plan.dshPin) {
       if (plan.change === 'current') return text+'已是目标版本，无需重复升级。';
       if (plan.change === 'docs') return text+'仅 Markdown 文档变化，无需部署。';
@@ -357,12 +382,21 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     if (!plan.unitRunning || (plan.source === 'private' && !plan.currentGenerationId)) {
       return text+'服务未运行或缺少当前代信息，须本机维护（在本机执行 dsh-assistant upgrade）。';
     }
-    const pending = {...entry,expires:now()+TTL,plan};
+    const pending = {...entry,expires:now()+TTL};
     plans.set(key,pending);
-    try { await controls(origin,pending,text,signal); }
-    catch { ctx.logger.warn('升级确认卡未获核实，请使用原命令文字确认。'); }
-    if (plans.get(key) !== pending) return '本次升级确认已结束或被替换。';
-    if (closed || signal.aborted || !allowed(ctx,origin) || now() >= pending.expires) {
+    const registered=ctx.get('assistantNativeIm')?.afterCommandReply?.(origin.sessionId,async (/** @type {string|undefined} */ status)=>{
+      if (plans.get(key)!==pending) return;
+      if (status!=='confirmed' || closed || signal.aborted || !allowed(ctx,origin) ||
+          !connected(ctx,origin) || now()>=pending.expires) {
+        plans.delete(key);
+        return;
+      }
+      const ready={...pending,plan};
+      plans.set(key,ready);
+      try { await controls(origin,ready,signal); }
+      catch { ctx.logger.warn('升级确认卡未获核实，请使用原命令文字确认。'); }
+    });
+    if (!registered) {
       plans.delete(key);
       return LOCAL;
     }
@@ -398,7 +432,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       if (warning !== 'confirmed' || !ready()) return '维护提醒未确认或授权已变化。'+LOCAL;
       mkdirSync(join(dshHome,'logs'),{recursive:true,mode:0o700});
       writeJsonAtomicSync(noticePath,{schema:1,id,origin});
-      const forwardEnvKeys = ['PATH','PNPM_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','ASSISTANT_CONFIG_DIR'];
+      const forwardEnvKeys = ['PATH','PNPM_HOME','CARGO_HOME','RUSTUP_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','ASSISTANT_CONFIG_DIR'];
       if (entry.plan.source !== 'private' && env.DSH_ASSISTANT_MANAGED !== '1') {
         forwardEnvKeys.splice(2, 0, 'DSH_BIN');
       }
@@ -434,6 +468,13 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       const confirmed = input === 'confirm';
       const action = confirmed ? 'confirm' : input || 'check';
       audit.record('upgrade-command',{action:['confirm','check','status','cancel'].includes(action) ? action : 'invalid',origin});
+      if (['check','confirm','cancel'].includes(action)) {
+        const id=JSON.stringify([route(origin),origin.trigger.key]);
+        for (const [key,expires] of handled) if (expires<=now()) handled.delete(key);
+        if (handled.has(id)) return {kind:'success',text:'该命令已处理，请用 /upgrade status 查询。'};
+        if (handled.size>=4096) return {kind:'error',text:'维护命令过多，请稍后重试。'};
+        handled.set(id,now()+TTL);
+      }
       let text = USAGE;
       if (action === 'status') {
         const current = notice();
@@ -449,7 +490,12 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       } else if (action === 'check') text = await check(origin,signal);
       else if (confirmed) {
         const pending = plans.get(route(origin));
-        text = pending?.plan ? await run(origin,pending.code,signal) : '没有待确认的升级计划，请先发送 /upgrade check。';
+        if (!pending?.plan) text='没有待确认的升级计划，请先发送 /upgrade check。';
+        else if (!ctx.get('assistantNativeIm')?.afterCommandReply?.(origin.sessionId,async ()=>{ acknowledging--; })) text=LOCAL;
+        else {
+          acknowledging++;
+          text=await run(origin,pending.code,signal);
+        }
       }
       return {kind:'success',text};
     } catch {
@@ -457,7 +503,7 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       return {kind:'error',text:'无法核实维护状态，请在本机检查，不要重复提交。'};
     }
   }
-  return {handler,report,button,dispose(){closed=true;lifetime.abort();plans.clear();}};
+  return {handler,report,button,dispose(){closed=true;lifetime.abort();plans.clear();handled.clear();}};
 }
 
 /** @param {any} ctx @param {string} dshHome */

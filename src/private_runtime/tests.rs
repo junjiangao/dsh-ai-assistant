@@ -115,6 +115,7 @@ fn seed_verified_runtime(home: &Path, version: &str, node: &Path, pnpm: &Path, a
 /// Seeds a minimal fake assistant repo checkout with `deploy/gen-preset.mjs`.
 fn seed_fake_repo(dir: &Path, dsh_baseline: &str, marker: &str) {
     fs::create_dir_all(dir.join("deploy")).unwrap();
+    fs::write(dir.join("Cargo.toml"), include_str!("../../Cargo.toml")).unwrap();
     fs::create_dir_all(dir.join("packages/assistant-core-bundle")).unwrap();
     fs::create_dir_all(dir.join("packages/assistant-bundle")).unwrap();
     fs::write(
@@ -1045,24 +1046,63 @@ h="$HOME/home"
 p="$h/run/host.pid"
 cli=$(cat "$HOME/cli")
 case "$2" in
+--no-block) exit 0;;
 show)
   case "$5" in
     Environment) echo "ASSISTANT_HOME=$h";;
     ActiveState) if test -f "$p"; then echo active; else echo inactive; fi;;
     MainPID) if test -f "$p"; then cat "$p"; else echo 0; fi;;
     ExecStart) echo "$cli run --home $h";;
+    ExecStartPre) echo "$cli __snapshot --home $h";;
+    FragmentPath) echo "$XDG_CONFIG_HOME/systemd/user/dsh-assistant.service";;
+    EnvironmentFiles) echo "$HOME/env";;
     *) exit 2;;
   esac;;
 stop) echo stop >> "$HOME/actions"; if test -f "$p"; then unlink "$p"; fi;;
 start) echo start >> "$HOME/actions"; TEST_LAUNCH=1 "$cli" --exact private_runtime::tests::running_upgrade_and_doctor_failure_restore_service;;
-daemon-reload) :;;
+daemon-reload) if test -f "$HOME/fail-reload"; then unlink "$HOME/fail-reload"; exit 1; fi;;
 *) exit 3;;
 esac
 "#).unwrap();
     fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
-    for (name, doctor, status) in [("b", "exit 0", "committed"), ("c", "exit 1", "rolled_back")] {
+    let units = root.join("config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    let main = units.join("dsh-assistant.service");
+    fs::write(&main, format!("EnvironmentFile={}/env\n", root.display())).unwrap();
+    let verify = root.join("systemd-analyze");
+    fs::write(&verify, "#!/bin/sh\ntest ! -e \"$HOME/invalid\"\n").unwrap();
+    fs::set_permissions(&verify, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, doctor, status) in [
+        ("b", "exit 0", "committed"),
+        ("c", "exit 1", "rolled_back"),
+        ("d", "exit 0", "rolled_back"),
+        ("e", "exit 0", "invalid"),
+    ] {
         let src = root.join(name);
         seed_fake_repo(&src, version, name);
+        let script = src.join("deploy/systemd/render.mjs");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        let mut rendered = json!({});
+        for unit in [
+            "dsh-assistant.service",
+            "dsh-assistant-reconcile.service",
+            "dsh-assistant-reconcile-boot.service",
+            "dsh-assistant.service.d/50-upgrade-gate.conf",
+        ] {
+            rendered[unit]=json!(format!("# dsh-assistant managed sha256={name}\nEnvironmentFile={}/env\nConditionDirectoryNotEmpty={}/run/upgrade-transaction\n", root.display(), home.display()));
+        }
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{}'\n", rendered),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        if name == "d" {
+            fs::write(root.join("fail-reload"), "").unwrap();
+        }
+        if name == "e" {
+            fs::write(root.join("invalid"), "").unwrap();
+        }
         fs::create_dir_all(src.join("deploy/bin")).unwrap();
         fs::write(src.join("deploy/bin/doctor.sh"), doctor).unwrap();
         fs::write(src.join("deploy/bin/identity-snapshot.sh"), "exit 0").unwrap();
@@ -1077,17 +1117,23 @@ esac
             dirty: false,
             bundle: "full".into(),
             no_upgrade_dsh: true,
-                explicit_node: Some(node.clone()),
+            explicit_node: Some(node.clone()),
             explicit_pnpm: Some(pnpm.clone()),
             plan_ttl_secs: None,
         })
         .unwrap();
-        let result =
-            execute_plan_switch(&home, &outcome.plan_id, &SwitchOptions::default()).unwrap();
+        let switched = execute_plan_switch(&home, &outcome.plan_id, &SwitchOptions::default());
+        assert!(fs::read_to_string(&main).unwrap().contains("sha256=b"));
+        if status == "invalid" {
+            assert!(switched.err().unwrap().contains("systemd-analyze"));
+            continue;
+        }
+        let result = switched.unwrap();
         assert_eq!(result.status, status, "{}", result.summary);
-        if status == "rolled_back" {
-            let receipt = super::model::read_json_file(&home.join("run/upgrade-result.json")).unwrap();
-            assert_eq!(receipt["phase"], "validating");
+        if name == "c" {
+            let receipt =
+                super::model::read_json_file(&home.join("run/upgrade-result.json")).unwrap();
+            assert_eq!(receipt["phase"], "validating", "{}", result.summary);
             assert!(result.summary.contains("候选验收阶段失败"));
         }
         let active = ActivePointer::load(&home).unwrap().unwrap();
@@ -1101,7 +1147,7 @@ esac
     }
     assert_eq!(
         fs::read_to_string(root.join("actions")).unwrap(),
-        "stop\nstart\nstop\nstart\nstop\nstart\n"
+        "stop\nstart\nstop\nstart\nstop\nstart\nstop\nstart\n"
     );
 }
 

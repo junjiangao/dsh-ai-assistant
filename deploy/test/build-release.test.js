@@ -40,7 +40,9 @@ describe('deploy/build-release.mjs', () => {
     const outDir = join(root, 'dist');
     const fakeCli = join(root, 'dsh-assistant-linux-x86_64');
     const inputs = JSON.parse(readFileSync(new URL('../release-profile-inputs.json', import.meta.url),'utf8'));
-    for (const name of inputs) {
+    const units=['render.mjs','dsh-assistant.service.in','dsh-assistant-reconcile.service.in',
+      'dsh-assistant-reconcile-boot.service.in','upgrade-gate.conf.in'].map(name=>'deploy/systemd/'+name);
+    for (const name of [...inputs,...units]) {
       const target = join(fakeRepo, name);
       mkdirSync(dirname(target), {recursive:true});
       copyFileSync(join(import.meta.dirname,'../..',name), target);
@@ -71,6 +73,10 @@ describe('deploy/build-release.mjs', () => {
     assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
+    const archive=spawnSync('tar',['-tzf',result.tarballPath],{encoding:'utf8'});
+    assert.equal(archive.status,0);
+    const names=archive.stdout.split('\n');
+    for (const file of units) assert.ok(names.some(name=>name.endsWith('/'+file)),file);
     assert.equal(result.manifest.profileInputs.schema, 1);
     assert.ok(inputs.includes('deploy/runtime-utils.mjs'), 'release-profile-inputs.json 应包含 runtime-utils.mjs');
     assert.ok(!inputs.includes('deploy/upgrade.sh'), 'release-profile-inputs.json 不应再包含已退场的 upgrade.sh');

@@ -145,8 +145,28 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     return row;
   }
   const roles = () => ctx.get('assistantRoles');
-  /** @type {AsyncLocalStorage<{id:string,message:any,open:boolean,bound?:string,valid?:()=>boolean}>} */
+  /** @typedef {{id:string,message:any,open:boolean,bound?:string,valid?:()=>boolean,
+   * after?:(status?:string)=>Promise<void>,replyStatus?:string}} CommandFrame */
+  /** @type {AsyncLocalStorage<CommandFrame>} */
   const commands = new AsyncLocalStorage();
+
+  // 命令处理结束后宿主才发送回复。只记录本次发布的结果，退出发送链后再执行后续操作。
+  ctx.on('im/publish',async (/** @type {any} */ outgoing,/** @type {()=>Promise<any>} */ next)=>{
+    const frame=commands.getStore();
+    if (!frame?.open || !frame.after || outgoing.chat!==frame.message.chat.key ||
+        outgoing.options?.operationId!=='session-commands:reply:'+frame.message.key) return next();
+    const result=await next();
+    frame.replyStatus=result?.status;
+    return result;
+  },{global:true});
+
+  /** @param {string} id @param {NonNullable<CommandFrame['after']>} callback */
+  function afterCommandReply(id,callback) {
+    const frame=commands.getStore();
+    if (!frame || frame.after || !commandTrigger(id) || frame.message.command?.picker) return false;
+    frame.after=callback;
+    return true;
+  }
   /** @type {Map<string,{until:number,ids:string[]}>} */
   const recent = new Map();
 
@@ -483,6 +503,7 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       (/** @type {any} */ item)=>['image','img','audio','video','file'].includes(item.type)));
     const alias = withPlanContent ? 'assistant-plan-input' :
       command.name==='start' && message.chat.bot.startsWith('telegram:') ? 'help' : aliases.get(command.name);
+    /** @type {CommandFrame} */
     const frame = {id:record.sessionId,message:{...message},open:true,bound:undefined};
     const changed = [];
     try {
@@ -493,7 +514,19 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       }
       if (!commandAllowed(record,message)) return {kind:'ignored',reason:'changed IM home'};
       if (alias) message.command = {...command,name:alias};
-      return await commands.run(frame,next);
+      return await commands.run(frame,async ()=>{
+        let completed=false;
+        try {
+          const outcome=await next();
+          completed=true;
+          return outcome;
+        } finally {
+          if (frame.after) {
+            try { await frame.after(completed ? frame.replyStatus : undefined); }
+            catch { ctx.logger.warn('命令回复后的操作未完成。'); }
+          }
+        }
+      });
     } finally {
       frame.open = false;
       if (alias) message.command = command;
@@ -603,6 +636,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       row.meta.sourcePolicy===digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]))?.meta.scopeKey;
   }
 
-  return {commandTrigger,matches,submit,switchRole,resume,receiptScope,offer,
+  return {commandTrigger,afterCommandReply,matches,submit,switchRole,resume,receiptScope,offer,
     scheduleOriginCandidates:(/** @type {any} */ home)=>scheduleOriginCandidates(ctx,home)};
 }

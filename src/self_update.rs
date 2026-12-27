@@ -382,7 +382,10 @@ fn install_from_checkout(repo: &Path, bin_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(install_root)
         .map_err(|error| format!("无法准备安装根目录 {}：{error}", install_root.display()))?;
 
-    let status = Command::new("cargo")
+    let tools = rust_tools().map_err(|reason| format!("无法从源码更新 CLI：{reason}"))?;
+    let status = Command::new(&tools.cargo)
+        .env("PATH", &tools.path)
+        .env("RUSTC", &tools.rustc)
         .args(["install", "--root"])
         .arg(install_root)
         .arg("--path")
@@ -441,6 +444,10 @@ fn github_slug(repo_url: &str) -> Option<String> {
 
 pub fn read_cargo_toml_version(repo: &Path) -> Option<String> {
     let text = fs::read_to_string(repo.join("Cargo.toml")).ok()?;
+    cargo_version(&text)
+}
+
+pub(crate) fn cargo_version(text: &str) -> Option<String> {
     let mut in_package = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -464,6 +471,87 @@ pub fn read_cargo_toml_version(repo: &Path) -> Option<String> {
     None
 }
 
+pub(crate) struct RustTools {
+    cargo: PathBuf,
+    rustc: PathBuf,
+    path: OsString,
+}
+
+// 不 canonicalize：rustup 靠启动时的文件名选择 cargo 或 rustc。
+fn probe_tool(tool: &Path, path: &OsString) -> Result<(), &'static str> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(tool)
+        .arg("--version")
+        .env("PATH", path)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("CARGO_NET_OFFLINE", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Rust 工具不可执行，请检查路径与权限")?;
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("Rust 工具链不可用，请检查 rustup 默认工具链")
+            };
+        }
+        if start.elapsed() >= Duration::from_secs(4) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Rust 工具链版本检查超时");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn rust_tools() -> Result<RustTools, &'static str> {
+    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .collect();
+    for (key, suffix) in [("CARGO_HOME", "bin"), ("HOME", ".cargo/bin")] {
+        if let Some(root) = env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            let dir = root.join(suffix);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    let find = |name: &str| {
+        dirs.iter().map(|d| d.join(name)).find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    };
+    let cargo =
+        find("cargo").ok_or("找不到可执行的 Cargo，请检查 PATH、CARGO_HOME 或用户 .cargo/bin")?;
+    let rustc = env::var_os("RUSTC")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| find("rustc"))
+        .ok_or("找不到 rustc，请检查 Rust 工具链")?;
+    let path = env::join_paths(&dirs).map_err(|_| "Rust 工具目录无效")?;
+    probe_tool(&cargo, &path)?;
+    probe_tool(&rustc, &path)?;
+    Ok(RustTools { cargo, rustc, path })
+}
+
+pub(crate) fn update_method(kind: &str, target: Option<&str>, current: &str) -> &'static str {
+    match (kind, target) {
+        (_, Some(v)) if v.trim_start_matches('v') == current => "none",
+        ("release", Some(_)) => "release",
+        ("git" | "local", Some(_)) => "source",
+        _ => "unknown",
+    }
+}
+
 /// Checks whether the target CLI version differs from `current_version`, and if so,
 /// acquires the instance `UpgradeLock`, verifies there is no pending upgrade transaction,
 /// atomically updates `bin_dir/dsh-assistant` using the effective `source_kind`
@@ -477,18 +565,15 @@ fn maybe_update_cli_into_dir(
     release_tag: Option<&str>,
     repo_url: Option<&str>,
 ) -> Result<bool, String> {
-    let needs_update = match source_kind {
-        "release" => release_tag
-            .map(|tag| tag.trim_start_matches('v') != current_version)
-            .unwrap_or(false),
-        "git" | "local" => read_cargo_toml_version(source_root)
-            .map(|target_ver| target_ver != current_version)
-            .unwrap_or(false),
-        _ => false,
+    let version = if source_kind == "release" {
+        release_tag.map(str::to_owned)
+    } else {
+        read_cargo_toml_version(source_root)
     };
-
-    if !needs_update {
-        return Ok(false);
+    match update_method(source_kind, version.as_deref(), current_version) {
+        "none" => return Ok(false),
+        "unknown" => return Err("无法识别目标 CLI 版本，未停服".into()),
+        _ => {}
     }
 
     // Hold the exclusive upgrade lock and reject pending transactions BEFORE replacing the CLI.

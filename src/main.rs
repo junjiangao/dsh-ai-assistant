@@ -647,6 +647,27 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
             return Ok(0);
         }
         let source = source.checkout().map_err(|e| format!("获取升级制品失败，未停服：{e}"))?;
+        if let Some(confirmed) = &expected {
+            let cur = current.as_ref().ok_or("未找到已确认的活动代")?;
+            let identity = match source.kind {
+                "git" => serde_json::json!({"kind":"git","commit":source.commit}),
+                "release" => {
+                    serde_json::json!({"kind":"release","tag":source.tag,"sha256":source.sha256})
+                }
+                _ => return Err("聊天维护不接受本地可变来源".into()),
+            };
+            if confirmed["configuration"]
+                != private_runtime::prepare::compute_user_config_fingerprint(&home)?
+                || confirmed["source"] != "private"
+                || confirmed["target"] != identity
+                || !health::service_running()
+                || confirmed["currentGenerationId"] != cur.generation_id
+                || confirmed["unitRunning"] != true
+                || has_flag(&forwarded, "--no-systemd")
+            {
+                return Err("已确认的升级目标或运行状态已变化，请重新预检".into());
+            }
+        }
         if !skip_cli_update && !is_recover && !dry_run {
             let mut exec_args: Vec<OsString> = Vec::with_capacity(raw_args.len());
             for a in raw_args {
@@ -663,26 +684,6 @@ fn upgrade_inner(explicit_repo: Option<&Path>, raw_args: &[OsString], human_chec
                 explicit_repo,
                 &exec_args,
             )?;
-        }
-        if let Some(confirmed) = &expected {
-            let cur = current.as_ref().ok_or("未找到已确认的活动代")?;
-            let identity = match source.kind {
-                "git" => serde_json::json!({"kind":"git","commit":source.commit}),
-                "release" => {
-                    serde_json::json!({"kind":"release","tag":source.tag,"sha256":source.sha256})
-                }
-                _ => return Err("聊天维护不接受本地可变来源".into()),
-            };
-            if confirmed["configuration"]
-                != private_runtime::prepare::compute_user_config_fingerprint(&home)?
-                || confirmed["source"] != "private"
-                || confirmed["target"] != identity
-                || confirmed["currentGenerationId"] != cur.generation_id
-                || confirmed["unitRunning"] != true
-                || has_flag(&forwarded, "--no-systemd")
-            {
-                return Err("已确认的升级目标或运行状态已变化，请重新预检".into());
-            }
         }
         let bundle = flag_value(&forwarded, "--bundle")
             .and_then(|v| v.to_str().map(str::to_owned))

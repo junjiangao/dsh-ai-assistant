@@ -1,4 +1,5 @@
 //! 私有部署的用户单元维护。单元必须明确属于本数据根。
+mod units;
 use super::{
     model::*,
     resolver::{resolve_managed_runtime, ResolvedInstance},
@@ -89,12 +90,18 @@ pub fn unit_change(home: &Path) -> Result<Value, String> {
     let exe = argument(&cli)?;
     let root = argument(home)?;
     let next=format!("# dsh-assistant managed\n[Service]\nExecStart=\nExecStart={exe} run --home {root}\nExecStartPre=\nExecStartPre={exe} __snapshot --home {root}\n");
+    if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+        return Err("受管启动覆盖项或目录是软链接，保留原件".into());
+    }
+    let mode = fs::metadata(&path)
+        .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
+        .unwrap_or(0o644);
     let old = match fs::read_to_string(&path) {
-        Ok(text) if text.starts_with("# dsh-assistant managed\n") => Some(text),
+        Ok(text) if text == next => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         _ => return Err("用户单元覆盖文件冲突，未替换".into()),
     };
-    Ok(json!({"path":path,"old":old,"next":next,"cli":cli}))
+    Ok(json!({"path":path,"old":old,"next":next,"cli":cli,"mode":mode}))
 }
 pub fn install_unit(home: &Path, state: &Value, restore: bool) -> Result<(), String> {
     let change = &state["unitChange"];
@@ -105,6 +112,10 @@ pub fn install_unit(home: &Path, state: &Value, restore: bool) -> Result<(), Str
     if json!(path) != change["path"] {
         return Err("服务配置目录已改变".into());
     }
+    if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+        return Err("受管覆盖项路径发生变化".into());
+    }
+    units::apply(&state["unitFiles"], restore)?;
     let actual = match fs::read_to_string(&path) {
         Ok(s) => json!(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
@@ -116,11 +127,11 @@ pub fn install_unit(home: &Path, state: &Value, restore: bool) -> Result<(), Str
     let desired = &change[if restore { "old" } else { "next" }];
     if actual != *desired {
         if let Some(text) = desired.as_str() {
-            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-            fs::write(&temp, text)
-                .and_then(|_| fs::rename(&temp, &path))
-                .map_err(|e| e.to_string())?;
+            atomic_write_bytes(
+                &path,
+                text.as_bytes(),
+                change["mode"].as_u64().unwrap_or(0o644) as u32,
+            )?;
         } else {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
@@ -128,6 +139,24 @@ pub fn install_unit(home: &Path, state: &Value, restore: bool) -> Result<(), Str
     }
     tx::systemctl("daemon-reload")?;
     verify_home(home)?;
+    if !state["unitFiles"].is_null() {
+        let unit = &state["unitFiles"];
+        let main = unit[if restore { "old" } else { "next" }][UNIT]["text"]
+            .as_str()
+            .ok_or("缺少主单元")?;
+        let env_file = main
+            .lines()
+            .find_map(|l| l.strip_prefix("EnvironmentFile="))
+            .ok_or("缺少环境文件引用")?
+            .replace("%%", "%");
+        if Path::new(&property("FragmentPath")?)
+            != Path::new(unit["dir"].as_str().ok_or("单元目录无效")?).join(UNIT)
+            || !property("EnvironmentFiles")?.contains(&env_file)
+            || (!restore && !property("ExecStartPre")?.contains(" __snapshot --home "))
+        {
+            return Err("systemd 实际加载的主单元、环境文件或快照入口不匹配".into());
+        }
+    }
     let exec = property("ExecStart")?;
     if restore {
         if state["previousExec"] != exec.split(" ; start_time=").next().unwrap_or_default() {
@@ -140,18 +169,24 @@ pub fn install_unit(home: &Path, state: &Value, restore: bool) -> Result<(), Str
     }
     Ok(())
 }
-pub fn record_unit(home: &Path, state: &mut Value) -> Result<(), String> {
+pub fn record_unit(
+    home: &Path,
+    state: &mut Value,
+    target: &ResolvedInstance,
+) -> Result<(), String> {
     if state["noSystemd"] == true {
         return Ok(());
     }
     verify_home(home)?;
     state["unitChange"] = unit_change(home)?;
+    units::prepare(target, state)?;
     state["previousExec"] = json!(property("ExecStart")?
         .split(" ; start_time=")
         .next()
         .unwrap_or_default());
     Ok(())
 }
+
 pub fn snapshot(home: &Path) -> Result<(), String> {
     let dir = home.join("run/upgrade-transaction");
     let state = dir.join("private-state.json");

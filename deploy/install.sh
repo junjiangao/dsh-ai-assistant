@@ -284,34 +284,8 @@ fi
 #   2. 继承安装时当前用户的 $PATH，过滤空项、相对路径及会话临时目录（/run/user/*、/tmp/*、fnm_multishells）；
 #   3. 末尾兜底 /usr/local/bin、/usr/bin、/bin，按出现顺序去重；
 #   4. 按 systemd Environment= 语法转义 % 与含空白/引号的路径。
-SERVICE_PATH="$(node -e '
-const [nodeDir, pnpmDir, localBin, userPath, pnpmHome] = process.argv.slice(1);
-const seen = new Set();
-const out = [];
-const push = (entry, filterVolatile) => {
-  if (!entry || !entry.startsWith("/")) return;
-  const normalized = entry.length > 1 ? entry.replace(/\/+$/u, "") : entry;
-  if (filterVolatile) {
-    if (/^\/run\/user(?:\/|$)/u.test(normalized)) return;
-    if (/^\/(?:var\/)?tmp(?:\/|$)/u.test(normalized)) return;
-    if (/(?:^|\/)fnm_multishells(?:\/|$)/u.test(normalized)) return;
-  }
-  if (seen.has(normalized)) return;
-  seen.add(normalized);
-  out.push(normalized);
-};
-// 若 Node 工具目录还带另一份旧 pnpm，确保用安装时选中的那份。
-const fs = require("node:fs");
-const shadowed = nodeDir !== pnpmDir && fs.existsSync(nodeDir + "/pnpm");
-if (shadowed) push(pnpmDir, true);
-push(nodeDir, false);
-push(pnpmDir, true);
-push(localBin, false);
-if (pnpmHome) push(pnpmHome + "/bin", true);
-for (const entry of String(userPath || "").split(":")) push(entry, true);
-for (const entry of ["/usr/local/bin", "/usr/bin", "/bin"]) push(entry, false);
-process.stdout.write(out.join(":"));
-' "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$HOME/.local/bin" "${PATH:-}" "${PNPM_HOME:-}")"
+RENDER_UNIT="$REPO_ROOT/deploy/systemd/render.mjs"
+SERVICE_PATH="$(node "$RENDER_UNIT" path "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$HOME/.local/bin" "${PATH:-}" "${PNPM_HOME:-}")"
 
 # 与安装器/升级器的子命令共用同一个入口；若只在会话临时目录可见，不生成有问题的单元。
 if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
@@ -332,25 +306,6 @@ export npm_config_manage_package_manager_versions=false NPM_CONFIG_MANAGE_PACKAG
 if [ "$OFFLINE" -eq 1 ]; then export COREPACK_ENABLE_NETWORK=0; fi
 if [ "$DRY_RUN" -eq 0 ]; then
   "$NODE_BIN" "$REPO_ROOT/deploy/runtime-utils.mjs" pnpm-binding >/dev/null
-fi
-
-unit_env() {
-  "$NODE_BIN" -e '
-const [key, input] = process.argv.slice(1);
-if (/[\r\n]/u.test(input)) { console.error("install: " + key + " 不能含有换行"); process.exit(1); }
-const value = input.replaceAll("%", "%%");
-const assignment = key + "=" + value;
-if (/[\s"\x27\\]/u.test(value)) {
-  process.stdout.write("\"" + assignment.replace(/\\/gu, "\\\\").replace(/"/gu, "\\\"") + "\"");
-} else {
-  process.stdout.write(assignment);
-}
-' "$1" "$2"
-}
-SERVICE_PATH_ENV="$(unit_env PATH "$SERVICE_PATH")"
-PNPM_HOME_LINE=""
-if [ -n "${PNPM_HOME:-}" ]; then
-  PNPM_HOME_LINE="Environment=$(unit_env PNPM_HOME "$PNPM_HOME")"
 fi
 
 # gen-preset.mjs 依赖 js-yaml；首次从 GitHub 克隆的缓存没有 node_modules，按需补齐。
@@ -564,37 +519,7 @@ render() {
   fi
   local temporary
   temporary="$(mktemp -- "$target.tmp-XXXXXXXX")" || return
-  if ! node -e '
-const fs = require("node:fs");
-const [templatePath, outPath, repoRoot, dshBin, assistantHome, dshHome, configDir, nodeBinDir, pnpmBinDir, servicePathEnv, pnpmHomeLine, recoveryCli, guarded, managedUnit] = process.argv.slice(1);
-let content = fs.readFileSync(templatePath, "utf8");
-const recoveryHome = require("node:path").resolve(assistantHome).replaceAll("%", "%%");
-const execArg = value => JSON.stringify(value.replaceAll("$", () => "$$"));
-const serviceExecStart = managedUnit === "1" && recoveryCli
-  ? execArg(recoveryCli.replaceAll("%", "%%")) + " run --home " + execArg(recoveryHome)
-  : dshBin + " --profile assistant";
-const replacements = [
-  ["@REPO_ROOT@", repoRoot],
-  ["@SERVICE_EXEC_START@", serviceExecStart],
-  ["@DSH_BIN@", dshBin],
-  ["@ASSISTANT_HOME@", assistantHome],
-  ["@DSH_HOME@", dshHome],
-  ["@CONFIG_DIR@", configDir],
-  ["@NODE_BIN_DIR@", nodeBinDir],
-  ["@PNPM_BIN_DIR@", pnpmBinDir],
-  ["@SERVICE_PATH_ENV@", servicePathEnv],
-  ["@RECOVERY_HOME@", recoveryHome],
-  ["@UNGUARDED_WRITER_LIMITS@", ""],
-  ["@RECOVERY_HOME_ARG@", execArg(recoveryHome)],
-  ["@RECOVERY_CLI_ARG@", execArg(recoveryCli.replaceAll("%", "%%"))],
-  ["@RECOVERY_HOME_ENV@", JSON.stringify("ASSISTANT_HOME=" + recoveryHome)],
-  ["@PNPM_HOME_LINE@", pnpmHomeLine],
-];
-for (const [token, value] of replacements) {
-  content = content.replaceAll(token, () => value);
-}
-fs.writeFileSync(outPath, content, "utf8");
-' "$template" "$temporary" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$DSH_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH_ENV" "$PNPM_HOME_LINE" "${service_cli:-}" "$guarded" "${managed_unit:-0}" \
+  if ! node "$RENDER_UNIT" install "$temporary" "$template" "$REPO_ROOT" "$DSH_BIN" "$ASSISTANT_HOME" "$CONFIG_DIR" "$NODE_BIN_DIR" "$PNPM_BIN_DIR" "$SERVICE_PATH" "${PNPM_HOME:-}" "${service_cli:-}" "${managed_unit:-0}" \
       || ! chmod 644 "$temporary" || ! mv -fT -- "$temporary" "$target"; then
     rm -f -- "$temporary"
     return 1

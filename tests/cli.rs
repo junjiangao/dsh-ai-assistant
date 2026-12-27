@@ -798,6 +798,7 @@ fn self_update_checks_out_new_source_without_changing_the_managed_release() {
     let (home, active, source) = release_with_new_source(&fixture);
     let before = git_stdout(&active, &["rev-parse", "HEAD"]);
     fixture.file("mock-bin/cargo", r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--path" ]; then
     printf '%s\n' "$2" > "$SOURCE_PATH"
@@ -1201,4 +1202,62 @@ fn retired_intake_cannot_run_as_install_and_legacy_txn_fails_cleanly() {
         "unexpected stderr: {stderr}"
     );
     assert!(f.0.join(journal).exists());
+}
+
+#[test]
+fn source_update_finds_rustup_proxies_without_shell_path() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = Fixture::new("cargo-discovery");
+    for name in [
+        "deploy/install.sh",
+        "deploy/runtime-utils.mjs",
+        "deploy/bin/doctor.sh",
+        "Cargo.toml",
+    ] {
+        fixture.file(&format!("source/{name}"), "");
+    }
+    for custom in [true, false] {
+        let home = fixture.0.join("user home");
+        let cargo = if custom {
+            fixture.0.join("custom cargo")
+        } else {
+            home.join(".cargo")
+        };
+        let bin = cargo.join("bin");
+        let run = || {
+            let mut cmd = fixture.cli();
+            cmd.env("HOME", &home)
+                .env_remove("CARGO_HOME")
+                .env_remove("RUSTC")
+                .env("PATH", "/absent");
+            if custom {
+                cmd.env("CARGO_HOME", &cargo);
+            }
+            cmd.arg("--repo")
+                .arg(fixture.0.join("source"))
+                .args(["self-update", "--from-source", "--bin-dir"])
+                .arg(fixture.0.join("install/bin"))
+                .output()
+                .unwrap()
+        };
+        assert!(!run().status.success());
+        fs::create_dir_all(&bin).unwrap();
+        let proxy = bin.join("rustup");
+        for name in ["cargo", "rustc"] {
+            symlink("rustup", bin.join(name)).unwrap();
+        }
+        fs::write(&proxy, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!run().status.success());
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(String::from_utf8_lossy(&run().stderr).contains("工具链不可用"));
+        fs::write(
+            &proxy,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+[ "$1" = install ] && [ "$RUSTC" = "${0%/*}/rustc" ] && [ "$0" = "${0%/*}/cargo" ]
+"#,
+        )
+        .unwrap();
+        assert_success(run());
+    }
 }

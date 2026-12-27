@@ -86,11 +86,13 @@ impl Source {
                 let script = std::fs::read_to_string(root.join("deploy/gen-preset.mjs"))
                     .map_err(|e| e.to_string())?;
                 let pin = channel::extract_baseline(&script).ok_or("本地源码缺少 DSH 基线")?;
-                Ok(Target::source(
+                let mut target = Target::source(
                     crate::upgrade_transaction::app_commit(root).unwrap_or_default(),
                     pin,
                     true,
-                ))
+                );
+                target.cli_version = crate::self_update::read_cargo_toml_version(root);
+                Ok(target)
             }
             Self::Git { url, reference } => {
                 let stage = SourceStage::new()?;
@@ -103,6 +105,11 @@ impl Source {
                         .map_err(|e| format!("目标 package.json 无效：{e}"))?)?;
                 }
                 let mut target = Target::source(commit.clone(), pin, false);
+                let manifest = std::process::Command::new("git").arg("-C").arg(&stage.0)
+                    .args(["show", &format!("{commit}:Cargo.toml")]).output().map_err(|e| e.to_string())?;
+                if manifest.status.success() {
+                    target.cli_version = crate::self_update::cargo_version(&String::from_utf8_lossy(&manifest.stdout));
+                }
                 if let Some(old) = previous.filter(|v| *v != commit && matches!(v.len(), 40 | 64)
                     && v.bytes().all(|b| b.is_ascii_hexdigit())) {
                     // 浅克隆不一定有旧提交。无法比较时按一般变更处理。
@@ -172,9 +179,16 @@ fn docs_only(repo: &Path, old: &str, new: &str) -> bool {
                 p == b"README.md" || (p.starts_with(b"docs/") && p.ends_with(b".md"))))
 }
 
-pub fn report(current: &ResolvedInstance, target: &Target, running: bool, human_only: bool) -> Result<(), String> {
+pub fn report(
+    current: &ResolvedInstance,
+    target: &Target,
+    running: bool,
+    human_only: bool,
+) -> Result<(), String> {
     let assistant = &current.manifest["assistant"];
-    let active = assistant["tag"].as_str().map(|v| format!("release:{v}"))
+    let active = assistant["tag"]
+        .as_str()
+        .map(|v| format!("release:{v}"))
         .or_else(|| assistant["commit"].as_str().map(|v| format!("commit:{v}")));
     let probe = Probe {
         current: current.runtime.version.clone(),
@@ -184,24 +198,75 @@ pub fn report(current: &ResolvedInstance, target: &Target, running: bool, human_
         runtime_reuse: Some(current.runtime.version == target.pin),
     };
     let change = target.change(assistant, &current.runtime.version);
-    println!("upgrade: 当前助手    {}", active.as_deref().unwrap_or("未记录"));
+    println!(
+        "upgrade: 当前助手    {}",
+        active.as_deref().unwrap_or("未记录")
+    );
     println!("upgrade: 目标助手    {}", target.display());
-    println!("upgrade: DSH         {} → {}", current.runtime.version, target.pin);
-    println!("upgrade: 检查结果    {}", match change {
-        "current" => "已是目标版本，无需重复升级",
-        "docs" => "仅 Markdown 文档变化，无需部署",
-        "local" => "本地源码可能包含未提交变更，请以准备结果为准",
-        _ if current.runtime.version != target.pin => "目标将同时升级助手与 DSH 基座，可执行 dsh-assistant upgrade",
-        _ => "目标版本或来源不同，可执行 dsh-assistant upgrade",
-    });
-    if human_only { return Ok(()); }
-    UpgradePlan {
+    println!(
+        "upgrade: DSH         {} → {}",
+        current.runtime.version, target.pin
+    );
+    let method = target.cli_method();
+    let missing_tools = !matches!(change, "docs" | "current")
+        && current.manifest["tools"]["pnpm"]
+            .as_str()
+            .map_or(true, |pnpm| {
+                super::runtime_store::canonical_executable(Path::new(pnpm), "pnpm").is_err()
+                    || super::runtime_store::canonical_executable(&current.runtime.node, "node")
+                        .is_err()
+            });
+    let blocked = match method {
+        _ if missing_tools => Some("assistant 角色缺少可执行的 Node 或 pnpm，请核对部署工具路径"),
+        "source" => crate::self_update::rust_tools().err(),
+        "unknown" => Some("无法识别目标 CLI 版本"),
+        _ => None,
+    };
+    println!(
+        "upgrade: CLI         {} → {} ({method})",
+        env!("CARGO_PKG_VERSION"),
+        target.cli_version.as_deref().unwrap_or("未知")
+    );
+    println!(
+        "upgrade: 检查结果    {}",
+        match change {
+            _ if blocked.is_some() => blocked.unwrap_or_default(),
+            "current" => "已是目标版本，无需重复升级",
+            "docs" => "仅 Markdown 文档变化，无需部署",
+            "local" => "本地源码可能包含未提交变更，请以准备结果为准",
+            _ if current.runtime.version != target.pin =>
+                "目标将同时升级助手与 DSH 基座，可执行 dsh-assistant upgrade",
+            _ => "目标版本或来源不同，可执行 dsh-assistant upgrade",
+        }
+    );
+    if human_only {
+        return blocked.map_or(Ok(()), |reason| Err(reason.to_owned()));
+    }
+    let mut plan = UpgradePlan {
         target,
         probe: &probe,
         active: active.as_deref(),
     }
-    .report_with_config(Some(&super::prepare::compute_user_config_fingerprint(
-        &current.home,
-    )?), Some(change));
+    .plan_json(
+        Some(&super::prepare::compute_user_config_fingerprint(
+            &current.home,
+        )?),
+        Some(change),
+    );
+    plan["cliMethod"] = serde_json::json!(method);
+    plan["cliVersion"] = serde_json::json!(target.cli_version);
+    if let Some(reason) = blocked {
+        plan["executable"] = false.into();
+        plan["reason"] = if missing_tools {
+            "assistant_tools_unavailable"
+        } else if method == "source" {
+            "rust_toolchain_unavailable"
+        } else {
+            "cli_version_unknown"
+        }
+        .into();
+        eprintln!("upgrade: {reason}");
+    }
+    println!("upgrade: target-plan {plan}");
     Ok(())
 }

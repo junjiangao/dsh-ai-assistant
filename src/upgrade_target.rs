@@ -8,6 +8,7 @@ pub(crate) struct Target {
     identity: Value,
     pub pin: String,
     pub docs_only: bool,
+    pub cli_version: Option<String>,
 }
 
 impl Target {
@@ -15,13 +16,22 @@ impl Target {
         Self {
             identity: json!({"kind":"release","tag":bundle.version,"sha256":bundle.tarball_sha256}),
             docs_only: false,
+            cli_version: Some(bundle.version.clone()),
             pin: bundle.dsh_baseline.clone(),
         }
     }
 
     pub fn source(commit: String, pin: String, local: bool) -> Self {
         let kind = if local { "local" } else { "git" };
-        Self { identity: json!({"kind":kind,"commit":commit}), pin, docs_only: false }
+        Self { identity: json!({"kind":kind,"commit":commit}), pin, docs_only: false, cli_version: None }
+    }
+
+    pub fn cli_method(&self) -> &'static str {
+        crate::self_update::update_method(
+            self.identity["kind"].as_str().unwrap_or_default(),
+            self.cli_version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 
     pub fn change(&self, app: &Value, dsh: &str) -> &'static str {
@@ -86,11 +96,6 @@ pub(crate) struct UpgradePlan<'a> {
 }
 
 impl UpgradePlan<'_> {
-    pub fn report_with_config(&self, config: Option<&str>, change: Option<&str>) {
-        let plan = self.plan_json(config, change);
-        println!("upgrade: target-plan {plan}");
-    }
-
     pub(crate) fn plan_json(&self, config: Option<&str>, change: Option<&str>) -> Value {
         let compatibility = crate::private_runtime::model::evaluate_compatibility(
             Some(&self.probe.current),

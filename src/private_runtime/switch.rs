@@ -328,7 +328,6 @@ fn apply(
     let start_ms = now_ms()?;
     let txn_id = format!("txn-{}-{}", now_ms()?, std::process::id());
     let t_dir = txn_dir(&home);
-    fs::create_dir_all(&t_dir).map_err(|e| format!("无法创建事务目录 {}：{e}", t_dir.display()))?;
 
     let mut state = json!({
         "schemaVersion": SCHEMA_VERSION,
@@ -354,7 +353,8 @@ fn apply(
         "startedAtMs": start_ms,
         "phaseDurationsMs": {},
     });
-    service::record_unit(&home, &mut state)?;
+    service::record_unit(&home, &mut state, &target)?;
+    fs::create_dir_all(&t_dir).map_err(|e| format!("无法创建事务目录 {}：{e}", t_dir.display()))?;
     atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
     let result = (|| -> Result<SwitchResult, String> {
         if !opts.no_systemd {
@@ -410,13 +410,18 @@ fn apply(
                 sync_dir(p)?;
             }
             sync_dir(&rb_dir)?;
-            let rb_record = json!({
+            let mut rb_record = json!({
                 "schemaVersion": SCHEMA_VERSION,
                 "generationId": rollback_key,
                 "profileDigest": super::hash::sha256_dir(&rb_profile, true)?,
                 "transactionId": txn_id,
                 "savedAt": now_secs()?,
             });
+            if !state["unitFiles"].is_null() {
+                let file = rb_dir.join("units.json");
+                atomic_write_json(&file, &state["unitFiles"], 0o600)?;
+                rb_record["unitDigest"] = json!(sha256_file(&file)?);
+            }
             atomic_write_json(&rb_dir.join("rollback.json"), &rb_record, 0o644)?;
             state["oldProfileMoved"] = json!(true);
             state["rollbackDir"] = json!(rb_dir.to_string_lossy());
@@ -686,7 +691,9 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
         .unwrap_or(true);
 
     if state["maintenance"] == true && phase == "restored" {
-        service::restart_old(&home, &mut state)?;
+        if let Err(err) = service::restart_old(&home, &mut state) {
+            return enter_needs_attention(&home, &mut state, &txn_id, &format!("原服务恢复失败：{err}"));
+        }
     } else if data_touched {
         if state["wasRunning"] == true && state["noSystemd"] != true {
             service::stop(&home)?;
@@ -773,7 +780,9 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
     }
 
     if state["maintenance"] == true && state["noSystemd"] != true && phase != "restored" {
-        service::restart_old(&home, &mut state)?;
+        if let Err(err) = service::restart_old(&home, &mut state) {
+            return enter_needs_attention(&home, &mut state, &txn_id, &format!("原服务恢复失败：{err}"));
+        }
     }
     let summary = if data_touched {
         "候选已接触数据但为双向兼容：已隔离候选并恢复旧组合（保留新增业务记录）".to_owned()
