@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,6 +17,15 @@ afterEach(() => {
 });
 
 describe('deploy/build-release.mjs', () => {
+  it('CLI 0.2.1 自更新前能识别源码目录，旧脚本本身拒绝升级', () => {
+    for (const file of ['install.sh', 'upgrade.sh', 'bin/doctor.sh']) {
+      assert.ok(existsSync(join(import.meta.dirname, '..', file)), file);
+    }
+    const result = spawnSync('sh', [join(import.meta.dirname, '../upgrade.sh')], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /dsh-assistant upgrade/);
+  });
+
   it('清单遵循 DSH 的 npm dist-tag，RC 属于 next，不能跟随 alpha', () => {
     assert.equal(dshDistTag('0.2.3-alpha.4'), 'alpha');
     assert.equal(dshDistTag('0.3.0-canary.1'), 'canary');

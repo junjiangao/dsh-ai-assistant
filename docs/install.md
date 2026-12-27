@@ -124,7 +124,7 @@ dsh-assistant --repo <checkout> upgrade
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
 - 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
-- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。旧的非受管全局升级脚本（`deploy/upgrade.sh` / `deploy/upgrade-lib.mjs`）已退场。
+- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。旧的非受管全局升级脚本（`deploy/upgrade.sh` / `deploy/upgrade-lib.mjs`）已退场。源码保留 `deploy/upgrade.sh` 供 CLI 0.2.1 自更新前识别目录，直接调用该文件会退出，不执行升级。
 
 ## 跨基座迁移
 
