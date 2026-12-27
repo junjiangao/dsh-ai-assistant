@@ -1,6 +1,6 @@
 # 重构后续工作清单
 
-2026-12-26 · DSH `0.4.0-alpha.2` · 第 6 阶段进行中
+2026-12-27 · DSH `0.4.0-rc.1` · 第 6 阶段进行中
 
 [原生 DSH 架构](native-im-architecture.md) · [下一步工作计划与验收标准](next-steps.md) · [历史归档](../archive/README.md)
 
@@ -9,6 +9,8 @@
 - [ ] [服务升级、旧实例接管与 repo 软链接实施计划](upgrade-convergence.md)（2026-12-25）。主流程已实施，隔离定向测试通过。继续按清单核实历史部署样本、真实用户单元和故障恢复。
 
 ## 近期已完成
+
+- [x] **DSH `0.4.0-rc.1` 适配**。更新插件依赖与两套 Preset，完成[接口复核](native-im-architecture.md#040-rc1-接口复核)。CLI 补丁版本升至 `0.2.2`，让旧版实例通过正常升级流程获取运维修复。
 
 - [x] **DSH `0.4.0-alpha.2` 适配**。同步宿主、IM 与 Cordis 依赖，更新工作区附件、调度停止处理和候选 Profile 预检。已复核[宿主与扩展边界](native-im-architecture.md#040-alpha2-接口复核)，提供 [RC4 快照转换说明](../install.md#rc4-话题与投递记录)。
 

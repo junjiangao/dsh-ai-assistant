@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(same["allowsActivation"], true);
         assert_eq!(same["allowsAutomaticRollbackAfterDataTouch"], true);
 
-        let cross = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0-alpha.3", None);
+        let cross = evaluate_compatibility(Some("0.4.0-alpha.2"), "0.4.0-rc.1", None);
         assert_eq!(cross["class"], "bidirectional");
         assert_eq!(cross["allowsActivation"], true);
         assert_eq!(cross["allowsAutomaticRollbackAfterDataTouch"], true);

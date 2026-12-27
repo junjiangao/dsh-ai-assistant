@@ -13,7 +13,7 @@
 
 ## 从当前源码开始
 
-本分支锁定[预发布版 DSH 0.4.0-alpha.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-alpha.2)（`@deepseek-ai/dsh@0.4.0-alpha.2`）。适用于新的独立实例，已有部署请先阅读[切换说明](docs/install.md#从旧版切换)。源码说明不代表最新稳定包已经包含这些变化。
+本分支锁定[预发布版 DSH 0.4.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)（`@deepseek-ai/dsh@0.4.0-rc.1`）。适用于新的独立实例，已有部署请先阅读[切换说明](docs/install.md#从旧版切换)。源码说明不代表最新稳定包已经包含这些变化。
 
 在本仓库根目录，以运行服务的普通用户执行。准备好 Node.js `^24.22.3 || >=26.13.1`、pnpm 12+、Rust 1.74+ 及 systemd 用户会话（无需预先安装全局 DSH，安装器会在实例目录内自动准备私有 DSH 运行时）：
 
