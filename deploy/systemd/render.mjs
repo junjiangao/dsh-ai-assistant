@@ -80,6 +80,7 @@ export function render(templatePath,repoRoot,dshBin,assistantHome,configDir,node
 const legacyMain = new Set([
   '4cc03e0fc64ecd011cbcd1ff6e4d3c1dc4cb790def2951fe49998e594ebbe328', // 8ae48a2
   'e69b1ab2f4f9c6035e2687cba131f9e2c2110f80f8fd600ca5a44a02a2b8d4dc', // 5945493
+  'd5425882a14ab505bb74dd1090e80b360e98d126fa8f22e82c2a1eb80b275eb0', // d90cb5d
   'a2c4ad7e75c1ea4f0cede7e0e30246f773a1b2694e79a4682edaef34dbb3d0ab', // 2f37d74
 ]);
 
@@ -112,6 +113,13 @@ function legacy(template,unit,home,cli,config,path,pnpmHome) {
   const repo=text.match(/^ExecStartPre=(\/.+)\/deploy\/bin\/identity-snapshot\.sh$/mu)?.[1];
   if (!repo) return false;
   const start=oldest?'@DSH_BIN@ --profile assistant':'@SERVICE_EXEC_START@';
+  // 安装器也会替换注释中的 DSH_BIN，空值和绝对路径都可能出现。
+  const bin=text.match(/^#   (.*?) +(?:旧版兼容占位|dsh 可执行文件的绝对路径)/mu)?.[1];
+  if (bin===undefined) return false;
+  if (oldest && bin.startsWith('/') && bin.endsWith('/dsh')) {
+    text=text.replace('\nExecStart='+bin+' --profile assistant\n','\nExecStart='+start+'\n');
+  }
+  text=text.replace('时保留 `'+bin+' --profile assistant`','时保留 `@DSH_BIN@ --profile assistant`');
   text=text.replace('ExecStart='+cli+' run --home '+home+'\n','ExecStart='+start+'\n')
     .replaceAll(JSON.stringify(cli)+' run --home '+JSON.stringify(home),start)
     .replace(/^#   .*?( +(?:旧版兼容占位|dsh 可执行文件的绝对路径))/mu,'#   @DSH_BIN@$1')
