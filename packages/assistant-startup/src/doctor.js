@@ -97,8 +97,13 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     }
     if (selection) {
       const entries = ctx.get?.('loader')?.entries?.();
-      const active = entries && [...entries].some(row =>
-        row.options?.name === '@deepseek-ai/dsh-llm-retry' && row.fiber?.uid != null);
+      const active = entries && [...entries].some(row => {
+        if (row.options?.name !== '@deepseek-ai/dsh-llm-retry') return false;
+        const fiber = row.fiber;
+        if (fiber?.isDisposed === true) return false;
+        if (typeof fiber?.isReady === 'boolean') return fiber.isReady;
+        return fiber?.state === 2 || fiber?.uid != null;
+      });
       const policy = ctx.get?.('llm')?.providerRetryPolicy?.(selection.provider);
       const backups = ctx.get?.('assistantModelFallback')?.providers?.() ?? [];
       const count = backups.filter((/** @type {{provider:string,model:string}} */ route) =>
@@ -200,7 +205,10 @@ export async function runDoctor({ ctx, config, env = process.env, now = Date.now
     try {
       const list = await presets.list();
       const ids = list.map((/** @type {{ id: string }} */ item) => item.id);
-      add('预设', ids.includes('standard') ? 'ok' : 'warn', ids.length === 0 ? '没有任何预设' : ids.join('、'));
+      const ptc = list.find((/** @type {{ id: string, broken?: string }} */ item) => item.id === 'ptc');
+      if (!ptc) add('预设', 'warn', ids.length ? '缺少受管 PTC 预设 ptc：' + ids.join('、') : '没有任何预设');
+      else if (ptc.broken) add('预设', 'warn', 'PTC 预设 ptc 无效：' + ptc.broken);
+      else add('预设', 'ok', ids.join('、'));
     } catch (error) {
       add('预设', 'warn', `读取失败：${String(error)}`);
     }

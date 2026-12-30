@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
 import { visibleText } from '@junjiangao/assistant-runtime/turn';
+import { IM_PUBLICATION_TOOLS } from '@junjiangao/assistant-runtime/tool-observation';
 
 /** @typedef {{sessionId:string,callId:string,origin:any,expires:number}} Route */
 /** @typedef {Route & {messageId:string}} Proof */
@@ -34,6 +35,8 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
   const submitting=new WeakMap();
   /** @type {WeakMap<object,Turn>} */
   const turns=new WeakMap();
+  /** @type {Map<string,Turn>} */
+  const turnsById=new Map();
   /** @param {any} message */
   const answered=message=>!!message?.id && message.source?.kind==='user-question-reply' &&
     message.source.outcome==='answered' && !!message.source.callId;
@@ -43,7 +46,7 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
   ctx.on('agent/inbox/claimed',(/** @type {any} */ {agent,turn,message})=>{
     const session=agent.session;
     submitting.get(session)?.(message);
-    const state=turns.get(session);
+    const state=turns.get(session) ?? turnsById.get(session?.id);
     if(!state || state.turn!==turn)return;
     if(state.messageId || !answered(message)) { state.mixed=true;return; }
     state.messageId=message.id;
@@ -72,20 +75,24 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
 
   ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
     if(type==='turn/start') {
-      turns.set(session,{turn:data.turn});
+      const next={turn:data.turn};
+      turns.set(session,next);
+      if(typeof session.id==='string')turnsById.set(session.id,next);
       return;
     }
-    const state=turns.get(session);
+    const state=turns.get(session) ?? turnsById.get(session?.id);
     if(!state || data.turn!==undefined && data.turn!==state.turn)return;
     if(type==='user/message' && data.source?.kind!=='runtime-context') {
       if(state.committed || !answered(data) || data.id!==state.messageId || data.source.callId!==state.callId) state.mixed=true;
       else state.committed=true;
     }
-    if(type==='tool/call' && ['im_send','im_reply','im_send_file'].includes(data.name))state.mixed=true;
+    if((type==='tool/call' || type==='tool/ptc-dispatch-start' || type==='tool/ptc-dispatch') &&
+       IM_PUBLICATION_TOOLS.has(data.name))state.mixed=true;
     if(type==='assistant/message' && state.messageId && proofs.has(state.messageId) && !state.mixed)
       state.text=data.interrupted ? '' : visibleText(data.message.content);
     if(type!=='turn/end')return;
     turns.delete(session);
+    if(typeof session.id==='string')turnsById.delete(session.id);
     const proof=state.messageId && proofs.get(state.messageId);
     if(!proof || proof.sessionId!==session.id || proof.callId!==state.callId)return;
     proofs.delete(proof.messageId);
@@ -101,6 +108,15 @@ export function installLateQuestionDelivery(ctx,canNotify,publish) {
         void publish({sessionId,turn:state.turn,trigger:origin,text:state.text,quote})
       .catch(()=>ctx.logger.warn('迟到答复的终稿未确认；请在原会话核对，未自动重发。'));
   },{global:true});
+
+  const watchTools=()=>ctx.on('tools/result',(/** @type {any} */ exec)=>{
+    if(!IM_PUBLICATION_TOOLS.has(exec?.name))return;
+    const session=exec?.agent?.session;
+    const state=session && (turns.get(session) ?? turnsById.get(session.id));
+    if(state)state.mixed=true;
+  },{global:true});
+  if(typeof ctx.effect==='function')ctx.effect(watchTools,'assistant-native-im: late answer publication');
+  else watchTools();
 
   /** @param {any} agent @param {Route} route @param {()=>boolean} submit */
   return function answerLate(agent,route,submit) {

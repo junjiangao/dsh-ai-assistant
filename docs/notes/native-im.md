@@ -30,7 +30,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
       "chats": ["987654321"],
       "writable": true,
       "dispatch": {
-        "agentPreset": "standard",
+        "agentPreset": "ptc",
         "provider": "<已配置的供应商 ID>",
         "model": "<模型 ID>",
         "cwd": "/home/example/project",
@@ -71,7 +71,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 - 聊天中的会话选择和延续使用 DSH 托管会话；`/sessions`、`/resume`、`/new` 和 `/stop` 只作用于当前入口范围。常用命令包括 `/model`、`/think`、`/task`、`/display`、`/input`、`/retry`、`/notify`。命令可用性受[宿主命令配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-alpha.2/packages/experimental/im-session-commands/src/config.ts)约束。全局通知目标与维护命令要求明确配置 DSH 原生管理员，不把已准入等同管理员。
 - Web 使用原生 `/model` 选择器。IM 的 `/model` 和按钮续选经宿主内部名称 `assistant-model` 执行，只有原入口可操作。自定义宿主命令列表时按[Profile 调整](../install.md#profile-调整)更新 `passthrough`，公开菜单仍写 `model`。
 - Telegram 的 `/model`、`/think` 和 `/sessions [数量]` 保留文字回复，另发当前会话的选择卡，每页最多 8 项。仅原发起人可在原话题内使用；翻页不延长 5 分钟有效期。切换会话或重启后重新查询。选中会话时按完整 ID 接回，不依赖后续列表的序号；没有卡片时仍可用 `/model <模型>`、`/think <档位>` 或 `/resume <会话 ID>`。
-- 原入口用 `/answer <编号> <选项>` 或 `/skip <编号|all>` 回应，Telegram、Discord 可发原生按钮。确认针对原账号、原话题、原发起人和本次请求；送达未知不能当成同意。服务重启后普通审批卡不恢复授权。
+- 原入口用 `/answer <编号> <选项>` 或 `/skip <编号|all>` 回应，Telegram、Discord 可发原生按钮。确认针对原账号、原话题、原发起人和本次请求；送达未知不能当成同意。服务重启后普通审批卡不恢复授权。审批卡标题为 `DSH 审批`，保留原生原因和工具名，批准按钮/选项表示“批准本次请求涉及的全部调用”；审批不接受迟到答复，也不受普通提问 60 秒配置影响。普通 timed 提问超时进入 continued 后，原卡片按钮与 `/answer` 共用宿主回答路径且只接受一次；已结算、取消或失效时给出明确反馈，缺少可核实卡片键时请回原入口使用 `/answer`。
 - 不带编号的 `/skip` 及 `/skip all` 仅处理 DSH 在同一聊天中先于该命令记录的请求。旧命令重投或缺少序号时请显式指定编号。此检查只证明 DSH 的入库顺序，不等同于平台在离线期间的发送顺序。提问卡撤回后才到的发送回执不能重新创建答复入口。
 - `/status` 查看当前入口的机器人连接状态和当前会话待处理投递数。在线不代表已经送达或已读。后台任务结果另用 `/task status <任务编号>` 查看。
 - `/delivery status` 查看助手终稿。Telegram 长终稿由宿主逐段发布。用 `/delivery retry <核对码>` 续发未尝试或明确未发出的分段，已确认的分段会跳过。
@@ -81,6 +81,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 - `/permission` 查询当前会话的 DSH 权限预设和可选名称，`/permission <预设>` 切换当前会话权限预设；已准入且可写的入口可直接切换，只读入口仅允许查询，同时遵守宿主 `im-session-commands` 的 `allow` / `admins` / `passthrough` 策略（如需进一步收紧，可在 `im-session-commands` 中配置 `allow: admins` 与 `admins` 列表）。也可在 Web 中管理。
 - 切换立即影响当前会话的沙箱和审批策略。DSH 的 `danger-full-access` 会关闭审批。以原生命令返回的名称为准，不支持旧版 `temp`、`confirm` 和 `fullaccess` 别名。
 - 在「设置 → 个人助手 → 消息展示」可以按当前原生聊天/话题修改展示、使用量和输入方式；此处不修改准入、凭据或模型权限。
+- DSH 0.4.1-alpha.1 默认 Web 与新建配置使用 `ptc`，旧 `standard` 作为兼容模式按宿主规则恢复。升级不自动修改已有机器人的 `dispatch.agentPreset`；如经单独授权在程序升级提交并健康后迁移，直接运行 `node deploy/migrate-bot-presets.mjs <实例根>` 先通过原生 `ImConnector` 生成含 `beforeUpdatedAt` 的只读预览，授权后用 `--apply --expect <授权预览文件>` 执行（默认内置原生入口，`--connector` 仅作可选注入，停服后运行；不直接改写存储、不读写凭据、不覆盖期间被用户修改的机器人；中断留下的 `writing`/未知记录只回读核对，不误认不重放）。迁移与程序回滚分离，旧会话续聊、新 `/new` 和调度目标分别核对。
 - Telegram 直连机器人默认在普通消息进入 DSH 收件箱后贴 👀，并提示正在输入。完成或取消后撤销表情。机器人选项 `reaction: false` 可关闭表情，当前话题用 `/display typing off` 关闭输入提示。回合中的插话不重复提示。👀 只表示受理，不代表用户已读或任务完成。
 - 企微智能机器人默认只发终稿。用 `/display reply status` 和 `/display progress on` 在当前聊天开启排队、处理和工具进度，或将机器人选项 `streaming` 设为 `status`（状态）或 `stream`（含正文预览）。排队提示与后续回复共用原始被动回复窗口。临时预览不跨重启，终稿由 DSH 原生发布确认。
 - 两端启用预览后，普通回合等待 2 秒再显示，排队提示和首次工具操作可提前显示。进度在同一条预览内更新。思考期间约每 5 秒刷新耗时，工具运行期间约每 10 秒刷新。工具状态用 ●、✓、✗ 分别表示运行、完成、失败，单次操作失败不代表整个任务失败。
@@ -92,6 +93,8 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 - 在 IM 创建的任务保留原聊天、话题和发起人。普通 `/new`、闲置换新和 `/resume` 不改写调度目标。任务执行完成后优先使用原绑定，或在相同来源、机器人、发送者、聊天、角色和工作目录下选取唯一可写的替代绑定。切换到其他话题不会带走原话题的通知。
 - 启动、连接恢复和入口绑定完成时，助手核对 `assistant/schedule-origins.json`。旧来源只有在当前聊天表、角色、工作目录及原作用域都可验证时才转换。原创建会话 ID 继续用于核对调度历史。旧话题无法确认时不会发送到父聊天。此转换不替代[升级前的 IM 存储核对](../install.md#04-停机演练)。
 - 原生重置或普通归档时，符合条件的活动目标可移到独立执行会话。若服务中断错过了重置，启动时会检查同一路由是否已换代。已经删除或归档的执行会话需要在自动化页面核对，助手不会凭目录猜测工作区或重建已丢失的上下文。
+- 在 PTC 中创建或发布时，助手优先使用原生 `tools/result` 的结构化结果关联回合、任务来源和发布状态；缺少结构化结果时才参考 `tool/ptc-dispatch-start`/`tool/ptc-dispatch` 的尝试信息。仅能证明成功创建且执行中未主动发布的结果会自动回传，部分或未知结果留待核对，不重放任务。
+- 升级后旧 `standard` 调度继续按原执行目标和历史核验；从新 PTC 会话新建的任务使用 PTC，是否使用 PTC 取决于创建时的会话上下文，不自动改写历史任务目标。
 - 在原入口发送 `/task list` 查看待核对数量及原因。先看自动化投递记录和执行会话，再检查入口绑定、写权限及机器人连接。只有尚未开始发送的结果会在恢复后补投。发送结果不明或部分送达时，请先核对聊天记录，避免重复执行或重复发送。
 
 ## 语音转写

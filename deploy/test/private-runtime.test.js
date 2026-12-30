@@ -91,10 +91,10 @@ function createFakePrivateRuntime(runtimeDir, version, options = {}) {
   writeFileSync(join(webDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh-web-app',
     version,
-    dsh: { bundle: { patch: ['./cordis.patch.yml', './presets/standard.patch.yml'] } }
+    dsh: { bundle: { patch: ['./cordis.patch.yml', './presets/ptc.patch.yml'] } }
   }, null, 2));
   writeFileSync(join(webDir, 'cordis.patch.yml'), '[]\n');
-  writeFileSync(join(webDir, 'presets', 'standard.patch.yml'), '[]\n');
+  writeFileSync(join(webDir, 'presets', 'ptc.patch.yml'), '[]\n');
 
   if (options.baseDirOutside) {
     mkdirSync(options.baseDirOutside, { recursive: true });
@@ -139,6 +139,9 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
       mkdirSync(dirname(target), { recursive: true });
       copyFileSync(join(REPO_ROOT, rel), target);
     }
+    const extraPreset = join(fakeRepo, 'packages/assistant-bundle/generated/preset-standard.patch.yml');
+    mkdirSync(dirname(extraPreset), { recursive: true });
+    copyFileSync(join(REPO_ROOT, 'packages/assistant-bundle/generated/preset-standard.patch.yml'), extraPreset);
     writeFileSync(join(fakeRepo, 'package.json'), JSON.stringify({
       name: 'dsh-ai-assistant',
       engines: { node: '^24.22.3 || >=26.13.1', npm: '>=12', pnpm: '>=12' }

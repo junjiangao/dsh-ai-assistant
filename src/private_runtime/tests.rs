@@ -116,11 +116,18 @@ fn seed_verified_runtime(home: &Path, version: &str, node: &Path, pnpm: &Path, a
 fn seed_fake_repo(dir: &Path, dsh_baseline: &str, marker: &str) {
     fs::create_dir_all(dir.join("deploy")).unwrap();
     fs::write(dir.join("Cargo.toml"), include_str!("../../Cargo.toml")).unwrap();
-    fs::create_dir_all(dir.join("packages/assistant-core-bundle")).unwrap();
+    fs::create_dir_all(dir.join("packages/assistant-core-bundle/generated")).unwrap();
     fs::create_dir_all(dir.join("packages/assistant-bundle")).unwrap();
+    let generator = dir.join("deploy/gen-preset.mjs");
     fs::write(
-        dir.join("deploy/gen-preset.mjs"),
-        format!("const BASELINE_VERSION = '{dsh_baseline}';\n// {marker}\n"),
+        &generator,
+        format!("#!/bin/sh\nexit 0\nconst BASELINE_VERSION = '{dsh_baseline}';\n// {marker}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        dir.join("packages/assistant-core-bundle/generated/preset-standard.patch.yml"),
+        format!("# generated fixture {marker}\n"),
     )
     .unwrap();
     atomic_write_json(
@@ -357,6 +364,80 @@ fn a02_a03_a04_a05_prepare_drift_offline_switch_and_rollback() {
     // New user work must be preserved across rollback!
     let log_text = fs::read_to_string(home.join("sessions/s1/log.jsonl")).unwrap();
     assert!(log_text.contains("new_work"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e1_prepare_blocks_missing_preset_and_reports_bot_migration_preview() {
+    let root = temp_dir("e1-preset-bot");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = create_fake_node(&root, "127");
+    let pnpm = create_fake_pnpm(&root);
+    let (rt, _) = seed_verified_runtime(&home, "0.4.0-rc.1", &node, &pnpm, "127");
+    let (_gen, _) = seed_active_generation(&home, &rt, "0.4.0-rc.1", &node, &pnpm, "127", "art-e1");
+    fs::create_dir_all(home.join("storages")).unwrap();
+    atomic_write_json(
+        &home.join("storages/im_connector.json"),
+        &json!({
+            "unit": {"name": "im_connector", "version": 1},
+            "tables": {"bots": {
+                "bot-a": {"id": "bot-a", "platform": "telegram", "label": "A", "satoriId": "telegram:1",
+                    "access": {"dispatch": {"agentPreset": "standard", "restrict": {"deny": ["im_send"]}}}},
+                "bot-b": {"id": "bot-b", "platform": "wecom", "label": "B", "satoriId": "wecom:2",
+                    "access": {"dispatch": {"agentPreset": "ptc"}}}
+            }}
+        }),
+        0o600,
+    )
+    .unwrap();
+    let repo = root.join("repo-e1");
+    seed_fake_repo(&repo, "0.4.0-rc.1", "e1");
+    let req = PrepareRequest {
+        home: home.clone(),
+        source_repo: repo.clone(),
+        source_kind: "local".into(),
+        tag: None,
+        commit: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+        repo_url: None,
+        tarball_sha256: None,
+        dirty: false,
+        bundle: "full".into(),
+        no_upgrade_dsh: true,
+        explicit_node: Some(node.clone()),
+        explicit_pnpm: Some(pnpm.clone()),
+        plan_ttl_secs: Some(3600),
+    };
+    let prep = prepare_upgrade(&req).unwrap();
+    // 事务计划不包含额外 botPresetMigration 字段；仅保留在 prepare-report.json 的非阻断只读报告中。
+    assert!(prep.plan.get("botPresetMigration").is_none());
+    let report = super::model::read_json_file(&plan_dir(&home, &prep.plan_id).join("prepare-report.json")).unwrap();
+    assert_eq!(report["botPresetMigration"]["affected"][0]["botId"], "bot-a");
+    assert_eq!(report["botPresetMigration"]["affected"][0]["from"], "standard");
+    assert_eq!(report["botPresetMigration"]["affected"][0]["to"], "ptc");
+    assert_eq!(report["botPresetMigration"]["skipped"][0]["botId"], "bot-b");
+
+    // im_connector.json 损坏或不可读时不得阻断程序升级，仅在报告中标记 unavailable: true。
+    fs::write(home.join("storages/im_connector.json"), "{broken-json").unwrap();
+    let req_corrupt = PrepareRequest {
+        commit: Some("dddddddddddddddddddddddddddddddddddddddd".into()),
+        ..req.clone()
+    };
+    let prep_corrupt = prepare_upgrade(&req_corrupt).unwrap();
+    assert!(prep_corrupt.plan.get("botPresetMigration").is_none());
+    let report_corrupt = super::model::read_json_file(&plan_dir(&home, &prep_corrupt.plan_id).join("prepare-report.json")).unwrap();
+    assert_eq!(report_corrupt["botPresetMigration"]["unavailable"], true);
+    assert!(report_corrupt["botPresetMigration"]["affected"].as_array().unwrap().is_empty());
+
+    // 缺少生成快照或生成器时不能跳过预设检查。
+    fs::remove_file(repo.join("packages/assistant-core-bundle/generated/preset-standard.patch.yml")).unwrap();
+    let err = prepare_upgrade(&req).unwrap_err();
+    assert!(err.contains("不能跳过预设检查"), "unexpected: {err}");
+    seed_fake_repo(&repo, "0.4.0-rc.1", "e1b");
+    fs::remove_file(repo.join("deploy/gen-preset.mjs")).unwrap();
+    let err = prepare_upgrade(&req).unwrap_err();
+    assert!(err.contains("目标源码缺少") || err.contains("不能跳过预设检查"), "unexpected: {err}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1626,6 +1707,97 @@ fn cross_epoch_rollback_rejected_and_post_launch_recovery_needs_attention() {
         switch_err.contains("拒绝将实例从 DSH 0.4.0-alpha.2 切换到 0.3.0-rc.4") && switch_err.contains("restore"),
         "unexpected switch downgrade error: {switch_err}"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn b1_dev_and_local_source_paths_inspect_and_checkout_041_and_024() {
+    let root = temp_dir("b1-dev-local");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join("deploy/bin")).unwrap();
+    fs::write(repo.join("deploy/install.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(repo.join("deploy/runtime-utils.mjs"), "export {};\n").unwrap();
+    fs::write(repo.join("deploy/bin/doctor.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        repo.join("deploy/gen-preset.mjs"),
+        "const BASELINE_VERSION = '0.4.1-alpha.1';\n",
+    )
+    .unwrap();
+    fs::write(repo.join("Cargo.toml"), include_str!("../../Cargo.toml")).unwrap();
+    fs::write(repo.join("package.json"), include_str!("../../package.json")).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "seed"]);
+
+    let repo_canon = repo.canonicalize().unwrap();
+    let repo_url = format!("file://{}", repo_canon.display());
+
+    // local 通道路径（同版 CLI 0.2.4 返回 none，跳过重复自更新）
+    let local_source = super::source::Source::Local(repo_canon.clone());
+    let local_target = local_source.inspect().unwrap();
+    assert_eq!(local_target.pin, "0.4.1-alpha.1");
+    assert_eq!(local_target.cli_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(local_target.cli_method(), "none");
+    let local_co = local_source.checkout().unwrap();
+    assert_eq!(local_co.kind, "local");
+    assert_eq!(local_co.root, repo_canon);
+    assert!(local_co.commit.is_some());
+
+    // dev（git）通道路径（同版 CLI 跳过；更高版本触发 source 自更新）
+    let dev_source = super::source::Source::configured(
+        &home,
+        Some("dev"),
+        Some(repo_url.clone()),
+        Some("main".into()),
+        None,
+    )
+    .unwrap();
+    let dev_target = dev_source.inspect().unwrap();
+    assert_eq!(dev_target.pin, "0.4.1-alpha.1");
+    assert_eq!(dev_target.cli_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(dev_target.cli_method(), "none");
+    let dev_co = dev_source.checkout().unwrap();
+    assert_eq!(dev_co.kind, "git");
+    assert_eq!(dev_co.commit, local_co.commit);
+
+    // 模拟目标仓库 CLI 版本高于当前（0.2.5）：local 与 dev 均触发 source 自更新
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"dsh-assistant\"\nversion = \"0.2.5\"\n",
+    )
+    .unwrap();
+    git(&["add", "Cargo.toml"]);
+    git(&["commit", "-m", "bump-cli"]);
+    let local_newer = super::source::Source::Local(repo_canon.clone()).inspect().unwrap();
+    assert_eq!(local_newer.cli_version.as_deref(), Some("0.2.5"));
+    assert_eq!(local_newer.cli_method(), "source");
+    let dev_newer = super::source::Source::configured(
+        &home,
+        Some("dev"),
+        Some(repo_url),
+        Some("main".into()),
+        None,
+    )
+    .unwrap()
+    .inspect()
+    .unwrap();
+    assert_eq!(dev_newer.cli_version.as_deref(), Some("0.2.5"));
+    assert_eq!(dev_newer.cli_method(), "source");
 
     let _ = fs::remove_dir_all(&root);
 }

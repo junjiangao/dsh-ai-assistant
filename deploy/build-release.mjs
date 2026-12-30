@@ -188,14 +188,21 @@ export function crossCheckReleaseBaseline({ repoRoot: root, dshBaseline, dshBin,
     'packages/assistant-bundle/generated/preset-standard.patch.yml'
   ]) {
     const fullPath = join(root, rel);
-    if (!existsSync(fullPath)) continue;
+    if (!existsSync(fullPath)) {
+      throw new Error(`缺少生成预设快照：${rel}`);
+    }
     const text = readFileSync(fullPath, 'utf8');
-    const match = text.match(/^# 源：@deepseek-ai\/dsh-web-app@([^\s/]+)\/presets\/standard\.patch\.yml$/mu);
+    const match = text.match(/^# 源：@deepseek-ai\/dsh-web-app@([^\s/]+)\/presets\/ptc\.patch\.yml$/mu);
     if (!match?.[1]) {
-      throw new Error(`生成预设缺少版本来源声明：${rel}`);
+      throw new Error(`生成预设缺少 PTC 版本来源声明：${rel}`);
     }
     if (match[1] !== dshBaseline) {
       throw new Error(`生成预设版本 ${match[1]} 与 dshBaseline ${dshBaseline} 不一致：${rel}`);
+    }
+    if (!/^- id: preset-ptc\n  config:\n/mu.test(text) ||
+        !/^\s{8}id: ptc\n/mu.test(text) ||
+        !/^\s+timeout: 60\n/mu.test(text)) {
+      throw new Error(`生成预设不是目标 PTC timed/60 快照：${rel}`);
     }
     presetHeaders[rel] = match[1];
   }

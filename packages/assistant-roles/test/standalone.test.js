@@ -18,9 +18,11 @@ test('Web 接入的隐私标记保留默认人格，重启和更新角色快照�
   assert.equal(restored.get('session-existing').imRoot,true);
   await restored.record('session-existing',role,dir,{linked:true,replace:true});
   await restored.record('session-other',role,dir,{linked:true});
+  await restored.record('session-legacy',{...role,preset:'standard'},dir,{linked:true});
   const after=open();
   assert.equal(after.get('session-existing').imRoot,true);
   assert.equal(after.get('session-other').imRoot,undefined);
+  assert.equal(after.get('session-legacy').preset,undefined);
 });
 
 test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑定切换',async t=>{
@@ -56,23 +58,27 @@ test('Web 新建角色、原生指令切换会话预设，不改目录或跨绑�
   assert.equal((await run(' use review')).kind,'error');
   assert.equal((await run(' use ops')).kind,'success');
   assert.match(section.text({session}),/核对后再执行/u);
-  assert.deepEqual(selected,['ops']);
+  // 角色切换不再调用宿主预设选择，保留会话实际模式。
+  assert.deepEqual(selected,[]);
+  assert.equal(services.assistantRoles.workspaces.get(id).preset,'standard');
   services.agentPresets.select=async()=>{throw Object.assign(new Error('locked'),{code:'agent-preset/locked'});};
-  assert.match((await run(' reset')).text,/锁定.*Web/u);
-  assert.match(section.text({session}),/核对后再执行/u);
+  assert.equal((await run(' reset')).kind,'success');
+  assert.deepEqual(selected,[]);
   record.chat=undefined;
   assert.equal((await run(' use review')).kind,'error');
-  assert.deepEqual(selected,['ops']);
+  assert.deepEqual(selected,[]);
   assert.equal(creates.length,1);
 });
 
-test('角色固定预设必须存在，Web 创建会话不得指定其他预设',async()=>{
+test('旧角色 preset 字段兼容读取但已退役，不锁定也不覆盖请求中的模式',async()=>{
   const {configuredRoles,createRoleSession} = await import('../src/agent-routing.js');
-  assert.throws(()=>configuredRoles({ops:{presetLocked:true}}),/预设/u);
-  assert.throws(()=>configuredRoles({ops:{preset:'standard',presetLocked:'yes'}}),/预设/u);
   const role = configuredRoles({ops:{preset:'standard',presetLocked:true}}).get('ops');
-  const ctx = {get:()=>({create:()=>assert.fail('不应创建不匹配的会话')})};
-  await assert.rejects(createRoleSession(ctx,{agentPreset:'other'},role),{code:'role/preset'});
+  assert.deepEqual(role,{id:'ops'});
+  const requests=[];
+  const ctx={get:name=>name==='sessionController'?{create:request=>{requests.push(request);return {sessionId:'s'};}}:undefined};
+  const created=await createRoleSession(ctx,{agentPreset:'other',cwd:'/work'},role);
+  assert.equal(created.sessionId,'s');
+  assert.equal(requests[0].agentPreset,'other');
 });
 
 test('workspace/session-deleted 通过 ctx.effect 全局监听清理角色会话索引，支持单条/批量删除且幂等',async t=>{

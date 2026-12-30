@@ -94,7 +94,7 @@ export function createRoleWorkspaces({ dshHome, dir, registry, roles, warn, work
      */
     async record(sessionId, role, cwd, options = {}) {
       if (options.replace || !Object.hasOwn(records, sessionId)) {
-        const preset = options.preset ?? role.preset;
+        const preset = options.preset;
         save(sessionId, { ...(records[sessionId]?.imRoot ? {imRoot:true} : {}), roleId: role.id, title: defaultWorkspaceTitle({ role, cwd, defaultWorkspaceDir: workspaceDir }),
           cwd, ...(role.persona === undefined ? {} : { persona: role.persona }),
           ...(preset === undefined ? {} : { preset }), pending: options.linked !== true });

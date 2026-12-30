@@ -82,19 +82,29 @@ export async function preparePresented(ctx,sessionId,artifact) {
   if(!validString(before?.absolutePath) || !hostsFor(scope,sessionId,before.absolutePath).has(hostId) ||
     typeof before.version!=='string' || !Number.isSafeInteger(before.bytes) || before.bytes<0) return;
   if(before.bytes>MAX_BYTES) return {reason:'oversize'};
-  const bytes=Buffer.alloc(before.bytes);
-  const window=1024*1024;
-  for(let offset=0;offset===0 || offset<before.bytes;offset+=window) {
-    const length=Math.min(window,before.bytes-offset);
-    const file=await workspace.readBytes(scope,location,{range:{offset,length:Math.max(1,length)}},signal);
-    if(file?.absolutePath!==before.absolutePath || file.version!==before.version || file.bytes!==before.bytes ||
-      file.offset!==offset || file.eof!==(offset+length===before.bytes) ||
-      !(file.data instanceof Uint8Array) || file.data.length!==length) return {reason:'inconsistent'};
-    bytes.set(file.data,offset);
+  // 目标宿主 WorkspaceFiles.readFileBytes 统一处理本地读取与远端分块，
+  // 超过上限、读中变化分别以 workspace-file/too-large 与 /changed 拒绝。
+  if(typeof workspace.readFileBytes!=='function') return {reason:'unavailable'};
+  let file;
+  try { file=await workspace.readFileBytes(scope,location,MAX_BYTES,signal); }
+  catch(error) {
+    const code=/** @type {any} */ (error)?.code;
+    if(code==='workspace-file/too-large') return {reason:'oversize'};
+    if(code==='workspace-file/changed') return {reason:'inconsistent'};
+    return {reason:'unavailable'};
   }
+  if(!validString(file?.absolutePath) || !hostsFor(scope,sessionId,file.absolutePath).has(hostId) ||
+    file.version!==before.version || !(file.data instanceof Uint8Array) ||
+    file.data.length!==before.bytes) return {reason:'inconsistent'};
+  // 本地分支不复查读后 stat；读完再核对版本与实际大小，变化则不发。
+  let after;
+  try { after=await workspace.stat(scope,location,signal); } catch { return {reason:'inconsistent'}; }
+  if(after?.absolutePath!==file.absolutePath || after.version!==file.version || after.bytes!==file.data.length)
+    return {reason:'inconsistent'};
+  const bytes=Buffer.from(file.data);
   const digest=createHash('sha256').update(bytes).digest('hex');
   if(artifact.digest && artifact.digest!==digest) return {reason:'changed'};
-  const name=pathApi(before.absolutePath)?.basename(before.absolutePath);
+  const name=pathApi(file.absolutePath)?.basename(file.absolutePath);
   if(!name) return;
   const [tag,mime]=types.get(posix.extname(name).toLowerCase()) ?? /** @type {const} */ (['file','application/octet-stream']);
   const src='data:'+mime+';base64,'+bytes.toString('base64');

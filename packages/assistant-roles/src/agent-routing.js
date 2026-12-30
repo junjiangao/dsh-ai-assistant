@@ -22,16 +22,15 @@ export function configuredRoles(raw, workspaceDir) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('agents 包含无效角色');
     }
-    const { name, description, persona, preset, presetLocked, cwd, model } = value;
+    const { name, description, persona, cwd, model } = value;
     if (!optionalLabel(name, 60) || !optionalLabel(description, 240)) {
       throw new Error('角色 ' + id + ' 的显示名或职责无效');
     }
     if (persona !== undefined && (typeof persona !== 'string' || persona.length > 12000 || persona.includes('\0'))) {
       throw new Error('角色 ' + id + ' 的人格无效，最多 12000 字符');
     }
-    if ((preset !== undefined && (typeof preset !== 'string' || !preset.trim())) ||
-      (presetLocked !== undefined && (typeof presetLocked !== 'boolean' || (presetLocked && !preset))) ||
-      (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim() || /[\x00\r\n]/u.test(cwd))) ||
+    // 旧 preset / presetLocked 字段兼容读取但已退役，不参与模式选择。
+    if ((cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim() || /[\x00\r\n]/u.test(cwd))) ||
       (model !== undefined && (!model || typeof model.provider !== 'string' || !model.provider ||
         typeof model.model !== 'string' || !model.model ||
         (model.reasoningEffort !== undefined && typeof model.reasoningEffort !== 'string')))) {
@@ -45,8 +44,6 @@ export function configuredRoles(raw, workspaceDir) {
       ...(name === undefined ? {} : { name: name.trim() }),
       ...(description === undefined ? {} : { description: description.trim() }),
       ...(persona?.trim() ? { persona: persona.trim() } : {}),
-      ...(preset === undefined ? {} : { preset: preset.trim() }),
-      ...(presetLocked === true ? { presetLocked } : {}),
       ...(directory === undefined ? {} : { cwd: directory }),
       ...(model === undefined ? {} : { model: {
         provider: model.provider, model: model.model,
@@ -72,9 +69,6 @@ export function configuredRoles(raw, workspaceDir) {
  */
 export async function createRoleSession(ctx, request, role, options = {}) {
   const controller = ctx.get('sessionController');
-  if (role?.presetLocked && request.agentPreset !== undefined && request.agentPreset !== role.preset) {
-    throw Object.assign(new Error('角色 ' + role.id + ' 已固定预设 ' + role.preset + '，不能使用 ' + request.agentPreset), { code: 'role/preset' });
-  }
   const selection = role?.model;
   const model = createSessionModel(ctx);
   if (selection !== undefined) await model.validate(selection);
@@ -87,7 +81,7 @@ export async function createRoleSession(ctx, request, role, options = {}) {
     cwd,
     title: cwd === undefined ? undefined : defaultWorkspaceTitle({ role, cwd,
       ...(options.defaultWorkspaceDir === undefined ? {} : { defaultWorkspaceDir: options.defaultWorkspaceDir }) }),
-    request: { ...(role?.preset === undefined ? {} : { agentPreset: role.preset }), ...rest },
+    request: rest,
     ...(options.warn === undefined ? {} : { warn: options.warn })
   });
   const created = bound.created;

@@ -97,7 +97,6 @@ async function loadModels(modelController) {
 function changedReferences(before, after) {
   const previous = new Map(before.map((role) => [role.id, role]));
   return {
-    presets: after.filter(({ id, preset }) => preset !== undefined && preset !== previous.get(id)?.preset),
     models: after.filter(({ id, model }) => model !== undefined && JSON.stringify(model) !== JSON.stringify(previous.get(id)?.model))
   };
 }
@@ -145,15 +144,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
     if (update.section === 'roles') {
       const changed = changedReferences(before.roles, update.roles);
       try {
-        const [presets, groups] = await Promise.all([
-          changed.presets.length ? loadPresets(agentPresets) : [],
-          changed.models.length ? loadModels(modelController) : []
-        ]);
-        for (const role of changed.presets) {
-          if (!presets.some(({ id }) => id === role.preset)) {
-            return send(response, 400, { error: '角色 ' + role.id + ' 的预设不存在或未成功加载' });
-          }
-        }
+        const groups = changed.models.length ? await loadModels(modelController) : [];
         for (const role of changed.models) {
           const selection = /** @type {NonNullable<AgentRole['model']>} */ (role.model);
           const model = groups.find(({ id }) => id === selection.provider)?.models.find(({ id }) => id === selection.model);
@@ -162,7 +153,7 @@ export function createAgentSettingsHandler({ webServer, settings, agentPresets, 
           }
         }
       } catch {
-        return send(response, 503, { error: '暂时无法核对修改的 DSH 预设或模型' });
+        return send(response, 503, { error: '暂时无法核对修改的模型' });
       }
     }
     try {

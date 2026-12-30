@@ -29,6 +29,7 @@ function host(dir) {
   const grant=(id,trigger)=>allowed && id===session.id && trigger.sender.id===origin.sender.id && trigger.chat.key===origin.chat.key;
   const answer=installLateQuestionDelivery(ctx,grant,installImDeliveryStatus(ctx,grant));
   const event=(type,data)=>handlers.get('session/event')(session,{type,data});
+  const toolsResult=(exec,result)=>handlers.get('tools/result')(exec,result);
   const start=()=>event('turn/start',{turn:8});
   const claim=m=>handlers.get('agent/inbox/claimed')({agent,turn:8,message:m});
   const commit=()=>event('user/message',message);
@@ -37,7 +38,7 @@ function host(dir) {
     event('turn/end',{turn:8,reason:{kind:'completed'}});
     await setImmediate();
   }
-  return {agent,route,message,answer,event,start,claim,commit,finish,sent,record,revoke:()=>{allowed=false;}};
+  return {agent,route,message,answer,event,toolsResult,start,claim,commit,finish,sent,record,revoke:()=>{allowed=false;}};
 }
 
 test('同步 steer 在 answer 返回前已认领，提交并完成后经原生终稿回执只发送一次',async t=>{
@@ -68,7 +69,7 @@ test('迟到答复排队后重启，仅保留原投递证明，无需猜测最�
 });
 
 test('无提交凭据、已有 Web 答案、混合回合、已主动发送及授权撤销均不代发',async t=>{
-  for(const mode of ['no-id','existing','web','mixed','native','withdrawn','no-commit','not-accepted','disabled']) {
+  for(const mode of ['no-id','existing','web','mixed','native','nested-result','ptc-event','withdrawn','no-commit','not-accepted','disabled']) {
     const f=host(home(t));
     if(mode==='existing')f.agent.inbox.nextStep.push(f.message);
     f.answer(f.agent,f.route,()=>{
@@ -80,6 +81,8 @@ test('无提交凭据、已有 Web 答案、混合回合、已主动发送及授
     if(mode!=='no-commit')f.commit();
     if(mode==='mixed')f.claim({id:'web',source:{kind:'user'}});
     if(mode==='native')f.event('tool/call',{turn:8,name:'im_send_file'});
+    if(mode==='nested-result')f.toolsResult({name:'im_send',callId:'outer:ptc:1',agent:{session:f.agent.session}},{isError:false,value:{status:'confirmed'}});
+    if(mode==='ptc-event')f.event('tool/ptc-dispatch-start',{name:'im_send',subCallId:'outer:ptc:1'});
     if(mode==='withdrawn')f.revoke();
     if(mode==='disabled')f.record.output='none';
     await f.finish();

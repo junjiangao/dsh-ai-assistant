@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { writeJsonAtomicSync } from '@junjiangao/assistant-runtime/json-store';
 import { currentDestination,notify,sameEntrance,sameHome } from './origin.js';
 import { truncate } from '@junjiangao/assistant-runtime/util';
+import { IM_PUBLICATION_TOOLS } from '@junjiangao/assistant-runtime/tool-observation';
 
 /** @typedef {import('./origin.js').Home} Home */
 /** @typedef {{sessionId:string,home?:Home}} Origin */
@@ -86,16 +87,28 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
   const findChild = (childId) => typeof childId === 'string' ? tasks.find((task) => task.childId === childId) : undefined;
 
   // DSH grants a spawned child its parent's native IM bindings. An attempted
-  // publication is not proof of delivery, but makes an automatic second send unsafe.
-  ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
-    if (type!=='tool/call' || !['im_reply','im_send','im_send_file'].includes(data.name)) return;
-    const task=findChild(session.id);
+  // or confirmed nested/direct publication makes an automatic second send unsafe.
+  /** @param {string} sessionId */
+  function notePublication(sessionId) {
+    const task=findChild(sessionId);
     if (!task?.home) return;
     const run=active.get(task.id);
     if (!run || run.published) return;
     run.published=true;
     set(task.id,{delivery:'unknown'});
+  }
+  ctx.on('session/event',(/** @type {any} */ session,/** @type {any} */ {type,data})=>{
+    if (!['tool/call','tool/ptc-dispatch-start','tool/ptc-dispatch'].includes(type)) return;
+    if (!IM_PUBLICATION_TOOLS.has(data?.name)) return;
+    notePublication(session.id);
   },{global:true});
+  const watchToolResults=()=>ctx.on('tools/result',(/** @type {any} */ exec)=>{
+    if (!IM_PUBLICATION_TOOLS.has(exec?.name)) return;
+    const session=exec?.agent?.session;
+    if (typeof session?.id==='string') notePublication(session.id);
+  },{global:true});
+  if (typeof ctx.effect==='function') ctx.effect(watchToolResults,'assistant-tasks: nested publication');
+  else watchToolResults();
 
   /** @param {Task} task */
   const pendingWeb = task=>!task.home && task.delivery==='pending' && TERMINAL.has(task.state);
@@ -216,7 +229,7 @@ export function createTasks({ dir, timeoutMs, ctx, authorized, logger, prepareWo
           prompt: [{ type: 'text', text: prompt }],
           label: (role.name ?? role.id) + ' ' + task.id, delivery: 'caller',
           signal, maxDepth, cwd:role.cwd,
-          ...(role.preset === undefined ? {} : { agentPreset: role.preset }),
+          // 不传 agentPreset：宿主从父会话实际装配的预设组合子会话。
           ...(role.model === undefined ? {} : { agentOptions: role.model })
         });
       run.activation = activation;

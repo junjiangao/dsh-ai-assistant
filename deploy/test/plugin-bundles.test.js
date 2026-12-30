@@ -7,7 +7,7 @@ import yaml from 'js-yaml';
 import { localPackageClosure } from '../local-packages.mjs';
 import { normalizeProfileBundles } from '../profile-bundles.mjs';
 import { EXPRESSION_SCHEMA,generatePluginBundles } from '../plugin-bundles.mjs';
-import {checkProfileRows} from '../profile-preflight.mjs';
+import {checkProfileRows,previewBotPresetMigration} from '../profile-preflight.mjs';
 import { bundleFreshness,profileBundleProtocol } from '../runtime-utils.mjs';
 const repo=resolve(import.meta.dirname,'../..');
 const read=path=>JSON.parse(readFileSync(path,'utf8'));
@@ -172,4 +172,44 @@ test('0.4 预检识别旧预设和辅助模型配置，保留禁用行', t => {
   }
   write('- {id: workflow, disabled: true}\n- {id: auxiliary-model-session-title, config: {model: primary}}');
   checkProfileRows(dir);
+});
+
+test('0.4.1 预检拒绝无 name 的陈旧 preset-cordis，但不按插件列表特征误阻断自定义预设', t => {
+  const dir=mkdtempSync(join(tmpdir(),'assistant-041-preset-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const write = text=>writeFileSync(join(dir,'cordis.patch.yml'),text);
+  const check = ()=>checkProfileRows(dir);
+  write('- {id: preset-cordis, config: {}}');
+  assert.throws(check,/preset-cordis/u);
+  // 显式带 name 的同名自定义预设与精简插件列表不再被非必要特征门禁阻断。
+  write("- {id: preset-cordis, name: '@deepseek-ai/dsh-agent-preset', config: {id: cordis, plugins: []}}");
+  check();
+  write("- {id: preset-ptc, name: '@junjiangao/custom-preset', config: {id: ptc}}");
+  check();
+  write("- {id: preset-ptc, name: '@deepseek-ai/dsh-agent-preset', config: {id: custom}}");
+  check();
+  write("- {id: preset-standard, config: {id: standard, plugins: [{id: tool-ask-user, config: {timeout: 600}}, {id: tool-plugin-manager, disabled: true}]}}");
+  check();
+  write("- {id: preset-standard, config: {id: standard, plugins: [{id: persona}, {id: tool-cua}]}}");
+  check();
+  write("- {id: preset-ptc, config: {id: ptc, plugins: [{id: persona}, {id: tool-cua}, {id: tool-registry-ptc}]}}");
+  check();
+});
+
+test('机器人预设迁移预览只读识别 standard 候选并跳过其他模式，不读取密钥', t => {
+  const home=mkdtempSync(join(tmpdir(),'assistant-bot-preview-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  mkdirSync(join(home,'storages'),{recursive:true});
+  writeFileSync(join(home,'storages','im_connector.json'),JSON.stringify({unit:{name:'im_connector',version:1},
+    tables:{bots:{
+      'bot-a':{id:'bot-a',platform:'telegram',label:'A',satoriId:'telegram:1',access:{dispatch:{agentPreset:'standard'}}},
+      'bot-b':{id:'bot-b',platform:'wecom',label:'B',satoriId:'wecom:2',access:{dispatch:{agentPreset:'ptc'}}},
+      'bot-c':{id:'bot-c',platform:'qq',label:'C',satoriId:'qq:3',access:{dispatch:{}}}
+    }}}));
+  const preview=previewBotPresetMigration(home);
+  assert.equal(preview.schema,1);
+  assert.equal(preview.source,'storages/im_connector.json');
+  assert.deepEqual(preview.affected,[{botId:'bot-a',platform:'telegram',label:'A',satoriId:'telegram:1',from:'standard',to:'ptc'}]);
+  assert.deepEqual(preview.skipped.map(row=>[row.botId,row.reason]),[['bot-b','other-mode'],['bot-c','no-dispatch']]);
+  assert.doesNotMatch(JSON.stringify(preview),/secret|credential/u);
 });

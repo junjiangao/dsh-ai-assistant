@@ -319,6 +319,34 @@ describe('runtime evidence heartbeat', () => {
     assert.match(evCheck.detail, /1 个插件失败/u);
   });
 
+  it('samplePlugins distinguishes isReady/isLive/isDisposed, failure reasons, and legacy uid/state', () => {
+    const ctx = {
+      get(name) {
+        if (name !== 'loader') return undefined;
+        return {
+          entries: () => [
+            { options: { name: 'ready' }, fiber: { isReady: true, isLive: true } },
+            { options: { name: 'pending' }, fiber: { isReady: false, isLive: true, inject: { im: {} }, ctx: { get: () => undefined } } },
+            { options: { name: 'disposed' }, fiber: { isDisposed: true, isLive: false } },
+            { options: { name: 'dead' }, fiber: { isReady: false, isLive: false } },
+            { options: { name: 'errored' }, fiber: { isReady: true, error: new Error('boom') } },
+            { options: { name: 'legacy-uid' }, fiber: { uid: 9 } },
+            { options: { name: 'legacy-state' }, fiber: { state: 3 } }
+          ]
+        };
+      }
+    };
+    assert.deepEqual(samplePlugins(ctx), [
+      { name: 'dead', status: 'failed', error: 'fiber not live' },
+      { name: 'disposed', status: 'failed', error: 'fiber disposed' },
+      { name: 'errored', status: 'failed', error: 'boom' },
+      { name: 'legacy-state', status: 'failed', error: 'fiber state 3' },
+      { name: 'legacy-uid', status: 'loaded', error: null },
+      { name: 'pending', status: 'pending', error: 'waiting for services: im' },
+      { name: 'ready', status: 'loaded', error: null }
+    ]);
+  });
+
   it('samplePlugins distinguishes Cordis FiberState active, pending, failed, and disabled', () => {
     const ctx = {
       get(name) {

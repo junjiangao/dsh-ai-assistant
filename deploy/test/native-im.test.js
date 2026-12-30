@@ -95,7 +95,7 @@ test('本机可选初始化原样交给原生准入，等待原生平台，既�
   apply(ctx);
   assert.equal(changed, undefined);
   const access = {users:['42'],chats:[],writable:true,dispatch:{
-    cwd:home, provider:'local', model:'test', agentPreset:'standard', output:'assistant-final'
+    cwd:home, provider:'local', model:'test', agentPreset:'ptc', output:'assistant-final'
   }};
   const entry = {platform:'wecom', appId:'corp:agent', options:{port:8789}, secretEnv, access};
   writeFileSync(join(home,'im-provision.json'), JSON.stringify([

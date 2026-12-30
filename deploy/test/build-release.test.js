@@ -47,6 +47,9 @@ describe('deploy/build-release.mjs', () => {
       mkdirSync(dirname(target), {recursive:true});
       copyFileSync(join(import.meta.dirname,'../..',name), target);
     }
+    const extraPreset = join(fakeRepo, 'packages/assistant-bundle/generated/preset-standard.patch.yml');
+    mkdirSync(dirname(extraPreset), { recursive: true });
+    copyFileSync(join(import.meta.dirname, '../..', 'packages/assistant-bundle/generated/preset-standard.patch.yml'), extraPreset);
     writeFileSync(
       join(fakeRepo, 'package.json'),
       JSON.stringify({
@@ -56,7 +59,7 @@ describe('deploy/build-release.mjs', () => {
     );
     writeFileSync(
       join(fakeRepo, 'deploy', 'gen-preset.mjs'),
-      "const BASELINE_VERSION = '0.4.0-rc.1';\n"
+      "const BASELINE_VERSION = '0.4.1-alpha.1';\n"
     );
     writeFileSync(fakeCli, '#!/bin/sh\necho dsh-assistant 0.1.0\n');
 
@@ -68,8 +71,8 @@ describe('deploy/build-release.mjs', () => {
     });
 
     assert.equal(result.manifest.version, 'v2026.12.07');
-    assert.equal(result.manifest.dshBaseline, '0.4.0-rc.1');
-    assert.equal(result.manifest.dshChannel, 'next');
+    assert.equal(result.manifest.dshBaseline, '0.4.1-alpha.1');
+    assert.equal(result.manifest.dshChannel, 'alpha');
     assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
     assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));

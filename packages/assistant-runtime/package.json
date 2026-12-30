@@ -29,7 +29,8 @@
     "./session-metadata": "./src/session-metadata.js",
     "./turn": "./src/turn.js",
     "./schedule-source": "./src/schedule-source.js",
-    "./operation-scope": "./src/operation-scope.js"
+    "./operation-scope": "./src/operation-scope.js",
+    "./tool-observation": "./src/tool-observation.js"
   },
   "files": [
     "src/"

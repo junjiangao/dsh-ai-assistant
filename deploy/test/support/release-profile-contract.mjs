@@ -24,7 +24,7 @@ const [entry,im,cli,pnpm,store,cache]=process.argv.slice(2).map(p=>realpathSync(
 const root=realpathSync(join(import.meta.dirname,'../../..'));
 assert.equal(process.platform,'linux');
 assert.ok(!/^\/(?:tmp|var\/tmp|run\/user)\//u.test(root),'use a persistent path as required by install.sh');
-const pin='0.4.0-rc.1', version='v0.0.1';
+const pin='0.4.1-alpha.1', version='v0.0.1';
 const core='@junjiangao/assistant-core-bundle', full='@junjiangao/assistant-bundle', official='@deepseek-ai/dsh-im-bundle';
 const base='@deepseek-ai/dsh-base', web='@deepseek-ai/dsh-web-app';
 for (const [name,path] of [['@deepseek-ai/dsh',join(dirname(entry),'../package.json')],[official,join(im,'package.json')],

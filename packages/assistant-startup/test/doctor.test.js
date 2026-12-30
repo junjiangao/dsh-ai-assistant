@@ -29,7 +29,7 @@ function healthyHome() {
     env: {},
     ctx: {
       get: (/** @type {string} */ name) => {
-        if (name === 'agentPresets') return { list: async () => [{ id: 'standard' }, { id: 'minimal' }] };
+        if (name === 'agentPresets') return { list: async () => [{ id: 'ptc' }, { id: 'standard' }] };
         if (name === 'schedule') return { list: async () => ({ items: [{ id: 't1' }] }) };
         return undefined;
       }
@@ -162,6 +162,21 @@ describe('doctor', () => {
     });
     assert.equal(truncated.checks.find((check) => check.name === '记忆')?.status, 'warn');
     assert.equal(truncated.ok, true, '截断只是提示，不应判定为失败');
+  });
+
+  it('预设诊断要求受管 PTC 存在且可用，旧 standard 仅作兼容提示', async () => {
+    const fixture = healthyHome();
+    const withPresets = list => ({ get: name => name === 'agentPresets' ? { list: async () => list } : fixture.ctx.get(name) });
+    const ok = await runDoctor({ ctx: withPresets([{ id: 'ptc' }, { id: 'standard' }]),
+      config: { dshHome: fixture.home }, env: fixture.env, now: fixture.now });
+    assert.equal(ok.checks.find(row => row.name === '预设')?.status, 'ok');
+    const missing = await runDoctor({ ctx: withPresets([{ id: 'standard' }, { id: 'minimal' }]),
+      config: { dshHome: fixture.home }, env: fixture.env, now: fixture.now });
+    assert.equal(missing.checks.find(row => row.name === '预设')?.status, 'warn');
+    assert.match(missing.checks.find(row => row.name === '预设')?.detail ?? '', /缺少受管 PTC 预设 ptc/u);
+    const broken = await runDoctor({ ctx: withPresets([{ id: 'ptc', broken: '装配失败' }]),
+      config: { dshHome: fixture.home }, env: fixture.env, now: fixture.now });
+    assert.match(broken.checks.find(row => row.name === '预设')?.detail ?? '', /PTC 预设 ptc 无效/u);
   });
 
   it('已注册的诊断失败是 fail；缺失预设服务降级为 warn', async () => {

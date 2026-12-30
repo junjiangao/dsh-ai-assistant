@@ -285,25 +285,44 @@ export function samplePlugins(ctx) {
       plugins.push({ name, status: 'disabled', error: null });
       continue;
     }
-    const err = row?.fiber?.error ?? row?.error;
+    const fiber = row?.fiber;
+    const err = fiber?.error ?? row?.error;
     if (err) {
       plugins.push({ name, status: 'failed', error: formatError(err) });
       continue;
     }
-    const state = row?.fiber?.state;
+    // 目标 Cordis 提供 isReady/isLive/isDisposed；旧 fiber 只有 state/uid。
+    // 区分已释放、待就绪和失败，同时保留已弃用 uid 的兼容读取。
+    if (fiber?.isDisposed === true) {
+      plugins.push({ name, status: 'failed', error: 'fiber disposed' });
+      continue;
+    }
+    if (fiber?.isReady === true) {
+      plugins.push({ name, status: 'loaded', error: null });
+      continue;
+    }
+    if (fiber?.isLive === true) {
+      plugins.push({ name, status: 'pending', error: formatPendingError(fiber) });
+      continue;
+    }
+    if (fiber?.isReady === false || fiber?.isLive === false) {
+      plugins.push({ name, status: 'failed', error: 'fiber not live' });
+      continue;
+    }
+    const state = fiber?.state;
     if (typeof state === 'number') {
       if (state === FIBER_ACTIVE) {
         plugins.push({ name, status: 'loaded', error: null });
       } else if (state === FIBER_PENDING || state === FIBER_LOADING) {
         plugins.push({ name, status: 'pending', error: formatPendingError(row.fiber) });
       } else if (state === FIBER_FAILED || state === FIBER_DISPOSED) {
-        plugins.push({ name, status: 'failed', error: `fiber state ${state}` });
+        plugins.push({ name, status: 'failed', error: state === FIBER_DISPOSED ? 'fiber disposed' : `fiber state ${state}` });
       } else {
         plugins.push({ name, status: 'failed', error: `fiber state ${state}` });
       }
       continue;
     }
-    if (row?.fiber?.uid != null) {
+    if (fiber?.uid != null) {
       plugins.push({ name, status: 'loaded', error: null });
     } else {
       plugins.push({ name, status: 'disabled', error: null });

@@ -1,14 +1,18 @@
 # 由 deploy/gen-preset.mjs 生成，请勿手工编辑。
-# 源：@deepseek-ai/dsh-web-app@0.4.0-rc.1/presets/standard.patch.yml
+# 源：@deepseek-ai/dsh-web-app@0.4.1-alpha.1/presets/ptc.patch.yml
 # 上游 Copyright (c) 2026 DeepSeek，MIT；许可见包内 THIRD_PARTY_NOTICES.md。
-# 三处修改：删除 persona；tool-ask-user 改 timed/600；tool-plugin-manager 恒关。
+# 一处修改：tool-ask-user 改 timed/60；其余内容（含 persona、PTC 注册器与插件管理工具条件）与上游一致。
 # 升级 DSH 后重跑并看 diff：更改的是"官方能力快照"本身。
 
-- id: preset-standard
+- id: preset-ptc
   config:
-        id: standard
+        id: ptc
         order: 1
         plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
           - id: progress-updates
             name: '@deepseek-ai/dsh-progress-updates'
           - id: agent-instructions
@@ -31,6 +35,10 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-cua
+            name: '@deepseek-ai/dsh-tool-cua'
+            config:
+              exposedTool: cua
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
@@ -102,7 +110,7 @@
             name: '@deepseek-ai/dsh-tool-ask-user'
             config:
               mode: timed
-              timeout: 600
+              timeout: 60
           - id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'
             config:
@@ -112,6 +120,8 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
@@ -120,7 +130,7 @@
             name: '@deepseek-ai/dsh-tool-document'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: true
+            disabled: !!js "!ctx.get('profileContext')"
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: true
+            disabled: !!js "!ctx.get('profileContext')"

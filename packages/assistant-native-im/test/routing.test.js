@@ -2,6 +2,9 @@ import { captureHome,currentDestination,upgradeScheduleHome } from '../../assist
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { h as element } from '@deepseek-ai/cordis-plugin-im-core';
 import { apply as applyStt } from '../../assistant-stt/src/index.js';
 import { apply } from '../src/index.js';
@@ -82,7 +85,7 @@ function host(options = {}, native = false) {
   };
   for (const app of ['a','b']) {
     const bot = 'telegram:'+app;
-    bots.push({enabled:true,id:app,satoriId:bot});
+    bots.push({enabled:true,id:app,satoriId:bot,updatedAt:1});
     sources.set('im-connector:'+app,{id:'im-connector:'+app,bot,users:[],chats:[],writable:true,dispatch:{
       cwd:'/work',provider:'local',model:'long',agentPreset:'standard',output:'assistant-final',delivery:'steer',
       prompt:'使用原生工具',restrict:{deny:['not-granted']}
@@ -160,6 +163,29 @@ function host(options = {}, native = false) {
     sections,sources,bots,deliveries,replies,stopped,events,history,intents,triggers,sent,mounted,begin};
 }
 
+// 模拟宿主预设注册表的默认/别名解析与实际挂载，不绕过 select 的正式路径。
+function mountHostPresets(h, {resolve, mount, roster}) {
+  const open = h.sessions.agent;
+  h.sessions.agent = async id => {
+    const agent = await open(id);
+    const declared = h.sessions.get(id).composition.agentPreset;
+    agent.ctx = {mounted: mount(declared)};
+    return agent;
+  };
+  h.services.agentPresets = {
+    resolve: async id => {
+      const resolved = resolve(id);
+      if (resolved === undefined) throw Object.assign(new Error('no default'),{code:'agent-preset/no-default'});
+      return typeof resolved === 'string' ? {id:resolved} : resolved;
+    },
+    composedPreset: agentCtx => agentCtx?.mounted,
+    presetForSession: session => session.header.agentPreset,
+    remoteExportList: async () => roster ?? {legacyEnabled:true,legacyIds:['standard'],presets:[
+      {id:'ptc',name:'PTC',isDefault:true},{id:'standard',name:'标准'}
+    ]}
+  };
+}
+
 test('原生 IM 按机器人、聊天、话题、发送者分区；命令与重复投递不会落入同源 dispatcher', async () => {
   const h = host();
   const first = h.input();
@@ -228,7 +254,8 @@ test('多话题命令只停止当前会话；列表限本人，/new 沿用实际
   assert.equal((await h.run('new')).kind,'success');
   const fresh = (await h.send()).sessions[0];
   assert.notEqual(fresh,root);
-  assert.equal(h.sessions.get(fresh).composition.agentPreset,'custom');
+  // 无参数 /new 使用入口当前配置，不继承旧会话实际挂载的自定义模式。
+  assert.equal(h.sessions.get(fresh).composition.agentPreset,'standard');
   assert.equal(h.sessions.get(root).meta.scopeKey,h.sessions.get(fresh).meta.scopeKey);
   assert.equal((await h.receive(original)).sessions[0],root);
   assert.equal((await h.run('resume','2')).kind,'error');
@@ -238,13 +265,18 @@ test('多话题命令只停止当前会话；列表限本人，/new 沿用实际
   assert.equal((await h.run('resume',root,{user:'other'})).kind,'error');
   assert.equal((await h.run('resume','2')).kind,'success');
   assert.equal((await h.send()).sessions[0],root);
-  assert.equal((await h.run('clear','next')).kind,'success');
-  assert.equal(h.sessions.get((await h.send()).sessions[0]).composition.agentPreset,'next');
+  // 显式自定义模式不在 Q2.4 候选内，拒绝且保留原绑定。
+  assert.equal((await h.run('clear','next')).kind,'error');
+  assert.equal((await h.send()).sessions[0],root);
 });
 
-test('闲置满六小时换新，运行中、待处理、关闭换新或打开失败原会话仍可用',async()=>{
+test('默认关闭闲置换新；显式六小时仅对空闲入口生效，运行中、待处理、关闭或打开失败原会话仍可用',async()=>{
   const expire = row => {row.lastActiveAt = row.meta.selectedAt = Date.now() - 21600001;};
-  const h = host();
+  const byDefault = host();
+  const defaultId = (await byDefault.send()).sessions[0];
+  expire(byDefault.sessions.get(defaultId));
+  assert.equal((await byDefault.send()).sessions[0],defaultId);
+  const h = host({sessionIdleTimeoutMs:21600000});
   const id = (await h.send()).sessions[0];
   const agent = h.agents.get(id);
   for (const hold of ['running','queue','failed-open']) {
@@ -357,28 +389,223 @@ test('RC1 的无话题绑定不允许跨话题读取；平台明确 General 时�
   assert.equal((await h.send({thread:'42'})).sessions[0],direct);
 });
 
-test('固定预设核对宿主实际挂载和投影，拒绝异预设 /new 与 /resume；普通角色继承实际挂载',async()=>{
+test('角色不再锁定模式；/new 不继承旧挂载，显式预设遵守 Q2.4 候选且 /resume 保留原校验',async()=>{
   const h = host();
   const first = (await h.send()).sessions[0];
   const live = h.agents.get(first);
   live.ctx = {mounted:'custom'};
+  const roster = {legacyEnabled:true, legacyIds:['standard'], presets:[
+    {id:'ptc',name:'PTC',isDefault:true},{id:'standard',name:'标准'},{id:'custom',name:'自定义'}
+  ]};
   h.services.agentPresets = {
     composedPreset:agentCtx=>agentCtx.mounted,
-    presetForSession:session=>session.header.agentPreset
+    presetForSession:session=>session.header.agentPreset,
+    remoteExportList:async()=>roster
   };
   assert.equal((await h.run('new')).kind,'success');
   const second = (await h.send()).sessions[0];
-  assert.equal(h.sessions.get(second).composition.agentPreset,'custom');
+  assert.notEqual(second,first);
+  assert.equal(h.sessions.get(second).composition.agentPreset,'standard');
+  // 旧角色 preset/presetLocked 字段已退役，不再阻断 /new 或 /resume。
   h.roles.set('default',{id:'default',preset:'standard',presetLocked:true});
-  const locked = (await h.send()).sessions[0];
-  assert.notEqual(locked,second);
-  assert.equal(h.sessions.get(locked).composition.agentPreset,'standard');
-  assert.match((await h.run('new','custom')).text,/已固定预设 standard/u);
-  assert.match((await h.run('resume',first)).text,/已固定预设 standard/u);
-  assert.match((await h.run('resume',second)).text,/已固定预设 standard/u);
-  assert.equal((await h.send()).sessions[0],locked);
   assert.equal((await h.run('new')).kind,'success');
-  assert.equal(h.sessions.get((await h.send()).sessions[0]).composition.agentPreset,'standard');
+  const third = (await h.send()).sessions[0];
+  assert.notEqual(third,second);
+  assert.equal(h.sessions.get(third).composition.agentPreset,'standard');
+  assert.match((await h.run('new','custom')).text,/不可选择/);
+  assert.equal((await h.run('new','ptc')).kind,'success');
+  assert.equal(h.sessions.get((await h.send()).sessions[0]).composition.agentPreset,'ptc');
+  assert.equal((await h.run('resume',first)).kind,'success');
+  assert.equal((await h.send()).sessions[0],first);
+  // 传统模式关闭时，显式非 PTC 新建被拒绝；ptc 本身仍可选。
+  roster.legacyEnabled=false;
+  assert.match((await h.run('new','standard')).text,/不可选择/);
+  assert.equal((await h.run('new','ptc')).kind,'success');
+});
+
+test('机器人 standard→ptc 迁移记录只保留旧绑定，/new 只产生一个 PTC 会话并保留失败时的旧绑定',async t=>{
+  const h=host();
+  const home=mkdtempSync(join(tmpdir(),'assistant-routing-migration-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  h.ctx.assistantStartup={config:{dshHome:home}};
+  const bot=h.bots.find(entry=>entry.id==='a');
+  const first=(await h.send()).sessions[0];
+  assert.equal(h.sessions.get(first).composition.agentPreset,'standard');
+  h.sources.get('im-connector:a').dispatch.agentPreset='ptc';
+  bot.updatedAt=11;
+  mkdirSync(join(home,'run'),{recursive:true});
+  writeFileSync(join(home,'run','bot-preset-migration.json'),JSON.stringify({schemaVersion:1,entries:[
+    {botId:'a',satoriId:'telegram:a',from:'standard',to:'ptc',afterUpdatedAt:11,confirmed:true}
+  ]}));
+  // 普通消息只改配置不改绑定，仍进入旧 standard 会话。
+  assert.equal((await h.send()).sessions[0],first);
+  assert.equal(h.sessions.get(first).composition.agentPreset,'standard');
+  // 旧会话空闲时 /new 只新建一个 PTC 会话，回执报告实际挂载值。
+  const created=await h.run('new');
+  assert.equal(created.kind,'success');
+  assert.match(created.text,/预设 ptc/u);
+  const fresh=(await h.send()).sessions[0];
+  assert.notEqual(fresh,first);
+  assert.equal(h.sessions.get(fresh).composition.agentPreset,'ptc');
+  assert.equal([...h.records.values()].filter(row=>row.owner===OWNER).length,2);
+  // 旧会话忙碌时拒绝手动换新，不增加记录、不改绑定。
+  h.agents.get(fresh).status='running';
+  assert.equal((await h.run('new')).kind,'error');
+  assert.equal([...h.records.values()].filter(row=>row.owner===OWNER).length,2);
+  assert.equal((await h.send()).sessions[0],fresh);
+  h.agents.get(fresh).status='idle';
+  // /resume 可接回旧 standard，保留旧 ID 与历史入口。
+  assert.equal((await h.run('resume',first)).kind,'success');
+  assert.equal((await h.send()).sessions[0],first);
+  // 没有迁移记录的用户主动修改按正常规则换新，旧绑定不保留。
+  const botB=h.bots.find(entry=>entry.id==='b');
+  const firstB=(await h.send({app:'b'})).sessions[0];
+  h.sources.get('im-connector:b').dispatch.agentPreset='ptc';
+  botB.updatedAt=21;
+  const swapped=(await h.send({app:'b'})).sessions[0];
+  assert.notEqual(swapped,firstB);
+  assert.equal(h.sessions.get(swapped).composition.agentPreset,'ptc');
+});
+
+test('Telegram 跨话题 /resume 只允许双方属同次迁移且仅预设不同的配对，目标缺失正常拒绝',async t=>{
+  const h=host();
+  const home=mkdtempSync(join(tmpdir(),'assistant-routing-topic-migration-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  h.ctx.assistantStartup={config:{dshHome:home}};
+  const write=entries=>{
+    mkdirSync(join(home,'run'),{recursive:true});
+    writeFileSync(join(home,'run','bot-preset-migration.json'),JSON.stringify({schemaVersion:1,entries}));
+  };
+  const bot=h.bots.find(entry=>entry.id==='a');
+  const target=(await h.send({chat:'dm',type:'direct'})).sessions[0];
+  const oldThread=(await h.send({chat:'dm',thread:'old'})).sessions[0];
+  assert.equal(h.sessions.get(target).composition.agentPreset,'standard');
+  assert.equal(h.sessions.get(oldThread).composition.agentPreset,'standard');
+  h.sources.get('im-connector:a').dispatch.agentPreset='ptc';
+  bot.updatedAt=11;
+  write([{botId:'a',satoriId:'telegram:a',from:'standard',to:'ptc',afterUpdatedAt:11,confirmed:true}]);
+  const current=(await h.send({chat:'dm',thread:'mig'})).sessions[0];
+  const fresh=(await h.send({chat:'dm',thread:'fresh'})).sessions[0];
+  // 目标缺失时正常拒绝，不抛出内部错误。
+  assert.equal((await h.run('topic','im-missing',{chat:'dm',thread:'mig'})).kind,'error');
+  assert.equal((await h.send({chat:'dm',thread:'mig'})).sessions[0],current);
+  // 旧 standard 与新 ptc 属同次迁移且仅预设不同，双向可接回。
+  assert.equal((await h.run('topic',target,{chat:'dm',thread:'mig'})).kind,'success');
+  assert.equal((await h.send({chat:'dm',thread:'mig'})).sessions[0],target);
+  assert.equal((await h.run('topic',fresh,{chat:'dm',thread:'old'})).kind,'success');
+  assert.equal((await h.send({chat:'dm',thread:'old'})).sessions[0],fresh);
+});
+
+test('Telegram 跨话题 /resume 拒绝仅单侧匹配迁移、目标策略不一致及未确认或已撤销记录',async t=>{
+  const h=host();
+  const home=mkdtempSync(join(tmpdir(),'assistant-routing-topic-pair-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  h.ctx.assistantStartup={config:{dshHome:home}};
+  const write=entries=>{
+    mkdirSync(join(home,'run'),{recursive:true});
+    writeFileSync(join(home,'run','bot-preset-migration.json'),JSON.stringify({schemaVersion:1,entries}));
+  };
+  const base={botId:'a',satoriId:'telegram:a',from:'standard',to:'ptc',afterUpdatedAt:11};
+  const writeValid=()=>write([{...base,confirmed:true}]);
+  const bot=h.bots.find(entry=>entry.id==='a');
+  const oldTarget=(await h.send({chat:'dm',type:'direct'})).sessions[0];
+  const oldThread=(await h.send({chat:'dm',thread:'old'})).sessions[0];
+  h.sources.get('im-connector:a').dispatch.agentPreset='ptc';
+  bot.updatedAt=11;
+  writeValid();
+  // 当前侧可证明迁移，但目标除预设外模型也不同，不属于仅预设不同的配对。
+  h.sources.get('im-connector:a').dispatch.model='other';
+  const otherTarget=(await h.send({chat:'dm',type:'direct'})).sessions[0];
+  assert.equal(h.sessions.get(otherTarget).composition.model,'other');
+  h.sources.get('im-connector:a').dispatch.model='long';
+  assert.equal((await h.run('topic',otherTarget,{chat:'dm',thread:'old'})).kind,'error');
+  assert.equal((await h.send({chat:'dm',thread:'old'})).sessions[0],oldThread);
+  // 目标侧可证明迁移，但当前是显式 standard（并非迁移后的 ptc 侧），同样拒绝。
+  h.services.agentPresets={remoteExportList:async()=>({legacyEnabled:true,legacyIds:['standard'],presets:[
+    {id:'ptc',isDefault:true},{id:'standard'}
+  ]}),presetForSession:session=>session.header.agentPreset};
+  assert.equal((await h.run('new','standard',{chat:'dm',thread:'explicit'})).kind,'success');
+  const explicit=(await h.send({chat:'dm',thread:'explicit'})).sessions[0];
+  assert.equal(h.sessions.get(explicit).composition.agentPreset,'standard');
+  assert.equal((await h.run('topic',oldTarget,{chat:'dm',thread:'explicit'})).kind,'error');
+  assert.equal((await h.send({chat:'dm',thread:'explicit'})).sessions[0],explicit);
+  // 未确认、缺少 confirmed 或已撤销的迁移记录都不适用。
+  const fresh=(await h.send({chat:'dm',thread:'mig'})).sessions[0];
+  for (const entry of [{...base,confirmed:false},{...base},{...base,confirmed:true,revertedAt:'2026-12-30T00:00:00Z'}]) {
+    write([entry]);
+    assert.equal((await h.run('topic',oldTarget,{chat:'dm',thread:'mig'})).kind,'error');
+    assert.equal((await h.send({chat:'dm',thread:'mig'})).sessions[0],fresh);
+  }
+  writeValid();
+  assert.equal((await h.run('topic',oldTarget,{chat:'dm',thread:'mig'})).kind,'success');
+});
+
+test('无参数 /new 按宿主规则解析默认和别名，检查实际挂载并报告实际值',async()=>{
+  const byDefault=host();
+  byDefault.sources.get('im-connector:a').dispatch.agentPreset=undefined;
+  mountHostPresets(byDefault,{resolve:id=>id ?? 'ptc',mount:declared=>declared ?? 'ptc'});
+  const first=await byDefault.run('new');
+  assert.equal(first.kind,'success');
+  assert.match(first.text,/预设 ptc/u);
+  const firstId=(await byDefault.send()).sessions[0];
+  assert.equal(byDefault.sessions.get(firstId).composition.agentPreset,'ptc');
+  assert.equal([...byDefault.records.values()].filter(row=>row.owner===OWNER && row.chat).length,1);
+  const alias=host();
+  alias.sources.get('im-connector:a').dispatch.agentPreset='cordis';
+  mountHostPresets(alias,{resolve:id=>id==='cordis' ? 'standard' : id,
+    mount:declared=>declared==='cordis' ? 'standard' : declared});
+  const legacy=await alias.run('new');
+  assert.equal(legacy.kind,'success');
+  assert.match(legacy.text,/预设 standard/u);
+  assert.doesNotMatch(legacy.text,/cordis/u);
+  const aliasId=(await alias.send()).sessions[0];
+  assert.equal(alias.sessions.get(aliasId).composition.agentPreset,'standard');
+  const custom=host();
+  custom.sources.get('im-connector:a').dispatch.agentPreset='cordis';
+  mountHostPresets(custom,{resolve:id=>id,mount:declared=>declared});
+  const kept=await custom.run('new');
+  assert.equal(kept.kind,'success');
+  assert.match(kept.text,/预设 cordis/u);
+});
+
+test('无参数 /new 宿主实际挂载冲突或解析失败时不新建、不替换原绑定',async()=>{
+  const h=host();
+  h.sources.get('im-connector:a').dispatch.agentPreset='ptc';
+  let actual='ptc';
+  mountHostPresets(h,{resolve:id=>id ?? 'ptc',mount:declared=>declared==='ptc' ? actual : declared});
+  const original=(await h.send()).sessions[0];
+  assert.equal(h.sessions.get(original).composition.agentPreset,'ptc');
+  actual='standard';
+  const rejected=await h.run('new');
+  assert.equal(rejected.kind,'error');
+  assert.match(rejected.text,/与宿主实际挂载不符/u);
+  assert.match(rejected.text,/原绑定保留/u);
+  assert.equal((await h.send()).sessions[0],original);
+  assert.equal(h.sessions.get(original).composition.agentPreset,'ptc');
+  assert.equal([...h.records.values()].filter(row=>row.owner===OWNER && row.chat).length,1);
+  const entry=host();
+  entry.sources.get('im-connector:a').dispatch.agentPreset='ptc';
+  mountHostPresets(entry,{resolve:id=>id ?? 'ptc',mount:()=> 'standard'});
+  assert.equal(await entry.run('new'),undefined);
+  assert.match(entry.replies.at(-1)[0],/预设与实际挂载不符或不可用/u);
+  assert.equal([...entry.records.values()].filter(row=>row.owner===OWNER && row.chat).length,0);
+  const missing=host();
+  mountHostPresets(missing,{resolve:()=>undefined,mount:()=> 'ptc'});
+  assert.equal(await missing.run('new'),undefined);
+  assert.match(missing.replies.at(-1)[0],/预设与实际挂载不符或不可用/u);
+  assert.equal([...missing.records.values()].filter(row=>row.owner===OWNER && row.chat).length,0);
+});
+
+test('新入口 /new 只建立一个会话并校验显式预设',async()=>{
+  const h=host();
+  h.services.agentPresets={remoteExportList:async()=>({legacyEnabled:true,legacyIds:['standard'],presets:[
+    {id:'ptc',isDefault:true},{id:'standard'}
+  ]}),presetForSession:session=>session.header.agentPreset};
+  const result=await h.run('new','ptc');
+  assert.equal(result.kind,'success');
+  assert.equal([...h.records.values()].filter(row=>row.owner===OWNER).length,1);
+  const id=[...h.records.values()][0].sessionId;
+  assert.equal(h.sessions.get(id).composition.agentPreset,'ptc');
 });
 
 test('/permission 查询和已准入可写入口切换交给同话题宿主命令，只读入口不可写且不投递模型',async()=>{
@@ -693,7 +920,7 @@ test('Telegram 首次 /start 走原生帮助；未结算终稿只挡闲置自动
 });
 
 test('真实入口校验：新建和闲置换新保留话题身份，正式绑定后才唤醒回投',async()=>{
-  const h=host({},true);
+  const h=host({sessionIdleTimeoutMs:21600000},true);
   h.services.im=h.ctx.im;
   const bound=[];
   h.ctx.emit=(name,id)=>{

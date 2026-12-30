@@ -6,6 +6,7 @@ import { connectorSnapshot } from './connector-health.js';
 import { connectorLabel } from '@junjiangao/assistant-runtime/state-files';
 import { usageText } from './commands-usage.js';
 import { publicCommandName, registryCommandName } from './command-names.js';
+import { presetOptions } from './preset-options.js';
 
 export { effectiveDisplay, inputMode, notifyDefault } from './commands-settings.js';
 export { renderTurn, usageFooter } from './commands-usage.js';
@@ -211,50 +212,72 @@ function presetWarning(preset) {
   return preset === 'chat' || preset === 'minimal' ? '\n此预设可能跳过 SOUL/SYSTEM、角色人格和自动记忆。' : '';
 }
 
+/** @param {{reason?:string|null,options?:Array<{id:string}>}} info */
+function presetUnavailable(info) {
+  switch (info.reason) {
+    case 'no-service': return '当前组合没有预设服务。';
+    case 'unexported': return '无法确认宿主可选的预设，当前仅查询，不切换。';
+    case 'unavailable': return '无法读取宿主预设清单，当前仅查询，不切换。';
+    case 'legacy-off': return '传统模式未开启，无法切换预设。';
+    case 'single': return '当前只有一个可用预设，无法切换。';
+    default: return '当前不能切换预设。';
+  }
+}
+
 /** @param {any} ctx @param {any} agent @param {any} record @param {any} message @param {string} raw */
 async function presetCommand(ctx,agent,record,message,raw) {
   const presets = ctx.get('agentPresets');
   if (!presets) return '当前组合没有预设服务。';
-  const before = presets.presetForSession(agent.session);
+  const before = typeof presets.presetForSession === 'function' ? presets.presetForSession(agent.session) : null;
+  const currentLine = '当前会话预设 · ' + (before ?? '未选择');
+  const info = await presetOptions(ctx);
   if (!raw) {
-    const rows = await presets.list();
+    if (!info.available) {
+      return blocks([
+        section('会话预设',[currentLine]),
+        presetUnavailable(info),
+        info.options?.length ? section('可选预设',info.options.map(/** @type {any} */ option =>
+          option.id + (option.isDefault ? '（默认）' : '') + (option.name && option.name !== option.id ? ' · ' + option.name : ''))) : ''
+      ].filter(Boolean));
+    }
     return blocks([
-      section('会话预设',['当前预设 · ' + (before ?? '未选择')]),
-      presetWarning(before).trim(),
-      section('可用预设',rows.map((/** @type {any} */ row) => row.id + (row.isDefault ? '（默认）' : '') + (row.name ? ' · ' + row.name : ''))),
+      section('会话预设',[currentLine, ...(presetWarning(before).trim() ? [presetWarning(before).trim()] : [])]),
+      section('可选预设',info.options.map(/** @type {any} */ option =>
+        option.id + (option.isDefault ? '（默认）' : '') + (option.name && option.name !== option.id ? ' · ' + option.name : ''))),
       '用法：首轮前发送 /preset <id> 切换'
     ]);
   }
-  if (/\s/u.test(raw)) return '用法：/preset [id]。';
-  const role = ctx.get('assistantRoles')?.routing.roles.get(record.meta?.roleId);
-  if (role?.presetLocked && role.preset !== raw) return '当前角色已固定预设 ' + role.preset + '。';
-  if (busy(agent)) return '请先等待会话空闲。';
+  if (/\s/u.test(raw)) return blocks([section('会话预设',[currentLine]),'用法：/preset [id]。']);
+  if (!info.available) return blocks([section('会话预设',[currentLine]),presetUnavailable(info)]);
+  if (!info.options.some(option => option.id === raw))
+    return blocks([section('会话预设',[currentLine]),'预设当前不可用或未开启，不能切换。请用 /preset 查看可选模式。']);
+  if (raw === before) return blocks([section('会话预设',[currentLine]),'当前已是该预设，未重复切换。']);
+  if (busy(agent)) return blocks([section('会话预设',[currentLine]),'请先等待会话空闲。']);
   try {
     const selected = await presets.select(agent,raw);
     await createSessionModel(ctx).flush(agent);
     const actual = presets.presetForSession(agent.session);
-    if (!actual || actual !== selected) return '预设切换未获宿主确认，请用 /whoami 核对。';
-    // rc.1 hosting.openNow mounts composition.agentPreset on cold resume.
-    // Keep that native record in sync without replacing bindings or metadata
-    // captured before the asynchronous switch.
+    if (!actual || actual !== selected) return blocks([section('会话预设',[currentLine]),'预设切换未获宿主确认，请用 /whoami 核对。']);
+    // 原生 hosting.openNow 冷恢复时挂载 composition.agentPreset；仅同步当前会话记录。
     const id = agent.session.id;
     const live = ctx.im.sessions.get(id);
     const service = ctx.get('assistantNativeIm');
     if (!live || live.key !== record.key || live.generation !== record.generation ||
         service.commandTrigger(id)?.key !== message.key || !service.matches(live,message)) {
-      return '预设已写入原会话，但入口已变化，未更新恢复配置。';
+      return blocks([section('会话预设',[currentLine]),'预设已写入原会话，但入口已变化，未更新恢复配置。']);
     }
     if (live.composition.agentPreset !== actual) {
       const updated = await ctx.im.sessions.ensure({...live,composition:{...live.composition,agentPreset:actual}});
       if (updated.sessionId !== id || updated.composition.agentPreset !== actual ||
-          presets.presetForSession(agent.session) !== actual) return '预设恢复配置未获确认，请用 /whoami 核对。';
+          presets.presetForSession(agent.session) !== actual)
+        return blocks([section('会话预设',[currentLine]),'预设恢复配置未获确认，请用 /whoami 核对。']);
     }
     return '当前会话预设 · ' + actual + presetWarning(actual);
   } catch (error) {
     switch (/** @type {any} */ (error)?.code) {
-      case 'agent-preset/locked': return '此会话已开始过回合，请先 /new，再在首轮前切换预设。';
-      case 'agent-preset/not-found': return '预设不存在，请用 /preset 查看可用预设。';
-      case 'agent-preset/invalid': return '宿主拒绝了无效的预设组合。';
+      case 'agent-preset/locked': return blocks([section('会话预设',[currentLine]),'此会话已开始过回合，请先 /new，再在首轮前切换预设。']);
+      case 'agent-preset/not-found': return blocks([section('会话预设',[currentLine]),'预设当前不可用，请用 /preset 查看可选模式。']);
+      case 'agent-preset/invalid': return blocks([section('会话预设',[currentLine]),'宿主拒绝了无效的预设组合。']);
       default: throw error;
     }
   }

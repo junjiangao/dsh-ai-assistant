@@ -53,10 +53,19 @@ test('通过已构建的 DSH 组合 core / full 的最终 Profile 行', {skip:!s
     }
     assert.equal(get('auxiliary-model-session-title').config.model,'primary');
     assert.equal(get('tool-session-control').disabled,true);
-    const plugins=get('preset-standard').config.plugins;
+    const plugins=get('preset-ptc').config.plugins;
+    assert.equal(get('preset-ptc').config.id,'ptc');
     assert.equal(plugins.some(p=>p.id==='progress-updates'),true);
-    assert.equal(plugins.some(p=>['workflow','tool-workflow','persona'].includes(p.id)),false);
-    assert.equal(plugins.find(p=>p.id==='tool-plugin-manager').disabled,true);
+    assert.equal(plugins.filter(p=>p.id==='persona').length,1);
+    assert.equal(plugins.some(p=>['workflow','tool-workflow'].includes(p.id)),false);
+    assert.equal(plugins.find(p=>p.id==='tool-plugin-manager').disabled.__jsExpr,"!ctx.get('profileContext')");
+    assert.equal(plugins.find(p=>p.id==='tool-plugin-market').disabled.__jsExpr,"!ctx.get('profileContext')");
+    assert.equal(plugins.find(p=>p.id==='tool-ask-user').config.mode,'timed');
+    assert.equal(plugins.find(p=>p.id==='tool-ask-user').config.timeout,60);
+    assert.equal(plugins.find(p=>p.id==='tool-cua').config.exposedTool,'cua');
+    assert.equal(plugins.some(p=>p.id==='tool-registry-ptc'),true);
+    assert.equal(plugins.some(p=>p.id==='tool-cordis'),true);
+    assert.equal(get('preset-standard').config.id,'standard');
     for(const id of ['assistant-tasks','assistant-stt','channel-telegram','channel-discord','channel-wecom']){
       assert.deepEqual(get(id).disabled,flavor==='core'?true:get('assistant-native-im').disabled);
     }

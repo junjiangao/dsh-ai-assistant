@@ -14,16 +14,16 @@
 
 ## 场景对照
 
-验收以 [重构前的设计](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/upstream-alignment.md#L27-L40) 和 [原工作流](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/README.md#L119-L175) 为准。当前代码基线为 DSH `0.4.0-rc.1`（`a27af8b2726eccfcbdbffc1c79b5100248bb81bc`，含 Thread-as-Chat 话题模型适配）。只按明确决定取消 Assistant 自有设备配对及权限层；会话、工具权限、审批、调度、发布和原生存储仍由 DSH 管理。
+验收以 [重构前的设计](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/docs/design/upstream-alignment.md#L27-L40) 和 [原工作流](https://github.com/junjiangao/dsh-ai-assistant/blob/73c334bdb18c5f09e157be083b0d9d4a0afe5d8a/README.md#L119-L175) 为准。当前代码基线为 DSH `0.4.1-alpha.1`（`c66d0951286d8351e85186dc50d660ae2703ba4c`，含 Thread-as-Chat 话题模型与 PTC/legacy 模式适配）。只按明确决定取消 Assistant 自有设备配对及权限层；会话、工具权限、审批、调度、发布和原生存储仍由 DSH 管理。
 
 | 原场景 | 复用和补足的边界 |
 | --- | --- |
-| 从日常 IM 安排工作、保持项目/话题上下文、从 Web 接续 | DSH IM 准入、持久化和 `ImSessions`；补充按机器人、发送者、聊天、话题、角色及工作区选择。离线回归覆盖同机器人不同聊天、同一聊天不同话题、排队、插话和缓存丢失后回原地址。官方宿主只能接回已经原生托管的会话。 |
+| 从日常 IM 安排工作、保持项目/话题上下文、从 Web 接续 | DSH IM 准入、持久化和 `ImSessions`；补充按机器人、发送者、聊天、话题、角色及工作区选择。离线回归覆盖同机器人不同聊天、同一聊天不同话题、排队、插话和缓存丢失后回原地址。官方宿主只能接回已经原生托管的会话。升级后默认复用有效会话（`sessionIdleTimeoutMs` 默认 0），`/new` 按入口当前配置且不继承旧挂载；机器人 standard→ptc 仅凭一次性迁移记录保留旧绑定，普通用户配置修改仍按正常规则换新，迁移与程序回滚分离。 |
 | 聊天内查状态、改模型档位、排队、转向、重试与通知 | DSH 命令授权和事件；对原生不覆盖的入口注册最小命令。Web 使用 DSH 原生所有者认证更新现有入口的展示和输入选项。模型、预设与计划调用宿主原生能力；Telegram 恢复模型、推理档和接回会话的选择卡，以及 Web 私聊话题与角色绑定。IM 发起目标的后续轮只在确认本次目标版本及实际入账后回传。 |
-| 只由原入口回答提问和审批 | DSH waterfall 仍决定并记录结果；扩展提供原路展示、明确选项与跳过，不新建审批规则。迟到的定时问题仍由 DSH 核验待答记录。 |
+| 只由原入口回答提问和审批 | DSH waterfall 仍决定并记录结果；扩展提供原路展示、明确选项与跳过，不新建审批规则。受管 PTC 使用 timed/60 秒；普通问题转入 continued 后原入口按钮与 `/answer` 共用宿主提交路径且只接受一次，失效时反馈；审批卡声明覆盖本次请求涉及的全部调用，不接受迟答，普通问题定时不影响审批。 |
 | Telegram 草稿、原话题回复和消息菜单；企微多方式接入与群协作 | DSH Connector 负责机器人生命周期；平台层补协议、展示和回执。企微轮询认领依赖真实原始消息 ID 在各成员间一致，不能用请求 ID 代替。 |
 | 交付、产物和送达分别结算 | DSH 原生发布回执；扩展只跟踪自己拥有的终稿或任务分段。可续发未尝试或明确失败的分段，部分或未知须先核对，任务不重跑。本轮 DSH 已声明的工作区文件经宿主受限读取，再由 DSH 发回原 IM；不会从回复正文猜文件路径。 |
-| 后台和定时结果回原入口 | DSH 调度和子代理；保留原发起绑定，只在身份及原生授权仍可证明时投递，绝不向近期聊天兜底。 |
+| 后台和定时结果回原入口 | DSH 调度和子代理；保留原发起绑定，只在身份及原生授权仍可证明时投递，绝不向近期聊天兜底。PTC 嵌套调用通过原生 `tools/result` 结构化结果（缺失时由 `tool/ptc-dispatch-*` 补足尝试与来源）确认创建来源和发布状态；仅未主动发送的成功结果自动回传，部分/未知不重放。 |
 | 原附件参与工作、自动转写、作用域内检索 | 语音采用 DSH `speechToText`，入站自动转写需启用；历史和记忆按真实来源和会话范围处理，不导出其他聊天。 |
 | 聊天升级与连接连续性 | DSH 原生管理员授权下可通过 `/upgrade` + `/upgrade confirm` 执行 `stable`/`dev` 通道的同基座与跨基座维护并报告原入口（含群话题）；`local` 通道限本机；维护会短暂断线。**当前无原生 IM 无损交接。** |
 
@@ -44,7 +44,7 @@
 ## 验收证据与限制
 
 - 源码、固定 Profile 装配、离线回归不等于真实平台或部署验收；不运行热重载实机联调。
-- [DSH IM 的已知限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/experimental/im/README.zh.md#known-limitations-and-deferred-work)明确同一 IM 存储单进程独占，同进程适配器停止后无法保持连接。没有跨进程排空、栅栏和持久回执的原生支持时，不恢复旧网关，也不把正常重连当成无损交接。
+- [DSH IM 的已知限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/packages/experimental/im/README.zh.md#known-limitations-and-deferred-work)明确同一 IM 存储单进程独占，同进程适配器停止后无法保持连接。没有跨进程排空、栅栏和持久回执的原生支持时，不恢复旧网关，也不把正常重连当成无损交接。
 - DSH 一次 `im_send_file` 只发送一个文件。Telegram 只能合并同一个原生发布中的同类相册，不合并独立的工具调用。
 - Telegram 和 Discord 的可再解析媒体引用绑定到机器人身份和凭据；企微机器人临时媒体在 DSH 已导入前仍受原连接及素材有效期限制。
 - 平台只在 DSH 产生真实回执后报告已确认。不要把预览、审批卡或平台请求 ID 当成最终送达。

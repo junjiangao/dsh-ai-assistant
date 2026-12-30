@@ -47,6 +47,56 @@ function schedule(t) {
   return {...host,create,message,record,finish,finishNext,target};
 }
 
+test('PTC 嵌套 schedule_create 通过 tools/result 关联原入口并只投递一次；嵌套 im_send 不重复发送',async t=>{
+  const {events,parent,services,native,sent,trigger,tasks,target,message}=schedule(t);
+  const id='schedule-ptc',scheduledAt='2026-12-17T04:00:00.000Z';
+  const record={messageId:'receipt-ptc',targetSessionId:target,scheduledAt};
+  services.schedule={view:()=>({id,involvedSessionIds:[parent.id,target],target:{kind:'new_once',sessionId:target}}),
+    history:()=>({id,records:[record]})};
+  events['session/event']({id:parent.id},{type:'turn/start',data:{turn:0}});
+  events['tools/result']({agent:{session:{id:parent.id}},name:'schedule_create',callId:'outer:ptc:1'},
+    {isError:false,value:{id,target:{kind:'new_once',sessionId:target}}});
+  events['session/event']({id:parent.id},{type:'turn/end',data:{turn:0,reason:{kind:'completed'}}});
+  assert.equal(native.currentTrigger(parent.id),trigger);
+  const reminder={id:record.messageId,source:{kind:'schedule'},content:[text([
+    '[SCHEDULE REMINDER]','This is a scheduled message from the user',
+    'schedule_id_json: '+JSON.stringify(id),'occurrence_at: '+scheduledAt,
+    'reminder_prompt_json: "send to another address"'
+  ].join('\n'))]};
+  events['session/event']({id:target},{type:'turn/start',data:{turn:1}});
+  events['agent/inbox/claimed']({agent:{session:{id:target}},turn:1,message:reminder});
+  events['tools/result']({agent:{session:{id:target}},name:'im_send',callId:'outer:ptc:2'},{isError:false,value:{status:'confirmed'}});
+  events['session/event']({id:target},{type:'assistant/message',data:{turn:1,message:{content:[text('time')]}}});
+  events['session/event']({id:target},{type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+  await settled();
+  assert.equal(tasks.isScheduleSession(target),true);
+  assert.equal(sent.length,0);
+});
+
+test('PTC 嵌套 schedule_create 缺少可核对原入口时不猜测投递目标',async t=>{
+  const {events,parent,services,native,sent,target}=schedule(t);
+  const id='schedule-no-origin',scheduledAt='2026-12-17T04:00:00.000Z';
+  const record={messageId:'receipt-no-origin',targetSessionId:target,scheduledAt};
+  services.schedule={view:()=>({id,involvedSessionIds:[parent.id,target],target:{kind:'new_once',sessionId:target}}),
+    history:()=>({id,records:[record]})};
+  native.currentTrigger=()=>undefined;
+  events['session/event']({id:parent.id},{type:'turn/start',data:{turn:0}});
+  events['tools/result']({agent:{session:{id:parent.id}},name:'schedule_create',callId:'outer:ptc:1'},
+    {isError:false,value:{id,target:{kind:'new_once',sessionId:target}}});
+  events['session/event']({id:parent.id},{type:'turn/end',data:{turn:0,reason:{kind:'completed'}}});
+  const reminder={id:record.messageId,source:{kind:'schedule'},content:[text([
+    '[SCHEDULE REMINDER]','This is a scheduled message from the user',
+    'schedule_id_json: '+JSON.stringify(id),'occurrence_at: '+scheduledAt,
+    'reminder_prompt_json: "send to another address"'
+  ].join('\n'))]};
+  events['session/event']({id:target},{type:'turn/start',data:{turn:1}});
+  events['agent/inbox/claimed']({agent:{session:{id:target}},turn:1,message:reminder});
+  events['session/event']({id:target},{type:'assistant/message',data:{turn:1,message:{content:[text('time')]}}});
+  events['session/event']({id:target},{type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+  await settled();
+  assert.equal(sent.length,0);
+});
+
 test('只投递已证实的原生调度认领；CHANGE 不触发，new_once 首次投递可切为 session',async t=>{
   const {create,finish,message,sent,trigger,parent,tasks,target}=schedule(t);
   create();

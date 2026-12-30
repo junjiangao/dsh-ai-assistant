@@ -5,10 +5,10 @@ import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-run
 
 /** @typedef {{id:string,question:string,detail?:string,options?:{label:string,description?:string}[],multiSelect?:boolean,intent?:{kind:string,reject?:string}}} Question */
 /** @typedef {{selected:string[],id:string,custom?:string}} Answer */
-/** @typedef {{agent?:any,questions?:Question[],toolName?:string,reason?:string,displayReason?:{en?:string,zh?:string},signal?:AbortSignal,wait?:{callId:string,timed?:boolean}}} Request */
+/** @typedef {{agent?:any,questions?:Question[],toolName?:string,callId?:string,reason?:string,displayReason?:{en?:string,zh?:string},signal?:AbortSignal,wait?:{callId:string,timed?:boolean}}} Request */
 /** @typedef {{id:string,origin:any,sessionId:string,questions?:Question[],announcedSeq?:number}} Route */
 /** @typedef {Route & {settle:(value:any)=>void,announced:boolean,card?:string}} Pending */
-/** @typedef {Route & {questions:Question[],callId:string,expires:number}} Continued */
+/** @typedef {Route & {questions:Question[],callId:string,expires:number,card?:string}} Continued */
 const HANDLED = { kind:'handled', by:'assistant-im-interactions' };
 
 /** A presentation/answerer for the existing DSH waterfalls; policy, audit and tool execution remain in DSH.
@@ -53,10 +53,12 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     const timedCall = req.wait?.timed && !req.questions?.some(q => q.intent) ? req.wait.callId : undefined;
     if (req.wait?.timed && (!file || !timedCall)) return next();
     const id = randomBytes(6).toString('hex');
+    const approvalCall = typeof req.callId === 'string' && req.callId ? '，首次调用 ID：' + req.callId : '';
     const prompt = approval ? [
       'DSH 审批：' + (req.toolName ?? ''),
       req.displayReason?.zh ?? req.displayReason?.en ?? req.reason ?? '',
-      '/answer ' + id + ' 1 仅批准这一次；/skip ' + id + ' 拒绝。'
+      '批准本次请求涉及的全部调用（首个工具 ' + (req.toolName ?? '未提供') + approvalCall + '）。',
+      '/answer ' + id + ' 1 批准全部；/skip ' + id + ' 拒绝。'
     ].filter(Boolean).join('\n') : renderQuestions(id, req.questions ?? []);
     if (!prompt || Array.from(prompt).length > 3200) return next();
     return publishAndWait({id, origin, sessionId, ...(approval ? {} : {questions:req.questions}), prompt, signal:req.signal, next, timedCall});
@@ -104,7 +106,9 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
             // Store just the origin + answer schema; DSH owns the actual question/late-answer projection.
             const schema = questions.map(q => ({id:q.id,question:'',multiSelect:!!q.multiSelect,
               options:q.options?.map(o => ({label:o.label}))}));
+            const card = typeof reply.message?.key === 'string' ? reply.message.key : undefined;
             continued.set(id,{id,sessionId,origin:route,questions:schema,callId:timedCall,announcedSeq:entry.announcedSeq,
+              ...(card === undefined ? {} : {card}),
               expires:Date.now()+7*86_400_000});
             try { save(); }
             catch { continued.delete(id); ctx.logger.warn('无法持久化 IM 迟到提问路由。'); }
@@ -156,27 +160,97 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
     if (disposed || continued.get(row.id)!==row || row.expires<=Date.now()) return false;
     try {
       const session=ctx.get('sessions')?.get(row.sessionId);
-      const active=session && ctx.get('sessionProjections')?.getProjections(session,['userQuestions'])?.values?.userQuestions?.questions?.active;
-      // Without a projection, userQuestions.answer still makes the final decision.
-      return !Array.isArray(active) || active.some(item=>item.callId===row.callId && item.state==='continued');
+      const view=session && ctx.get('sessionProjections')?.getProjections(session,['userQuestions'])?.values?.userQuestions;
+      // Projection 未加载/不可查证时保留路由，由宿主 answer 最终裁决；
+      // 已加载且活动问题为空或 callId 已结算时明确视为失效。
+      if (!view || !Array.isArray(view.active)) return true;
+      return view.active.some((/** @type {any} */ item)=>item.callId===row.callId &&
+        (item.state==='continued' || item.state==='open'));
     } catch { return true; }
   }
 
-  ctx.on('im/button', (/** @type {any} */ event) => {
+  /** @param {Pending|Continued} p @param {any} value @param {()=>boolean} allowed */
+  async function complete(p,value,allowed) {
+    if (!allowed()) return false;
+    if ('settle' in p) {
+      if (!pending.delete(p.id)) return false;
+      p.settle(value);
+      forget(p.id);
+      return true;
+    }
+    const service = ctx.get('userQuestions');
+    if (!service || !mayContinue(p)) return false;
+    try {
+      const agent = await ctx.im.sessions.agent(p.sessionId);
+      if (!allowed() || !mayContinue(p)) return false;
+      const submit=()=>service.answer(agent,p.callId,value);
+      if (!(answerLate ? answerLate(agent,p,submit) : submit())) return false;
+      forget(p.id);
+      return true;
+    } catch (error) {
+      if (/** @type {{code?:string}} */ (error)?.code === 'REPLY_QUEUED') { forget(p.id); return true; }
+      return false;
+    }
+  }
+
+  /** @param {any} event @param {Continued} row @param {string} text */
+  async function buttonNotice(event, row, text) {
+    if (typeof event.reply === 'function') {
+      try { await event.reply(text); return; } catch {}
+    }
+    try { await ctx.im.send(row.origin.chat.key, text, {session:row.sessionId}); } catch {}
+  }
+
+  ctx.on('im/button', async (/** @type {any} */ event) => {
     const match = /^assistant-answer:([a-f0-9]{12}):(skip|[1-6])$/u.exec(event.id ?? '');
     if (!match) return;
     const [,id,choice]=match;
     const p=pending.get(id);
-    if (!p?.announced || !p.card || event.session!==p.sessionId || event.message?.key!==p.card ||
-        event.chat?.source!==p.origin.chat.source || !sameOrigin({
-          chat:event.chat, sender:event.user
-        },p.origin) || !canNotify(p.sessionId,p.origin)) return;
-    const value=choice==='skip' ? skipAnswer(p) :
-      p.questions===undefined ? (choice==='1' ? 'allowed-once' : undefined) : parseAnswers(p.questions,choice);
-    if (value!==undefined && pending.delete(id)) {
-      p.settle(value);
-      forget(id);
+    if (p) {
+      if (!p.announced || !p.card || event.session!==p.sessionId || event.message?.key!==p.card ||
+          event.chat?.source!==p.origin.chat.source || !sameOrigin({
+            chat:event.chat, sender:event.user
+          },p.origin) || !canNotify(p.sessionId,p.origin)) return;
+      const value=choice==='skip' ? skipAnswer(p) :
+        p.questions===undefined ? (choice==='1' ? 'allowed-once' : undefined) : parseAnswers(p.questions,choice);
+      if (value!==undefined && pending.delete(id)) {
+        p.settle(value);
+        forget(id);
+      }
+      return;
     }
+    const row = continued.get(id);
+    if (!row) {
+      if (typeof event.reply === 'function') {
+        try { await event.reply('该提问已失效、已结算或被取消，不能再回答；如仍需处理请回到原会话重新提问。'); } catch {}
+      }
+      return;
+    }
+    if (!event.chat || event.chat.source !== row.origin.chat.source ||
+        !sameOrigin({chat:event.chat,sender:event.user},row.origin) ||
+        !canNotify(row.sessionId,row.origin)) return;
+    // 旧路由无卡片键、上游按钮事件缺少 message/session，或卡片不匹配时，
+    // 无法核对原卡片归属，不接受按钮，仅提示回原入口使用命令。
+    if (event.session !== row.sessionId || !event.message || !event.message.key ||
+        !row.card || event.message.key !== row.card) {
+      await buttonNotice(event,row,'无法核对原询问卡片，请使用原入口命令 /answer '+id+' 回答，或 /skip '+id+' 跳过。');
+      return;
+    }
+    if (!mayContinue(row)) {
+      forget(id);
+      await buttonNotice(event,row,'该提问已失效、已结算或被取消，不能再回答；如仍需处理请回到原会话重新提问。');
+      return;
+    }
+    const value = choice==='skip' ? skipAnswer(row) : parseAnswers(row.questions,choice);
+    if (value === undefined) {
+      await buttonNotice(event,row,'答案与原选项不符，请使用原入口命令按提问格式回答。');
+      return;
+    }
+    const check = () => !disposed && event.chat?.source === row.origin.chat.source &&
+      sameOrigin({chat:event.chat,sender:event.user},row.origin) && canNotify(row.sessionId,row.origin);
+    if (await complete(row,value,check)) return;
+    if (!mayContinue(row)) forget(id);
+    await buttonNotice(event,row,'该提问已失效或原会话当前未接受此答复，请回到原会话核对或重新提问。');
   }, {global:true});
 
   ctx.on('im/message', async (/** @type {any} */ event, /** @type {()=>any} */ next) => {
@@ -212,38 +286,14 @@ export function installImInteractions(ctx, currentTrigger, canNotify, answerLate
       }
       let count = 0;
       for (const p of targets) {
-        if (await complete(p,skipAnswer(p))) count++;
+        if (await complete(p,skipAnswer(p),()=>allowed(p))) count++;
       }
       return reply('已跳过或拒绝 ' + count + ' 项。未结算项目可回原会话核对。');
     }
     const p = targets[0];
     const result = p.questions === undefined ? (data === '1' ? 'allowed-once' : undefined) : parseAnswers(p.questions,data);
     if (result === undefined) return reply('答案与原选项不符。请按提问中的格式填写，审批不能用自由文字批准。');
-    return reply(await complete(p,result) ? '已交给原会话处理。' : '原会话当前未接受此答复；请先核对提问状态。');
-
-    /** @param {Pending|Continued} p @param {any} value */
-    async function complete(p,value) {
-      if (!allowed(p)) return false;
-      if ('settle' in p) {
-        if (!pending.delete(p.id)) return false;
-        p.settle(value);
-        forget(p.id);
-        return true;
-      }
-      const service = ctx.get('userQuestions');
-      if (!service || !mayContinue(p)) return false;
-      try {
-        const agent = await ctx.im.sessions.agent(p.sessionId);
-        if (!allowed(p) || !mayContinue(p)) return false;
-        const submit=()=>service.answer(agent,p.callId,value);
-        if (!(answerLate ? answerLate(agent,p,submit) : submit())) return false;
-        forget(p.id);
-        return true;
-      } catch (error) {
-        if (/** @type {{code?:string}} */ (error)?.code === 'REPLY_QUEUED') { forget(p.id); return true; }
-        return false;
-      }
-    }
+    return reply(await complete(p,result,()=>allowed(p)) ? '已交给原会话处理。' : '原会话当前未接受此答复；请先核对提问状态。');
   }, {global:true, prepend:true});
 
   /** Keep the original routed session until its live request or actually

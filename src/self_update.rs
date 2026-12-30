@@ -810,4 +810,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn cli_version_023_to_024_triggers_update_and_skips_same_version() {
+        // 同版跳过：0.2.3 面对 0.2.3 在 release/git/local 均返回 none。
+        assert_eq!(update_method("release", Some("v0.2.3"), "0.2.3"), "none");
+        assert_eq!(update_method("git", Some("0.2.3"), "0.2.3"), "none");
+        assert_eq!(update_method("local", Some("0.2.3"), "0.2.3"), "none");
+
+        // 升至 0.2.4 后，三种通道均触发自更新重入。
+        assert_eq!(update_method("release", Some("v0.2.4"), "0.2.3"), "release");
+        assert_eq!(update_method("git", Some("0.2.4"), "0.2.3"), "source");
+        assert_eq!(update_method("local", Some("0.2.4"), "0.2.3"), "source");
+
+        // 升级完成后（0.2.4 面对 0.2.4）不再重复更新。
+        assert_eq!(update_method("release", Some("v0.2.4"), "0.2.4"), "none");
+        assert_eq!(update_method("git", Some("0.2.4"), "0.2.4"), "none");
+        assert_eq!(update_method("local", Some("0.2.4"), "0.2.4"), "none");
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("dsh-self-update-reenter-{}-{stamp}", std::process::id()));
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let src_dir = root.join("src");
+        let asset_path = root.join("dsh-assistant-linux-asset");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(bin_dir.join("dsh-assistant"), "old-0.2.3").unwrap();
+        fs::write(
+            src_dir.join("Cargo.toml"),
+            "[package]\nname = \"dsh-assistant\"\nversion = \"0.2.3\"\n",
+        )
+        .unwrap();
+
+        // 同版调用不写二进制、不取锁。
+        let updated = maybe_update_cli_into_dir(
+            &home, &bin_dir, "0.2.3", "local", &src_dir, None, None,
+        )
+        .unwrap();
+        assert!(!updated);
+        assert_eq!(fs::read_to_string(bin_dir.join("dsh-assistant")).unwrap(), "old-0.2.3");
+
+        // file:// 本地隔离制品通过 --version 校验后原子替换为新二进制。
+        fs::write(&asset_path, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"dsh-assistant 0.2.4\"; exit 0; fi\nexit 0\n").unwrap();
+        fs::set_permissions(&asset_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let asset_url = format!("file://{}", asset_path.display());
+        install_release_asset(&home, &bin_dir, &asset_url).unwrap();
+        let out = Command::new(bin_dir.join("dsh-assistant"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "dsh-assistant 0.2.4");
+
+        // 坏产物校验失败时保留现有 0.2.4 二进制不被覆盖。
+        let bad_asset = root.join("bad-asset");
+        fs::write(&bad_asset, "#!/bin/sh\necho wrong-binary\n").unwrap();
+        fs::set_permissions(&bad_asset, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(install_release_asset(&home, &bin_dir, &format!("file://{}", bad_asset.display())).is_err());
+        let out_after = Command::new(bin_dir.join("dsh-assistant"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out_after.stdout).trim(), "dsh-assistant 0.2.4");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

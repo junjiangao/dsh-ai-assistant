@@ -9,6 +9,8 @@ import { canonicalWorkspacePath } from '@junjiangao/assistant-runtime/workspace'
 import { ImError } from '@deepseek-ai/dsh-im';
 import { installPickers } from './pickers.js';
 import { registryCommandName } from './command-names.js';
+import { presetAvailableForNew } from './preset-options.js';
+import { migratedPresetPair, migratedStandardToPtc } from './preset-migration.js';
 
 export const OWNER = 'assistant-native-im';
 // RC1 tools.ts:112–209,344–363: an omitted binding.thread means *any*
@@ -131,7 +133,7 @@ function voiceDelivery(ctx,trigger,original,annotated,mode) {
 /** DSH serializes im/message within each chat. Only routing preferences and role snapshots
  * live in the hosted record's meta; all IDs, inbox deliveries, retries and agents belong to DSH.
  * @param {any} ctx @param {{sessionIdleTimeoutMs?:number,inputMode?:(ctx:any,message:any)=>string|undefined,groupDecision?:(event:any)=>boolean|undefined|Promise<boolean|undefined>,hasPending?:(id:string)=>boolean,hasUnsettled?:(id:string)=>boolean}} [options] */
-export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode, hasPending,hasUnsettled, groupDecision} = {}) {
+export function installRouting(ctx, {sessionIdleTimeoutMs = 0, inputMode, hasPending,hasUnsettled, groupDecision} = {}) {
   if (!Number.isSafeInteger(sessionIdleTimeoutMs) || sessionIdleTimeoutMs < 0) throw new TypeError('sessionIdleTimeoutMs 必须是非负整数');
   const sessions = ctx.im.sessions;
   // 首次 ensure 仅建立准备中的记录。正式绑定后再唤醒延迟通知。
@@ -233,6 +235,19 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     return mounted ?? (await readSessionMetadata(ctx,row.sessionId)).agentPreset ?? row.composition.agentPreset;
   }
 
+  /** Resolve a new session's declared preset through the host's default and alias rules.
+   * @param {string|undefined} declared */
+  async function expectedNewPreset(declared) {
+    const presets = ctx.get('agentPresets');
+    if (typeof presets?.resolve !== 'function') return declared;
+    let resolved;
+    try { resolved = await presets.resolve(declared); }
+    catch { throw Object.assign(new Error('宿主无法解析要新建的预设。'),{code:'preset/unavailable'}); }
+    if (!resolved || typeof resolved.id !== 'string' || resolved.broken !== undefined)
+      throw Object.assign(new Error('宿主无法解析要新建的预设。'),{code:'preset/unavailable'});
+    return resolved.id;
+  }
+
   /** A key denotes an individual resumable session. Do not reset away the previous
    * generation: /resume and outstanding task notifications must still address it.
    * @param {any} message @param {{selection?:string|null,fresh?:boolean,preset?:string}} [request] */
@@ -253,16 +268,25 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const restrict = restrictReaders(message,dispatch.restrict);
     const current = records.find(row => row.meta.roleId === roleId);
     const changing = request.selection !== undefined || previous?.sessionId !== current?.sessionId;
+    const commandNew = !request.fresh && request.selection === undefined && !!message.command &&
+      (message.command.name === 'new' || message.command.name === 'clear');
+    const commandArgs = commandNew ? (message.command.rawInput ?? '').trim() : '';
+    const commandPreset = commandArgs && !/\s/u.test(commandArgs) ? commandArgs : undefined;
+    const requestedPreset = request.preset ?? commandPreset;
     const expire = current && !changing && !message.command && sessionIdleTimeoutMs > 0 &&
       Date.now() - Math.max(current.lastActiveAt,current.meta.selectedAt) >= sessionIdleTimeoutMs &&
       !busy(current.sessionId) && !hasUnsettled?.(current.sessionId);
-    const compatible = current && current.meta.sourcePolicy === sourcePolicy && current.composition.cwd === cwd &&
-      isDeepStrictEqual(current.composition.restrict,restrict) &&
-      (!role.presetLocked || await selectedPreset(current) === role.preset);
-    const reuse = compatible && !request.fresh && !expire;
+    const migrationCompatible = !!current && current.meta.sourcePolicy !== sourcePolicy &&
+      migratedStandardToPtc(ctx, message, current, dispatch, digest);
+    const compatible = current && (current.meta.sourcePolicy === sourcePolicy || migrationCompatible) &&
+      current.composition.cwd === cwd && isDeepStrictEqual(current.composition.restrict,restrict);
+    // /new 与 /clear 先沿用现有记录把命令交给宿主；真正的新建由 assistant-new
+    // 在核对旧会话忙碌状态后只执行一次，避免首次选择先换新再新建两个会话。
+    const reuse = (compatible && !request.fresh && !expire) || (commandNew && !!current);
     const focus = (previous?.meta.focus ?? 0) + 1;
     const preferences = {focus,selectedAt:Date.now(),selection:manual ?? null};
     if (reuse) {
+      if (commandNew && !!current) return current;
       if (!changing && current.chat === message.chat.key && current.output === dispatch.output) return current;
       if (changing) {
         await sessions.agent(current.sessionId);
@@ -271,10 +295,13 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       return await bindChat({...current, chat:message.chat.key, output:dispatch.output,
         meta:changing ? {...current.meta,...preferences} : current.meta});
     }
-    const inherited = compatible && (request.fresh || expire) && !request.preset
-      ? await selectedPreset(current) : undefined;
+    // 角色不再提供预设；无参数新建始终使用入口当前配置，不继承旧会话模式。
+    if (requestedPreset !== undefined) {
+      if (!await presetAvailableForNew(ctx, requestedPreset))
+        throw Object.assign(new Error('请求的预设当前不可选择。'), { code: 'preset/unavailable' });
+    }
     const composition = {
-      cwd, agentPreset:role.presetLocked ? role.preset : request.preset ?? inherited ?? role.preset ?? dispatch.agentPreset,
+      cwd, agentPreset:requestedPreset ?? dispatch.agentPreset,
       provider:role.model?.provider ?? dispatch.provider, model:role.model?.model ?? dispatch.model,
       ...(restrict ? {restrict} : {})
     };
@@ -284,20 +311,25 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const meta = {source:sourceId,bot,chatId:ref.id,chatType:ref.type,parentChatId:ref.parent?.id,
       rootMessageId:ref.rootMessageId,senderId:message.sender.id,roleId,
       sourcePolicy,scopeKey:scopeKey(message,roleId,cwd),scopeVersion:2,
+      ...(commandNew ? {createdByCommand:message.key} : {}),
       ...(role.persona ? {persona:role.persona} : {}), ...(role.name ? {name:role.name} : {}), ...preferences};
     const spec = {key,owner:OWNER,composition,output:dispatch.output,chat:message.chat.key,meta};
     // A failed model/preset/workspace must not become the selected session, and
     // a failed automatic rollover must not block an otherwise usable route.
     try {
       if (role.model) await createSessionModel(ctx).validate(role.model);
+      const expected = requestedPreset === undefined
+        ? await expectedNewPreset(dispatch.agentPreset) : requestedPreset;
       const trial = await sessions.ensure({...spec,chat:undefined,meta:{...meta,preparing:true}});
       const agent = await sessions.agent(trial.sessionId);
-      if (role.presetLocked && await selectedPreset(trial) !== role.preset)
-        throw Object.assign(new Error('角色预设与宿主实际挂载不符。'),{code:'role/preset'});
+      const actual = await selectedPreset(trial);
+      if (actual !== expected)
+        throw Object.assign(new Error(requestedPreset === undefined
+          ? '入口配置的预设与宿主实际挂载不符。' : '显式请求的预设与宿主实际挂载不符。'),{code:'preset/mismatch'});
       if (role.model?.reasoningEffort) await createSessionModel(ctx).select(agent,role.model);
       if (!isDeepStrictEqual(admitted(ctx,message),source)) return;
       if (expire && (busy(current.sessionId) || hasUnsettled?.(current.sessionId))) return current;
-      return await bindChat(spec);
+      return await bindChat({...spec,composition:{...composition,agentPreset:actual}});
     } catch (failure) {
       if (!expire || !compatible) throw failure;
       ctx.logger.warn('原生 IM 闲置换新失败，保留原会话 %s。',current.sessionId);
@@ -362,12 +394,16 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       if (!message.chat.bot.startsWith('telegram:') || message.chat.ref.type !== 'thread' || message.chat.ref.parent?.type !== 'direct' || indexed)
         return error('仅支持从 Telegram 私聊话题使用完整会话 ID 接回。');
       target = sessions.get(reference);
-      const sameDirect = target?.owner === OWNER && !target.parent && target.meta?.source === message.chat.source &&
+      if (!target) return error('只可接回同一私聊本人且角色、工作区一致的会话。');
+      const sameDirect = target.owner === OWNER && !target.parent && target.meta?.source === message.chat.source &&
         target.meta.bot === message.chat.bot && target.meta.senderId === message.sender.id &&
         (target.meta.chatType === 'direct' ? target.meta.chatId === message.chat.ref.parent.id
           : target.meta.chatType === 'thread' && target.meta.parentChatId === message.chat.ref.parent.id);
+      const dispatch = ctx.im.sources.get(message.chat.source)?.dispatch;
+      const policyMatch = target.meta.sourcePolicy === current.meta.sourcePolicy ||
+        migratedPresetPair(ctx,message,target,current,dispatch,digest);
       if (!sameDirect || target.sessionId !== reference || target.meta.roleId !== current.meta.roleId ||
-          target.composition.cwd !== current.composition.cwd || target.meta.sourcePolicy !== current.meta.sourcePolicy)
+          target.composition.cwd !== current.composition.cwd || !policyMatch)
         return error('只可接回同一私聊本人且角色、工作区一致的会话。');
     } else {
       const items = visible(message,current);
@@ -380,8 +416,6 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     catch { return error('无法打开目标会话，请核对当前工作区与预设。'); }
     const live = sessions.get(target.sessionId);
     const role = roles().routing.roles.get(current.meta.roleId);
-    if (role?.presetLocked && await selectedPreset(target) !== role.preset)
-      return error('当前角色已固定预设 ' + role.preset + '，不能接回其他预设的会话。');
     if (!role || !commandTrigger(id) || !isDeepStrictEqual(live,target) || busy(id) || busy(target.sessionId))
       return error('会话或入口状态已变化，请重新查询。');
     const {restrict:_oldMask,...base} = live.composition;
@@ -390,7 +424,8 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
       meta:{...live.meta,
         ...(fromTopic ? {chatId:current.meta.chatId,chatType:current.meta.chatType,
           parentChatId:current.meta.parentChatId,rootMessageId:current.meta.rootMessageId} : {}),
-        scopeKey:current.meta.scopeKey,sourcePolicy:current.meta.sourcePolicy,
+        scopeKey:current.meta.scopeKey,
+        sourcePolicy:fromTopic ? live.meta.sourcePolicy : current.meta.sourcePolicy,
         focus:current.meta.focus+1,selectedAt:Date.now(),selection:current.meta.selection}});
     return success('已接回会话 ' + target.sessionId + '，下一条消息会进入该会话。');
   }
@@ -427,14 +462,21 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     if (name === 'assistant-new') {
       if (busy(id)) return error('请先 /stop 或等本轮结束再新建会话。');
       const preset = args.split(/\s+/u)[0] || undefined;
-      const role = roles().routing.roles.get(sessions.get(id).meta.roleId);
-      if (role?.presetLocked && preset && preset !== role.preset)
-        return error('当前角色已固定预设 ' + role.preset + '，不能指定其他预设。');
+      if (/\s/u.test(args.trim())) return error('用法：/new [预设]。');
+      const existing = sessions.get(id);
+      if (existing?.meta?.createdByCommand === message.key) {
+        // 新入口的 /new 在首次选择时已按当前配置和显式预设建立唯一会话。
+        return success('已新建会话 ' + existing.sessionId + '（预设 ' + existing.composition.agentPreset + '）');
+      }
       try {
-        const fresh = await select(message,{fresh:true,preset});
+        const fresh = await select(message,{fresh:true,...(preset === undefined ? {} : {preset})});
         return fresh ? success('已新建会话 ' + fresh.sessionId + '（预设 ' + fresh.composition.agentPreset + '）')
           : error('入口已变化，未新建会话。');
-      } catch {
+      } catch (failure) {
+        const code = /** @type {any} */ (failure)?.code;
+        const subject = preset ? '请求的预设' : '入口配置的预设';
+        if (code === 'preset/unavailable') return error(subject + '当前不可选择，未新建会话；原绑定保留。');
+        if (code === 'preset/mismatch') return error(subject + '与宿主实际挂载不符，未新建会话；原绑定保留。');
         return error('新建会话未获确认，请检查 /preset 和工作区，使用 /sessions 核对。');
       }
     }
@@ -593,9 +635,9 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     try { record = await select(message); }
     catch (failure) {
       const code = /** @type {any} */ (failure)?.code;
-      if (code !== 'role/workspace' && code !== 'role/missing' && code !== 'role/preset') throw failure;
+      if (code !== 'role/workspace' && code !== 'role/missing' && code !== 'role/preset' && code !== 'preset/unavailable' && code !== 'preset/mismatch') throw failure;
       const text = code === 'role/workspace' ? '当前角色工作区不可用。' :
-        code === 'role/preset' ? '当前角色预设与实际挂载不符。' : '入口绑定的角色不存在。';
+        code === 'role/preset' || code === 'preset/unavailable' || code === 'preset/mismatch' ? '预设与实际挂载不符或不可用。' : '入口绑定的角色不存在。';
       if (admitted(ctx,message)) await event.reply(text + '请检查个人助手设置。',{operationId:OWNER+':role:'+message.key});
       return {kind:'handled',by:OWNER};
     }
@@ -632,8 +674,9 @@ export function installRouting(ctx, {sessionIdleTimeoutMs = 21600000, inputMode,
     const configured=roles().routing.roles.get(role);
     if(!configured) return;
     const workDir=canonicalWorkspacePath(configured.cwd ?? dispatch.cwd);
+    const policy=digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]);
     return records.find(row=>row.meta.roleId===role && row.composition.cwd===workDir &&
-      row.meta.sourcePolicy===digest([dispatch.cwd,dispatch.agentPreset,dispatch.provider,dispatch.model,dispatch.restrict]))?.meta.scopeKey;
+      (row.meta.sourcePolicy===policy || migratedStandardToPtc(ctx,message,row,dispatch,digest)))?.meta.scopeKey;
   }
 
   return {commandTrigger,afterCommandReply,matches,submit,switchRole,resume,receiptScope,offer,

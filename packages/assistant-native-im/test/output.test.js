@@ -48,13 +48,15 @@ function host() {
     triggers.set(record.sessionId, trigger);
     const agent = {session:{id:record.sessionId}};
     return {
-      record,trigger,
+      record,trigger,agent,
       link:() => handlers.get('agent/created')({agent}),
+      toolsResult: (exec,result) => handlers.get('tools/result')({agent:{session:agent.session},...exec},result),
       begin(turn = 0) {
         const event = (type, data = {}) => handlers.get('session/event')(agent.session,{type,data:{turn,...data}});
         event('turn/start');
         const output = renderer.begin({session:record,trigger,turn},{chat});
         return {
+          toolsResult: (exec,result) => handlers.get('tools/result')({agent:{session:agent.session},...exec},result),
           claim(kind = 'im', key = trigger.key) {
             const digest = createHash('sha256').update(record.sessionId + '|' + key).digest('hex');
             handlers.get('agent/inbox/claimed')({agent,turn,message:{source:{kind,form:'relay'},id:'im-' + digest.slice(0,32)}});
@@ -249,6 +251,50 @@ test('入队只为准确匹配的本地来源开启提示，认领沿用预览�
   }
 });
 
+test('PTC 嵌套调用优先使用原生 tools/result 结构化结果，预览或未知不证明成功', async () => {
+  // 嵌套 confirmed 抑制终稿补发。
+  {
+    const h=host(),run=h.connect('a').begin();
+    run.claim();
+    run.event('tool/ptc-dispatch-start',{name:'im_send',subCallId:'outer:ptc:1'});
+    run.toolsResult({name:'im_send',callId:'outer:ptc:1'},{isError:false,value:{status:'confirmed'}});
+    run.event('tool/ptc-dispatch',{name:'im_send',subCallId:'outer:ptc:1',content:'preview only'});
+    await run.end('公开终稿');
+    assert.deepEqual(h.sent,[]);
+  }
+  // 只有持久预览/未知结果时提醒且不补发原文。
+  {
+    const h=host(),run=h.connect('a').begin();
+    run.claim();
+    run.event('tool/ptc-dispatch-start',{name:'im_send',subCallId:'outer:ptc:2'});
+    run.event('tool/ptc-dispatch',{name:'im_send',subCallId:'outer:ptc:2',content:'{"status":"confirmed"}'});
+    await run.end('公开终稿');
+    assert.equal(h.sent.length,1);
+    assert.doesNotMatch(h.sent[0].text,/公开终稿/u);
+    assert.match(h.sent[0].text,/未自动补发/u);
+  }
+  // 直接调用没有 tool/call 事件，仍可由 tools/result 确认；声明式错误按已知失败处理。
+  {
+    const h=host(),run=h.connect('a').begin();
+    run.claim();
+    run.toolsResult({name:'im_send_file',callId:'direct-1'},{isError:false,value:{status:'error',code:'capacity',message:'too large'}});
+    await run.end('公开终稿');
+    assert.equal(h.sent.length,1);
+    assert.match(h.sent[0].text,/公开终稿/u);
+    assert.match(h.sent[0].text,/未发出附件/u);
+  }
+  // isError 的未知失败按 uncertain 提醒，不当作已确认也不重放。
+  {
+    const h=host(),run=h.connect('a').begin();
+    run.claim();
+    run.toolsResult({name:'im_reply',callId:'direct-2'},{isError:true,error:{message:'unknown'},content:[]});
+    await run.end('公开终稿');
+    assert.equal(h.sent.length,1);
+    assert.doesNotMatch(h.sent[0].text,/公开终稿/u);
+    assert.match(h.sent[0].text,/未自动补发/u);
+  }
+});
+
 test('工具只确认未发送才回传终稿；未知或部分送达只提醒，不补发原文', async () => {
   for (const [status,name] of [['failed','im_reply'],['failed','im_send_file'],['partial','im_reply'],
     ['uncertain','im_send'],[undefined,'im_reply']]) {
@@ -277,7 +323,7 @@ test('只有原生认领回合的 DSH 交付物声明才随原入口终稿发布
     h.services.workspaceFiles={
       async scopeOf(sessionId){return {sessionId,roots:[{host:{kind:'local'},rootDir:'/work/a'}]};},
       async stat(_scope,{path}){return {absolutePath:path,version:'v1',bytes:bytes.length};},
-      async readBytes(_scope,{path}){return {absolutePath:path,version:'v1',bytes:bytes.length,offset:0,data:bytes,eof:true};}
+      async readFileBytes(_scope,{path}){return {absolutePath:path,version:'v1',data:bytes};}
     };
     run.claim(kind);
     run.event('deliverables/presented',{callId:'present-1',files:[{path:'/work/a/notes.md'}]});

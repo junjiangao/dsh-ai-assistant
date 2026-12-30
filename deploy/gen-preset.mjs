@@ -1,17 +1,16 @@
 #!/usr/bin/env node
 /**
- * 生成 `preset-standard` 的快照，并核对本 bundle 引用的 row id（设计文档 §4.4）。
+ * 生成 `preset-ptc` 的快照，并核对本 bundle 引用的 row id（设计文档 §4.4）。
  *
  * 为什么是"生成"而不是手抄：preset 的插件列表在 `config.plugins` 里，而补丁层只按
  * **顶层行 id** 整段替换 config（`applyPatches` 只把顶层行与 group 行收进 id 表），
  * 所以无法只改其中一项；必须把整行重新声明一遍。手抄一份 60 行的结构迟早会落后。
  *
- * 做法：读安装目录里的 `dsh-web-app/presets/standard.patch.yml`，做三处**文本级**修改：
- *   1. 删除 `persona` 项（身份改由 assistant-startup 注册，preset 里的 persona 会遮蔽全局 section）；
- *   2. `tool-ask-user` 改为 `{ mode: timed, timeout: 600 }`（阻塞模式会在手机上卡死回合）；
- *   3. `tool-plugin-manager` 恒关（它让模型自己装/卸宿主进程里的第三方代码）。
+ * 做法：读安装目录里的 `dsh-web-app/presets/ptc.patch.yml`，做一处**文本级**修改：
+ *   `tool-ask-user` 改为 `{ mode: timed, timeout: 60 }`（默认前台等待 60 秒，迟答由宿主状态裁决）。
+ * 其余内容（包括 persona、PTC 注册器与插件管理工具的上游条件）原样保留并与来源逐项核对。
  *
- * 每一处都要求**恰好命中一次**；DSH 改格式或改结构时这里会报错退出，而不是静默漂移。
+ * 修改要求**恰好命中一次**；DSH 改格式或改结构时这里会报错退出，而不是静默漂移。
  *
  * 同一次运行还核对 `cordis.patch.yml` 引用的宿主 row id 与包名：
  * bundle 现在保留 dsh-web-app 的 Web 控制台（只钉 loopback），不再自带一份"禁用表现层"
@@ -39,7 +38,7 @@ const outputPath = join(repoRoot, 'packages', 'assistant-bundle', 'generated', '
 const bundlePatchPath = join(repoRoot, 'packages', 'assistant-bundle', 'cordis.patch.yml');
 
 /** 接口基线（设计文档 §2）。快照必须来自同一版本，避免"半升级"。 */
-const BASELINE_VERSION = '0.4.0-rc.1';
+const BASELINE_VERSION = '0.4.1-alpha.1';
 
 /** `!!js` 标量在 js-yaml 里没有内置类型；这里只做"能解析"的占位，不执行表达式。 */
 const EXPRESSION_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
@@ -150,7 +149,7 @@ function addPackageScopeCandidates(filePath, candidates) {
       break;
     }
     const sourceWebApp = join(dir, 'packages', 'bundle', 'web-app');
-    if (existsSync(join(sourceWebApp, 'presets', 'standard.patch.yml'))) {
+    if (existsSync(join(sourceWebApp, 'presets', 'ptc.patch.yml'))) {
       candidates.push(sourceWebApp);
       break;
     }
@@ -199,7 +198,7 @@ function collectPrivateRuntimeCandidates(candidates) {
  */
 function locateWebApp(explicit) {
   /** @param {string} dir */
-  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'ptc.patch.yml'));
   /** @param {string} dir @returns {string | undefined} */
   const versionOf = (dir) => {
     const manifest = readPackageJson(join(dir, 'package.json'));
@@ -207,7 +206,7 @@ function locateWebApp(explicit) {
   };
   if (explicit !== undefined) {
     const candidate = resolve(explicit);
-    if (!usable(candidate)) throw new Error('--web-app 指向的目录里没有 presets/standard.patch.yml：' + candidate);
+    if (!usable(candidate)) throw new Error('--web-app 指向的目录里没有 presets/ptc.patch.yml：' + candidate);
     return candidate;
   }
 
@@ -333,7 +332,7 @@ function locateWebAppForBin(dshBin) {
   }
 
   /** @param {string} dir */
-  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'ptc.patch.yml'));
   /** @param {string} dir @returns {string | undefined} */
   const versionOf = (dir) => {
     const manifest = readPackageJson(join(dir, 'package.json'));
@@ -422,7 +421,7 @@ function locateWebAppForRuntimeRoot(runtimeRoot) {
   }
   const realRoot = safeRealpath(resolvedRoot);
   /** @param {string} dir */
-  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'standard.patch.yml'));
+  const usable = (dir) => dir !== '' && existsSync(join(dir, 'presets', 'ptc.patch.yml'));
   /** @param {string} dir @returns {string | undefined} */
   const versionOf = (dir) => {
     const manifest = readPackageJson(join(dir, 'package.json'));
@@ -517,7 +516,7 @@ function findBlock(lines, id) {
 }
 
 /**
- * 对源文本做三处修改，每处都要求命中一次。
+ * 对源文本做一处修改：tool-ask-user → timed/60。
  * @param {string} source
  * @returns {string}
  */
@@ -525,14 +524,6 @@ function transform(source) {
   const lines = source.split('\n');
   let hits = 0;
 
-  // 1) 删除 persona
-  {
-    const block = findBlock(lines, 'persona');
-    lines.splice(block.start, block.end - block.start);
-    hits += 1;
-  }
-
-  // 2) tool-ask-user → timed/600
   {
     const block = findBlock(lines, 'tool-ask-user');
     const blockLines = lines.slice(block.start, block.end);
@@ -542,50 +533,66 @@ function transform(source) {
       throw new Error('tool-ask-user 块已经带 config，生成器的"插入 config"假设失效，请人工确认');
     }
     const indent = /^(\s*)/u.exec(blockLines[nameIndex])?.[1] ?? '';
-    lines.splice(block.start + nameIndex + 1, 0, indent + 'config:', indent + '  mode: timed', indent + '  timeout: 600');
+    lines.splice(block.start + nameIndex + 1, 0, indent + 'config:', indent + '  mode: timed', indent + '  timeout: 60');
     hits += 1;
   }
 
-  // 3) tool-plugin-manager 恒关
-  {
-    const block = findBlock(lines, 'tool-plugin-manager');
-    const disabledPattern = /^(\s*)disabled: !!js "!ctx\.get\('profileContext'\)"$/u;
-    let replaced = 0;
-    for (let index = block.start; index < block.end; index += 1) {
-      const match = disabledPattern.exec(lines[index]);
-      if (match === null) continue;
-      lines[index] = match[1] + 'disabled: true';
-      replaced += 1;
-    }
-    if (replaced !== 1) throw new Error('tool-plugin-manager 的 disabled 表达式命中 ' + replaced + ' 次（期望 1 次），请人工确认');
-    hits += 1;
-  }
-
-  if (hits !== 3) throw new Error('生成器只命中 ' + hits + ' 处修改（期望 3 处）');
-  // Web 已插入标准预设，助手只覆盖该行。再次 insert 会注册两个相同 ID。
-  const start = lines.indexOf('    - id: preset-standard');
+  if (hits !== 1) throw new Error('生成器只命中 ' + hits + ' 处修改（期望 1 处）');
+  // Web 已插入 PTC 预设，助手只覆盖该行。再次 insert 会注册两个相同 ID。
+  const start = lines.indexOf('    - id: preset-ptc');
   if (lines[start - 1] !== '- insert:' || lines[start + 2] !== '      config:' ||
       lines.slice(start + 3).some(line => line.trim() && !line.startsWith('        ') && !line.trimStart().startsWith('#')))
-    throw new Error('上游标准预设布局已变化，请核对覆盖范围');
-  return ['- id: preset-standard', '  config:', ...lines.slice(start + 3)].join('\n');
+    throw new Error('上游 PTC 预设布局已变化，请核对覆盖范围');
+  return ['- id: preset-ptc', '  config:', ...lines.slice(start + 3)].join('\n');
 }
 
 /**
- * 校验生成结果本身：能被 YAML 解析，且三处修改确实生效。
+ * 校验生成结果本身：能被 YAML 解析，除允许的提问配置差异外与目标上游完全一致。
  * @param {string} text
+ * @param {string} sourceText
  * @returns {void}
  */
-function validateGenerated(text) {
+function validateGenerated(text, sourceText) {
   const entries = /** @type {any[]} */ (yaml.load(text, { schema: EXPRESSION_SCHEMA }));
-  const preset = entries.find((entry) => entry.id === 'preset-standard');
-  if (preset === undefined) throw new Error('生成结果里没有 preset-standard 行');
-  const plugins = preset.config?.plugins;
-  if (!Array.isArray(plugins)) throw new Error('preset-standard 缺少 config.plugins');
+  if (!Array.isArray(entries) || entries.length !== 1) throw new Error('生成结果必须只有一个 preset-ptc 覆盖行');
+  const preset = entries[0];
+  if (preset.id !== 'preset-ptc') throw new Error('生成结果里没有 preset-ptc 行');
+  const config = preset.config;
+  if (!config || config.id !== 'ptc') throw new Error('preset-ptc 缺少 config.id: ptc');
+  const plugins = config.plugins;
+  if (!Array.isArray(plugins)) throw new Error('preset-ptc 缺少 config.plugins');
+  const sourceEntries = /** @type {any[]} */ (yaml.load(sourceText, { schema: EXPRESSION_SCHEMA }));
+  const sourcePreset = sourceEntries?.flatMap((row) => row.insert ?? []).find((row) => row.id === 'preset-ptc');
+  if (!sourcePreset?.config || !Array.isArray(sourcePreset.config.plugins)) throw new Error('上游 ptc.patch.yml 缺少 preset-ptc 定义');
+  const sourceConfig = sourcePreset.config;
+  for (const [key, value] of Object.entries(sourceConfig)) {
+    if (key === 'plugins') continue;
+    if (JSON.stringify(config[key]) !== JSON.stringify(value)) throw new Error('preset-ptc 的 config.' + key + ' 与上游不一致');
+  }
+  for (const key of Object.keys(config)) if (!Object.hasOwn(sourceConfig, key)) throw new Error('preset-ptc 多出 config.' + key);
+  if (plugins.length !== sourceConfig.plugins.length) throw new Error('preset-ptc 插件数量与上游不一致');
+  for (const [index, sourcePlugin] of sourceConfig.plugins.entries()) {
+    const plugin = plugins[index];
+    if (plugin?.id !== sourcePlugin.id || plugin?.name !== sourcePlugin.name)
+      throw new Error('preset-ptc 插件顺序或名称与上游不一致：' + String(sourcePlugin.id));
+    if (sourcePlugin.id === 'tool-ask-user') {
+      if (plugin.config?.mode !== 'timed' || plugin.config?.timeout !== 60)
+        throw new Error('tool-ask-user 未改成 timed/60');
+      const { config: _askConfig, ...rest } = plugin;
+      const { config: _sourceAskConfig, ...sourceRest } = sourcePlugin;
+      if (JSON.stringify(rest) !== JSON.stringify(sourceRest)) throw new Error('tool-ask-user 除 timed/60 外与上游不一致');
+    } else if (JSON.stringify(plugin) !== JSON.stringify(sourcePlugin)) {
+      throw new Error('preset-ptc 的 ' + String(sourcePlugin.id) + ' 与上游不一致');
+    }
+  }
   const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
-  if (byId.has('persona')) throw new Error('生成结果里仍然有 persona（身份会被它遮蔽）');
-  const askUser = byId.get('tool-ask-user');
-  if (askUser?.config?.mode !== 'timed' || askUser?.config?.timeout !== 600) throw new Error('tool-ask-user 未改成 timed/600');
-  if (byId.get('tool-plugin-manager')?.disabled !== true) throw new Error('tool-plugin-manager 未被恒关');
+  if (!byId.has('persona')) throw new Error('生成结果缺少上游 persona');
+  if (!byId.has('tool-registry-ptc')) throw new Error('生成结果缺少 PTC 注册器');
+  if (plugins.filter((plugin) => plugin.id === 'tool-registry-ptc').length !== 1) throw new Error('生成结果存在重复 PTC 注册器');
+  if (byId.get('tool-cua')?.config?.exposedTool !== 'cua') throw new Error('tool-cua 未保留 PTC 暴露名 cua');
+  if (!byId.has('tool-cordis')) throw new Error('生成结果缺少 tool-cordis');
+  if (!byId.get('tool-plugin-manager') || !byId.get('tool-plugin-market'))
+    throw new Error('生成结果缺少插件管理工具的上游声明');
   for (const required of ['tool-bash', 'tool-fs', 'tool-skill', 'tool-schedule', 'tool-goal', 'tool-web', 'present', 'agent-instructions', 'time-context']) {
     if (!byId.has(required)) throw new Error('生成结果缺少 ' + required + '，preset 快照不完整');
   }
@@ -742,8 +749,8 @@ try {
     }
   }
   const webLayers = declaredLayers(webApp);
-  if (!webLayers.includes(join(webApp, 'presets', 'standard.patch.yml'))) {
-    throw new Error('当前 Web Bundle 未声明 standard preset');
+  if (!webLayers.includes(join(webApp, 'presets', 'ptc.patch.yml'))) {
+    throw new Error('当前 Web Bundle 未声明 PTC preset');
   }
   layers = [...declaredLayers(installTree.baseDir), ...webLayers];
 } catch (error) {
@@ -751,20 +758,20 @@ try {
   process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
   process.exit(1);
 }
-const sourcePath = join(webApp, 'presets', 'standard.patch.yml');
+const sourcePath = join(webApp, 'presets', 'ptc.patch.yml');
 const source = readFileSync(sourcePath, 'utf8');
 const version = JSON.parse(readFileSync(join(webApp, 'package.json'), 'utf8')).version;
 const generated = [
   '# 由 deploy/gen-preset.mjs 生成，请勿手工编辑。',
-  '# 源：@deepseek-ai/dsh-web-app@' + version + '/presets/standard.patch.yml',
+  '# 源：@deepseek-ai/dsh-web-app@' + version + '/presets/ptc.patch.yml',
   '# 上游 Copyright (c) 2026 DeepSeek，MIT；许可见包内 THIRD_PARTY_NOTICES.md。',
-  '# 三处修改：删除 persona；tool-ask-user 改 timed/600；tool-plugin-manager 恒关。',
+  '# 一处修改：tool-ask-user 改 timed/60；其余内容（含 persona、PTC 注册器与插件管理工具条件）与上游一致。',
   '# 升级 DSH 后重跑并看 diff：更改的是"官方能力快照"本身。',
   '',
   transform(source)
 ].join('\n');
 
-validateGenerated(generated);
+validateGenerated(generated, source);
 // Parse every declared host layer before writing even a local plugin bundle.
 const hostRows = layers.flatMap(readRows);
 generatePluginBundles({check:options.check});

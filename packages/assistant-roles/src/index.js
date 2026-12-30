@@ -52,7 +52,9 @@ export function apply(ctx,rawConfig={}) {
     const fallback=request.cwd ?? workspaceDir;
     const cwd=role?.cwd===undefined ? canonicalWorkspacePath(fallback) : workspaces.prepare(role,fallback);
     const created=await createRoleSession(ctx,{...request,cwd},role===undefined ? undefined : {...role,cwd},{defaultWorkspaceDir:workspaceDir,warn});
-    await workspaces.record(created.sessionId,snapshot,cwd,{linked:created.linked===true,...(created.agentPreset===undefined ? {} : {preset:created.agentPreset})});
+    let preset=created.agentPreset;
+    if(preset===undefined){try {preset=(await readSessionMetadata(ctx,created.sessionId)).agentPreset;} catch {}}
+    await workspaces.record(created.sessionId,snapshot,cwd,{linked:created.linked===true,...(preset===undefined ? {} : {preset})});
     return created;
   }
   const service={routing,settings,workspaces,createSession,
@@ -95,7 +97,7 @@ export function apply(ctx,rawConfig={}) {
     void (async()=>{await ctx.get('loader')?.await?.();await ensureWorkspace({registry:ctx.get('workspaceRegistry'),workspaceDir});await workspaces.retry();})().catch(()=>warn('默认工作区登记失败'));
     // DSH commands owns parsing, admission, recording and the IM passthrough reply.
     ctx.inject(['commands'], (/** @type {any} */ child)=>child.effect(()=>child.get('commands').register({
-      name:'agent', description:'列出角色，或切换当前会话的角色、人格与预设',
+      name:'agent', description:'列出角色，或切换当前会话的角色与人格',
       async handler(/** @type {any} */ {agent,rawInput}) {
         const id=agent.id,home=dispatcher(id),current=workspaces.get(id);
         const native=ctx.get('assistantNativeIm');
@@ -112,20 +114,14 @@ export function apply(ctx,rawConfig={}) {
         if(!cwd || (role.cwd && canonicalWorkspacePath(role.cwd)!==canonicalWorkspacePath(cwd)))
           return {kind:'error',text:'不能修改已打开的工作区。请在 Web 新建角色会话，或用 /task start 指派任务。'};
         const composition=home?.composition;
-        const preset=role.preset ?? composition?.agentPreset ?? agent.session.header.agentPreset;
+        // 角色不再选择或锁定模式；保留当前会话实际模式与宿主锁定。
         const model=createSessionModel(ctx);
-        const selection=role.model ?? (args==='reset' && composition
+        const selection=role.model ?? (args==='reset' && composition?.provider && composition?.model
           ? {provider:composition.provider,model:composition.model} : undefined);
         if(selection)await model.validate(selection);
-        if(preset && preset!==agentPreset) {
-          try {await ctx.get('agentPresets').select(agent,preset);}
-          catch(error) {
-            if(/** @type {any} */ (error)?.code!=='agent-preset/locked')throw error;
-            return {kind:'error',text:'DSH 已锁定当前会话的预设。请在 Web 新建角色会话，或用 /task start 指派任务。'};
-          }
-        }
         if(selection)await model.select(agent,selection);
-        await workspaces.record(id,role,cwd,{replace:true,linked:home!==undefined || current?.pending===false,preset});
+        const preset=agentPreset ?? agent.session.header.agentPreset;
+        await workspaces.record(id,role,cwd,{replace:true,linked:home!==undefined || current?.pending===false,...(preset===undefined ? {} : {preset})});
         return {kind:'success',text:'当前 DSH 会话角色：'+describeRole(role)};
       }
     }),'assistant-roles: DSH command'));

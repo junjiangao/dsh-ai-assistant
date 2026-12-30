@@ -216,6 +216,11 @@ function observeTurns(ctx,publish,findGoal) {
         state.current=claim.origin;
       }
     }
+    if (type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') {
+      const state = active.get(session.id);
+      if (state) state.publications.observe(type, data);
+      return;
+    }
     if (data?.turn === undefined) return;
     const key = session.id + ':' + data.turn;
     if (type === 'turn/start') {
@@ -250,6 +255,12 @@ function observeTurns(ctx,publish,findGoal) {
         ...(type==='assistant/message' ? {message:{content:[{type:'text',text:state.text??''}]}} : {})}});
     }
   }, {global:true});
+  ctx.effect(() => ctx.on('tools/result', (/** @type {any} */ exec, /** @type {any} */ result) => {
+    const id = exec?.agent?.session?.id;
+    if (typeof id !== 'string' || !id) return;
+    const state = active.get(id);
+    if (state) state.publications.observeResult(exec, result);
+  }, {global:true}), 'assistant-native-im: native tool results');
   ctx.on('agent/inbox/claimed', (/** @type {any} */ {agent, turn, message}) => {
     const id = agent.session.id;
     const state = active.get(id);

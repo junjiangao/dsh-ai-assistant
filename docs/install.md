@@ -28,7 +28,7 @@ pnpm --version
 
 ## 从源码安装
 
-在当前仓库根目录运行。当前源码锁定 [DSH 0.4.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc)，仍是预发布版。不要用会移动的 `latest` 或 `next` 代替精确版本。安装器会在 `<实例根>/runtimes/<runtimeId>/` 安装精确版本的官方 DSH，核对同一安装树的 `dsh-web-app`、`dsh-base`，在 Profile 内单独安装同版本的 `dsh-im-bundle`，并把用户单元配置为通过 `dsh-assistant run --home <实例根>` 启动（受管实例禁止回退到 `PATH`）。
+在当前仓库根目录运行。当前源码锁定 [DSH 0.4.1-alpha.1](https://github.com/deepseek-ai/deepseek-harness/tree/c66d0951286d8351e85186dc50d660ae2703ba4c)，仍是预发布版。不要用会移动的 `latest` 或 `next` 代替精确版本。安装器会在 `<实例根>/runtimes/<runtimeId>/` 安装精确版本的官方 DSH，核对同一安装树的 `dsh-web-app`、`dsh-base`，在 Profile 内单独安装同版本的 `dsh-im-bundle`，并把用户单元配置为通过 `dsh-assistant run --home <实例根>` 启动（受管实例禁止回退到 `PATH`）。
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -81,7 +81,7 @@ dsh-assistant web
 ```
 
 - Web 默认监听 `127.0.0.1:18080`。如需改端口，在环境文件设置 `DSH_ASSISTANT_WEB_PORT` 后重启。远程访问使用受保护的本机端口转发，无须开放公网 Web 监听。`dsh-assistant logs -n 50` 可见启动信息，带 token 的登录链接不可共享。
-- 运行中心跳的 `runtime.webListening` 按宿主 [`webServer.port`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/host/webserver/src/index.ts) 采样。未挂载时为 `null`，尚未绑定时为 `false`，绑定端口后为 `true`。实际登录和页面加载需另行核对。
+- 运行中心跳的 `runtime.webListening` 按宿主 [`webServer.port`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/packages/host/webserver/src/index.ts) 采样。未挂载时为 `null`，尚未绑定时为 `false`，绑定端口后为 `true`。实际登录和页面加载需另行核对。
 - 先在 DSH 配置模型、工作区和原生权限。只使用 Web 时无需添加机器人。接入 Telegram、企业微信、Discord、飞书 / Lark、QQ 时，按[原生 IM 配置](notes/native-im.md)决定准入、回复与语音策略。
 - `doctor` 核对基座、目录、心跳、运行中进程与下次启动单元的工具搜索路径；不登录机器人、不验证端到端收发。工具缺失时分别检查运行进程和单元 PATH。systemd 的环境文件不展开 `$HOME`、`$PATH`；如需覆盖，写完整绝对路径列表。
 - `doctor` 与 `health --json` 分列已提交代（`run/active.json`）、运行进程通过 `heartbeat.json` 报告的实际加载证据（代、运行时入口与版本、IM Bundle、助手包摘要及插件状态）、下次启动目标及不一致原因。`health --json` 同时通过 `diagnostics` 明确区分本地 `plugins` 装配/激活故障与外部 `im` 平台连接瞬断。安装文件相同只能证明磁盘内容一致，运行健康需同时核对新心跳与进程 PID。维护未结束时不沿用旧的版本记录。
@@ -130,7 +130,7 @@ dsh-assistant --repo <checkout> upgrade
 
 主服务读取安装时配置的环境文件，默认是 `~/.config/dsh-assistant/env`。PATH 整项覆盖，需要写完整绝对路径，保留 Node、pnpm、CLI 及系统工具目录。修改后重启主服务。IM 维护单元只转发所需的路径等变量，不加载整份环境文件。外部工具的登录凭据和非交互认证须单独核实。
 
-CLI 0.2.3 从源码更新自身时按 PATH、`CARGO_HOME/bin`、`~/.cargo/bin` 查找 Cargo 和 rustc。旧 CLI 缺 Cargo 时，先在可用工具链的终端按当前来源执行 `dsh-assistant upgrade`。需要单独过渡时使用 `dsh-assistant self-update --from-source --repo-url <仓库地址> --ref <分支>`，核对版本后重新预检。0.1.0 缺少该命令，须按安装流程接管。
+CLI 0.2.4（在 0.2.3 上补齐本次自更新重入，避免 `dev`/`local` 通道因同版跳过更新）及 0.2.3 从源码更新自身时按 PATH、`CARGO_HOME/bin`、`~/.cargo/bin` 查找 Cargo 和 rustc。旧 CLI 缺 Cargo 时，先在可用工具链的终端按当前来源执行 `dsh-assistant upgrade`。需要单独过渡时使用 `dsh-assistant self-update --from-source --repo-url <仓库地址> --ref <分支>`，核对版本后重新预检。0.1.0 缺少该命令，须按安装流程接管。
 
 正常切换会同步主单元、维护门禁、恢复单元和启动覆盖项，保留 env、独立用户 drop-in 和原启用状态。手工修改放在独立 drop-in 中。若受管文件归属不明，先备份并核对差异。恢复失败时保留事务目录，处理冲突后再运行 `upgrade --recover`。回滚恢复已记录的服务配置，CLI 二进制单独维护。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
@@ -148,7 +148,7 @@ CLI 0.2.3 从源码更新自身时按 PATH、`CARGO_HOME/bin`、`~/.cargo/bin` �
 | `forward_only` | 跨存储代际向前升级（如 `0.3.x → 0.4.x`） | 是 | 允许向前切换；升级后不可直接在线回退到旧代 |
 | `incompatible_downgrade` | 跨存储代际降级（如 `0.4.x → 0.3.x`） | 否 | 准备、切换与 IM 确认阶段均拦截，需使用停服离线备份配合 `dsh-assistant restore` 恢复 |
 
-检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。若第三方插件的 `engines.dsh` 不兼容目标版本，准备阶段会在停服前拦截并提示。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-rc.1/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
+检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。若第三方插件的 `engines.dsh` 不兼容目标版本，准备阶段会在停服前拦截并提示。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.1-alpha.1/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
 
 ### `im_sessions` 手动迁移与离线演练
 
@@ -166,22 +166,32 @@ node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to
 
 演练副本不要连接生产机器人，不允许两个实例消费同一账号。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`。
 
+### 0.4.1-alpha.1 升级说明
+
+本版将基线、`dsh-im-bundle`、`dsh-im` 和 `dsh-session-title-llm` 对齐 DSH `0.4.1-alpha.1`，直接依赖同步 IM Core `5.1.1-alpha.1`、Schemastery `3.21.1-alpha.1`，锁文件解析 Cordis `4.3.1-alpha.1`。两代 CLI 的 Node 范围均为 `^24.22.3 || >=26.13.1`。
+
+- **模式与角色。** Web 默认和受管 PTC 配置使用 `ptc`，上游 `standard` 作为 legacy 定义保留，历史会话按宿主规则恢复。角色配置中的 `preset`、`presetLocked` 兼容读取但已退役，不参与新建、切换或接回；部署配置与已有用户角色表不会被批量改写，升级后编辑角色仍可回退到原配置。Web 角色编辑器已移除预设与锁定控件，新建角色不再保存预设字段。旧角色锁定 standard 的实例仍可续聊旧会话，`/new` 按机器人当前配置创建，`/resume` 按原作用域接回旧 ID。
+- **IM 预设与新会话。** `/preset` 始终报告当前实际模式，仅当宿主传统模式开关开启且候选超过一个时允许在空闲未开始首轮的会话切换；候选只含 `ptc` 与 `legacyIds` 标记的真实可用预设，排除损坏、别名、隐藏和自定义模式。无参数 `/new`、`/clear` 和显式启用的闲置换新按入口当前配置新建，不再继承旧会话挂载模式；忙碌会话拒绝手动换新，失败保留旧绑定。`sessionIdleTimeoutMs` 默认改为 `0`（不回填实例配置），显式正值（如六小时）才启用原空闲换新策略。
+- **提问与审批。** 受管 PTC 的 `tool-ask-user` 使用原生 timed/60 秒；普通问题超时进入 continued 后，原入口卡片按钮与 `/answer` 共用宿主回答路径且只接受一次，失效时明确反馈；缺少可核实卡片键时提示改用原入口命令。审批卡标题仍为“DSH 审批”，保留原因和工具名，文案改为“批准本次请求涉及的全部调用”；审批不接受迟答，普通问题 60 秒设置不影响审批。
+- **预检与机器人迁移（Q9.1）。** 升级准备报告 `prepare-report.json` 包含只读 `botPresetMigration` 列表（不写入事务计划 `plan.json`），列出待从 standard 迁到 ptc 的机器人及跳过项；也可运行 `node deploy/profile-preflight.mjs --preset-migration-preview <实例根>`。该列表只读，不改变升级步骤，也不作为升级门禁：预览不可用本身不阻断程序升级，升级结果也不新增迁移字段。程序升级事务提交并确认健康后，迁移机器人配置是另行授权的一次独立操作，升级流程和启动都不自动执行，也不得直接改写 `storages/im_connector.json`。迁移与逆向恢复只走目标 DSH 公开的原生 `ImConnector` 接口（`list`/`get`/`update`）：默认直接在当前进程内挂载原生 `Storage`/`StorageDomain`/`ImConnector`（不注册平台插件、不启动或重连真实机器人、禁读禁写凭据存储），`--connector <模块>` 仅作可选注入钩子；正式写入/恢复前检查 `run/host.pid`，daemon 存活时拒绝并发写。独立迁移先通过原生 `list` 生成含 `beforeUpdatedAt` 的只读预览，授权后正式命令必须用 `--expect <授权预览文件>` 绑定该预览（预检的只读机器人列表不代替授权快照）；先备份原生记录快照（`0600`，不覆盖已有备份），写入前重新核对 botId、身份、原值与变更依据，新增或已被用户修改的机器人跳过；写前把意图记入 `run/bot-preset-migration.json`，写后回读确认，逐项报告写入结果，结果未知不标记 confirmed 并留待核对，部分成功不重复覆盖已确认项；上次中断留下的 `writing`/`unknown`/`reverting`/`revert-unknown` 记录只经原生 `get()` 回读核对并报告，不误认不重放。`--revert` 只撤销仍可证明是本次写入的字段，存在后续修改时保留并报告，不整库覆盖、不自动回滚程序。部分机器人迁移失败不触发程序回滚，程序同代回滚也不会撤销已写入的机器人配置；没有迁移授权时不写机器人配置，新旧机器人和机器人之间可保持不同模式。
+- **旧 CLI 与发布布局。** 保留 `deploy/release-profile-inputs.json`、现有公私有补丁数组、两个 `generated/preset-standard.patch.yml` 兼容文件名及其来源声明校验；旧 CLI 自更新先校验源码发布输入，再切换程序，因此新包保持固定路径，缺失生成预设或生成器时准备阶段直接失败而不是跳过检查。
+
 ### Profile 调整
 
 新制品在 `upgrade --prepare` 时通过[目标宿主的 Bundle 解析器](../deploy/check-profile-bundles.mjs)核对候选 Profile。启用的 Bundle 被跳过时，不生成可激活计划。检查额外插件的 `engines.dsh`、依赖来源以及补丁。可用独立的版本目录保留旧副本，核对新版本后再准备计划。不要通过关闭兼容性检查来保留插件。
 
-如在 Profile 或实例补丁中手动覆盖了 `im-session-commands.config.passthrough`，将其中原本允许的 `model` 换为 `assistant-model`。保留现有的管理员、准入和其他命令设置，原先未开放此命令的入口无需添加。默认组合已更新，Telegram 菜单与 IM 聊天继续使用 `/model`。这样 Web 的[原生模型选择器](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/client/ui-model-selection/src/client/index.ts)与宿主目录可以同时加载。
+如在 Profile 或实例补丁中手动覆盖了 `im-session-commands.config.passthrough`，将其中原本允许的 `model` 换为 `assistant-model`。保留现有的管理员、准入和其他命令设置，原先未开放此命令的入口无需添加。默认组合已更新，Telegram 菜单与 IM 聊天继续使用 `/model`。这样 Web 的[原生模型选择器](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/packages/client/ui-model-selection/src/client/index.ts)与宿主目录可以同时加载。
 
 装配成功只证明宿主能解析清单和补丁。可在隔离目录用目标 CLI 的 `--profile assistant --dump-config` 对照最终行。官方 `alpha.2` 的 `--dump-config-schema` 对 CUA 运行组及五个内建预设会报告 `unrecognized Loader tree carrier`，仅加载官方 Base 与 Web 也可观察到。Schema 输出不完整，需逐项检查新增诊断。
 
-移除旧 Workflow、Ralph 和预设内嵌的相关行。标准预设由助手按 ID 覆盖一次，用户层若覆盖 `config.plugins` 需要重新对照新快照。标题的 `provider` 和 `model` 改为 `auxiliary-model-session-title.config.model` 下的一对字段。默认 `primary` 沿用对话模型，显式选 `auxiliary` 才使用共享辅助配置。将时间线的 `reportReasoningEffort` 移到 `auxiliary-model-timeline-report.config.reasoningEffort`。翻译如有旧配置，请按[辅助模型指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/docs/upgrade-guide/v0.4.0-alpha.1/auxiliary-models/guide.zh.md)迁移。
+移除旧 Workflow、Ralph 和预设内嵌的相关行。受管 PTC 预设由助手以 `preset-ptc` 按 ID 覆盖一次，沿用上游 persona、PTC 注册器、tool-cua 和插件管理条件，唯一受管差异是 `tool-ask-user` 的 timed/60 秒配置；上游 standard 作为兼容模式保留。`generated/preset-standard.patch.yml` 保留旧文件名作为旧 CLI 的发布兼容路径，文件头声明来源为 `presets/ptc.patch.yml`，内容只覆盖 `preset-ptc`。用户层若覆盖 `config.plugins` 需要重新对照新快照；无 `name` 的陈旧 `preset-cordis` 覆盖行会在预检中阻断，显式带 `name` 的同名自定义预设不按插件列表特征误阻断。标题的 `provider` 和 `model` 改为 `auxiliary-model-session-title.config.model` 下的一对字段。默认 `primary` 沿用对话模型，显式选 `auxiliary` 才使用共享辅助配置。将时间线的 `reportReasoningEffort` 移到 `auxiliary-model-timeline-report.config.reasoningEffort`。翻译如有旧配置，请按[辅助模型指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.0-alpha.1/auxiliary-models/guide.zh.md)迁移。
 
 受管服务默认设置 `DSH_TELEMETRY_DISABLED=1`，Profile 另行关闭官方 Session Log 上传。助手不默认启用跨会话工具、思考过程翻译、额外连接器或 Codex 子代理。桌面 Profile 单独管理。
 
 下列设置由官方组合提供默认值。只有定制过这些配置时才需处理。
 
-- [Node PTC 与 CUA](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/docs/upgrade-guide/v0.4.0-alpha.2/ptc-remove-execution-mode/guide.zh.md) 统一使用 `scoped-repl`。从 `ptc-runtime.config` 和 `ui-cua.config.standaloneRunCode.runtime` 移除 `executionMode`、`scriptPersistence`、`replScoped`。旧默认值仍可加载，预检会指出不兼容的显式选项。依赖旧执行模式的程序也要复核。
-- [上下文压缩](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/docs/upgrade-guide/v0.4.0-alpha.1/compaction-pressure-trigger/guide.zh.md)的触发阈值不再扣除模型输出上限。按模型窗口重新检查 `compaction-basic` 的 `thresholdRatio`、`headroomTokens` 和摘要输出空间。装配检查无法确认模型运行时的压缩效果。
+- [Node PTC 与 CUA](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.0-alpha.2/ptc-remove-execution-mode/guide.zh.md) 统一使用 `scoped-repl`。从 `ptc-runtime.config` 和 `ui-cua.config.standaloneRunCode.runtime` 移除 `executionMode`、`scriptPersistence`、`replScoped`。旧默认值仍可加载，预检会指出不兼容的显式选项。依赖旧执行模式的程序也要复核。
+- [上下文压缩](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.0-alpha.1/compaction-pressure-trigger/guide.zh.md)的触发阈值不再扣除模型输出上限。按模型窗口重新检查 `compaction-basic` 的 `thresholdRatio`、`headroomTokens` 和摘要输出空间。装配检查无法确认模型运行时的压缩效果。
 
 若旧 Profile 曾选用 `@deepseek-ai/dsh-cua-bundle`，请先备份 `package.json` 和 `cordis.patch.yml`，再确认是否继续启用电脑操作。从 RC2 起，[加载 Profile 时会迁移旧选项](archive/dsh-api-contract.md#25-030-rc2-再适配)，配置转储也可能写回原文件。只读演练请使用独立副本。
 

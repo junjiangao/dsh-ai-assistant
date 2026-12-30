@@ -23,7 +23,11 @@ fn package(label: &str, full: bool) -> (Fixture, channel::ReleaseBundle) {
     // Package only the real declared files, never a developer's checkout,
     // untracked configuration, platform fixtures or installation data.
     let files: Vec<&str> = serde_json::from_str(FILES).unwrap();
-    for name in files.into_iter().chain(["package.json", "deploy/bin/doctor.sh"]) {
+    for name in files.into_iter().chain([
+        "package.json",
+        "deploy/bin/doctor.sh",
+        "packages/assistant-bundle/generated/preset-standard.patch.yml",
+    ]) {
         let dest = repo.join(name);
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::copy(root.join(name), dest).unwrap();
@@ -94,5 +98,33 @@ fn release_inputs_verify_extracted_files_and_reject_tampered_entry() {
 
     let file = repo.join("packages/assistant-startup/src/index.js");
     fs::write(&file, fs::read_to_string(&file).unwrap() + "\n// local rebuild\n").unwrap();
+    assert!(verify(&repo, inputs).is_err());
+}
+
+#[test]
+fn release_inputs_accept_041_ptc_snapshot_at_legacy_path_and_reject_missing_or_tampered() {
+    let (temp, mut bundle) = package("041-ptc", true);
+    let stage_root = temp.0.join("stage");
+    fs::create_dir_all(&stage_root).unwrap();
+    let repo = channel::install_release_tarball(&stage_root, &mut bundle).unwrap();
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(temp.0.join("assets/release-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let inputs = manifest.get("profileInputs").expect("profileInputs");
+    // 固定发布布局保留两处 preset-standard.patch.yml 兼容路径，内容指向 PTC。
+    let core_preset = repo.join("packages/assistant-core-bundle/generated/preset-standard.patch.yml");
+    let full_preset = repo.join("packages/assistant-bundle/generated/preset-standard.patch.yml");
+    let core_text = fs::read_to_string(&core_preset).unwrap();
+    let full_text = fs::read_to_string(&full_preset).unwrap();
+    assert!(core_text.contains("presets/ptc.patch.yml"));
+    assert!(core_text.contains("- id: preset-ptc"));
+    assert_eq!(core_text, full_text);
+    // 旧 CLI 0.2.3 编译的固定输入契约可校验通过。
+    verify(&repo, inputs).unwrap();
+    // 篡改与缺失都必须被拒绝。
+    fs::write(&core_preset, format!("{core_text}\n# tampered\n")).unwrap();
+    assert!(verify(&repo, inputs).is_err());
+    fs::remove_file(&core_preset).unwrap();
     assert!(verify(&repo, inputs).is_err());
 }

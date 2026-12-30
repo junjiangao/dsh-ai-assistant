@@ -34,7 +34,7 @@ test('原生指令启动一次，失败只重发明确未达的消息，不重�
   assert.equal(starts[0].parent,parent);
   assert.equal(starts[0].delivery,'caller');
   assert.equal(starts[0].provider,'spawn');
-  assert.equal(starts[0].agentPreset,'standard');
+  assert.equal('agentPreset' in starts[0],false);
   assert.equal(starts[0].maxDepth,3);
   assert.equal(task.state,'completed');
   assert.equal(task.delivery,'rejected');
@@ -113,6 +113,28 @@ test('委派子会话已经调用原生 IM 发布工具时，台账不再自动�
   assert.equal(task.delivery,'unknown');
   assert.equal(await tasks.retryDelivery(task),false);
   assert.match(await run(' status '+task.id),/done/);
+});
+
+test('委派子会话通过原生 tools/result 或 PTC 派发调用 IM 发布工具时，台账保留未知且不自动转发',async t=>{
+  for(const kind of ['tools-result','ptc-event']) {
+    const {events,services,run,tasks,sent}=setup(t);
+    const start=services.subagents.startActivation;
+    services.subagents.startActivation=spec=>{
+      const activation=start(spec);
+      if(kind==='tools-result')
+        events['tools/result']({agent:{session:{id:spec.childId}},name:'im_send',callId:'outer:ptc:1'},{isError:false,value:{status:'confirmed'}});
+      else
+        events['session/event']({id:spec.childId},{type:'tool/ptc-dispatch-start',data:{name:'im_reply',subCallId:'outer:ptc:2'}});
+      return activation;
+    };
+    await run(' start qa check');
+    await settled();
+    const [task]=tasks.recent();
+    assert.equal(sent.length,0,kind);
+    assert.equal(task.state,'completed',kind);
+    assert.equal(task.delivery,'unknown',kind);
+    assert.equal(await tasks.retryDelivery(task),false,kind);
+  }
 });
 
 test('native task receipt resumes an explicitly failed chunk without repeating accepted chunks or the task',async t=>{

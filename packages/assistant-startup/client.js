@@ -261,14 +261,13 @@ window.__ModuleLoader__.load({
       return h('option', { key: value, value }, label);
     }
 
-    function RoleEditor({ role, presets, groups, onChange, idInvalid }) {
+    function RoleEditor({ role, groups, onChange, idInvalid }) {
       const selected = role.model;
       const model = groups?.find((group) => group.id === selected?.provider)?.models.find((item) => item.id === selected?.model);
       const modelValue = selected ? routeId(selected) : '';
       const efforts = model?.efforts ?? [];
       const text = (key, options = {}) => h('input', { ...options, value: role[key] ?? '',
         onChange: (event) => onChange({ [key]: event.target.value }) });
-      const preset = role.preset ?? '';
       return h('div', { className: 'assistant-role-fields' },
         field('角色 ID', text('id', { readOnly: role.locked, autoFocus: !role.locked, maxLength: 32,
           placeholder: 'researcher', 'aria-invalid': idInvalid || undefined })),
@@ -278,16 +277,6 @@ window.__ModuleLoader__.load({
           placeholder: '描述角色的表达方式、工作步骤和交付格式',
           onChange: (event) => onChange({ persona: event.target.value }) }), true),
         field('工作目录', text('cwd', { placeholder: '自动分配角色工作区' })),
-        field('DSH 预设', h('select', { value: preset, onChange: (event) => onChange({ preset: event.target.value }) },
-          choice('', '沿用 DSH 预设'),
-          preset && !presets?.some((item) => item.id === preset) ? choice(preset, preset + '（目录未列出）') : null,
-          presets?.map(({ id, name }) => choice(id, name || id))
-        )),
-        field('预设策略', h('select', { value: preset && role.presetLocked ? 'locked' : 'default', disabled: !preset,
-          onChange: (event) => onChange({ presetLocked: event.target.value === 'locked' }) },
-          choice('default', '默认，允许会话指定'), choice('locked', '固定，不允许切换'))),
-        ['chat', 'minimal'].includes(preset) ? h('p', { className: 'assistant-policy-note assistant-field-wide' },
-          '该预设可能跳过 SOUL/SYSTEM、角色人格和自动记忆。需要这些能力时请选择 standard。') : null,
         field('初始模型', h('select', { value: modelValue, onChange(event) {
           const value = event.target.value;
           if (!value) return onChange({ model: undefined });
@@ -312,10 +301,9 @@ window.__ModuleLoader__.load({
     const roleDraft = (data) => data.roles.map((role) => ({ ...role, key: role.id, locked: true }));
 
     function normalizeRoles(roles) {
-      return roles.map(({ id, name, description, persona, cwd, preset, presetLocked, model }) => ({
+      return roles.map(({ id, name, description, persona, cwd, model }) => ({
         id: id.trim(),
-        ...Object.fromEntries(Object.entries({ name, description, persona, cwd, preset }).filter(([, value]) => value?.trim())),
-        ...(preset && presetLocked ? { presetLocked: true } : {}),
+        ...Object.fromEntries(Object.entries({ name, description, persona, cwd }).filter(([, value]) => value?.trim())),
         ...(model === undefined ? {} : { model })
       }));
     }
@@ -345,7 +333,7 @@ window.__ModuleLoader__.load({
 
       function addRole() {
         const key = 'new:' + ++editSequence.current;
-        editor.change([...draft, { key, id: '', locked: false, preset: 'standard' }]);
+        editor.change([...draft, { key, id: '', locked: false }]);
         setExpanded(key);
         setInvalid(null);
       }
@@ -404,7 +392,7 @@ window.__ModuleLoader__.load({
                   onClick: () => setExpanded(open ? null : role.key) }, open ? '收起' : '编辑')
               ),
               h('div', { id: detailId, hidden: !open, className: 'assistant-role-detail' }, open ? [
-                h(RoleEditor, { role, presets: saved.presets, groups: saved.groups, idInvalid: invalid === role.key,
+                h(RoleEditor, { role, groups: saved.groups, idInvalid: invalid === role.key,
                   key: 'editor',
                   onChange(update) {
                     setInvalid(null);

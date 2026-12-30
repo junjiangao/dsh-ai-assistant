@@ -19,13 +19,14 @@ function fixture(home,late) {
     on(name,fn){listeners.set(name,fn);},effect(start){dispose=start();},
     get(name){return name==='userQuestions' && late ? {answer:late} : undefined;}
   };
-  installImInteractions(ctx, id => id === agent.session.id ? origin : undefined,
+  const hasUnsettled = installImInteractions(ctx, id => id === agent.session.id ? origin : undefined,
     (id,message) => admitted && id === agent.session.id && message.key === origin.key);
   const command = (name,rawInput,message=origin) => listeners.get('im/message')({
     message:{seq:++seq,...message,command:{name,rawInput}},source:{id:message.chat.source,writable:true},
     async reply(value){replies.push(value);}
   }, () => {throw new Error('interaction command reached dispatcher');});
-  return {ask:(name,req,next)=>listeners.get(name)(req,next),ctx,dispose,prompts,replies,command,revoke(){admitted=false;}};
+  return {ask:(name,req,next)=>listeners.get(name)(req,next),ctx,dispose,prompts,replies,command,listeners,hasUnsettled,
+    button:event=>listeners.get('im/button')(event),revoke(){admitted=false;}};
 }
 const idIn = (text) => /\/answer ([a-f0-9]{12})/u.exec(text)?.[1];
 const questions = [{id:'q',question:'选定输出格式',options:[{label:'文本'},{label:'表格'}]}];
@@ -37,6 +38,10 @@ test('native approvals return the upstream one-shot outcome to the exact admitte
   const code = idIn(f.prompts[0].text);
   assert.equal(f.prompts[0].chat,origin.chat.key);
   assert.equal(f.prompts[0].options.session,agent.session.id);
+  assert.match(f.prompts[0].text,/^DSH 审批：write_file/u);
+  assert.match(f.prompts[0].text,/批准本次请求涉及的全部调用/u);
+  assert.match(f.prompts[0].text,/保存本轮输出/u);
+  assert.match(f.prompts[0].text,/\/answer [a-f0-9]{12} 1 批准全部；\/skip [a-f0-9]{12} 拒绝/u);
   await f.command('answer',code + ' 1',{...origin,chat:{...origin.chat,key:'telegram:5|1#10',ref:{id:'10',type:'thread'}}});
   assert.match(f.replies.at(-1),/没有匹配/u);
   await f.command('answer',code + ' 同意');
@@ -148,12 +153,93 @@ test('late answers recheck the native projection and route after agent lookup',a
   const get=g.ctx.get;
   const active=[];
   g.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
-    {getProjections:()=>({values:{userQuestions:{questions:{active}}}})}:get(name);
+    {getProjections:()=>({values:{userQuestions:{active}}})}:get(name);
   await g.command('answer',raw);
   assert.equal(received,0);
   active.push({callId:'call-1',state:'continued'});
   await Promise.all([g.command('answer',raw),g.command('answer',raw)]);
   assert.equal(received,1);
+  // 已结算后再次回答给出失效反馈，不再调用宿主。
+  await g.command('answer',raw);
+  assert.match(g.replies.at(-1),/没有匹配|未接受/u);
+});
+
+test('unloaded userQuestions projection keeps the route for host arbitration; confirmed empty expires it',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'native-projection-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const c=new AbortController(), f=fixture(home);
+  const request=f.ask('user-questions/request',{agent,questions,wait:{callId:'call-9',timed:true},signal:c.signal},()=> 'fallback');
+  await setImmediate();
+  const raw=idIn(f.prompts[0].text)+' 1';
+  c.abort(new Error('elapsed'));
+  await assert.rejects(request,/elapsed/u);
+  let received=0;
+  const g=fixture(home,()=>{received++;return true;});
+  const get=g.ctx.get;
+  g.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
+    {getProjections:()=>({values:{}})}:get(name);
+  assert.equal(g.hasUnsettled(agent.session.id),true);
+  await g.command('answer',raw);
+  assert.equal(received,1);
+  const home2=mkdtempSync(join(tmpdir(),'native-projection-empty-'));
+  t.after(()=>rmSync(home2,{recursive:true,force:true}));
+  const c2=new AbortController(), f2=fixture(home2);
+  const request2=f2.ask('user-questions/request',{agent,questions,wait:{callId:'call-10',timed:true},signal:c2.signal},()=> 'fallback');
+  await setImmediate();
+  const raw2=idIn(f2.prompts[0].text)+' 1';
+  c2.abort(new Error('elapsed'));
+  await assert.rejects(request2,/elapsed/u);
+  const h=fixture(home2,()=>{received++;return true;});
+  const getH=h.ctx.get;
+  h.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
+    {getProjections:()=>({values:{userQuestions:{active:[]}}})}:getH(name);
+  assert.equal(h.hasUnsettled(agent.session.id),false);
+  await h.command('answer',raw2);
+  assert.equal(received,1);
+  assert.match(h.replies.at(-1),/没有匹配/u);
+});
+
+test('continued questions accept original-entrance buttons exactly once and refuse unverifiable or expired cards',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'native-button-continued-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const cardKey='telegram:5|1:19';
+  const c=new AbortController(), f=fixture(home);
+  f.ctx.imConnector={list:()=>[{enabled:true,satoriId:origin.chat.bot,platform:'telegram'}]};
+  f.ctx.im.send=async(chat,text,options)=>{f.prompts.push({chat,text,options});return {status:'confirmed',message:{key:cardKey,seq:5}};};
+  const request=f.ask('user-questions/request',{agent,questions,wait:{callId:'call-77',timed:true},signal:c.signal},()=> 'fallback');
+  await setImmediate();
+  const code=idIn(f.prompts[0].text);
+  c.abort(new Error('elapsed'));
+  await assert.rejects(request,/elapsed/u);
+  let received=0, asked;
+  const g=fixture(home,(a,id,answer)=>{received++;asked={a,id,answer};return true;});
+  const get=g.ctx.get;
+  const active=[{callId:'call-77',state:'continued'}];
+  g.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
+    {getProjections:()=>({values:{userQuestions:{active}}})}:get(name);
+  // 缺少卡片键或会话无法核对时拒绝按钮并提示原入口命令。
+  await g.button({id:'assistant-answer:'+code+':1',session:agent.session.id,message:{key:'other'},chat:origin.chat,user:origin.sender,
+    async reply(text){g.replies.push(text);}});
+  assert.equal(received,0);
+  assert.match(g.replies.at(-1),/\/answer/);
+  // 匹配卡片后只接受一次。
+  const event={id:'assistant-answer:'+code+':1',session:agent.session.id,message:{key:cardKey},chat:origin.chat,user:origin.sender,
+    async reply(text){g.replies.push(text);}};
+  await Promise.all([g.button(event),g.button(event)]);
+  assert.equal(received,1);
+  assert.deepEqual(asked.answer,{answers:[{id:'q',selected:['文本']}]});
+  // 已结算后的按钮明确反馈失效。
+  await g.button(event);
+  assert.match(g.replies.at(-1),/失效|已结算/u);
+  // 投影确认已失效时，按钮不调用宿主并清理路由。
+  const h=fixture(home,()=>{received++;return true;});
+  const getH=h.ctx.get;
+  h.ctx.get=name=>name==='sessions'?{get:()=>agent.session}:name==='sessionProjections'?
+    {getProjections:()=>({values:{userQuestions:{active:[]}}})}:getH(name);
+  await h.button({id:'assistant-answer:'+code+':1',session:agent.session.id,message:{key:cardKey},chat:origin.chat,user:origin.sender,
+    async reply(text){h.replies.push(text);}});
+  assert.equal(received,1);
+  assert.match(h.replies.at(-1),/失效|已结算/u);
 });
 
 test('answer keeps line breaks and indentation in text and JSON values',async()=>{

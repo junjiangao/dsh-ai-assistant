@@ -36,7 +36,7 @@ test('个人助手设置独立保存角色和任务期限，重启沿用 Profile
   assert.equal(stored.taskTimeoutMs, 0);
 });
 
-test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期草稿', async (t) => {
+test('设置 HTTP 保存核对模型和推理强度，旧预设字段兼容忽略，并拒绝过期草稿', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const existing = { id: 'old-role', preset: 'formerly-installed', model: { provider: 'old', model: 'model' } };
@@ -54,14 +54,11 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   });
   const first = (await request(handler)).body;
   assert.deepEqual(first.presets, [{ id: 'standard', name: '标准' }]);
-  assert.deepEqual(first.roles, [{ id: 'default' }, existing]);
+  assert.deepEqual(first.roles, [{ id: 'default' }, { id: 'old-role', model: existing.model }]);
   const put=value=>request(handler,value);
   const putRoles = (roles) => put({ section: 'roles', revision: first.roleRevision, roles });
-  const newRole = { id: 'ops', preset: 'standard', presetLocked: true, model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
+  const newRole = { id: 'ops', name: '运维', model: { provider: 'provider', model: 'model', reasoningEffort: 'low' } };
   assert.equal((await putRoles([newRole, newRole])).status, 400);
-  assert.equal((await putRoles([{ id: 'ops', presetLocked: true }])).status, 400);
-  assert.equal((await putRoles([{ ...newRole, preset: 'missing' }])).status, 400);
-  assert.equal((await putRoles([{ ...newRole, preset: 'unloaded' }])).status, 400);
   assert.equal((await putRoles([{ ...newRole, model: { ...newRole.model, reasoningEffort: 'missing' } }])).status, 400);
   assert.equal((await put({ section: 'tasks', revision: first.taskRevision, taskTimeoutMs: 86400001 })).status, 400);
 
@@ -73,10 +70,30 @@ test('设置 HTTP 保存核对模型、推理强度及预设，并拒绝过期�
   assert.deepEqual(results.slice(0, 2).map(({ status }) => status).sort(), [200, 409]);
   assert.equal(results[2].status, 200);
   assert.equal(settings.read().taskTimeoutMs, 90000);
-  assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), existing);
+  assert.deepEqual(settings.read().roles.find(({ id }) => id === existing.id), { id: 'old-role', model: existing.model });
   assert.deepEqual(settings.read().roles.find(({ id }) => id === newRole.id)?.model, newRole.model);
-  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.preset, 'standard');
-  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.presetLocked, true);
+  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.preset, undefined);
+  assert.equal(settings.read().roles.find(({ id }) => id === newRole.id)?.presetLocked, undefined);
+});
+
+test('旧 preset/presetLocked 字段可提交但不校验、不保存，Web 仍列出宿主可用预设', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-agent-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = createAgentSettings({ path: join(dir, 'settings.json'), rawAgents: undefined,
+    taskTimeoutMs: 1800000, workspaceDir: dir });
+  const handler = createAgentSettingsHandler({
+    webServer: { protocol: 'http:' }, settings,
+    agentPresets: () => ({ async list() { return [{ id: 'ptc', name: 'PTC' }, { id: 'unloaded', broken: '未能装配' }]; } }),
+    modelController: () => ({ async catalog() { return { groups: [] }; } }), logger: { warn() {} }
+  });
+  const before = (await request(handler)).body;
+  const legacy = { id: 'ops', persona: '核对', preset: 'unloaded', presetLocked: true };
+  const saved = await request(handler, { section: 'roles', revision: before.roleRevision, roles: [{ id: 'default' }, legacy] });
+  assert.equal(saved.status, 200);
+  const stored = settings.read().roles.find(({ id }) => id === 'ops');
+  assert.deepEqual(stored, { id: 'ops', persona: '核对' });
+  assert.equal(stored.preset, undefined);
+  assert.equal(stored.presetLocked, undefined);
 });
 
 /** 只实现 registerAgentSettings 用到的面的假 Cordis 上下文：服务属性取当前注册表，注入按当下可用性结算。 */

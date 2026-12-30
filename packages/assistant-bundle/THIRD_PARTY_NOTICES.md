@@ -1,7 +1,7 @@
 # 第三方许可声明
 
 `generated/preset-standard.patch.yml` 派生自 DeepSeek Harness 的
-`@deepseek-ai/dsh-web-app/presets/standard.patch.yml`，具体版本见生成文件头部的来源标记。
+`@deepseek-ai/dsh-web-app/presets/ptc.patch.yml`，具体版本见生成文件头部的来源标记。文件保留旧名 `generated/preset-standard.patch.yml` 作为旧 CLI 兼容路径，内容只覆盖 `preset-ptc`。
 上游项目：https://github.com/deepseek-ai/deepseek-harness
 
 上游版权和许可全文如下：

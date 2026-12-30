@@ -25,11 +25,14 @@ function host(t) {
   const source = {bot:bot.satoriId,users:['u'],writable:true,dispatch:{delivery:'followup'}};
   const parent={key:bot.satoriId+'|123',ref:{id:'123',type:'direct'},source:'im-connector:a',bot:bot.satoriId};
   const chat = {key:bot.satoriId+'|thread:8',ref:{id:'8',type:'thread'},parent:parent.key,rootMessage:bot.satoriId+'|root',source:parent.source,bot:parent.bot};
-  const record = {sessionId:'im-opaque',generation:0,key:'lane-a',owner:'assistant-native-im',composition:{cwd:'/work/secret',model:'one',agentPreset:'standard'},
+  const record = {sessionId:'im-opaque',generation:0,key:'lane-a',owner:'assistant-native-im',composition:{cwd:'/work/secret',model:'one',agentPreset:'ptc'},
     chat:chat.key,output:'assistant-final',meta:{roleId:'ops',source:parent.source,bot:parent.bot,senderId:'u',chatId:parent.ref.id,chatType:parent.ref.type,topicId:chat.ref.id}};
   const base = {chat,sender:{id:'u',self:false},via:'platform',addressed:true};
   const admin = {allow:'admins',admins:['telegram:A|u']};
-  let command, seq = 100, selected = {...deploy}, preset = 'standard';
+  let command, seq = 100, selected = {...deploy}, preset = 'ptc';
+  const roster = {legacyEnabled:true, legacyIds:['standard'], presets:[
+    {id:'ptc',name:'PTC',isDefault:true},{id:'standard',name:'标准'},{id:'chat',name:'聊天'}
+  ]};
   const rows = [];
   const session = {id:record.sessionId,get seq(){return rows.length;},async readEvents(from,to) {
     assert.ok(to - from <= 128); reads.push([from,to]); return rows.slice(from,to);
@@ -65,7 +68,8 @@ function host(t) {
     modelController:{catalog:async()=>({default:deploy,groups:[
       {id:'alpha',models:[{id:'one'},{id:'both'}]},{id:'beta',models:[{id:'two'},{id:'both'}]}
     ]})},
-    agentPresets:{list:async()=>[{id:'standard',isDefault:true},{id:'chat'}],presetForSession:()=>preset,
+    agentPresets:{list:async()=>[{id:'ptc',isDefault:true},{id:'standard'},{id:'chat'}],
+      remoteExportList:async()=>roster,presetForSession:()=>preset,
       async select(a,id){assert.equal(a,agent);preset=id;return id;}},
     agentTeams:{isEnabled:()=>modes.at(-1)===true,async setEnabled(a,mode){assert.equal(a,agent);modes.push(mode);}},
     assistantMemory:{scopeLabel:()=> '当前入口'},
@@ -90,7 +94,7 @@ function host(t) {
     return result.text;
   }
   return {agent,ctx,services,record,source,bot,admin,base,deploy,choices,flushes,modes,commands,rows,reads,events,
-    call,prepare,deliveries,admitted,history,sent,file};
+    call,prepare,deliveries,admitted,history,sent,file,roster};
 }
 
 test('DSH command registry: no duplicate builtins or last-speaker fallback for Web, wrong actor or wrong scope',async t=>{
@@ -143,14 +147,17 @@ test('team live changes, preset lock and private /whoami full use native service
   assert.match(await call('/team_mode off'),/关闭/);
   assert.deepEqual(modes,[true,false]);
   agent.status='idle';
-  assert.match(await call('/preset'),/standard（默认）/);
-  assert.match(await call('/preset chat'),/自动记忆/);
-  assert.equal(record.composition.agentPreset,'chat');
+  assert.match(await call('/preset'),/当前会话预设 · ptc/);
+  assert.match(await call('/preset'),/ptc（默认）/);
+  assert.doesNotMatch(await call('/preset'),/chat/u);
+  assert.match(await call('/preset chat'),/不可用/);
+  assert.match(await call('/preset standard'),/当前会话预设 · standard/);
+  assert.equal(record.composition.agentPreset,'standard');
   assert.match(await call('/whoami full'),/工作区 · \/work\/secret/);
   admin.allow='all';
   assert.doesNotMatch(await call('/whoami full'),/\/work\/secret/);
   services.agentPresets.select=async()=>{throw Object.assign(new Error('private'),{code:'agent-preset/locked'});};
-  assert.match(await call('/preset standard'),/已开始过回合/);
+  assert.match(await call('/preset ptc'),/已开始过回合/);
 });
 
 test('native /status replies keep DSH receipts and note a newer live model only for this operation',async t=>{
@@ -335,18 +342,35 @@ test('missing projection reads only a small complete session, never a long parti
   assert.equal(reads.length,2);
 });
 
-test('preset respects a role lock and never overwrites a newer IM binding after a native selection',async t=>{
-  const {call,record,services}=host(t);
+test('preset ignores retired role locks, enforces host legacy rosters, and never overwrites a newer IM binding',async t=>{
+  const {call,record,services,roster}=host(t);
   const role={id:'ops',preset:'standard',presetLocked:true};
   services.assistantRoles={routing:{roles:new Map([[role.id,role]])}};
-  assert.match(await call('/preset chat'),/固定预设/);
-  role.presetLocked=false;
+  // Q2.3: role presetLocked is retired and no longer blocks the host selection.
+  assert.match(await call('/preset standard'),/当前会话预设 · standard/);
+  assert.equal(record.composition.agentPreset,'standard');
+  // Q2.4: legacy-off and single-option rosters only report the current mode.
+  roster.legacyEnabled=false;
+  assert.match(await call('/preset'),/当前会话预设 · standard[\s\S]*传统模式未开启/);
+  assert.match(await call('/preset ptc'),/传统模式未开启/);
+  roster.legacyEnabled=true;
+  roster.presets=[{id:'ptc',name:'PTC',isDefault:true}];
+  assert.match(await call('/preset'),/只有一个可用预设/);
+  assert.match(await call('/preset standard'),/只有一个可用预设/);
+  // Broken rows and aliases present only in legacyIds are never selectable.
+  roster.presets=[{id:'ptc',name:'PTC',isDefault:true},{id:'standard',name:'标准'},{id:'broken',broken:'装配失败'}];
+  roster.legacyIds=['standard','alias-only'];
+  assert.match(await call('/preset broken'),/不可用/);
+  assert.match(await call('/preset alias-only'),/不可用/);
+  // A host selection is rejected for recovery sync if the IM binding changed meanwhile.
   services.sessions.flush=async()=>{
     services.im.sessions.get=()=>({...record,generation:1});
     return true;
   };
-  assert.match(await call('/preset chat'),/未更新恢复配置/);
-  assert.equal(record.composition.agentPreset,'standard');
+  const before=record.composition.agentPreset;
+  const changed=before==='ptc' ? 'standard' : 'ptc';
+  assert.match(await call('/preset '+changed),/未更新恢复配置/);
+  assert.equal(record.composition.agentPreset,before);
 });
 
 test('IM 计划模式复用宿主命令，需求和附件通过同一原生 IM 入口提交', async t=>{
