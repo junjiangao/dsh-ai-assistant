@@ -4,7 +4,7 @@ import { createTelegramBudget } from './budget.js';
 import { threadForAction, threadForSend } from './normalize.js';
 
 /** @typedef {ReturnType<typeof import('./transport.js').createHttpTransport>} Api */
-/** @typedef {{streaming?:'auto'|'edit'|'off',reaction?:boolean,showThinking?:boolean,groupTrigger?:'mention'|'all'|'off'|'legacy',proxy?:string,markdown?:boolean,commandMenuCleanup?:string}} TelegramOptions */
+/** @typedef {{transport?:'auto'|'mtproto'|'bot-api',streaming?:'auto'|'edit'|'off',reaction?:boolean,showThinking?:boolean,groupTrigger?:'mention'|'all'|'off'|'legacy',proxy?:string,markdown?:boolean,commandMenuCleanup?:string}} TelegramOptions */
 /** @typedef {{key:string,chat:{bot:string,key:string,ref:{type:string,id:string,parent?:{id:string,type:string},rootMessageId?:string}},referrer?:{message?:string}}} Trigger */
 /** @typedef {{sessionId:string,turn:number,trigger:Trigger,activity:{segments:readonly import('@junjiangao/assistant-native-im/progress').Segment[],startedAt?:number},change:string,canPublish:()=>boolean}} PreviewUpdate */
 /** @typedef {{reply:string,progress?:string,replies?:string,typing?:string,steps?:string,anchor?:string}} Display */

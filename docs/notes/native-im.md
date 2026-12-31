@@ -53,7 +53,7 @@ Assistant 通过[原生托管路由](native-im-routing.md)隔离机器人、发�
 
 | `platform` | `appId` 和密钥变量的值 | `users` / `chats` |
 | --- | --- | --- |
-| `telegram` | Bot ID（数字部分）与完整 Bot API token。`options.markdown` 默认开启，`options.proxy` 可配置非敏感代理地址 | `from.id` / `chat.id`，群 ID 保留负号。论坛话题不是新的聊天 ID |
+| `telegram` | Bot ID（数字部分）与完整 Bot API token。支持 `options.transport`（`auto` / `mtproto` / `bot-api`，默认 `auto`）：`DSH_TELEGRAM_API_ID`（正 int32）与 `DSH_TELEGRAM_API_HASH`（32 位十六进制）均设有效值且未配置 `options.proxy` 时走上游 MTProto 适配器（`transport: "bot-api"` 可强制走 Bot API）；凭据不完整、非法或配置了 `options.proxy` 时静默回退到现有 Bot API 插件（`options.markdown` 默认开启）。MTProto 模式下论坛群 General 话题键与 Bot API 不同，且暂不提供 Bot API 实时草稿预览/`👀` 回执与私聊话题名称自动观测 | `from.id` / `chat.id`，群 ID 保留负号。论坛话题不是新的聊天 ID |
 | `discord` | Application ID 与原始 Bot token，不带 `Bot ` 前缀 | `author.id` / `channel_id`。子线程有自己的 channel ID |
 | `wecom` 智能机器人 | Bot ID 与 JSON 字符串 `{"botSecret":"…"}`。长连接模式，可在密钥 JSON 加 `botName` 识别群聊提及 | `from.userid` / `chatid`，私聊无 `chatid` 时用 `userid` |
 | `wecom` 自建应用 | `企业ID:应用编号` 与 JSON 字符串 `{"corpSecret":"…","token":"…","encodingAESKey":"…"}` | `FromUserName` / 私聊的 `FromUserName`。仅支持私聊 |
