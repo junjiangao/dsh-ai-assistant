@@ -1357,10 +1357,10 @@ fn b1_dev_and_local_source_paths_inspect_and_checkout_041_and_024() {
     assert_eq!(dev_co.commit, local_co.commit);
     let fixed = dev_co.fixed_target(env!("CARGO_PKG_VERSION"));
 
-    // 模拟目标仓库 CLI 版本高于当前（0.2.6）：local 与 dev 均触发 source 自更新
+    // 模拟目标仓库 CLI 版本高于当前（9.9.9）：local 与 dev 均触发 source 自更新
     fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname = \"dsh-assistant\"\nversion = \"0.2.6\"\n",
+        "[package]\nname = \"dsh-assistant\"\nversion = \"9.9.9\"\n",
     )
     .unwrap();
     git(&["add", "Cargo.toml"]);
@@ -1374,7 +1374,7 @@ fn b1_dev_and_local_source_paths_inspect_and_checkout_041_and_024() {
     assert!(crate::self_update::maybe_update_cli_and_exec(&newer, &[], reentered)
         .unwrap_err().contains("版本仍不匹配"));
     let local_newer = super::source::Source::Local(repo_canon.clone()).inspect().unwrap();
-    assert_eq!(local_newer.cli_version.as_deref(), Some("0.2.6"));
+    assert_eq!(local_newer.cli_version.as_deref(), Some("9.9.9"));
     assert_eq!(local_newer.cli_method(), "source");
     let dev_newer = super::source::Source::configured(
         &home,
@@ -1386,7 +1386,7 @@ fn b1_dev_and_local_source_paths_inspect_and_checkout_041_and_024() {
     .unwrap()
     .inspect()
     .unwrap();
-    assert_eq!(dev_newer.cli_version.as_deref(), Some("0.2.6"));
+    assert_eq!(dev_newer.cli_version.as_deref(), Some("9.9.9"));
     assert_eq!(dev_newer.cli_method(), "source");
 
     let _ = fs::remove_dir_all(&root);

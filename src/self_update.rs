@@ -182,11 +182,6 @@ pub struct Asset {
     sha: String,
 }
 
-fn glibc(s: &str) -> Option<(u32, u32)> {
-    let (major, minor) = s.trim().split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
-}
-
 // dev 只能复用同一仓库、同一提交和同一 CLI 版本的发布资产。
 pub fn dev_asset(url: &str, commit: &str, version: &str) -> Option<Asset> {
     let bundle = channel::fetch_release_manifest(url, None).ok()?;
@@ -205,20 +200,8 @@ pub fn compatible_asset(manifest: &Value, assets: &[Value]) -> Option<Asset> {
         return None;
     }
     let entries = manifest["cliAssets"].as_array()?;
-    let output = Command::new("getconf")
-        .arg("GNU_LIBC_VERSION")
-        .output()
-        .ok()?;
-    let host = glibc(
-        std::str::from_utf8(&output.stdout)
-            .ok()?
-            .strip_prefix("glibc ")?,
-    )?;
     entries.iter().find_map(|entry| {
-        if entry["os"] != "linux"
-            || entry["arch"] != arch
-            || glibc(entry["minGlibc"].as_str()?)? > host
-        {
+        if entry["os"] != "linux" || entry["arch"] != arch {
             return None;
         }
         let sha = entry["sha256"].as_str()?;
@@ -465,19 +448,15 @@ pub(crate) fn update_method(kind: &str, target: Option<&str>, current: &str) -> 
 mod tests {
     use super::*;
     #[test]
-    fn asset_requires_platform_glibc_and_digest() {
+    fn asset_requires_platform_and_digest() {
         let assets = [serde_json::json!({"name":"cli","browser_download_url":"file:///cli"})];
         let mut manifest = serde_json::json!({"cliAssets":[{"os":"linux","arch":env::consts::ARCH,
-            "minGlibc":"999.0","name":"cli","sha256":"0".repeat(64)}]});
+            "name":"cli","sha256":"0".repeat(64)}]});
+        assert!(compatible_asset(&manifest, &assets).is_some());
+        manifest["cliAssets"][0]["sha256"] = "bad".into();
         assert!(compatible_asset(&manifest, &assets).is_none());
-        manifest["cliAssets"][0]["minGlibc"] = "2.9".into();
+        manifest["cliAssets"][0]["sha256"] = "0".repeat(64).into();
         manifest["cliAssets"][0]["arch"] = "unknown".into();
         assert!(compatible_asset(&manifest, &assets).is_none());
-    }
-
-    #[test]
-    fn glibc_is_numeric() {
-        assert!(glibc("2.9").unwrap() < glibc("2.10").unwrap());
-        assert!(glibc("unknown").is_none());
     }
 }

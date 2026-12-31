@@ -34,7 +34,7 @@ fn package(label: &str, full: bool) -> (Fixture, channel::ReleaseBundle) {
         fs::copy(root.join(name), dest).unwrap();
     }
     let assets = home.join("assets");
-    let version = "v0.1.0-local";
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
     let output = Command::new("node")
         .arg(root.join("deploy/build-release.mjs"))
         .arg("--repo")

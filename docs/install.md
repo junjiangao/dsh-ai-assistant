@@ -119,7 +119,7 @@ dsh-assistant health
 
 正常切换会同步主单元、维护门禁、恢复单元和启动覆盖项，保留 env、独立用户 drop-in 和原启用状态。手工修改放在独立 drop-in 中。若受管文件归属不明，先备份并核对差异。恢复失败时保留事务目录，处理冲突后再运行 `upgrade --recover`。回滚恢复已记录的服务配置，CLI 二进制单独维护。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
-- CLI 使用发布清单的 `assistantCliVersion`，旧包从源码 `Cargo.toml` 读取。兼容的 Linux 发布资产先核对架构和 glibc，下载后校验 SHA-256。没有匹配资产时从固定源码编译。两种方式均校验 `--version` 后原子替换，随后原地重入同一目标。
+- CLI 使用发布清单的 `assistantCliVersion`，旧包从源码 `Cargo.toml` 读取。Release CLI 采用 `musl` 静态编译（无 glibc 依赖），下载前核对 Linux 架构（`x86_64` / `aarch64`），下载后校验 SHA-256。没有匹配资产时从固定源码编译。两种方式均校验 `--version` 后原子替换，随后原地重入同一目标。
 
 ## 跨基座迁移
 

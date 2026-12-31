@@ -66,7 +66,7 @@ DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/bl
   - `im`: `{ status: "ok"|"degraded", online, unhealthy }`。
   综合状态为 `healthy` 时退出码 0，`degraded` 或 `down` 退出码 1；外部 IM 瞬断会记为 `localOk: true, externalOk: false, status: "degraded"`，无关可选插件 `pending` 仅记入 `diagnostics.plugins.optionalPending` 且不导致健康失败。
 - **`dsh-assistant logs [-f|--follow] [-n|--lines <N>] [--since <time>] [--priority <lvl>] [extra args]`**：封装 `journalctl --user -u dsh-assistant.service`，非跟随模式默认附带 `-n 100 --no-pager`。
-- `self-update` 在实例锁内复核未决事务。稳定版 Release 仅由 `push.tags: ['v*.*.*']` 触发（已移除每周定时发布与 `workflow_dispatch`），CI 与打包器强校验 `tag == v<Cargo.toml version>` 及编译产物 `--version` 一致。`release-manifest.json` 仍保留 `assistantCliVersion`（`Cargo.toml` 的包版本）以兼容历史包，与 `dshCrossCheck.cliVersion`（DSH 版本）各自独立；旧清单从已校验的源码包读取 CLI 版本。打包用 `readelf` 提取最高 GLIBC 符号版本。下载前核对 Linux、x86_64 或 aarch64 及 glibc 整数版本对，下载后验证 SHA-256。无可信匹配资产时使用 `cargo build --release --locked`。临时文件必须通过精确版本校验才原子替换。
+- `self-update` 在实例锁内复核未决事务。稳定版 Release 仅由 `push.tags: ['v*.*.*']` 触发（已移除每周定时发布与 `workflow_dispatch`），CI 与打包器强校验 `tag == v<Cargo.toml version>` 及编译产物 `--version` 一致。`release-manifest.json` 仍保留 `assistantCliVersion`（`Cargo.toml` 的包版本）以兼容历史包，与 `dshCrossCheck.cliVersion`（DSH 版本）各自独立；旧清单从已校验的源码包读取 CLI 版本。Release CLI 采用 `musl` 静态编译（无 glibc 依赖），下载前核对 Linux 架构（`x86_64` 或 `aarch64`），下载后验证 SHA-256。无可信匹配资产时使用 `cargo build --release --locked`。临时文件必须通过精确版本校验才原子替换。
 - `uninstall` 先核对未决事务和停止结果，默认仅注销服务。`--remove-runtimes` 同时删除程序、活动指针和受管 repo 链接。`--purge --yes` 删除数据和配置，拒绝 `/` 或 `$HOME` 本身。
 
 ## 备份与恢复演练

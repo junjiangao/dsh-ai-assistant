@@ -88,7 +88,6 @@ describe('deploy/build-release.mjs', () => {
     assert.deepEqual(result.manifest.profileInputs.files,
       Object.fromEntries(inputs.map(/** @param {string} name */ name=>[name,sha256File(join(fakeRepo,name))])));
     assert.equal(result.manifest.assistantCliVersion, '0.2.5');
-    assert.match(result.manifest.cliAssets[0].minGlibc, /^\d+\.\d+$/u);
     assert.equal(result.manifest.cliAssets.length, 1);
     assert.equal(result.manifest.cliAssets[0].os, 'linux');
     assert.equal(result.manifest.cliAssets[0].arch, 'x86_64');
