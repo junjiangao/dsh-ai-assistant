@@ -258,17 +258,16 @@ fn install(dest: &Path, version: &str, input: Input<'_>) -> Result<(), String> {
         {
             return Err(format!("CLI 版本校验失败，期望 dsh-assistant {version}"));
         }
+        let current_exe = env::current_exe()
+            .ok()
+            .map(|exe| exe.canonicalize().unwrap_or(exe));
         fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
         eprintln!("已安装 dsh-assistant {version} 到 {}", dest.display());
-        if let Ok(exe) = env::current_exe() {
-            if exe.canonicalize().unwrap_or_else(|_| exe.clone())
-                != dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf())
-            {
-                eprintln!(
-                    "提示：当前运行的 CLI 为 {}，请检查 PATH 顺序或移除旧副本",
-                    exe.display()
-                );
-            }
+        if let Some(exe) = shadowed_cli_path(current_exe.as_deref(), dest) {
+            eprintln!(
+                "提示：当前运行的 CLI 为 {}，请检查 PATH 顺序或移除旧副本",
+                exe.display()
+            );
         }
         Ok(())
     })();
@@ -444,6 +443,13 @@ pub(crate) fn update_method(kind: &str, target: Option<&str>, current: &str) -> 
     }
 }
 
+fn shadowed_cli_path(current_exe: Option<&Path>, dest: &Path) -> Option<PathBuf> {
+    let exe = current_exe?;
+    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let installed = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+    (exe != installed).then_some(exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +464,28 @@ mod tests {
         manifest["cliAssets"][0]["sha256"] = "0".repeat(64).into();
         manifest["cliAssets"][0]["arch"] = "unknown".into();
         assert!(compatible_asset(&manifest, &assets).is_none());
+    }
+
+    #[test]
+    fn shadowed_cli_path_handles_same_symlink_and_different_paths() {
+        let dir = env::temp_dir().join(format!("dsh-self-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("dsh-assistant");
+        let other = dir.join("other-dsh-assistant");
+        let link = dir.join("link-dsh-assistant");
+        fs::write(&dest, b"new").unwrap();
+        fs::write(&other, b"old").unwrap();
+        std::os::unix::fs::symlink(&dest, &link).unwrap();
+
+        assert_eq!(shadowed_cli_path(Some(&dest), &dest), None);
+        assert_eq!(shadowed_cli_path(Some(&link), &dest), None);
+        assert_eq!(
+            shadowed_cli_path(Some(&other), &dest),
+            Some(other.canonicalize().unwrap())
+        );
+        assert_eq!(shadowed_cli_path(None, &dest), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
