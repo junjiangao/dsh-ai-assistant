@@ -3,19 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v2026.12.07); defaults to current ref name'
-        required: false
-        type: string
-  workflow_call:
-    inputs:
-      tag:
-        description: 'Release tag to publish'
-        required: true
-        type: string
+      - 'v*.*.*'
 
 permissions:
   contents: write
@@ -26,8 +14,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify release tag matches Cargo.toml
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "Release tag must be SemVer (e.g. v0.2.5), got: $TAG" >&2
+            exit 1
+          }
+          CARGO_VERSION="$(awk '/^\[package\][[:space:]]*$/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{sub(/^version[[:space:]]*=[[:space:]]*["'\'']/,""); sub(/["'\''].*$/,""); print; exit}' Cargo.toml)"
+          [ -n "$CARGO_VERSION" ] || { echo "Cargo.toml missing package.version" >&2; exit 1; }
+          if [ "$TAG" != "v${CARGO_VERSION}" ]; then
+            echo "Release tag ($TAG) does not match Cargo.toml version (v${CARGO_VERSION})" >&2
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -83,8 +83,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -94,7 +92,12 @@ jobs:
           cargo build --release --locked
           cp target/release/dsh-assistant "${{ matrix.asset }}"
           chmod +x "${{ matrix.asset }}"
-          ./"${{ matrix.asset }}" --version
+          EXPECTED="dsh-assistant ${GITHUB_REF_NAME#v}"
+          ACTUAL="$(./"${{ matrix.asset }}" --version)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "CLI version mismatch: expected '$EXPECTED', got '$ACTUAL'" >&2
+            exit 1
+          fi
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
@@ -108,8 +111,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -123,10 +124,8 @@ jobs:
           merge-multiple: true
 
       - name: Build release tarball and manifest
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          TAG="${GITHUB_REF_NAME}"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
           args=(--version "$TAG" --out-dir dist/release)
           for bin in dist/cli/dsh-assistant-*; do

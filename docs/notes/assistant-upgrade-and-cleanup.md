@@ -1,5 +1,8 @@
 # DSH Assistant 服务器升级与旧版本清理手册
 
+> [!NOTE]
+> 本文为 2026-12-25 的历史维护操作示例（含已收敛的 `--prepare` / `--maintenance --plan` 分步示例）。最新统一安装、升级、卸载与发布规范见 [安装与维护](../install.md) 和 [Rust 运维 CLI](../design/rust-operations-cli.md)。
+
 本文的计划与回执来自同版本维护。升级到 `0.4.0-alpha.2` 请先按[跨基座迁移](../install.md#跨基座迁移)检查数据和额外插件。旧版回执不能证明本次升级允许自动回滚。
 
 适用版本为 `c485202`，示例取自 2026-12-25 的 Linux ARM64 服务器。本文记录从 `d6a7d8d` 升级到 `c485202` 的同基座维护流程。备份、清理与故障处理是操作说明，文末单独列出本次已验证的结果。
@@ -88,7 +91,7 @@ dsh-assistant channel status
 | --- | --- | --- |
 | 稳定版 stable | `dsh-assistant channel set stable` | GitHub Release 发布包 |
 | 开发版 dev | `dsh-assistant channel set dev` | 远端 main 分支 |
-| 本地源码 local | `dsh-assistant channel set local /实际源码目录` | 已绑定工作区的快照，含未提交修改 |
+| 受管源码 source | `dsh-assistant channel set source` | 固定目录 `${ASSISTANT_HOME:-~/.dsh-assistant}/sources`，正式升级前执行 `git pull --ff-only` |
 
 本次服务器已是 `dev` 且未锁定，保持原设置即可。切换通道不会立即升级服务。`channel status` 中“部署来源”描述当前版本，“更新通道”决定下一次默认来源，两者可以不同。
 

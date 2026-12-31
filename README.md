@@ -20,7 +20,9 @@
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 cargo install --root "$HOME/.local" --path . --locked
-dsh-assistant install --local
+# 也可直接下载 Release 预编译二进制，或：
+# cargo install --git https://github.com/junjiangao/dsh-ai-assistant.git --root "$HOME/.local" --locked
+dsh-assistant --repo "$PWD" install --channel source
 dsh-assistant doctor
 dsh-assistant service start
 dsh-assistant web
@@ -34,7 +36,7 @@ Web 默认监听 `127.0.0.1:18080`，登录链接含凭据。先在 DSH 配好�
 - `/agent list` 查看角色，`/agent use <角色>` 在同一工作区内切换。不同工作区可从 Web 新建角色会话，或启用委派后通过 `/task start <角色> <说明>` 交办。
 - `/task list`、`/task status <编号>` 查看任务。执行完成、产物验收和消息送达是不同状态。`/task retry <编号>` 仅在明确未送达时补发，不重新执行。
 - 持久偏好使用本地 Markdown 记忆；[Hindsight](docs/notes/hindsight-memory.md) 是可选项。语音保留原附件，可启用 [DSH 入站转写](docs/notes/native-im.md#语音转写)。
-- `dsh-assistant health` 查看服务、插件激活状态与 IM 通道在线状态（区分本地 `plugins` 装配故障与外部 `im` 连接状态），`dsh-assistant logs -f` 跟踪日志，`dsh-assistant channel [status|set <stable|dev|local>]` 查看或切换更新通道。升级直接运行 `dsh-assistant upgrade`（见[升级与恢复](docs/install.md#升级与恢复)），会先按通道更新 CLI 再执行准备、停服切换与验收（同代 `bidirectional` 与向前 `forward_only` 放行，跨存储代际降级 `incompatible_downgrade` 阻断并提示离线备份恢复）；配置好 DSH IM 管理员后，也可在聊天中发送 `/upgrade` 与 `/upgrade confirm` 触发 `stable`/`dev` 通道的同基座或跨基座维护（含群话题），期间会短暂断线，不支持无损热切换。
+- `dsh-assistant health` 查看服务、插件激活状态与 IM 通道在线状态（区分本地 `plugins` 装配故障与外部 `im` 连接状态），`dsh-assistant logs -f` 跟踪日志，`dsh-assistant channel [status|set <stable|dev|source>]` 查看或切换更新通道。升级直接运行 `dsh-assistant upgrade`（见[升级与恢复](docs/install.md#升级与恢复)），会先按通道校验并更新 CLI（稳定版 Release 仅由与 `Cargo.toml` 对应的 SemVer tag 触发发布），再执行在线准备、停服切换与验收；配置好 DSH IM 管理员后，也可在聊天中发送 `/upgrade` 与 `/upgrade confirm` 触发 `stable`/`dev` 通道维护（含群话题），期间会短暂断线，不支持无损热切换。
 
 [安装、备份与恢复](docs/install.md) · [原生架构](docs/design/native-im-architecture.md) · [重构验收](docs/design/native-im-parity.md) · [扩展平台](docs/notes/channel-extension-contract.md) · [开发约定](AGENTS.md) · [待办](docs/design/backlog.md)
 

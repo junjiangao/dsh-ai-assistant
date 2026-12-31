@@ -140,6 +140,10 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
       copyFileSync(join(REPO_ROOT, rel), target);
     }
     copyFileSync(join(REPO_ROOT, 'Cargo.toml'), join(fakeRepo, 'Cargo.toml'));
+    const cargoPkg = readFileSync(join(REPO_ROOT, 'Cargo.toml'), 'utf8').split(/^\[package\]\s*$/mu)[1]?.split(/^\[/mu)[0] ?? '';
+    const cliVersion = cargoPkg.match(/^version\s*=\s*["']([^"']+)["']/mu)?.[1];
+    assert.ok(cliVersion);
+    const releaseTag = `v${cliVersion}`;
     const extraPreset = join(fakeRepo, 'packages/assistant-bundle/generated/preset-standard.patch.yml');
     mkdirSync(dirname(extraPreset), { recursive: true });
     copyFileSync(join(REPO_ROOT, 'packages/assistant-bundle/generated/preset-standard.patch.yml'), extraPreset);
@@ -158,7 +162,7 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
     }));
 
     const result = buildRelease({
-      version: 'v2026.12.18',
+      version: releaseTag,
       outDir,
       cliAssets: [],
       repoRoot: fakeRepo,
@@ -169,13 +173,13 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
 
     const expectedInputsDigest = computeProfileInputsDigest(result.manifest.profileInputs.files);
     const expectedArtifactDigest = computeReleaseArtifactDigest({
-      version: 'v2026.12.18',
+      version: releaseTag,
       tarballSha256: result.manifest.tarball.sha256,
       profileInputsDigest: expectedInputsDigest
     });
     assert.equal(result.manifest.profileInputs.digest, expectedInputsDigest);
     assert.equal(result.manifest.artifactDigest, expectedArtifactDigest);
-    assert.equal(result.manifest.artifactId, `rel-v2026.12.18-${expectedArtifactDigest.slice(0, 16)}`);
+    assert.equal(result.manifest.artifactId, `rel-${releaseTag}-${expectedArtifactDigest.slice(0, 16)}`);
     assert.equal(result.manifest.dshCrossCheck.cliVersion, BASELINE);
     assert.equal(result.manifest.dshCrossCheck.webVersion, BASELINE);
     assert.equal(result.manifest.dshCrossCheck.baseVersion, BASELINE);
@@ -187,7 +191,7 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
       version: '0.0.1-wrong'
     }));
     assert.throws(() => buildRelease({
-      version: 'v2026.12.18',
+      version: releaseTag,
       outDir,
       cliAssets: [],
       repoRoot: fakeRepo,

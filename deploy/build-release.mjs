@@ -79,7 +79,7 @@ export function parseArgs(argv) {
   }
 
   if (!version || !/^[A-Za-z0-9._-]+$/.test(version)) {
-    throw new Error('--version 必须是非空合法版本号（如 v2026.12.07 或 v0.2.4）');
+    throw new Error('--version 必须是非空合法版本号（如 v0.2.5）');
   }
   if (!outDir) {
     throw new Error('--out-dir 需要输出目录路径');
@@ -326,6 +326,9 @@ export function buildRelease(options) {
   const pkgSection = cargo.split(/^\[package\]\s*$/mu)[1]?.split(/^\[/mu)[0];
   const assistantCliVersion = pkgSection?.match(/^version\s*=\s*["']([^"']+)["']/mu)?.[1];
   if (!assistantCliVersion) throw new Error('Cargo.toml 缺少 package.version');
+  if (version !== `v${assistantCliVersion}`) {
+    throw new Error(`Release 版本（${version}）必须与 Cargo.toml 的 package.version（v${assistantCliVersion}）一致`);
+  }
   const manifest = {
     assistantCliVersion,
     schemaVersion: 1,

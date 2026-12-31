@@ -39,7 +39,7 @@ cargo build --release --locked
 
 ### 受管安装
 
-仅在目标版本已经发布时使用。核对对应 [GitHub Release](https://github.com/junjiangao/dsh-ai-assistant/releases) 的 `release-manifest.json`（助手版本、commit 与 `dshBaseline`），安装同版本 CLI 即可。在 checkout **外**运行 `dsh-assistant install --channel stable`，由 CLI 在实例数据根内准备固定助手制品（`releases/<artifactId>/`）、私有运行时（`runtimes/<runtimeId>/`）与部署代（`deployments/<generationId>/`）。`--channel dev` 跟随 Git 开发分支。旧稳定包按对应 tag 的说明处理。
+仅在目标版本已经发布时使用。稳定版 Release 已取消每周定时发布，仅在推送匹配 `Cargo.toml` 版本号的 SemVer tag（如 `v0.2.5`）时自动打包发布；`dev` 与 `source` 通道日常更新不受影响。核对对应 [GitHub Release](https://github.com/junjiangao/dsh-ai-assistant/releases) 的 `release-manifest.json`（助手版本、`assistantCliVersion`、commit 与 `dshBaseline`），安装同版本 CLI 即可。在 checkout **外**运行 `dsh-assistant install --channel stable`，由 CLI 在实例数据根内准备固定助手制品（`releases/<artifactId>/`）、私有运行时（`runtimes/<runtimeId>/`）与部署代（`deployments/<generationId>/`）。`--channel dev` 跟随 Git 开发分支。旧稳定包按对应 tag 的说明处理。
 
 ### 部署来源和更新通道
 
@@ -118,38 +118,18 @@ dsh-assistant health
 源码编译需要可用的 Cargo 和 rustc。CLI 按 PATH、`CARGO_HOME/bin` 和 `~/.cargo/bin` 查找工具链。
 
 正常切换会同步主单元、维护门禁、恢复单元和启动覆盖项，保留 env、独立用户 drop-in 和原启用状态。手工修改放在独立 drop-in 中。若受管文件归属不明，先备份并核对差异。恢复失败时保留事务目录，处理冲突后再运行 `upgrade --recover`。回滚恢复已记录的服务配置，CLI 二进制单独维护。
-- 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
+- 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
 - CLI 使用发布清单的 `assistantCliVersion`，旧包从源码 `Cargo.toml` 读取。兼容的 Linux 发布资产先核对架构和 glibc，下载后校验 SHA-256。没有匹配资产时从固定源码编译。两种方式均校验 `--version` 后原子替换，随后原地重入同一目标。
 
 ## 跨基座迁移
 
 运行中的服务先启动候选，核验运行代、必需插件与 `doctor`，再原子提交 `run/active.json`。提交前切换失败按事务回滚，提交后失败用 `upgrade --recover` 补齐链接、通道与回执。`stable`、`dev` 支持 IM 管理员确认维护，`source` 仅限本机。
 
-### 跨存储代际策略
-
-| 兼容分类 | 场景示例 | 允许激活 | 行为说明 |
-| --- | --- | --- | --- |
-| `bidirectional` | 同存储代际（如 `0.4.x ↔ 0.4.x`） | 是 | 正常前进升级与显式 `--rollback` 回退 |
-| `forward_only` | 跨存储代际向前升级（如 `0.3.x → 0.4.x`） | 是 | 允许向前切换；升级后不可直接在线回退到旧代 |
-| `incompatible_downgrade` | 跨存储代际降级（如 `0.4.x → 0.3.x`） | 否 | 准备、切换与 IM 确认阶段均拦截，需使用停服离线备份配合 `dsh-assistant restore` 恢复 |
+升级过程仅备份并还原 Profile 与服务单元，不会自动快照业务 `data/`。如涉及跨存储代际变更或需要回退被新宿主改写的数据，请先停服执行 `dsh-assistant backup`，必要时通过 `dsh-assistant restore` 从离线备份恢复。
 
 检查 Profile 和实例的 `cordis.patch.yml` 及额外 bundle。移除已停用的通道核心、运维桥和旧通道插件引用，不要整份复制原覆盖文件。若第三方插件的 `engines.dsh` 不兼容目标版本，准备阶段会在停服前拦截并提示。自定义执行主机、Agent 或插件还应核对[上游升级指南](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.1-alpha.1/docs/upgrade-guide)，切换前后重新确认实际执行主机与目录。
 
-### `im_sessions` 手动迁移与离线演练
-
-`deploy/migrate-rc4-snapshot.mjs` 与 `deploy/migrate-im-sessions.mjs` 已从默认升级热路径退场，保留为独立的手动一次性运维工具。升级到 DSH `>= 0.4.0` 时，若实例仍存在旧 v1 `storages/im_sessions.json`，`dsh-assistant upgrade` 会在切换前阻断并给出明确指引：既可在新数据根重新安装，也可停服后先在冷备副本上手工运行迁移脚本（只读检查或输出到快照外目录，不直接改写原快照）：
-
-```bash
-# 完整 0.3.0-rc.4 实例快照（含角色、Telegram 话题、投递与定时来源）
-node deploy/migrate-rc4-snapshot.mjs /path/to/rc4-snapshot
-node deploy/migrate-rc4-snapshot.mjs /path/to/rc4-snapshot --output-dir /path/to/new-changes
-
-# 仅含基础 storages 的精简快照
-node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages
-node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to/candidate.json
-```
-
-演练副本不要连接生产机器人，不允许两个实例消费同一账号。仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`。
+仓库内的离线检查可用 `DSH_SOURCE_DIR=/path/to/deepseek-harness node --test deploy/test/dsh-source.test.js`。
 
 ### 0.4.1-alpha.1 升级说明
 

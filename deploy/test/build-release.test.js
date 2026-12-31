@@ -63,17 +63,17 @@ describe('deploy/build-release.mjs', () => {
     writeFileSync(join(fakeRepo, 'Cargo.toml'), '[package]\nversion = "0.2.5"\n');
 
     const result = buildRelease({
-      version: 'v2026.12.07',
+      version: 'v0.2.5',
       outDir,
       cliAssets: [fakeCli],
       repoRoot: fakeRepo
     });
 
-    assert.equal(result.manifest.version, 'v2026.12.07');
+    assert.equal(result.manifest.version, 'v0.2.5');
     assert.equal(result.manifest.dshBaseline, '0.4.1-alpha.1');
     assert.equal(result.manifest.dshChannel, 'alpha');
     assert.equal(result.manifest.engines.node, '^24.22.3 || >=26.13.1');
-    assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v2026.12.07.tar.gz');
+    assert.equal(result.manifest.tarball.name, 'dsh-ai-assistant-v0.2.5.tar.gz');
     assert.equal(result.manifest.tarball.sha256, sha256File(result.tarballPath));
     const archive=spawnSync('tar',['-tzf',result.tarballPath],{encoding:'utf8'});
     assert.equal(archive.status,0);
@@ -95,9 +95,16 @@ describe('deploy/build-release.mjs', () => {
     assert.ok(existsSync(join(outDir, 'dsh-assistant-linux-x86_64')));
 
     const sums = readFileSync(result.sumsPath, 'utf8');
-    assert.match(sums, /dsh-ai-assistant-v2026\.12\.07\.tar\.gz/u);
+    assert.match(sums, /dsh-ai-assistant-v0\.2\.5\.tar\.gz/u);
     assert.match(sums, /dsh-assistant-linux-x86_64/u);
     assert.match(sums, /release-manifest\.json/u);
+
+    for (const badVersion of ['v2026.12.07', 'v0.2.6']) {
+      assert.throws(
+        () => buildRelease({ version: badVersion, outDir, cliAssets: [fakeCli], repoRoot: fakeRepo }),
+        /必须与 Cargo\.toml 的 package\.version（v0\.2\.5）一致/u
+      );
+    }
   });
 });
 

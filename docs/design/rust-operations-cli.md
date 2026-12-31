@@ -50,7 +50,7 @@ Linux 用户单元安装另提供一次性事务恢复：受管实例写入请�
 
 DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/packages/experimental/im-session-commands/src/commands.ts) 负责命令准入与重复消息回执。[维护命令](../../packages/assistant-startup/src/upgrade.js)只在 daemon 注册，不交给模型。要启用，须在宿主唯一生效的 `im-session-commands` 配置中保留完整 `passthrough` 列表（含 `upgrade`），设置 `allow: admins` 并在 `admins` 列出用户 ID 或 `botId|用户ID`（建议后者）。**此设置同时限制宿主其他特权命令**；默认 `allow: all` 不足以执行维护。没有原始 IM 命令的 Web 调用、不可写入口或无法确定当前配置时也不执行。助手不保存另一份管理员名单。
 
-1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1；只要明确为可执行维护、用户服务运行中且不是 `local` 本地未提交工作区，即可发出 5 分钟待确认状态。重做预检、`/upgrade cancel`、过期或进程重启会使旧确认失效。`local` 通道只展示计划并提示本机执行 `dsh-assistant upgrade`。
+1. **只读预检**：`/upgrade` 或 `/upgrade check` 执行 `dsh-assistant upgrade --dry-run --check-target --home <DSH_HOME>`，不传 `--sync`。仅解析唯一的 Rust `target-plan` v1；只要明确为可执行维护、用户服务运行中且不是 `source` 受管源码工作区，即可发出 5 分钟待确认状态。重做预检、`/upgrade cancel`、过期或进程重启会使旧确认失效。`source` 通道只展示计划并提示本机执行 `dsh-assistant upgrade`。
 2. **明确确认停机**：原发起人从同一来源、机器人、聊天、话题和会话发送 `/upgrade confirm`。Telegram 另发带「确认停机升级 / 取消」按钮的原生会话卡：宿主命令的普通文本回复不附带会话归属，因此不在其上挂按钮。只有卡片回执已确认、原消息和卡片仍在、DSH 将点击归于原会话且发起人仍具有当前命令权限和可写绑定时才处理。按钮和文字共用同一计划，任一方式确认或取消后均不能再用；卡片无法核实时保留文字命令。已有未决通知、事务或活跃升级单元，以及用户服务状态无法核实时均不启动。只有 DSH 确认原地址已收到停机提醒且权限仍有效，才原子记录 `run/upgrade-notice.json`，用独立的 `systemd-run --user --collect` 单元执行 `dsh-assistant upgrade --maintenance --sync --expect-target <完整计划> --home <DSH_HOME>`（受管私有实例不透传 `DSH_BIN`，避免与统一入口冲突）。不接受聊天提供的参数、脚本、版本或仓库地址。Rust 再校验原生安装、目标身份、当前助手版本和 DSH 基线。提交单元不等于升级成功。
 3. **回报**：`/upgrade status` 查询状态。进程重启前后均核对活动单元、未恢复事务及结果的唯一日志关联；只按真实结果区分提交、跳过、失败、已回滚和需要人工介入（`needs_attention`），缺少关联结果时报告未知。待恢复与终态分别向原消息投递一次。重新核验管理员、来源、机器人、会话绑定、原消息和连接状态，不猜最近聊天；入口不可用时暂缓，部分送达或回执未知不重发。主动通知不含原始输出或日志路径。未决通知无法核实时先在本机核查，不覆盖旧记录。
 
@@ -66,7 +66,7 @@ DSH 的 [im-session-commands](https://github.com/deepseek-ai/deepseek-harness/bl
   - `im`: `{ status: "ok"|"degraded", online, unhealthy }`。
   综合状态为 `healthy` 时退出码 0，`degraded` 或 `down` 退出码 1；外部 IM 瞬断会记为 `localOk: true, externalOk: false, status: "degraded"`，无关可选插件 `pending` 仅记入 `diagnostics.plugins.optionalPending` 且不导致健康失败。
 - **`dsh-assistant logs [-f|--follow] [-n|--lines <N>] [--since <time>] [--priority <lvl>] [extra args]`**：封装 `journalctl --user -u dsh-assistant.service`，非跟随模式默认附带 `-n 100 --no-pager`。
-- `self-update` 在实例锁内复核未决事务。Release 标签、`assistantCliVersion`（`Cargo.toml` 的包版本）、`dshCrossCheck.cliVersion`（DSH 版本）各自独立。旧清单从已校验的源码包读取 CLI 版本。打包用 `readelf` 提取最高 GLIBC 符号版本。下载前核对 Linux、x86_64 或 aarch64 及 glibc 整数版本对，下载后验证 SHA-256。无可信匹配资产时使用 `cargo build --release --locked`。临时文件必须通过精确版本校验才原子替换。
+- `self-update` 在实例锁内复核未决事务。稳定版 Release 仅由 `push.tags: ['v*.*.*']` 触发（已移除每周定时发布与 `workflow_dispatch`），CI 与打包器强校验 `tag == v<Cargo.toml version>` 及编译产物 `--version` 一致。`release-manifest.json` 仍保留 `assistantCliVersion`（`Cargo.toml` 的包版本）以兼容历史包，与 `dshCrossCheck.cliVersion`（DSH 版本）各自独立；旧清单从已校验的源码包读取 CLI 版本。打包用 `readelf` 提取最高 GLIBC 符号版本。下载前核对 Linux、x86_64 或 aarch64 及 glibc 整数版本对，下载后验证 SHA-256。无可信匹配资产时使用 `cargo build --release --locked`。临时文件必须通过精确版本校验才原子替换。
 - `uninstall` 先核对未决事务和停止结果，默认仅注销服务。`--remove-runtimes` 同时删除程序、活动指针和受管 repo 链接。`--purge --yes` 删除数据和配置，拒绝 `/` 或 `$HOME` 本身。
 
 ## 备份与恢复演练
