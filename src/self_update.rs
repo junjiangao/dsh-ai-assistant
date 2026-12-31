@@ -1,14 +1,15 @@
 use crate::{
-    home_dir, is_checkout, repo_root, sync_repo_cache, DEFAULT_REPO_REF, DEFAULT_REPO_URL,
+    channel, home_dir,
+    private_runtime::source::{Checkout, Source},
+    upgrade_transaction,
 };
 use serde_json::Value;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "\
 用法：dsh-assistant self-update [--from-source|--from-release] [--bin-dir <目录>] [--repo-url <URL>] [--ref <分支>] [--home <数据根>]
@@ -16,7 +17,7 @@ const HELP: &str = "\
 更新 dsh-assistant CLI 本身（默认安装到 ~/.local/bin/dsh-assistant）。
   --from-release  从 GitHub Releases 下载匹配当前架构的预编译二进制，校验 --version 后原子替换
   --from-source   使用本地源码，或在独立临时目录拉取源码；不会同步助手实例的 repo 缓存
-默认优先检查 Release，若无匹配产物则自动回退到 --from-source。";
+默认跟随实例通道。无匹配产物时从目标源码编译。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -27,7 +28,6 @@ enum Mode {
 
 pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String> {
     let mut mode = Mode::Auto;
-    let mut bin_dir: Option<PathBuf> = None;
     let mut repo_url: Option<String> = None;
     let mut repo_ref: Option<String> = None;
     let mut home_args: Vec<OsString> = Vec::new();
@@ -52,19 +52,9 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
                 mode = Mode::Source;
             }
             Some("--bin-dir") => {
-                let value = iter
-                    .next()
-                    .filter(|v| !v.is_empty())
-                    .ok_or("--bin-dir 需要目录路径")?;
-                bin_dir = Some(PathBuf::from(value));
+                iter.next().ok_or("--bin-dir 需要目录路径")?;
             }
-            Some(text) if text.starts_with("--bin-dir=") => {
-                let value = text.strip_prefix("--bin-dir=").unwrap_or("");
-                if value.is_empty() {
-                    return Err("--bin-dir 需要目录路径".into());
-                }
-                bin_dir = Some(PathBuf::from(value));
-            }
+            Some(v) if v.starts_with("--bin-dir=") => {}
             Some("--repo-url") => {
                 let value = iter
                     .next()
@@ -116,330 +106,249 @@ pub fn run(explicit_repo: Option<&Path>, args: &[OsString]) -> Result<(), String
     let home = home_dir(&home_args)?;
     // Section 3 & 5.1: 未结事务期间不得覆盖正在负责恢复的 CLI。
     if crate::private_runtime::switch::has_pending_private_txn(&home)
-        || home.join("run/upgrade-transaction/journal.json").is_file()
+        || crate::upgrade_transaction::require_clear_transaction(&home).is_err()
     {
         return Err("实例存在未结升级事务，禁止在恢复完成前执行 self-update 替换 CLI；请先执行 dsh-assistant upgrade --recover".into());
     }
 
-    let bin_dir = match bin_dir {
-        Some(dir) => dir,
-        None => {
-            let user_home = env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .ok_or("无法读取 HOME，请用 --bin-dir 指定安装目录")?;
-            PathBuf::from(user_home).join(".local/bin")
+    let dest = cli_path(args)?;
+    let state = channel::load_state(&home)?;
+    let url = repo_url
+        .or_else(|| env::var("DSH_ASSISTANT_REPO_URL").ok())
+        .unwrap_or(state.repo_url);
+    let reference = repo_ref
+        .or_else(|| env::var("DSH_ASSISTANT_REPO_REF").ok())
+        .unwrap_or_else(|| "main".into());
+    let source = match mode {
+        Mode::Release => Source::Release { url, tag: None },
+        Mode::Auto if state.channel == "stable" => Source::Release { url, tag: None },
+        _ if explicit_repo.is_some() => {
+            Source::Local(crate::repo_root(explicit_repo, &home)?.ok_or("缺少 CLI 源码")?)
         }
+        _ if state.channel == "source" => Source::Local(channel::source_root()?),
+        _ => Source::Git { url, reference },
     };
-    let effective_url = repo_url
-        .clone()
-        .or_else(|| {
-            env::var("DSH_ASSISTANT_REPO_URL")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_REPO_URL.to_owned());
-    let effective_ref = repo_ref
-        .clone()
-        .or_else(|| {
-            env::var("DSH_ASSISTANT_REPO_REF")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_REPO_REF.to_owned());
-
-    match mode {
-        Mode::Release => update_from_release(&home, &bin_dir, &effective_url, None),
-        Mode::Source => update_from_source(
-            explicit_repo,
-            &home,
-            &bin_dir,
-            &effective_url,
-            &effective_ref,
-            repo_url.is_some() || repo_ref.is_some(),
-        ),
-        Mode::Auto => match try_find_release_asset(&effective_url, None) {
-            Ok(Some(asset_url)) => install_release_asset(&home, &bin_dir, &asset_url),
-            Ok(None) | Err(_) => {
-                eprintln!("dsh-assistant: 未找到匹配的 GitHub Release 产物，回退到 --from-source");
-                update_from_source(
-                    explicit_repo,
-                    &home,
-                    &bin_dir,
-                    &effective_url,
-                    &effective_ref,
-                    repo_url.is_some() || repo_ref.is_some(),
-                )
-            }
-        },
+    let _lock = upgrade_transaction::UpgradeLock::acquire_exclusive(&home)?;
+    upgrade_transaction::require_clear_transaction(&home)?;
+    if let Source::Release { url, tag } = source {
+        let mut bundle = channel::fetch_release_manifest(&url, tag.as_deref())?;
+        if let (Some(asset), Some(version)) = (&bundle.cli_asset, &bundle.assistant_cli_version) {
+            return install(&dest, version, Input::Download(asset));
+        }
+        let stage = channel::SourceStage::new()?;
+        let root = channel::install_release_tarball(&stage.0, &mut bundle)?;
+        return build(&root, &dest, &version(&root, bundle.assistant_cli_version)?);
     }
+    let checkout = source.checkout()?;
+    let target = version(&checkout.root, None)?;
+    if mode == Mode::Auto {
+        if let Some(asset) = checkout.dev_asset(&target) {
+            return install(&dest, &target, Input::Download(&asset));
+        }
+    }
+    build(&checkout.root, &dest, &target)
 }
 
-fn update_from_release(
-    home: &Path,
-    bin_dir: &Path,
-    repo_url: &str,
-    release_tag: Option<&str>,
-) -> Result<(), String> {
-    let asset_url = try_find_release_asset(repo_url, release_tag)?.ok_or_else(|| {
-        format!(
-            "当前仓库没有匹配本机架构（{}）的 Release 预编译产物，请改用 dsh-assistant self-update --from-source",
-            env::consts::ARCH
+pub fn cli_path(args: &[OsString]) -> Result<PathBuf, String> {
+    if args.iter().any(|v| v == "--bin-dir=")
+        || (crate::has_flag(args, "--bin-dir") && crate::flag_value(args, "--bin-dir").is_none())
+    {
+        return Err("--bin-dir 需要目录".into());
+    }
+    let dir = match crate::flag_value(args, "--bin-dir") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or("无法读取 HOME")?,
         )
-    })?;
-    install_release_asset(home, bin_dir, &asset_url)
-}
-
-fn release_api_url(repo_url: &str, release_tag: Option<&str>) -> Result<String, String> {
-    if let Some(override_url) = env::var("DSH_ASSISTANT_RELEASE_API_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-    {
-        return Ok(override_url);
-    }
-    let slug = github_slug(repo_url).ok_or_else(|| {
-        format!("无法从 {repo_url} 解析 GitHub 仓库路径，请改用 --from-source")
-    })?;
-    match release_tag.filter(|t| !t.is_empty()) {
-        Some(tag) => Ok(format!(
-            "https://api.github.com/repos/{slug}/releases/tags/{tag}"
-        )),
-        None => Ok(format!(
-            "https://api.github.com/repos/{slug}/releases/latest"
-        )),
-    }
-}
-
-fn try_find_release_asset(
-    repo_url: &str,
-    release_tag: Option<&str>,
-) -> Result<Option<String>, String> {
-    let api_url = release_api_url(repo_url, release_tag)?;
-
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: dsh-assistant",
-            &api_url,
-        ])
-        .output()
-        .map_err(|error| format!("无法启动 curl 查询 Release：{error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("查询 Release 失败（{}）：{api_url}", output.status)
-        } else {
-            format!("查询 Release 失败（{api_url}）：{stderr}")
-        });
-    }
-
-    let json: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("无法解析 Release JSON：{error}"))?;
-    if let Some(expected) = release_tag.filter(|t| !t.is_empty()) {
-        if json["tag_name"].as_str() != Some(expected) {
-            return Err(format!(
-                "Release 标签（{}）与请求的版本 {expected} 不匹配，未替换 CLI",
-                json["tag_name"].as_str().unwrap_or("<missing>")
-            ));
-        }
-    }
-    Ok(select_release_asset(&json, env::consts::OS, env::consts::ARCH))
-}
-
-fn select_release_asset(release: &Value, os: &str, arch: &str) -> Option<String> {
-    let assets = release.get("assets")?.as_array()?;
-    let arch_aliases: &[&str] = match arch {
-        "x86_64" => &["x86_64", "amd64"],
-        "aarch64" => &["aarch64", "arm64"],
-        other => &[other],
+        .join(".local/bin"),
     };
-    for asset in assets {
-        let name = asset.get("name")?.as_str()?;
-        let lower = name.to_ascii_lowercase();
-        if !lower.contains("dsh-assistant") {
-            continue;
-        }
-        if lower.ends_with(".sha256")
-            || lower.ends_with(".sha512")
-            || lower.ends_with(".sig")
-            || lower.ends_with(".asc")
-            || lower.ends_with(".txt")
+    Ok(dir.join("dsh-assistant"))
+}
+
+pub fn ensure_installed(args: &[OsString]) -> Result<(), String> {
+    let dest = cli_path(args)?;
+    if !dest.exists() {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        install(&dest, env!("CARGO_PKG_VERSION"), Input::File(&exe))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Asset {
+    url: String,
+    sha: String,
+}
+
+fn glibc(s: &str) -> Option<(u32, u32)> {
+    let (major, minor) = s.trim().split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+// dev 只能复用同一仓库、同一提交和同一 CLI 版本的发布资产。
+pub fn dev_asset(url: &str, commit: &str, version: &str) -> Option<Asset> {
+    let bundle = channel::fetch_release_manifest(url, None).ok()?;
+    if bundle.commit.as_deref() == Some(commit)
+        && bundle.assistant_cli_version.as_deref() == Some(version)
+    {
+        bundle.cli_asset
+    } else {
+        None
+    }
+}
+
+pub fn compatible_asset(manifest: &Value, assets: &[Value]) -> Option<Asset> {
+    let arch = env::consts::ARCH;
+    if env::consts::OS != "linux" || !matches!(arch, "x86_64" | "aarch64") {
+        return None;
+    }
+    let entries = manifest["cliAssets"].as_array()?;
+    let output = Command::new("getconf")
+        .arg("GNU_LIBC_VERSION")
+        .output()
+        .ok()?;
+    let host = glibc(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .strip_prefix("glibc ")?,
+    )?;
+    entries.iter().find_map(|entry| {
+        if entry["os"] != "linux"
+            || entry["arch"] != arch
+            || glibc(entry["minGlibc"].as_str()?)? > host
         {
-            continue;
+            return None;
         }
-        if !lower.contains(os) {
-            continue;
+        let sha = entry["sha256"].as_str()?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
-        if !arch_aliases.iter().any(|alias| lower.contains(alias)) {
-            continue;
-        }
-        if let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) {
-            if !url.is_empty() {
-                return Some(url.to_owned());
+        let name = entry["name"].as_str()?;
+        let asset = assets.iter().find(|a| a["name"] == name)?;
+        Some(Asset {
+            url: asset["browser_download_url"].as_str()?.into(),
+            sha: sha.to_ascii_lowercase(),
+        })
+    })
+}
+
+enum Input<'a> {
+    File(&'a Path),
+    Download(&'a Asset),
+}
+
+fn install(dest: &Path, version: &str, input: Input<'_>) -> Result<(), String> {
+    let dir = dest.parent().ok_or("缺少 CLI 安装目录")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".dsh-assistant.{}.tmp", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let result = (|| {
+        match input {
+            Input::File(path) => {
+                fs::copy(path, &tmp).map_err(|e| e.to_string())?;
+            }
+            Input::Download(asset) => {
+                let status = Command::new("curl")
+                    .args(["-fsSL", "-o"])
+                    .arg(&tmp)
+                    .arg(&asset.url)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !status.success() || channel::sha256_file(&tmp)? != asset.sha {
+                    return Err("CLI 下载或 SHA256 校验失败".to_owned());
+                }
             }
         }
-    }
-    None
-}
-
-fn install_release_asset(_home: &Path, bin_dir: &Path, asset_url: &str) -> Result<(), String> {
-    fs::create_dir_all(bin_dir)
-        .map_err(|error| format!("无法创建目标目录 {}：{error}", bin_dir.display()))?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("无法读取系统时间：{error}"))?
-        .as_nanos();
-    let temp_path = bin_dir.join(format!(
-        ".dsh-assistant-update-{}-{stamp}.tmp",
-        std::process::id()
-    ));
-
-    let download = Command::new("curl")
-        .args(["-fsSL", "-o"])
-        .arg(&temp_path)
-        .arg(asset_url)
-        .status()
-        .map_err(|error| format!("无法启动 curl 下载二进制：{error}"))?;
-    if !download.success() {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("下载 Release 产物失败（{download}）"));
-    }
-
-    if let Err(error) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("无法设置可执行权限：{error}"));
-    }
-
-    let verify = Command::new(&temp_path)
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            let _ = fs::remove_file(&temp_path);
-            format!("校验下载二进制失败：{error}")
-        })?;
-    let version_out = String::from_utf8_lossy(&verify.stdout).trim().to_owned();
-    if !verify.status.success() || !version_out.starts_with("dsh-assistant") {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "下载产物校验失败（--version 返回：{version_out}）"
-        ));
-    }
-
-    let target = bin_dir.join("dsh-assistant");
-    if let Err(error) = fs::rename(&temp_path, &target) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "无法原子替换 {}：{error}",
-            target.display()
-        ));
-    }
-
-    println!("已更新 {}（{}）", target.display(), version_out);
-    Ok(())
-}
-
-fn update_from_source(
-    explicit_repo: Option<&Path>,
-    home: &Path,
-    bin_dir: &Path,
-    repo_url: &str,
-    repo_ref: &str,
-    explicit_remote: bool,
-) -> Result<(), String> {
-    let cache = home.join("repo").canonicalize().ok();
-    let local = if let Some(dir) = explicit_repo {
-        repo_root(Some(dir), home)?
-    } else if explicit_remote {
-        None
-    } else {
-        repo_root(None, home)?.filter(|root| Some(root) != cache.as_ref())
-    };
-    let temporary;
-    let repo = match local {
-        Some(root) => root,
-        None => {
-            // CLI 更新与聊天服务版本独立。无论服务缓存是不是活动版本指针，
-            // 都不在其中执行 fetch/checkout，也不把临时源码发布为服务配置。
-            temporary = SourceCheckout::create()?;
-            sync_repo_cache(&temporary.0, repo_url, repo_ref)?
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        let output = Command::new(&tmp)
+            .arg("--version")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).trim() != format!("dsh-assistant {version}")
+        {
+            return Err(format!("CLI 版本校验失败，期望 dsh-assistant {version}"));
         }
-    };
-
-    install_from_checkout(&repo, bin_dir)
+        fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+        eprintln!("已安装 dsh-assistant {version} 到 {}", dest.display());
+        if let Ok(exe) = env::current_exe() {
+            if exe.canonicalize().unwrap_or_else(|_| exe.clone())
+                != dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf())
+            {
+                eprintln!(
+                    "提示：当前运行的 CLI 为 {}，请检查 PATH 顺序或移除旧副本",
+                    exe.display()
+                );
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
-fn install_from_checkout(repo: &Path, bin_dir: &Path) -> Result<(), String> {
-    if !is_checkout(repo) || !repo.join("Cargo.toml").is_file() {
-        return Err(format!("{} 缺少 Cargo.toml 或项目部署文件", repo.display()));
-    }
-
-    let install_root = bin_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(bin_dir);
-    fs::create_dir_all(install_root)
-        .map_err(|error| format!("无法准备安装根目录 {}：{error}", install_root.display()))?;
-
-    let tools = rust_tools().map_err(|reason| format!("无法从源码更新 CLI：{reason}"))?;
-    let status = Command::new(&tools.cargo)
-        .env("PATH", &tools.path)
-        .env("RUSTC", &tools.rustc)
-        .args(["install", "--root"])
-        .arg(install_root)
-        .arg("--path")
-        .arg(repo)
-        .arg("--locked")
+fn build(root: &Path, dest: &Path, version: &str) -> Result<(), String> {
+    let tools = rust_tools()?;
+    let target = root.join("target");
+    let status = Command::new(tools.cargo)
+        .current_dir(root)
+        .env("PATH", tools.path)
+        .env("RUSTC", tools.rustc)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["build", "--release", "--locked"])
         .status()
-        .map_err(|error| format!("无法启动 cargo：{error}"))?;
+        .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err(format!("cargo install 失败（{status}）"));
+        return Err(format!("cargo build 失败（{status}）"));
     }
-
-    println!(
-        "已从源码更新 dsh-assistant：{}",
-        install_root.join("bin/dsh-assistant").display()
-    );
-    Ok(())
+    install(
+        dest,
+        version,
+        Input::File(&target.join("release/dsh-assistant")),
+    )
 }
 
-struct SourceCheckout(PathBuf);
-
-impl SourceCheckout {
-    fn create() -> Result<Self, String> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| format!("无法读取当前时间：{error}"))?
-            .as_nanos();
-        let path = env::temp_dir().join(format!("dsh-assistant-source-{}-{nonce}", std::process::id()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|error| format!("无法创建 self-update 的临时源码目录：{error}"))?;
-        Ok(Self(path))
-    }
+fn version(root: &Path, declared: Option<String>) -> Result<String, String> {
+    declared
+        .or_else(|| read_cargo_toml_version(root))
+        .ok_or_else(|| "无法确认目标 CLI 版本".into())
 }
 
-impl Drop for SourceCheckout {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+pub fn maybe_update_cli_and_exec(
+    source: &Checkout,
+    args: &[OsString],
+    reentered: bool,
+) -> Result<(), String> {
+    let target = version(&source.root, source.cli_version.clone())?;
+    if target == env!("CARGO_PKG_VERSION") {
+        return Ok(());
     }
-}
-
-fn github_slug(repo_url: &str) -> Option<String> {
-    let trimmed = repo_url.trim().trim_end_matches('/').trim_end_matches(".git");
-    if let Some(rest) = trimmed
-        .strip_prefix("https://github.com/")
-        .or_else(|| trimmed.strip_prefix("http://github.com/"))
-        .or_else(|| trimmed.strip_prefix("git@github.com:"))
-    {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            return Some(format!("{}/{}", parts[0], parts[1]));
-        }
+    if reentered {
+        return Err(format!("重入后 CLI 版本仍不匹配，期望 {target}"));
     }
-    None
+    let dest = cli_path(args)?;
+    let dev = source.dev_asset(&target);
+    if let Some(asset) = source.asset.as_ref().or(dev.as_ref()) {
+        install(&dest, &target, Input::Download(asset))?;
+    } else {
+        build(&source.root, &dest, &target)?;
+    }
+    let error = Command::new(dest)
+        .arg("upgrade")
+        .args(args)
+        .arg("--fixed-target")
+        .arg(source.fixed_target(&target).to_string())
+        .env("DSH_ASSISTANT_CLI_REEXECED", "1")
+        .exec();
+    Err(format!("无法重入新版 CLI：{error}"))
 }
 
 pub fn read_cargo_toml_version(repo: &Path) -> Option<String> {
@@ -545,339 +454,30 @@ pub(crate) fn rust_tools() -> Result<RustTools, &'static str> {
 
 pub(crate) fn update_method(kind: &str, target: Option<&str>, current: &str) -> &'static str {
     match (kind, target) {
-        (_, Some(v)) if v.trim_start_matches('v') == current => "none",
+        (_, Some(v)) if v == current => "none",
         ("release", Some(_)) => "release",
         ("git" | "local", Some(_)) => "source",
         _ => "unknown",
     }
 }
 
-/// Checks whether the target CLI version differs from `current_version`, and if so,
-/// acquires the instance `UpgradeLock`, verifies there is no pending upgrade transaction,
-/// atomically updates `bin_dir/dsh-assistant` using the effective `source_kind`
-/// (`"release"` / `"git"` / `"local"`), and releases the lock before returning `Ok(true)`.
-fn maybe_update_cli_into_dir(
-    home: &Path,
-    bin_dir: &Path,
-    current_version: &str,
-    source_kind: &str,
-    source_root: &Path,
-    release_tag: Option<&str>,
-    repo_url: Option<&str>,
-) -> Result<bool, String> {
-    let version = if source_kind == "release" {
-        release_tag.map(str::to_owned)
-    } else {
-        read_cargo_toml_version(source_root)
-    };
-    match update_method(source_kind, version.as_deref(), current_version) {
-        "none" => return Ok(false),
-        "unknown" => return Err("无法识别目标 CLI 版本，未停服".into()),
-        _ => {}
-    }
-
-    // Hold the exclusive upgrade lock and reject pending transactions BEFORE replacing the CLI.
-    let guard = crate::upgrade_transaction::UpgradeLock::acquire_exclusive(home)?;
-    crate::upgrade_transaction::require_clear_transaction(home)?;
-    if crate::private_runtime::switch::has_pending_private_txn(home) {
-        return Err(
-            "实例存在未结升级事务，禁止在恢复完成前替换 CLI；请先执行 dsh-assistant upgrade --recover"
-                .into(),
-        );
-    }
-
-    let update_result = match source_kind {
-        "release" => {
-            let url = repo_url.unwrap_or(DEFAULT_REPO_URL);
-            update_from_release(home, bin_dir, url, release_tag)
-        }
-        "git" | "local" => {
-            // Reuse the already checked-out `source_root` without re-cloning.
-            install_from_checkout(source_root, bin_dir)
-        }
-        _ => Ok(()),
-    };
-
-    // Release the upgrade lock before handing off to the updated CLI binary.
-    drop(guard);
-    update_result?;
-    Ok(matches!(source_kind, "release" | "git" | "local"))
-}
-
-/// CLI-first upgrade helper: checks whether the target (release tag or source Cargo.toml version)
-/// differs from the running CLI binary. On update, atomically replaces the executable under the
-/// instance upgrade lock (rejecting pending transactions), releases the lock, and runs the new
-/// binary with `--skip-cli-update` so each upgrade updates the CLI at most once.
-pub fn maybe_update_cli_and_exec(
-    home: &Path,
-    source_kind: &str,
-    source_root: &Path,
-    release_tag: Option<&str>,
-    repo_url: Option<&str>,
-    explicit_repo: Option<&Path>,
-    forwarded_args: &[OsString],
-) -> Result<(), String> {
-    let current_exe = env::current_exe().map_err(|e| format!("无法确定当前 CLI 路径：{e}"))?;
-    let bin_dir = current_exe
-        .parent()
-        .ok_or_else(|| "当前 CLI 路径缺少父目录".to_owned())?;
-    let current_version = env!("CARGO_PKG_VERSION");
-
-    let updated = maybe_update_cli_into_dir(
-        home,
-        bin_dir,
-        current_version,
-        source_kind,
-        source_root,
-        release_tag,
-        repo_url,
-    )?;
-    if !updated {
-        return Ok(());
-    }
-
-    let target_exe = bin_dir.join("dsh-assistant");
-    if !target_exe.is_file() {
-        return Err(format!("CLI 自更新后缺少可执行文件 {}", target_exe.display()));
-    }
-    let mut cmd = Command::new(&target_exe);
-    if let Some(repo) = explicit_repo {
-        cmd.arg("--repo").arg(repo);
-    }
-    cmd.arg("upgrade");
-    cmd.arg("--skip-cli-update");
-    cmd.args(forwarded_args);
-    let status = cmd
-        .status()
-        .map_err(|e| format!("无法切换到新版 CLI {}：{e}", target_exe.display()))?;
-    std::process::exit(status.code().unwrap_or(1));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
     #[test]
-    fn parses_github_repo_slugs() {
-        assert_eq!(
-            github_slug("https://github.com/junjiangao/dsh-ai-assistant.git").as_deref(),
-            Some("junjiangao/dsh-ai-assistant")
-        );
-        assert_eq!(
-            github_slug("git@github.com:junjiangao/dsh-ai-assistant.git").as_deref(),
-            Some("junjiangao/dsh-ai-assistant")
-        );
-        assert_eq!(github_slug("https://example.com/foo/bar.git"), None);
+    fn asset_requires_platform_glibc_and_digest() {
+        let assets = [serde_json::json!({"name":"cli","browser_download_url":"file:///cli"})];
+        let mut manifest = serde_json::json!({"cliAssets":[{"os":"linux","arch":env::consts::ARCH,
+            "minGlibc":"999.0","name":"cli","sha256":"0".repeat(64)}]});
+        assert!(compatible_asset(&manifest, &assets).is_none());
+        manifest["cliAssets"][0]["minGlibc"] = "2.9".into();
+        manifest["cliAssets"][0]["arch"] = "unknown".into();
+        assert!(compatible_asset(&manifest, &assets).is_none());
     }
 
     #[test]
-    fn selects_matching_linux_arch_asset_and_skips_checksums() {
-        let release = json!({
-            "assets": [
-                {
-                    "name": "dsh-assistant-linux-x86_64.sha256",
-                    "browser_download_url": "https://example.invalid/x86_64.sha256"
-                },
-                {
-                    "name": "dsh-assistant-linux-aarch64",
-                    "browser_download_url": "https://example.invalid/aarch64"
-                },
-                {
-                    "name": "dsh-assistant-linux-x86_64",
-                    "browser_download_url": "https://example.invalid/x86_64"
-                }
-            ]
-        });
-        assert_eq!(
-            select_release_asset(&release, "linux", "x86_64").as_deref(),
-            Some("https://example.invalid/x86_64")
-        );
-        assert_eq!(
-            select_release_asset(&release, "linux", "aarch64").as_deref(),
-            Some("https://example.invalid/aarch64")
-        );
-        assert_eq!(select_release_asset(&release, "linux", "riscv64"), None);
-    }
-
-    #[test]
-    fn release_api_url_uses_tag_or_latest() {
-        if env::var_os("DSH_ASSISTANT_RELEASE_API_URL").is_some() {
-            return;
-        }
-        assert_eq!(
-            release_api_url("https://github.com/junjiangao/dsh-ai-assistant.git", None).unwrap(),
-            "https://api.github.com/repos/junjiangao/dsh-ai-assistant/releases/latest"
-        );
-        assert_eq!(
-            release_api_url(
-                "https://github.com/junjiangao/dsh-ai-assistant.git",
-                Some("v0.2.2")
-            )
-            .unwrap(),
-            "https://api.github.com/repos/junjiangao/dsh-ai-assistant/releases/tags/v0.2.2"
-        );
-    }
-
-    #[test]
-    fn cli_first_update_gates_on_lock_and_pending_txn_and_reuses_git_checkout() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = env::temp_dir().join(format!("dsh-self-update-test-{}-{stamp}", std::process::id()));
-        let home = root.join("home");
-        let bin_dir = root.join("bin");
-        let src_dir = root.join("src");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&src_dir).unwrap();
-        let sentinel = bin_dir.join("dsh-assistant");
-        fs::write(&sentinel, "original-cli").unwrap();
-        fs::write(
-            src_dir.join("Cargo.toml"),
-            "[package]\nname = \"dsh-assistant\"\nversion = \"9.9.9\"\n",
-        )
-        .unwrap();
-
-        // 1. Exclusive upgrade lock contention blocks CLI replacement before touching binary.
-        {
-            let _lock = crate::upgrade_transaction::UpgradeLock::acquire_exclusive(&home).unwrap();
-            let err = maybe_update_cli_into_dir(
-                &home,
-                &bin_dir,
-                "0.2.1",
-                "git",
-                &src_dir,
-                None,
-                Some("https://invalid.example.test/no-clone.git"),
-            )
-            .unwrap_err();
-            assert!(err.contains("锁"), "expected lock error, got: {err}");
-            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "original-cli");
-        }
-
-        // 2. Pending transaction blocks CLI replacement before touching binary.
-        let txn_dir = home.join("run/upgrade-transaction");
-        fs::create_dir_all(&txn_dir).unwrap();
-        fs::write(txn_dir.join("private-state.json"), r#"{"phase":"validating"}"#).unwrap();
-        let err = maybe_update_cli_into_dir(
-            &home,
-            &bin_dir,
-            "0.2.1",
-            "release",
-            &src_dir,
-            Some("v9.9.9"),
-            Some("https://invalid.example.test/no-clone.git"),
-        )
-        .unwrap_err();
-        assert!(err.contains("未结束") || err.contains("未结"), "expected pending txn error, got: {err}");
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "original-cli");
-        fs::remove_dir_all(&txn_dir).unwrap();
-
-        // 3. `release` source propagates errors (never silently swallows).
-        let err = maybe_update_cli_into_dir(
-            &home,
-            &bin_dir,
-            "0.2.1",
-            "release",
-            &src_dir,
-            Some("v9.9.9"),
-            Some("https://not-github.invalid/foo/bar.git"),
-        )
-        .unwrap_err();
-        assert!(err.contains("无法从"), "expected release error propagation, got: {err}");
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "original-cli");
-
-        // 4. `git` source reuses `source_root` directly without re-cloning `repo_url`,
-        //    and releases the upgrade lock even on error.
-        let err = maybe_update_cli_into_dir(
-            &home,
-            &bin_dir,
-            "0.2.1",
-            "git",
-            &src_dir,
-            None,
-            Some("https://invalid.example.test/should-not-clone.git"),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains(&src_dir.display().to_string()),
-            "expected error referencing prepared source_root (no re-clone), got: {err}"
-        );
-        // Lock must have been released.
-        let _lock_after = crate::upgrade_transaction::UpgradeLock::acquire_exclusive(&home).unwrap();
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cli_version_023_to_024_triggers_update_and_skips_same_version() {
-        // 同版跳过：0.2.3 面对 0.2.3 在 release/git/local 均返回 none。
-        assert_eq!(update_method("release", Some("v0.2.3"), "0.2.3"), "none");
-        assert_eq!(update_method("git", Some("0.2.3"), "0.2.3"), "none");
-        assert_eq!(update_method("local", Some("0.2.3"), "0.2.3"), "none");
-
-        // 升至 0.2.4 后，三种通道均触发自更新重入。
-        assert_eq!(update_method("release", Some("v0.2.4"), "0.2.3"), "release");
-        assert_eq!(update_method("git", Some("0.2.4"), "0.2.3"), "source");
-        assert_eq!(update_method("local", Some("0.2.4"), "0.2.3"), "source");
-
-        // 升级完成后（0.2.4 面对 0.2.4）不再重复更新。
-        assert_eq!(update_method("release", Some("v0.2.4"), "0.2.4"), "none");
-        assert_eq!(update_method("git", Some("0.2.4"), "0.2.4"), "none");
-        assert_eq!(update_method("local", Some("0.2.4"), "0.2.4"), "none");
-
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = env::temp_dir().join(format!("dsh-self-update-reenter-{}-{stamp}", std::process::id()));
-        let home = root.join("home");
-        let bin_dir = root.join("bin");
-        let src_dir = root.join("src");
-        let asset_path = root.join("dsh-assistant-linux-asset");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&src_dir).unwrap();
-        fs::write(bin_dir.join("dsh-assistant"), "old-0.2.3").unwrap();
-        fs::write(
-            src_dir.join("Cargo.toml"),
-            "[package]\nname = \"dsh-assistant\"\nversion = \"0.2.3\"\n",
-        )
-        .unwrap();
-
-        // 同版调用不写二进制、不取锁。
-        let updated = maybe_update_cli_into_dir(
-            &home, &bin_dir, "0.2.3", "local", &src_dir, None, None,
-        )
-        .unwrap();
-        assert!(!updated);
-        assert_eq!(fs::read_to_string(bin_dir.join("dsh-assistant")).unwrap(), "old-0.2.3");
-
-        // file:// 本地隔离制品通过 --version 校验后原子替换为新二进制。
-        fs::write(&asset_path, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"dsh-assistant 0.2.4\"; exit 0; fi\nexit 0\n").unwrap();
-        fs::set_permissions(&asset_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let asset_url = format!("file://{}", asset_path.display());
-        install_release_asset(&home, &bin_dir, &asset_url).unwrap();
-        let out = Command::new(bin_dir.join("dsh-assistant"))
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "dsh-assistant 0.2.4");
-
-        // 坏产物校验失败时保留现有 0.2.4 二进制不被覆盖。
-        let bad_asset = root.join("bad-asset");
-        fs::write(&bad_asset, "#!/bin/sh\necho wrong-binary\n").unwrap();
-        fs::set_permissions(&bad_asset, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(install_release_asset(&home, &bin_dir, &format!("file://{}", bad_asset.display())).is_err());
-        let out_after = Command::new(bin_dir.join("dsh-assistant"))
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out_after.stdout).trim(), "dsh-assistant 0.2.4");
-
-        let _ = fs::remove_dir_all(&root);
+    fn glibc_is_numeric() {
+        assert!(glibc("2.9").unwrap() < glibc("2.10").unwrap());
+        assert!(glibc("unknown").is_none());
     }
 }

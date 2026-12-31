@@ -39,7 +39,7 @@ fn render(target: &ResolvedInstance, script: &Path, old: &Value) -> Result<Value
         .arg(script)
         .arg("upgrade")
         .arg(&target.home)
-        .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+        .arg(crate::self_update::cli_path(&[])?)
         .arg(&target.runtime.node)
         .arg(pnpm)
         .stdin(Stdio::piped())

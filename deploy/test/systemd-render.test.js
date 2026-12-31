@@ -3,26 +3,6 @@ import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {render, servicePath, upgradeUnits} from '../systemd/render.mjs';
 
-test('无摘要的历史主单元能迁移，但保留对实际启动命令的校验',()=>{
-  const home='/home/user/.dsh-assistant', cli='/home/user/.local/bin/dsh-assistant';
-  const name='dsh-assistant.service';
-  const template=join(import.meta.dirname,'../systemd/'+name+'.in');
-  const upgrade=unit=>upgradeUnits({[name]:unit},home,cli,'/usr/bin/node','/usr/bin/pnpm')[name];
-  for (const bin of ['/usr/bin/dsh','']) {
-    const main=render(template,home+'/repo',bin,home,'/custom/config',
-      '/usr/bin','/usr/bin','/usr/bin:/bin','',cli,'1').split('\n').slice(1).join('\n');
-    for (const line of ['', '@UNGUARDED_WRITER_LIMITS@']) {
-      const legacy=main.replace('Description=Personal AI Assistant\n',
-        'Description=Personal AI Assistant\n'+line+'\n');
-      assert.equal(legacy.split('\n')[35],line);
-      const result=upgrade(legacy);
-      assert.match(result,/^# dsh-assistant managed sha256=/u);
-      assert.doesNotMatch(result,/@UNGUARDED_WRITER_LIMITS@/u);
-      assert.throws(()=>upgrade(legacy.replace('ExecStart=', 'ExecStart=/custom/wrapper ')),/保留原件/u);
-    }
-  }
-});
-
 test('升级与安装共用模板，保留自定义 env 位置和稳定路径，补齐受管项',()=>{
   const home='/srv/assistant', cli='/opt/bin/dsh-assistant';
   const path=servicePath('/opt/node','/opt/pnpm',join(process.env.HOME,'.local/bin'),

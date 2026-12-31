@@ -210,34 +210,6 @@ export function checkProfileRows(profile, home) {
 }
 
 /**
- * 只读预览 Q9.1 的机器人预设迁移候选；不写配置、不读取密钥。
- * @param {string} home
- */
-export function previewBotPresetMigration(home) {
-  const file = join(resolve(home), 'storages', 'im_connector.json');
-  if (!existsSync(file)) return { schema: 1, source: null, affected: [], skipped: [] };
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw Error('im_connector 存储文件类型异常或过大');
-  const data = JSON.parse(readFileSync(file, 'utf8'));
-  if (data?.unit?.name !== 'im_connector' || data.unit.version !== 1 ||
-      !data.tables || typeof data.tables.bots !== 'object' || Array.isArray(data.tables.bots))
-    throw Error('im_connector 存储格式或版本不支持');
-  const affected = [];
-  const skipped = [];
-  for (const [id, bot] of Object.entries(data.tables.bots)) {
-    if (!bot || typeof bot !== 'object' || bot.id !== id || typeof bot.satoriId !== 'string') continue;
-    const preset = bot.access?.dispatch?.agentPreset;
-    if (preset === 'standard') {
-      affected.push({ botId: id, platform: bot.platform, label: bot.label, satoriId: bot.satoriId, from: 'standard', to: 'ptc' });
-    } else {
-      skipped.push({ botId: id, platform: bot.platform, label: bot.label, satoriId: bot.satoriId,
-        reason: preset === undefined ? 'no-dispatch' : 'other-mode', agentPreset: preset ?? null });
-    }
-  }
-  return { schema: 1, source: 'storages/im_connector.json', affected, skipped };
-}
-
-/**
  * 读取单个文件的 SHA-256，不存在时返回 null（不读取或暴露明文内容）。
  * @param {string} filePath
  * @returns {string | null}
@@ -526,13 +498,6 @@ export function prepareStagingProfile({
     ? fingerprintUserConfig({ home: instanceHome, profileDir: existingProfileDir })
     : fingerprintUserConfig({ home: verifyHome, profileDir: finalStagedProfile });
   const profileLockDigest = optionalFileSha256(join(finalStagedProfile, 'pnpm-lock.yaml'));
-  /** @type {any} */
-  let botPresetMigration;
-  try { botPresetMigration = previewBotPresetMigration(instanceHome ?? verifyHome); }
-  catch (reason) {
-    botPresetMigration = { schema: 1, source: null, unavailable: true,
-      reason: reason instanceof Error ? reason.message : String(reason), affected: [], skipped: [] };
-  }
 
   return {
     schemaVersion: 1,
@@ -543,8 +508,7 @@ export function prepareStagingProfile({
     profileLockDigest,
     managedProof: measured,
     userConfigFingerprint,
-    movability,
-    botPresetMigration
+    movability
   };
 }
 
@@ -556,9 +520,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     } else if (process.argv[2] === '--measure-managed') {
       if(process.argv.length!==5) throw Error('需要 --measure-managed <实例根> <候选源码目录>');
       console.log(JSON.stringify(measureManagedProfile(process.argv[3],process.argv[4])));
-    } else if (process.argv[2] === '--preset-migration-preview') {
-      if (!process.argv[3]) throw Error('需要 --preset-migration-preview <实例根>');
-      console.log(JSON.stringify(previewBotPresetMigration(process.argv[3])));
     } else if (process.argv[2] === '--fingerprint') {
       if (!process.argv[3]) throw Error('需要 --fingerprint <实例根> [Profile 目录]');
       console.log(JSON.stringify(fingerprintUserConfig({ home: process.argv[3], profileDir: process.argv[4] })));

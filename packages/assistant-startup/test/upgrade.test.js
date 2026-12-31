@@ -1,3 +1,4 @@
+import { homedir as userHome } from 'node:os';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,8 @@ const baseline = '0.3.0-rc.4';
 const plan = {
   schema:1,target:{kind:'release',tag:'v2026.12.07.1',sha256:'b'.repeat(64)},
   dshPin:baseline,currentDsh:baseline,activeAssistant:'commit:'+'a'.repeat(40),
-  mode:'maintenance',executable:true,reason:null,source:'npm',unitRunning:true
+  mode:'maintenance',executable:true,reason:null,source:'private',unitRunning:true,
+  currentGenerationId:'gen-old'
 };
 const line = value => 'upgrade: target-plan '+JSON.stringify(value)+'\n';
 
@@ -43,7 +45,7 @@ function fixture(t) {
   const ctx = {get:name=>services[name],logger:{warn(){}}};
   const runner = async (file,args)=>{
     calls.push({file,args});
-    if (file==='dsh-assistant') return {ok:true,stdout:'upgrade: service internals\n'+line(f.plan)};
+    if (file===userHome()+'/.local/bin/dsh-assistant') return {ok:true,stdout:'upgrade: service internals\n'+line(f.plan)};
     if (file==='systemctl' && args.includes('list-units')) return {ok:!f.noManager,stdout:f.units};
     if (file==='systemctl' && args.includes('is-active')) return {ok:true,stdout:'active'};
     if (file==='systemd-run' && args.includes('--version')) return {ok:true,stdout:''};
@@ -95,6 +97,7 @@ test('only a unique, executable Rust maintenance plan is accepted',()=>{
   assert.deepEqual(maintenancePlan(line(git)),git);
   assert.equal(maintenancePlan(line(plan)+line(git)),undefined);
   for (const value of [{...plan,mode:'channel-online'},{...plan,executable:false},{...plan,schema:2},
+    {...plan,source:'npm'},{...plan,source:'pnpm'},
     {...plan,target:{kind:'release',tag:'v1'}},{...plan,activeAssistant:undefined}]) {
     assert.equal(maintenancePlan(line(value)),undefined);
   }
@@ -140,7 +143,7 @@ test('preflight is read-only, cross-DSH is allowed for IM confirmation, offline 
   const f=fixture(t);
   f.plan.dshPin='0.3.1';
   assert.match(await f.command(''),/\/upgrade confirm/u);
-  assert.deepEqual(f.calls,[{file:'dsh-assistant',args:['upgrade','--dry-run','--check-target','--home',f.dir]}]);
+  assert.deepEqual(f.calls,[{file:userHome()+'/.local/bin/dsh-assistant',args:['upgrade','--dry-run','--check-target','--home',f.dir]}]);
   f.plan.dshPin=baseline;
   f.plan.currentDsh='0.3.0-rc.1';
   assert.match(await f.command('check'),/\/upgrade confirm/u);
@@ -201,6 +204,7 @@ test('same-baseline maintenance uses one fixed CLI plan, confirms warning before
   assert.equal(args[1],'--unit=dsh-assistant-upgrade-'+id);
   assert.ok(args.includes('--setenv=DSH_ASSISTANT_UPGRADE_LOG='+join(f.dir,'logs','upgrade-'+id+'.log')));
   assert.ok(args.includes('--setenv=PNPM_HOME=/pnpm'));
+  assert.ok(!args.some(arg=>arg.startsWith('--setenv=DSH_BIN=')));
   assert.ok(!args.some(arg=>arg.includes('not needed')));
   assert.deepEqual(args.slice(args.indexOf('upgrade'),args.indexOf('--expect-target')+1),
     ['upgrade','--maintenance','--sync','--expect-target']);

@@ -86,7 +86,7 @@ fn argument(path: &Path) -> Result<String, String> {
 }
 pub fn unit_change(home: &Path) -> Result<Value, String> {
     let path = unit_path()?;
-    let cli = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cli = crate::self_update::cli_path(&[])?;
     let exe = argument(&cli)?;
     let root = argument(home)?;
     let next=format!("# dsh-assistant managed\n[Service]\nExecStart=\nExecStart={exe} run --home {root}\nExecStartPre=\nExecStartPre={exe} __snapshot --home {root}\n");
@@ -309,27 +309,10 @@ pub fn restart_old(home: &Path, state: &mut Value) -> Result<(), String> {
         if property("ActiveState")? != "active" {
             tx::systemctl("start")?;
         }
-        if let Some(g) = state["fromGenerationId"].as_str() {
-            validate(&resolve_managed_runtime(home, Some(g))?, 0)
-        } else {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                if let Ok(p) = pid(home) {
-                    if read_json_file(&home.join("run/heartbeat.json")).is_ok_and(|h| {
-                        h["pid"] == p
-                            && h["ts"]
-                                .as_u64()
-                                .is_some_and(|ts| ts >= state["startedAtMs"].as_u64().unwrap_or(0))
-                    }) {
-                        return Ok(());
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return Err("旧服务未通过心跳复验".into());
-                }
-                thread::sleep(Duration::from_millis(500))
-            }
-        }
+        let g = state["fromGenerationId"]
+            .as_str()
+            .ok_or("事务缺少 fromGenerationId，无法复验旧服务")?;
+        validate(&resolve_managed_runtime(home, Some(g))?, 0)
     })
 }
 

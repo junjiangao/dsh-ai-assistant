@@ -59,10 +59,6 @@ impl RefSet {
 
 fn collect_references(home: &Path, now: u64) -> RefSet {
     let mut refs = RefSet::default();
-    refs.rollbacks
-        .entry("initial-legacy".into())
-        .or_default()
-        .push("legacy_adoption".into());
     if let Ok(path) = home.join("repo").canonicalize() {
         if let Ok(rel) = path.strip_prefix(releases_dir(home)) {
             if let Some(id) = rel.iter().next().and_then(|n| n.to_str()) {
@@ -232,7 +228,7 @@ fn protect_history(home: &Path, refs: &mut RefSet, keep: usize) -> Result<(), St
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
         let id = entry.file_name().into_string().map_err(|_| "无法识别回滚目录")?;
-        if id == "initial-legacy" || id.starts_with('.') ||
+        if id.starts_with('.') ||
             active.as_ref().is_some_and(|a| a.generation_id == id) { continue; }
         let dir = entry.path();
         if !dir.join("profile").try_exists().map_err(|e| e.to_string())? { continue; }

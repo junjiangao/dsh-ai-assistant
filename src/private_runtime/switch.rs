@@ -5,8 +5,6 @@ use super::{repo, service};
 use crate::channel;
 use crate::health::{is_required_plugin, matches_plugin_entry, CORE_REQUIRED_PLUGINS};
 use crate::private_runtime::hash::sha256_file;
-#[allow(unused_imports)]
-pub(crate) use crate::private_runtime::model::dsh_requires_im_sessions_v2;
 use crate::private_runtime::model::{
     atomic_write_json, evaluate_compatibility, generation_manifest_path, is_valid_id, now_ms,
     now_secs, plan_dir, profile_dir, quarantine_root, read_json_file, rollback_dir, sync_dir,
@@ -289,10 +287,13 @@ fn apply(
     if opts.was_running && !running {
         return Err("已确认的运行状态发生变化，请重新预检".into());
     }
-    if from_gen.is_none() && plan["adoption"] != true {
-        return Err("旧版实例请使用 legacy adopt --prepare 接管".into());
-    }
-    if from_gen.is_some() {
+    let Some(from_gen_id) = from_gen.as_deref() else {
+        return Err(
+            "当前实例尚未初始化私有运行时（缺少 fromGenerationId），请先执行 dsh-assistant install"
+                .into(),
+        );
+    };
+    {
         let current = resolve_managed_runtime(&home, None)?;
         let live_compat = evaluate_compatibility(
             Some(&current.runtime.version),
@@ -314,8 +315,6 @@ fn apply(
             ));
         }
     }
-    // Block early (before stopping the service) if upgrading to DSH >= 0.4.0 with unmigrated v1 im_sessions.
-    check_legacy_im_sessions_v1(&home, &target.runtime.version)?;
     if !opts.no_systemd
         && (!art.join("deploy/bin/doctor.sh").is_file()
             || !art.join("deploy/bin/identity-snapshot.sh").is_file())
@@ -386,16 +385,13 @@ fn apply(
         if let Some(id) = plan_id {
             verify_plan_binding(&home, id)?;
         }
-        if from_gen.is_none() {
-            super::adopt::checkpoint(&home, &plan["legacy"])?;
-        }
         service::install_unit(&home, &state, false)?;
         // Transition to `switching`: move old Profile to rollback/<fromGenId>/profile, move candidate in.
         state["phase"] = json!("switching");
         state["oldProfileIdentity"] = profile_identity(&active_profile)?;
         atomic_write_json(&txn_state_path(&home), &state, 0o600)?;
 
-        let rollback_key = from_gen.as_deref().unwrap_or("initial-legacy");
+        let rollback_key = from_gen_id;
         let rb_dir = rollback_dir(&home, rollback_key);
         let rb_profile = rb_dir.join("profile");
         if active_profile.exists() {
@@ -718,16 +714,17 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
 
     // Breakpoints 2, 3, 4, 5 (bidirectional): restore old Profile if it was moved.
     let active_profile = profile_dir(&home);
-    let rollback_key = from_gen.as_deref().unwrap_or("initial-legacy");
     let rb_profile = state["rollbackDir"]
         .as_str()
         .map(|d| PathBuf::from(d).join("profile"))
-        .unwrap_or_else(|| rollback_dir(&home, rollback_key).join("profile"));
+        .or_else(|| from_gen.as_deref().map(|fg| rollback_dir(&home, fg).join("profile")));
 
-    let old_moved = if state["maintenance"] == true {
-        rb_profile.is_dir() && state["oldProfileIdentity"] == profile_identity(&rb_profile)?
-    } else {
-        state["oldProfileMoved"] == true || rb_profile.is_dir()
+    let old_moved = match rb_profile.as_deref() {
+        Some(path) if state["maintenance"] == true => {
+            path.is_dir() && state["oldProfileIdentity"] == profile_identity(path)?
+        }
+        Some(path) => state["oldProfileMoved"] == true || path.is_dir(),
+        None => false,
     };
 
     if state["maintenance"] == true
@@ -742,30 +739,33 @@ fn recover_transaction_locked(home: &Path) -> Result<SwitchResult, String> {
             "无法核实旧 Profile 身份，保留恢复材料",
         );
     }
-    if old_moved && rb_profile.is_dir() {
-        if home.join("run/host.pid").exists() {
-            return Err("仍有写入者，拒绝恢复 Profile".into());
-        }
-        // If a candidate Profile is currently sitting at `profiles/assistant`, quarantine it first.
-        if active_profile.exists() {
-            let q_profile = if state["kind"] == "explicit-rollback" {
-                rollback_dir(&home, to_gen.as_deref().ok_or("缺少回滚代")?).join("profile")
-            } else {
-                quarantine_root(&home)
-                    .join(format!("failed-{txn_id}"))
-                    .join("profile")
-            };
-            fs::create_dir_all(q_profile.parent().unwrap()).map_err(|e| e.to_string())?;
-            if q_profile.exists() {
-                return Err("恢复目标已存在，拒绝覆盖".into());
+    if old_moved {
+        let rb_profile = rb_profile.expect("old_moved implies rollback profile path");
+        if rb_profile.is_dir() {
+            if home.join("run/host.pid").exists() {
+                return Err("仍有写入者，拒绝恢复 Profile".into());
             }
-            fs::rename(&active_profile, &q_profile)
-                .map_err(|e| format!("隔离失败候选 Profile 失败：{e}"))?;
-        }
-        fs::rename(&rb_profile, &active_profile)
-            .map_err(|e| format!("从回滚目录恢复旧 Profile 失败：{e}"))?;
-        if let Some(p) = active_profile.parent() {
-            sync_dir(p)?;
+            // If a candidate Profile is currently sitting at `profiles/assistant`, quarantine it first.
+            if active_profile.exists() {
+                let q_profile = if state["kind"] == "explicit-rollback" {
+                    rollback_dir(&home, to_gen.as_deref().ok_or("缺少回滚代")?).join("profile")
+                } else {
+                    quarantine_root(&home)
+                        .join(format!("failed-{txn_id}"))
+                        .join("profile")
+                };
+                fs::create_dir_all(q_profile.parent().unwrap()).map_err(|e| e.to_string())?;
+                if q_profile.exists() {
+                    return Err("恢复目标已存在，拒绝覆盖".into());
+                }
+                fs::rename(&active_profile, &q_profile)
+                    .map_err(|e| format!("隔离失败候选 Profile 失败：{e}"))?;
+            }
+            fs::rename(&rb_profile, &active_profile)
+                .map_err(|e| format!("从回滚目录恢复旧 Profile 失败：{e}"))?;
+            if let Some(p) = active_profile.parent() {
+                sync_dir(p)?;
+            }
         }
     }
 
@@ -917,26 +917,11 @@ pub fn execute_rollback(
     }
     // DSH 首次启动或 doctor 会生成 cordis.yml，实际停机快照才是恢复依据。
     let actual = super::hash::sha256_dir(&rb_profile, true)?;
-    if let Some(saved) = record["profileDigest"].as_str() {
-        if saved != actual {
-            return Err("回滚材料与停机快照不匹配，拒绝切换".into());
-        }
-    } else {
-        let original = target_resolved.manifest["profile"]["managedDigest"]
-            .as_str()
-            .ok_or("旧清单缺少 Profile 摘要")?;
-        if original != actual {
-            let config = rb_profile.join("cordis.yml");
-            let current = profile_dir(&home).join("cordis.yml");
-            if !config.is_file()
-                || config.is_symlink()
-                || current.is_symlink()
-                || sha256_file(&config)? != sha256_file(&current)?
-                || super::hash::directory_digest(&rb_profile, true, true)? != original
-            {
-                return Err("回滚材料与原部署不匹配，拒绝切换".into());
-            }
-        }
+    let saved = record["profileDigest"]
+        .as_str()
+        .ok_or("回滚记录缺少 profileDigest")?;
+    if saved != actual {
+        return Err("回滚材料与停机快照不匹配，拒绝切换".into());
     }
 
     let compat = evaluate_compatibility(
@@ -945,26 +930,13 @@ pub fn execute_rollback(
         None,
     );
     if compat["allowsActivation"] != true {
-        let im_v2 = home.join("storages/im_sessions.json").is_file()
-            && read_json_file(&home.join("storages/im_sessions.json"))
-                .ok()
-                .and_then(|v| v["unit"]["version"].as_u64())
-                .is_some_and(|ver| ver >= 2);
-        let detail = if im_v2 {
-            format!(
-                "拒绝将实例从 DSH {} 降级回 {}（目标代 {}）：当前 storages/im_sessions.json 已升级至 v2 且升级事务备份已清理，旧宿主无法读取 v2 存储；如需降级请使用升级前离线备份执行 restore",
-                current_resolved.runtime.version, target_resolved.runtime.version, target_gen
-            )
-        } else {
-            format!(
-                "拒绝将实例从 DSH {} 降级回 {}（目标代 {}）：{}；如需降级请使用升级前离线备份执行 restore",
-                current_resolved.runtime.version,
-                target_resolved.runtime.version,
-                target_gen,
-                compat["reason"].as_str().unwrap_or("跨代际存储不兼容")
-            )
-        };
-        return Err(detail);
+        return Err(format!(
+            "拒绝将实例从 DSH {} 降级回 {}（目标代 {}）：{}；如需降级请使用升级前离线备份执行 restore",
+            current_resolved.runtime.version,
+            target_resolved.runtime.version,
+            target_gen,
+            compat["reason"].as_str().unwrap_or("跨代际存储不兼容")
+        ));
     }
 
     crate::upgrade_transaction::require_clear_transaction(&home)?;
@@ -1026,7 +998,7 @@ fn finalize_committed_result(
                 atomic_write_json(&path, &plan, 0o600)?;
             }
         }
-        let mut ch = channel::load_state(home);
+        let mut ch = channel::read_state(home)?;
         let assistant = &resolved.manifest["assistant"];
         ch.current_version = assistant["tag"].as_str().map(str::to_owned);
         ch.current_commit = assistant["commit"].as_str().map(str::to_owned);
@@ -1116,29 +1088,4 @@ pub fn record_preflight_failure(home: &Path) -> Result<(), String> {
     }
     atomic_write_json(&home.join(format!("logs/upgrade-{id}.result.json")),
         &json!({"status":"failed","logPath":log,"phase":"preflight"}), 0o600)
-}
-
-/// Guards against silently launching DSH >= 0.4.0 against unmigrated v1 `storages/im_sessions.json`.
-/// Automatic `0.3.x -> 0.4.x` migration has been removed from the default upgrade hot path;
-/// operators are guided to run the standalone manual migration scripts or reinstall cleanly.
-pub(crate) fn check_legacy_im_sessions_v1(
-    home: &Path,
-    target_dsh_version: &str,
-) -> Result<(), String> {
-    if !dsh_requires_im_sessions_v2(target_dsh_version) {
-        return Ok(());
-    }
-    let im_sessions_path = home.join("storages/im_sessions.json");
-    if !im_sessions_path.is_file() {
-        return Ok(());
-    }
-    let im_sessions = read_json_file(&im_sessions_path)?;
-    if im_sessions["unit"]["version"].as_u64() != Some(1) {
-        return Ok(());
-    }
-    Err(format!(
-        "检测到旧版 storages/im_sessions.json（v1），默认升级热路径不再自动执行 0.3.x → 0.4.x 存储迁移（目标 DSH {target_dsh_version}）。请先停服并备份数据后，手动运行一次性迁移脚本：\n  - 含角色会话/完整快照：node deploy/migrate-rc4-snapshot.mjs {} --output-dir <输出目录>\n  - 仅迁移 im_sessions：node deploy/migrate-im-sessions.mjs {}/storages --output <输出文件>\n或清空旧数据后重新执行 dsh-assistant install。",
-        home.display(),
-        home.display(),
-    ))
 }

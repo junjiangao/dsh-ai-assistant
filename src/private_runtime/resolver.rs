@@ -1,14 +1,12 @@
 //! Unified private runtime resolver, `dsh-assistant run --home <root>` exec handoff,
-//! `__resolve-runtime` script helper, and read-only legacy inventory / adoption.
+//! and `__resolve-runtime` script helper.
 
 use crate::private_runtime::model::{
     active_pointer_path, generation_manifest_path, is_valid_id, profile_dir, read_json_file,
     release_dir, ActivePointer,
 };
-use crate::private_runtime::runtime_store::{
-    find_in_path, verify_runtime_dir, VerifiedRuntime,
-};
-use crate::{home_dir, upgrade, upgrade_transaction, UNIT};
+use crate::private_runtime::runtime_store::{verify_runtime_dir, VerifiedRuntime};
+use crate::{home_dir, upgrade_transaction, UNIT};
 use serde_json::{json, Value};
 use std::env;
 use std::ffi::OsString;
@@ -197,7 +195,6 @@ pub fn resolve_runtime_cli(args: &[OsString]) -> Result<u8, String> {
         let payload = json!({
             "managed": false,
             "home": home.to_string_lossy(),
-            "legacyInventory": legacy_inventory(&home),
         });
         println!(
             "{}",
@@ -387,136 +384,6 @@ fn verify_and_consume_candidate_permit(home: &Path, txn_id: &str) -> Result<Stri
     Ok(gen_id)
 }
 
-/// Read-only legacy inventory (Section 2, Section 8.1, P0).
-/// Discovers PATH, npm global, pnpm global, desktop AppImage, systemd unit ExecStart,
-/// active Profile packages, and last upgrade result without modifying any file.
-pub fn legacy_inventory(home: &Path) -> Value {
-    let path_dsh = find_in_path("dsh").map(|p| {
-        let is_appimage = is_likely_appimage_wrapper(&p);
-        json!({
-            "path": p.to_string_lossy(),
-            "kind": if is_appimage { "desktop-appimage" } else { "path-bin" },
-            "version": probe_binary_version(&p),
-        })
-    });
-
-    let global_installs = upgrade::discover_legacy_dsh();
-    let unit_exec = read_systemd_unit_exec();
-    let profile_pkg = read_json_file(&profile_dir(home).join("package.json")).ok();
-    let profile_im_bundle = profile_pkg
-        .as_ref()
-        .and_then(|v| v["dependencies"]["@deepseek-ai/dsh-im-bundle"].as_str())
-        .map(str::to_owned);
-    let profile_assistant_deps: serde_json::Map<String, Value> = profile_pkg
-        .as_ref()
-        .and_then(|v| v["dependencies"].as_object())
-        .map(|deps| {
-            deps.iter()
-                .filter(|(k, _)| k.starts_with("@junjiangao/"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let last_result = read_json_file(&home.join("run/upgrade-result.json")).ok();
-    let host_pid = fs::read_to_string(home.join("run/host.pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
-    let has_legacy_pending_txn = home.join("run/upgrade-transaction/journal.json").is_file()
-        || home.join("run/upgrade-transaction/request.json").is_file();
-
-    let mut differences: Vec<String> = Vec::new();
-    if global_installs.len() > 1 {
-        differences.push(format!(
-            "检测到 {} 个全局 DSH 安装（pnpm/npm 并存）",
-            global_installs.len()
-        ));
-    }
-    if let Some(ref pd) = path_dsh {
-        if pd["kind"] == "desktop-appimage" {
-            differences.push("终端 PATH 默认 dsh 为桌面 AppImage 启动器，不能直接作为受管服务运行时".into());
-        }
-        if let Some(p_ver) = pd["version"].as_str() {
-            if let Some(ref im_ver) = profile_im_bundle {
-                if p_ver != im_ver {
-                    differences.push(format!(
-                        "终端 dsh 版本（{p_ver}）与 Profile IM Bundle（{im_ver}）不一致"
-                    ));
-                }
-            }
-        }
-    }
-    for (pkg, spec) in &profile_assistant_deps {
-        if let Some(s) = spec.as_str() {
-            if s.starts_with("link:") {
-                differences.push(format!(
-                    "Profile 依赖 {pkg} 使用可变 link:（{s}），接管前需固定真实来源"
-                ));
-            }
-        }
-    }
-    if has_legacy_pending_txn {
-        differences.push("检测到旧版未决升级事务，接管前须先用兼容恢复流程处理".into());
-    }
-
-    json!({
-        "managed": is_managed_instance(home),
-        "home": home.to_string_lossy(),
-        "terminalPathDsh": path_dsh,
-        "globalInstallations": global_installs,
-        "systemdUnitExecStart": unit_exec,
-        "profileImBundle": profile_im_bundle,
-        "profileAssistantDependencies": Value::Object(profile_assistant_deps),
-        "hostPid": host_pid,
-        "lastUpgradeResult": last_result.map(|v| json!({
-            "status": v["status"],
-            "effectiveAssistant": v["effectiveAssistant"],
-            "toDshVersion": v["toDshVersion"],
-        })),
-        "hasLegacyPendingTransaction": has_legacy_pending_txn,
-        "differences": differences,
-    })
-}
-
-pub(crate) fn is_likely_appimage_wrapper(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    if s.contains("AppImage") || s.contains("appimage") {
-        return true;
-    }
-    if let Ok(real) = path.canonicalize() {
-        let rs = real.to_string_lossy();
-        if rs.contains("AppImage") || rs.contains("appimage") {
-            return true;
-        }
-    }
-    if let Ok(content) = fs::read_to_string(path) {
-        if content.len() < 4096
-            && (content.contains("AppImage")
-                || content.contains(".AppImage")
-                || content.contains("--appimage-mount")
-                || content.contains("TARGET_APPIMAGE")
-                || content.contains("APPIMAGE_EXTRACT_AND_RUN"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn probe_binary_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let ver = text.lines().next()?.trim();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver.to_owned())
-    }
-}
-
 pub fn read_systemd_unit_exec() -> Option<String> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -527,135 +394,6 @@ pub fn read_systemd_unit_exec() -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix("ExecStart="))
         .map(|s| s.trim().to_owned())
-}
-
-const LEGACY_HELP: &str = "\
-用法：dsh-assistant legacy <inventory|adopt> [--home <数据根>] [--json]
-
-  inventory   只读盘点终端 PATH、npm/pnpm 全局安装、桌面 AppImage、systemd 单元与 Profile 差异（不修改任何文件）
-  adopt --prepare  准备同版接管计划，不停服
-  adopt       检查旧实例接管前置条件（检测旧版未决事务、link: 依赖与来源核对）";
-
-pub fn run_legacy_cmd(args: &[OsString]) -> Result<u8, String> {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{LEGACY_HELP}");
-        return Ok(0);
-    }
-    let sub = args[0].to_str().unwrap_or("");
-    let mut home_args: Vec<OsString> = Vec::new();
-    let mut json_out = false;
-    let mut prepare_adoption = false;
-    let mut iter = args[1..].iter();
-    while let Some(arg) = iter.next() {
-        match arg.to_str() {
-            Some("--home") => {
-                let v = iter
-                    .next()
-                    .filter(|v| !v.is_empty())
-                    .ok_or("--home 需要目录路径")?;
-                home_args.push(arg.clone());
-                home_args.push(v.clone());
-            }
-            Some(text) if text.starts_with("--home=") => home_args.push(arg.clone()),
-            Some("--json") => json_out = true,
-            Some("--prepare") if sub == "adopt" => prepare_adoption = true,
-            _ => return Err(format!("未知 legacy 参数：{}", arg.to_string_lossy())),
-        }
-    }
-    let home = home_dir(&home_args)?;
-    if prepare_adoption {
-        return super::adopt::prepare(&home, json_out);
-    }
-    let inv = legacy_inventory(&home);
-
-    match sub {
-        "inventory" => {
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!("实例根：{}", home.display());
-                println!(
-                    "托管状态：{}",
-                    if inv["managed"] == true {
-                        "已托管（私有运行时）"
-                    } else {
-                        "旧实例（未托管）"
-                    }
-                );
-                if let Some(diffs) = inv["differences"].as_array() {
-                    if diffs.is_empty() {
-                        println!("差异：无明显冲突");
-                    } else {
-                        println!("发现差异：");
-                        for d in diffs {
-                            if let Some(s) = d.as_str() {
-                                println!("  - {s}");
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(0)
-        }
-        "adopt" => {
-            if inv["managed"] == true {
-                println!("实例 {} 已由私有运行时托管，无需重复接管。", home.display());
-                return Ok(0);
-            }
-            if inv["hasLegacyPendingTransaction"] == true {
-                return Err(
-                    "检测到旧版未决升级事务，请先使用兼容恢复工具完成处理，不得覆盖旧事务日志"
-                        .into(),
-                );
-            }
-            // Check for mutable link: dependencies (Section 8.1.3).
-            if let Some(deps) = inv["profileAssistantDependencies"].as_object() {
-                for (k, v) in deps {
-                    if v.as_str().is_some_and(|s| s.starts_with("link:")) {
-                        return Err(format!(
-                            "旧实例 Profile 依赖 {k} 指向可变工作树（{}）；请先固定真实来源后再执行接管",
-                            v.as_str().unwrap_or("")
-                        ));
-                    }
-                }
-            }
-            super::adopt::inspect(&home)?;
-            let report = json!({
-                "readyForAdoption": true,
-                "home": home.to_string_lossy(),
-                "recommendedSteps": [
-                    "1. 使用 dsh-assistant legacy adopt --prepare --home <root> 准备同基线私有运行时与固定助手制品",
-                    "2. 备份受影响的配置与用户单元（dsh-assistant backup --output <file.tar.gz> --home <root>）",
-                    "3. 获准维护窗口后执行 dsh-assistant upgrade --maintenance --plan <planId> --home <root> 切换为私有运行时启动",
-                    "4. 接管不会修改或删除旧全局 DSH、桌面启动器或其他 Profile"
-                ],
-                "inventory": inv,
-            });
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "旧实例 {} 满足接管前置条件（只读核验通过，未修改任何文件）。",
-                    home.display()
-                );
-                if let Some(steps) = report["recommendedSteps"].as_array() {
-                    for s in steps {
-                        if let Some(line) = s.as_str() {
-                            println!("  {line}");
-                        }
-                    }
-                }
-            }
-            Ok(0)
-        }
-        _ => Err(format!("未知 legacy 子命令：{sub}。{LEGACY_HELP}")),
-    }
 }
 
 /// Helper used by `health.rs` to inspect what binary the installed systemd unit will invoke next.

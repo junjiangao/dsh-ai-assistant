@@ -828,12 +828,6 @@ pub(crate) fn build_deployment_evidence(home: &Path, heartbeat: &HeartbeatInfo) 
         }
     }
 
-    let legacy_inv = if managed {
-        Value::Null
-    } else {
-        resolver::legacy_inventory(home)
-    };
-
     json!({
         "managed": managed,
         "committedGenerationId": committed_gen,
@@ -847,7 +841,6 @@ pub(crate) fn build_deployment_evidence(home: &Path, heartbeat: &HeartbeatInfo) 
         "heartbeatFreshness": heartbeat_freshness,
         "mismatches": mismatches,
         "pendingTransaction": pending_txn,
-        "legacyInventory": legacy_inv,
     })
 }
 

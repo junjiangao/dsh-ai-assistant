@@ -24,6 +24,7 @@ fn package(label: &str, full: bool) -> (Fixture, channel::ReleaseBundle) {
     // untracked configuration, platform fixtures or installation data.
     let files: Vec<&str> = serde_json::from_str(FILES).unwrap();
     for name in files.into_iter().chain([
+        "Cargo.toml",
         "package.json",
         "deploy/bin/doctor.sh",
         "packages/assistant-bundle/generated/preset-standard.patch.yml",
@@ -86,6 +87,10 @@ fn package(label: &str, full: bool) -> (Fixture, channel::ReleaseBundle) {
 #[test]
 fn release_inputs_verify_extracted_files_and_reject_tampered_entry() {
     let (temp, mut bundle) = package("verify", true);
+    let target = crate::upgrade_target::Target::release(&bundle);
+    assert_eq!(target.cli_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(target.cli_method(), "none");
+    assert_ne!(bundle.version, env!("CARGO_PKG_VERSION"));
     let stage_root = temp.0.join("stage");
     fs::create_dir_all(&stage_root).unwrap();
     let repo = channel::install_release_tarball(&stage_root, &mut bundle).unwrap();

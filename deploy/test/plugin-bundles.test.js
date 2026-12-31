@@ -7,7 +7,7 @@ import yaml from 'js-yaml';
 import { localPackageClosure } from '../local-packages.mjs';
 import { normalizeProfileBundles } from '../profile-bundles.mjs';
 import { EXPRESSION_SCHEMA,generatePluginBundles } from '../plugin-bundles.mjs';
-import {checkProfileRows,previewBotPresetMigration} from '../profile-preflight.mjs';
+import {checkProfileRows} from '../profile-preflight.mjs';
 import { bundleFreshness,profileBundleProtocol } from '../runtime-utils.mjs';
 const repo=resolve(import.meta.dirname,'../..');
 const read=path=>JSON.parse(readFileSync(path,'utf8'));
@@ -194,22 +194,4 @@ test('0.4.1 预检拒绝无 name 的陈旧 preset-cordis，但不按插件列表
   check();
   write("- {id: preset-ptc, config: {id: ptc, plugins: [{id: persona}, {id: tool-cua}, {id: tool-registry-ptc}]}}");
   check();
-});
-
-test('机器人预设迁移预览只读识别 standard 候选并跳过其他模式，不读取密钥', t => {
-  const home=mkdtempSync(join(tmpdir(),'assistant-bot-preview-'));
-  t.after(()=>rmSync(home,{recursive:true,force:true}));
-  mkdirSync(join(home,'storages'),{recursive:true});
-  writeFileSync(join(home,'storages','im_connector.json'),JSON.stringify({unit:{name:'im_connector',version:1},
-    tables:{bots:{
-      'bot-a':{id:'bot-a',platform:'telegram',label:'A',satoriId:'telegram:1',access:{dispatch:{agentPreset:'standard'}}},
-      'bot-b':{id:'bot-b',platform:'wecom',label:'B',satoriId:'wecom:2',access:{dispatch:{agentPreset:'ptc'}}},
-      'bot-c':{id:'bot-c',platform:'qq',label:'C',satoriId:'qq:3',access:{dispatch:{}}}
-    }}}));
-  const preview=previewBotPresetMigration(home);
-  assert.equal(preview.schema,1);
-  assert.equal(preview.source,'storages/im_connector.json');
-  assert.deepEqual(preview.affected,[{botId:'bot-a',platform:'telegram',label:'A',satoriId:'telegram:1',from:'standard',to:'ptc'}]);
-  assert.deepEqual(preview.skipped.map(row=>[row.botId,row.reason]),[['bot-b','other-mode'],['bot-c','no-dispatch']]);
-  assert.doesNotMatch(JSON.stringify(preview),/secret|credential/u);
 });

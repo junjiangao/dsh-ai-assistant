@@ -13,8 +13,6 @@ const HELP: &str = "\
 默认保留数据根（~/.dsh-assistant）与配置目录（~/.config/dsh-assistant）；
   --remove-runtimes  仅移除私有运行时与部署制品，保留用户业务数据
   --purge --yes      一并删除数据根与配置目录（未决事务期间禁止删除恢复材料）";
-const IM_GATEWAY: &str = "dsh-assistant-im-gateway.service";
-
 pub fn run(args: &[OsString]) -> Result<(), String> {
     let mut purge = false;
     let mut yes = false;
@@ -56,44 +54,46 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     }
 
     let home = home_dir(&home_args)?;
-    // Section 9: 未决事务期间不得删除恢复材料。
-    if (purge || remove_runtimes) && (crate::private_runtime::switch::has_pending_private_txn(&home)
-        || home.join("run/upgrade-transaction/journal.json").is_file())
-    {
-        return Err("检测到未决升级事务，禁止删除恢复材料或清理数据根；请先执行 dsh-assistant upgrade --recover".into());
-    }
     let config_dir = config_dir()?;
+    if purge {
+        let user = PathBuf::from(env::var_os("HOME").ok_or("无法读取 HOME")?)
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        for dir in [&home, &config_dir] {
+            if let Ok(path) = dir.canonicalize() {
+                if path == Path::new("/") || path == user {
+                    return Err("拒绝清理 / 或 HOME 本身".into());
+                }
+            }
+        }
+    }
+    let _guard = crate::upgrade_transaction::UpgradeLock::acquire_exclusive(&home)?;
+    crate::upgrade_transaction::require_clear_transaction(&home)?;
     let unit_file = unit_file_path()?;
 
     let unit_dir = unit_file.parent().ok_or("无法定位用户单元目录")?;
-    for name in ["dsh-assistant-reconcile-boot.service", "dsh-assistant-reconcile.service"] {
-        run_systemctl_best_effort(&["--user", "stop", name]);
+    for name in [
+        "dsh-assistant-reconcile-boot.service",
+        "dsh-assistant-reconcile.service",
+        UNIT,
+    ] {
+        let status = Command::new("systemctl")
+            .args(["--user", "stop", name])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() && !(status.code() == Some(5) && !unit_dir.join(name).exists()) {
+            return Err(format!("无法停止 {name}（{status}），已中止卸载"));
+        }
     }
     run_systemctl_best_effort(&["--user", "disable", "dsh-assistant-reconcile-boot.service"]);
-    run_systemctl_best_effort(&["--user", "stop", UNIT]);
     run_systemctl_best_effort(&["--user", "disable", UNIT]);
 
-    let gateway = unit_dir.join(IM_GATEWAY);
-    // 卸载时一并清理同实例残留的旧入口。新安装不再提供此单元。
-    // 只停止由当前数据根安装的入口，不碰手写或报告为其他实例的同名单元。
-    let stop_gateway = home.canonicalize().ok().is_some_and(|root| {
-        let escaped = root.to_string_lossy().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");
-        let binding = format!("Environment=\"DSH_HOME={escaped}\"");
-        root.join("im-gateway/deploy/im-gateway.mjs").is_file()
-            && fs::read_to_string(&gateway).ok().is_some_and(|unit| unit.lines().any(|line| line == binding))
-    });
-    if stop_gateway {
-        let stopped = Command::new("systemctl").args(["--user", "stop", IM_GATEWAY]).status()
-            .map_err(|error| format!("无法停止独立消息入口：{error}"))?;
-        if !stopped.success() {
-            return Err("独立消息入口未能停止，暂不删除它的单元或数据".into());
-        }
-        run_systemctl_best_effort(&["--user", "disable", IM_GATEWAY]);
-    }
-
-    for file in [unit_file.clone(), unit_dir.join("dsh-assistant-reconcile.service"),
-        unit_dir.join("dsh-assistant-reconcile-boot.service"), unit_dir.join("dsh-assistant.service.d/50-upgrade-gate.conf")]
-        .into_iter().chain(stop_gateway.then_some(gateway)) {
+    for file in [
+        unit_file.clone(),
+        unit_dir.join("dsh-assistant-reconcile.service"),
+        unit_dir.join("dsh-assistant-reconcile-boot.service"),
+        unit_dir.join("dsh-assistant.service.d/50-upgrade-gate.conf"),
+    ] {
         match fs::remove_file(&file) {
             Ok(()) => println!("已移除用户配置：{}", file.display()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -108,6 +108,11 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
         remove_dir_if_exists(&config_dir, "配置目录")?;
         println!("卸载并清理完成。");
     } else if remove_runtimes {
+        let repo = home.join("repo");
+        if fs::read_link(&repo).is_ok_and(|link| home.join(link).starts_with(home.join("releases"))) {
+            fs::remove_file(repo).map_err(|e| e.to_string())?;
+        }
+        remove_dir_if_exists(&home.join("run/active.json"), "活动指针")?;
         for sub in ["runtimes", "releases", "deployments", "staging", "rollback", "quarantine"] {
             remove_dir_if_exists(&home.join(sub), sub)?;
         }

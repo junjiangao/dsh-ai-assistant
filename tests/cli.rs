@@ -227,7 +227,7 @@ fn deployment_subcommands_forward_arguments_and_status() {
         fixture.file(script, "printf '%s\n' \"$@\"\nexit 12\n");
     }
     let checkout: &Path = &fixture.0;
-    for command in ["install", "doctor"] {
+    for command in ["doctor"] {
         let output = fixture
             .cli()
             .arg("--repo")
@@ -238,7 +238,7 @@ fn deployment_subcommands_forward_arguments_and_status() {
         assert_eq!(output.status.code(), Some(12));
         assert_eq!(output.stdout, b"--home\ninstance with spaces\n");
     }
-    // Unmanaged instance running `upgrade` must guide to private runtime adoption / reinstall.
+    // Unmanaged instance running `upgrade` must guide to initializing private runtime.
     let unmanaged = fixture
         .cli()
         .arg("--repo")
@@ -249,7 +249,7 @@ fn deployment_subcommands_forward_arguments_and_status() {
     assert!(!unmanaged.status.success());
     let stderr = String::from_utf8_lossy(&unmanaged.stderr);
     assert!(
-        stderr.contains("legacy adopt --prepare") && stderr.contains("dsh-assistant install"),
+        stderr.contains("run/active.json") && stderr.contains("dsh-assistant install"),
         "unexpected stderr: {stderr}"
     );
 }
@@ -268,7 +268,7 @@ fn deployment_subcommands_use_the_home_repo_cache_without_a_checkout() {
         );
     }
     // 当前目录不是 checkout，--repo / DSH_ASSISTANT_REPO 也没给：应回落到 $DSH_HOME/repo。
-    for command in ["install", "doctor"] {
+    for command in ["doctor"] {
         let output = fixture
             .cli()
             .args([command, "--home", "assistant data", "--local"])
@@ -295,12 +295,12 @@ fn install_without_a_checkout_refuses_offline_and_local() {
             .unwrap();
         assert!(!output.status.success(), "{flag}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("没有本地 checkout"), "{flag}: {stderr}");
+        assert!(stderr.contains("未知安装参数"), "{flag}: {stderr}");
     }
 }
 
 #[test]
-fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
+fn install_rejects_legacy_git_installer() {
     if Command::new("git").arg("--version").output().is_err() {
         eprintln!("跳过：本机没有 git");
         return;
@@ -334,23 +334,10 @@ fn install_bootstraps_the_cache_and_then_hands_it_over_offline() {
             .unwrap();
         assert!(status.success(), "git {args:?}");
     }
-    // 当前目录不是 checkout：install 先把远端同步到 $DSH_HOME/repo，再把这份缓存交给
-    // deploy/install.sh（通过 DSH_ASSISTANT_SKIP_REPO_SYNC=1 避免二次 fetch，但不注入 --offline）。
-    let output = fixture
-        .cli()
-        .args(["install", "--repo-url"])
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(12));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        format!("--repo-url\n{}\nSKIP=1\n", source.display())
-    );
-    assert!(fixture
-        .0
-        .join("assistant data/repo/deploy/install.sh")
-        .is_file());
+    let output = fixture.cli().args(["install", "--channel", "dev", "--repo-url"])
+        .arg(&source).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("不支持私有运行时初始化"));
+    assert!(!fixture.0.join("assistant data/repo").exists());
 }
 
 #[test]
@@ -358,10 +345,10 @@ fn upgrade_help_lists_cli_target_options_before_install() {
     let f = Fixture::new("upgrade-help");
     let out = f.cli().args(["upgrade", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
-    for flag in ["--check", "--channel stable|dev|local", "--to <tag>", "--ref <ref>", "--recover"] {
+    for flag in ["--check", "--rollback", "--recover"] {
         assert!(help.contains(flag), "{help}");
     }
-    for hidden in ["--compatibility-evidence", "--prepare", "--maintenance", "--sync"] {
+    for hidden in ["--to", "--skip-cli-update", "--compatibility-evidence", "--prepare", "--maintenance", "--sync"] {
         assert!(!help.contains(hidden), "help should hide {hidden}: {help}");
     }
     assert_success(out);
@@ -648,23 +635,24 @@ fn self_update_from_release_and_from_source() {
 
     let arch = std::env::consts::ARCH;
     let release_json = fixture.0.join("release.json");
-    fs::write(
-        &release_json,
-        format!(
-            r#"{{"assets":[{{"name":"dsh-assistant-linux-{arch}","browser_download_url":"https://mock.invalid/bin"}}]}}"#
-        ),
-    )
-    .unwrap();
-
-    // Mock curl：遇到 -o <out> 复制 release_bin，否则输出 release.json
-    fixture.file(
-        "mock-bin/curl",
-        &format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then cp '{}' \"$2\"; exit 0; fi\n  shift\ndone\ncat '{}'\n",
-            release_bin.display(),
-            release_json.display()
-        ),
-    );
+    let hash = Command::new("sha256sum").arg(&release_bin).output().unwrap();
+    let sha = String::from_utf8_lossy(&hash.stdout).split_whitespace().next().unwrap().to_string();
+    let release = serde_json::json!({"tag_name":"v2026.12.31","assets":[
+        {"name":"release-manifest.json","browser_download_url":"manifest"},
+        {"name":"app.tar.gz","browser_download_url":"archive"},
+        {"name":"cli","browser_download_url":"binary"}]});
+    fs::write(&release_json, release.to_string()).unwrap();
+    let manifest = serde_json::json!({"version":"v2026.12.31","assistantCliVersion":"9.9.9",
+        "dshBaseline":"0.4.1","tarball":{"name":"app.tar.gz","sha256":"0".repeat(64)},
+        "cliAssets":[{"name":"cli","arch":arch,"os":"linux","minGlibc":"2.9","sha256":sha}]});
+    fixture.file("manifest.json", &manifest.to_string());
+    fixture.file("mock-bin/curl", r#"#!/bin/sh
+case "$*" in
+  *manifest) cat manifest.json ;;
+  *binary) cp release-asset.bin "$3" ;;
+  *) cat release.json ;;
+esac
+"#);
     fs::set_permissions(
         fixture.0.join("mock-bin/curl"),
         fs::Permissions::from_mode(0o755),
@@ -687,7 +675,24 @@ fn self_update_from_release_and_from_source() {
     let ver = Command::new(&installed).arg("--version").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "dsh-assistant 9.9.9");
 
-    // 无匹配产物时 --from-release 明确提示改用 --from-source
+    // 下载摘要与版本校验失败时均保留原 CLI。
+    for (key, wrong) in [("assistantCliVersion", "9.9.8"), ("sha256", &"1".repeat(64))] {
+        let mut bad = manifest.clone();
+        if key == "sha256" {
+            bad["cliAssets"][0][key] = wrong.into();
+        } else {
+            bad[key] = wrong.into();
+        }
+        fixture.file("manifest.json", &bad.to_string());
+        let output = fixture.cli().env("PATH", &test_path)
+            .env("DSH_ASSISTANT_RELEASE_API_URL", "https://mock.invalid/api")
+            .args(["self-update", "--from-release", "--bin-dir"]).arg(&target_bin_dir)
+            .output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&installed).unwrap(), fs::read(&release_bin).unwrap());
+    }
+
+    // 无清单时拒绝使用未绑定版本的产物
     fs::write(&release_json, r#"{"assets":[]}"#).unwrap();
     let no_asset = fixture
         .cli()
@@ -698,20 +703,19 @@ fn self_update_from_release_and_from_source() {
         .output()
         .unwrap();
     assert!(!no_asset.status.success());
-    assert!(String::from_utf8_lossy(&no_asset.stderr).contains("--from-source"));
+    assert!(String::from_utf8_lossy(&no_asset.stderr).contains("release-manifest.json"));
 
-    // --from-source 调用 cargo install --root <parent_of_bin_dir> --path <repo> --locked
-    fixture.file("src-repo/Cargo.toml", "[package]\nname=\"dsh-assistant\"\n");
+    fixture.file("src-repo/Cargo.toml", "[package]\nname=\"dsh-assistant\"\nversion=\"1.0.0\"\n");
     fixture.file("src-repo/deploy/install.sh", "");
     fixture.file("src-repo/deploy/runtime-utils.mjs", "");
     fixture.file("src-repo/deploy/bin/doctor.sh", "");
-    fixture.file(
-        "mock-bin/cargo",
-        &format!(
-            "#!/bin/sh\nprintf '%s\n' \"$*\" > '{}'\n",
-            fixture.0.join("cargo-args.txt").display()
-        ),
-    );
+    fixture.file("mock-bin/cargo", r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
+echo "$*" > ../cargo-args.txt
+mkdir -p target/release
+printf '#!/bin/sh\necho dsh-assistant 1.0.0\n' > target/release/dsh-assistant
+"#);
+    std::os::unix::fs::symlink("cargo", fixture.0.join("mock-bin/rustc")).unwrap();
     fs::set_permissions(
         fixture.0.join("mock-bin/cargo"),
         fs::Permissions::from_mode(0o755),
@@ -729,9 +733,7 @@ fn self_update_from_release_and_from_source() {
         .unwrap();
     assert_success(from_src);
     let cargo_args = fs::read_to_string(fixture.0.join("cargo-args.txt")).unwrap();
-    assert!(cargo_args.contains("install --root"));
-    assert!(cargo_args.contains(&fixture.0.join("install-root").display().to_string()));
-    assert!(cargo_args.contains("--locked"));
+    assert_eq!(cargo_args.trim(), "build --release --locked");
 }
 
 // A committed deployment uses a repo symlink to one immutable generation checkout.
@@ -742,7 +744,7 @@ fn release_with_new_source(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
         ("deploy/install.sh", "exit 12\n"),
         ("deploy/runtime-utils.mjs", ""),
         ("deploy/bin/doctor.sh", ""),
-        ("Cargo.toml", "[package]\nname = \"dsh-assistant\"\n"),
+        ("Cargo.toml", "[package]\nname = \"dsh-assistant\"\nversion=\"1.0.0\"\n"),
         ("identity", "A\n"),
     ] {
         fixture.file(&format!("{active}/{path}"), text);
@@ -768,7 +770,7 @@ fn install_preserves_the_managed_release_repo_symlink() {
 
     let cli = fixture.cli().arg("install").args(args).output().unwrap();
     assert!(!cli.status.success());
-    assert!(String::from_utf8_lossy(&cli.stderr).contains("upgrade --maintenance --sync"));
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("未知安装参数"));
 
     let shell = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/install.sh"))
@@ -783,7 +785,7 @@ fn install_preserves_the_managed_release_repo_symlink() {
 
     for opt in ["--offline", "--local"] {
         let output = fixture.cli().args(["install", opt]).output().unwrap();
-        assert_eq!(output.status.code(), Some(12), "{opt}");
+        assert!(!output.status.success(), "{opt}");
     }
 
     assert_eq!(fs::read_link(home.join("repo")).unwrap(), active);
@@ -799,16 +801,12 @@ fn self_update_checks_out_new_source_without_changing_the_managed_release() {
     let before = git_stdout(&active, &["rev-parse", "HEAD"]);
     fixture.file("mock-bin/cargo", r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--path" ]; then
-    printf '%s\n' "$2" > "$SOURCE_PATH"
-    cat "$2/identity" > "$SOURCE_IDENTITY"
-    exit $?
-  fi
-  shift
-done
-exit 1
+pwd > "$SOURCE_PATH"
+cat identity > "$SOURCE_IDENTITY"
+mkdir -p target/release
+printf '#!/bin/sh\necho dsh-assistant 1.0.0\n' > target/release/dsh-assistant
 "#);
+    std::os::unix::fs::symlink("cargo", fixture.0.join("mock-bin/rustc")).unwrap();
     fs::set_permissions(fixture.0.join("mock-bin/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
     let recorded_path = fixture.0.join("source-path");
     let recorded_identity = fixture.0.join("source-identity");
@@ -1032,7 +1030,7 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
         .unwrap();
     assert_success(out);
     assert!(!unit_file.exists());
-    assert!(!gateway.exists());
+    assert!(gateway.exists());
     assert!(!guard.exists() && !boot.exists() && !dropin.join("50-upgrade-gate.conf").exists());
     assert!(dropin.join("operator.conf").exists(), "retain operator drop-ins");
     assert!(data_home.exists());
@@ -1040,8 +1038,7 @@ fn uninstall_removes_unit_keeps_data_by_default_and_purges_with_yes() {
     let calls = fs::read_to_string(fixture.0.join("sys-calls.txt")).unwrap();
     assert!(calls.contains("--user stop dsh-assistant.service"));
     assert!(calls.contains("--user disable dsh-assistant.service"));
-    assert!(calls.find("--user stop dsh-assistant.service\n").unwrap() < calls.find("--user stop dsh-assistant-im-gateway.service\n").unwrap());
-    assert!(calls.contains("--user disable dsh-assistant-im-gateway.service"));
+    assert!(!calls.contains("im-gateway"));
     assert!(calls.contains("--user daemon-reload"));
 
     // 2. 仅 --purge 无 --yes 拒绝执行
@@ -1107,33 +1104,6 @@ fn commit_all(checkout: &Path, message: &str) {
 }
 
 #[test]
-fn native_im_rejects_online_preflight_and_execution_before_any_mutation() {
-    let fixture = Fixture::new("native-im-upgrade");
-    let plan = serde_json::json!({
-        "schema": 1, "mode": "channel-online", "executable": true, "reason": null,
-        "target": {"kind": "git", "commit": "a".repeat(40)},
-        "activeAssistant": null, "currentDsh": "1", "dshPin": "1"
-    }).to_string();
-    for args in [
-        &["upgrade", "--dry-run", "--channel-online", "--check-target"][..],
-        &["upgrade", "--channel-online", "--maintenance", "--sync", "--expect-target", &plan],
-        &["upgrade", "--maintenance", "--sync", "--expect-target", &plan],
-    ] {
-        let out = fixture.cli().args(args).output().unwrap();
-        assert!(!out.status.success());
-        let text = std::str::from_utf8(&out.stdout).unwrap().trim();
-        let refusal: serde_json::Value = serde_json::from_str(
-            text.strip_prefix("upgrade: target-plan ").unwrap()
-        ).unwrap();
-        assert_eq!(refusal["executable"], false);
-        assert_eq!(refusal["reason"], "native_im_handover_unsupported");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("未停服"));
-        assert!(!fixture.0.join("assistant data").exists());
-    }
-}
-
-
-#[test]
 fn channel_pin_and_unpin_state_cli() {
     let fixture = Fixture::new("channel-pin-state");
 
@@ -1165,7 +1135,7 @@ fn channel_pin_and_unpin_state_cli() {
         .output()
         .unwrap();
     assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--ref"));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--to"));
 
     let unpin = fixture.cli().args(["unpin"]).output().unwrap();
     assert_success(unpin);
@@ -1185,7 +1155,7 @@ fn retired_intake_cannot_run_as_install_and_legacy_txn_fails_cleanly() {
     f.file("deploy/im-gateway.mjs", "// retired");
     let out = f
         .cli()
-        .args(["install", "--local", "--no-systemd"])
+        .args(["--repo", ".", "doctor"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1198,7 +1168,7 @@ fn retired_intake_cannot_run_as_install_and_legacy_txn_fails_cleanly() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("private-state.json") && stderr.contains("legacy adopt --prepare"),
+        stderr.contains("private-state.json") && stderr.contains("dsh-assistant install"),
         "unexpected stderr: {stderr}"
     );
     assert!(f.0.join(journal).exists());
@@ -1216,6 +1186,7 @@ fn source_update_finds_rustup_proxies_without_shell_path() {
     ] {
         fixture.file(&format!("source/{name}"), "");
     }
+    fixture.file("source/Cargo.toml", "[package]\nversion='1.0.0'\n");
     for custom in [true, false] {
         let home = fixture.0.join("user home");
         let cargo = if custom {
@@ -1254,10 +1225,70 @@ fn source_update_finds_rustup_proxies_without_shell_path() {
             &proxy,
             r#"#!/bin/sh
 if [ "$1" = --version ]; then exit 0; fi
-[ "$1" = install ] && [ "$RUSTC" = "${0%/*}/rustc" ] && [ "$0" = "${0%/*}/cargo" ]
+[ "$1" = build ] && [ "$RUSTC" = "${0%/*}/rustc" ] && [ "$0" = "${0%/*}/cargo" ] || exit 1
+/bin/mkdir -p target/release
+printf '#!/bin/sh\necho dsh-assistant 1.0.0\n' > target/release/dsh-assistant
 "#,
         )
         .unwrap();
         assert_success(run());
     }
+}
+
+#[test]
+fn old_and_unknown_channels_require_explicit_selection() {
+    let f = Fixture::new("old-channel");
+    for name in ["local", "unknown"] {
+        f.file(
+            "assistant data/run/channel.json",
+            &serde_json::json!({"channel":name,"pinned":"keep"}).to_string(),
+        );
+        let status = f.cli().args(["channel", "status"]).output().unwrap();
+        assert!(!status.status.success());
+        assert!(String::from_utf8_lossy(&status.stderr).contains("channel set source"));
+        assert_success(f.cli().args(["upgrade", "--recover"]).output().unwrap());
+        assert_success(f.cli().args(["channel", "set", "dev"]).output().unwrap());
+        let status = f.cli().args(["channel", "status"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&status.stdout).contains("keep"));
+    }
+}
+
+#[test]
+fn uninstall_checks_transaction_stop_and_managed_links() {
+    let f = Fixture::new("uninstall-guard");
+    let home = f.0.join("assistant data");
+    f.file("assistant data/run/active.json", "{}");
+    f.file(
+        "assistant data/run/upgrade-transaction/private-state.json",
+        "{}",
+    );
+    f.file("mock-bin/systemctl", "#!/bin/sh\nexit 1\n");
+    let ctl = f.0.join("mock-bin/systemctl");
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("releases/a", home.join("repo")).unwrap();
+    let run = |args: &[&str]| {
+        f.cli()
+            .env("HOME", &f.0)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("PATH", f.0.join("mock-bin"))
+            .arg("uninstall")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(String::from_utf8_lossy(&run(&[]).stderr).contains("upgrade --recover"));
+    fs::remove_file(home.join("run/upgrade-transaction/private-state.json")).unwrap();
+    assert!(String::from_utf8_lossy(&run(&["--remove-runtimes"]).stderr).contains("无法停止"));
+    assert!(home.join("run/active.json").exists());
+    assert!(home.join("repo").is_symlink());
+    for dir in ["/", f.0.to_str().unwrap()] {
+        assert!(
+            String::from_utf8_lossy(&run(&["--home", dir, "--purge", "--yes"]).stderr)
+                .contains("拒绝清理")
+        );
+    }
+    fs::write(ctl, "#!/bin/sh\nexit 0\n").unwrap();
+    assert_success(run(&["--remove-runtimes"]));
+    assert!(!home.join("run/active.json").exists());
+    assert!(!home.join("repo").is_symlink());
 }

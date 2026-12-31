@@ -8,6 +8,7 @@ pub(crate) struct Target {
     identity: Value,
     pub pin: String,
     pub docs_only: bool,
+    pub has_asset: bool,
     pub cli_version: Option<String>,
 }
 
@@ -16,19 +17,20 @@ impl Target {
         Self {
             identity: json!({"kind":"release","tag":bundle.version,"sha256":bundle.tarball_sha256}),
             docs_only: false,
-            cli_version: Some(bundle.version.clone()),
+            cli_version: bundle.assistant_cli_version.clone(),
+            has_asset: bundle.cli_asset.is_some(),
             pin: bundle.dsh_baseline.clone(),
         }
     }
 
     pub fn source(commit: String, pin: String, local: bool) -> Self {
         let kind = if local { "local" } else { "git" };
-        Self { identity: json!({"kind":kind,"commit":commit}), pin, docs_only: false, cli_version: None }
+        Self { identity: json!({"kind":kind,"commit":commit}), pin, docs_only: false, has_asset: false, cli_version: None }
     }
 
     pub fn cli_method(&self) -> &'static str {
         crate::self_update::update_method(
-            self.identity["kind"].as_str().unwrap_or_default(),
+            if self.has_asset { "release" } else { "git" },
             self.cli_version.as_deref(),
             env!("CARGO_PKG_VERSION"),
         )
@@ -68,15 +70,6 @@ pub(crate) struct Probe {
     pub running: bool,
     pub current_generation_id: Option<String>,
     pub runtime_reuse: Option<bool>,
-}
-
-pub(crate) fn refuse_online() -> String {
-    let plan = json!({
-        "schema": 1, "mode": "channel-online", "executable": false,
-        "reason": "native_im_handover_unsupported",
-    });
-    println!("upgrade: target-plan {plan}");
-    "DSH 原生 IM 不支持在线热切换，未停服。请在本机执行 dsh-assistant upgrade --maintenance --sync（服务将短暂停止）".into()
 }
 
 pub(crate) fn verify_maintenance(plan: &Value) -> Result<(), String> {

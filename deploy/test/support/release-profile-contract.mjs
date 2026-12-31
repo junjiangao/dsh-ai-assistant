@@ -111,21 +111,6 @@ case "$*" in
     ln -s "$IM" node_modules/${official};;
   *) exit 32;;
 esac`);
-  const target=out=>{
-    const plans=Array.from(out.matchAll(/^upgrade: target-plan (.+)$/gmu));
-    assert.equal(plans.length,1,out);
-    return JSON.parse(plans[0][1]);
-  };
-  function refuse(...args) {
-    const result=spawnSync(assistant,['upgrade','--channel-online',...args],opts);
-    assert.ifError(result.error);
-    assert.ok(result.status>0,result.stderr);
-    assert.match(result.stderr,/未停服/u);
-    assert.deepEqual(target(result.stdout),{schema:1,mode:'channel-online',executable:false,reason:'native_im_handover_unsupported'});
-  }
-  refuse('--dry-run','--check-target');
-  refuse('--maintenance','--sync');
-  assert.ok(!existsSync(home) && !existsSync(env.LOG));
   run(assistant,'install','--channel','stable');
   const state=json(join(home,'run/channel.json'));
   assert.deepEqual([state.installMode,state.channel,state.currentCommit,state.currentVersion,state.currentSha256],

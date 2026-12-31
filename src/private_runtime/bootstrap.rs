@@ -34,28 +34,6 @@ pub fn install(
         .map_err(|e| e.to_string())?
         .contains("DSH_ASSISTANT_BOOTSTRAP_ONLY")
     {
-        // 旧 Git 安装器按原协议接收已固定的独立缓存；绝不改写已有入口。
-        if !restore && src.kind == "git" {
-            let cache = home.join("repo");
-            fs::create_dir(&cache).map_err(|e| e.to_string())?;
-            let copied = Command::new("cp")
-                .arg("-a")
-                .arg(src.root.join("."))
-                .arg(&cache)
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !copied.success() {
-                return Err("无法保存旧安装器缓存".into());
-            }
-            return crate::exit_status(
-                Command::new("bash")
-                    .arg(cache.join("deploy/install.sh"))
-                    .args(args)
-                    .env("DSH_ASSISTANT_SKIP_REPO_SYNC", "1")
-                    .status(),
-                "旧版安装器",
-            );
-        }
         return Err("该版本不支持私有运行时初始化，请使用对应版本的安装工具".into());
     }
     let bundle = flag_value(args, "--bundle")
@@ -63,6 +41,17 @@ pub fn install(
         .unwrap_or_else(|| "full".into());
     if !matches!(bundle.as_str(), "core" | "full") {
         return Err("无效 bundle".into());
+    }
+    let mut state = channel::load_state(&home)?;
+    if !restore {
+        state.channel = match src.kind {
+            "local" => "source",
+            "git" => "dev",
+            _ => "stable",
+        }.into();
+        state.local_repo = (src.kind == "local").then(|| src.root.clone());
+        state.pinned = flag_value(args, "--pin").map(|v| v.to_string_lossy().into_owned());
+        crate::self_update::ensure_installed(args)?;
     }
     let outcome = prepare_upgrade(&PrepareRequest {
         home: home.clone(),
@@ -95,7 +84,7 @@ pub fn install(
         .env("DSH_ASSISTANT_BOOTSTRAP_ONLY", "1")
         .env(
             "DSH_ASSISTANT_BOOTSTRAP_CLI",
-            std::env::current_exe().map_err(|e| e.to_string())?,
+            crate::self_update::cli_path(args)?,
         );
     if has_flag(args, "--no-systemd") {
         cmd.arg("--no-systemd");
@@ -132,7 +121,6 @@ pub fn install(
     };
     active.save_atomic(&home)?;
     repo::publish(&home, &serde_json::Value::Null)?;
-    let mut state = channel::load_state(&home);
     state.current_version = plan["assistant"]["tag"].as_str().map(str::to_owned);
     state.current_commit = plan["assistant"]["commit"].as_str().map(str::to_owned);
     state.current_sha256 = plan["assistant"]["tarballSha256"]

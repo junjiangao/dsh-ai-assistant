@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { AuditLog } from '@junjiangao/assistant-runtime/audit';
 import { isImAdmin } from '@junjiangao/assistant-runtime/im-admin';
 import { readJsonIfExists, writeJsonAtomicSync } from '@junjiangao/assistant-runtime/state-files';
@@ -37,7 +38,7 @@ function planRecord(output) {
 export function maintenancePlan(output) {
   const plan = planRecord(output);
   if (plan?.schema !== 1 || plan.mode !== 'maintenance' || plan.executable !== true || plan.reason !== null ||
-      typeof plan.unitRunning !== 'boolean' || !['private', 'pnpm', 'npm'].includes(plan.source) ||
+      typeof plan.unitRunning !== 'boolean' || plan.source !== 'private' ||
       typeof plan.currentDsh !== 'string' || !VERSION.test(plan.currentDsh) ||
       typeof plan.dshPin !== 'string' || !VERSION.test(plan.dshPin)) return;
   const active = plan.activeAssistant;
@@ -97,7 +98,7 @@ export function maintenancePlan(output) {
  *   schema: 1, mode: 'maintenance', executable: true, reason: null,
  *   target: {kind:'release', tag:string, sha256:string} | {kind:'local'|'git', commit:string},
  *   dshPin: string, currentDsh: string, activeAssistant: string | null,
- *   source: 'private'|'pnpm'|'npm', unitRunning: boolean,
+ *   source: 'private', unitRunning: boolean,
  *   currentGenerationId?: string | null, configuration?: string,
  *   compatibility?: string | { class: string } | null,
  *   change?: string, crossHost?: boolean, runtimeReuse?: boolean, downtimeRequired?: boolean
@@ -202,7 +203,7 @@ async function publish(ctx,{sessionId,trigger},text,operationId) {
  * @param {{runner?:Runner,now?:()=>number,env?:NodeJS.ProcessEnv}} [options] */
 export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=process.env}={}) {
   const audit = new AuditLog({dir:join(dshHome,'audit'),logger:ctx.logger});
-  const cli = env.DSH_ASSISTANT_BIN && isAbsolute(env.DSH_ASSISTANT_BIN) ? env.DSH_ASSISTANT_BIN : 'dsh-assistant';
+  const cli = join(env.HOME || homedir(), '.local/bin/dsh-assistant');
   const runDir = join(dshHome,'run');
   const journal = join(runDir,'upgrade-transaction');
   const noticePath = join(runDir,'upgrade-notice.json');
@@ -374,12 +375,12 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
     const cliNote=plan.cliMethod==='source' ? '将从源码更新 CLI 至 '+plan.cliVersion+'。' :
       plan.cliMethod==='release' ? '将使用发布版 CLI。' : plan.cliMethod==='none' ? 'CLI 无需更新。' : '';
     const text = '只读预检：当前助手 '+(plan.activeAssistant ?? '未记录')+genSuffix+'，目标 '+target+'。DSH '+plan.currentDsh+'，目标基线 '+plan.dshPin+'。'+cliNote;
-    if (plan.source === 'private' && plan.target.kind !== 'local' && plan.currentDsh === plan.dshPin) {
+    if (plan.target.kind !== 'local' && plan.currentDsh === plan.dshPin) {
       if (plan.change === 'current') return text+'已是目标版本，无需重复升级。';
       if (plan.change === 'docs') return text+'仅 Markdown 文档变化，无需部署。';
     }
     if (plan.target.kind === 'local') return text+'本地工作区可能包含未提交修改，须本机维护。请在本机执行 dsh-assistant upgrade。';
-    if (!plan.unitRunning || (plan.source === 'private' && !plan.currentGenerationId)) {
+    if (!plan.unitRunning || !plan.currentGenerationId) {
       return text+'服务未运行或缺少当前代信息，须本机维护（在本机执行 dsh-assistant upgrade）。';
     }
     const pending = {...entry,expires:now()+TTL};
@@ -433,16 +434,13 @@ export function createMaintenance(ctx,dshHome,{runner=execute,now=Date.now,env=p
       mkdirSync(join(dshHome,'logs'),{recursive:true,mode:0o700});
       writeJsonAtomicSync(noticePath,{schema:1,id,origin});
       const forwardEnvKeys = ['PATH','PNPM_HOME','CARGO_HOME','RUSTUP_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','ASSISTANT_CONFIG_DIR'];
-      if (entry.plan.source !== 'private' && env.DSH_ASSISTANT_MANAGED !== '1') {
-        forwardEnvKeys.splice(2, 0, 'DSH_BIN');
-      }
       const launched = await runner('systemd-run',[
         '--user','--unit=dsh-assistant-upgrade-'+id,'--collect',
         '--setenv=DSH_ASSISTANT_UPGRADE_LOG='+log,'--setenv=DSH_HOME='+dshHome,
         ...forwardEnvKeys
           .filter(k=>env[k]).map(k=>'--setenv='+k+'='+env[k]),
         '--property=StandardOutput=append:'+log,'--property=StandardError=append:'+log,
-        '--',...(isAbsolute(cli) ? [cli] : ['/usr/bin/env','dsh-assistant']),
+        '--',cli,
         'upgrade','--maintenance','--sync','--expect-target',JSON.stringify(entry.plan),'--home',dshHome
       ],15_000);
       audit.record('upgrade-submit',{id,accepted:launched.ok});

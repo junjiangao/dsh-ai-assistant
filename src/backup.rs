@@ -71,10 +71,6 @@ fn user_home() -> Result<PathBuf, String> {
     nonempty_env("HOME").ok_or_else(|| "无法读取 HOME，请用 --home 指定数据根".into())
 }
 
-pub(crate) fn adoption_backup(home: &Path, output: &Path) -> Result<PathBuf, String> {
-    create_backup(home, output, None, false, true)
-}
-
 fn create_backup(
     home: &Path,
     output: &Path,

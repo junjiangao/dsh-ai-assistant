@@ -7,7 +7,6 @@
 //! atomic commits via `<home>/run/active.json`,
 //! directional data compatibility, idempotent crash recovery, and reference-counted quarantine GC.
 
-pub mod adopt;
 pub mod bootstrap;
 pub mod gc;
 pub mod hash;

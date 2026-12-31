@@ -21,7 +21,6 @@ pnpm --version
 - Linux 普通用户，Bash、Git、GNU tar；常驻部署推荐 `systemd --user`。注销后常驻需要用户管理器支持 lingering。
 - Node.js `^24.22.3 || >=26.13.1`、pnpm 12+。私有运行时模式下**无需另装全局 DSH**；助手 CLI 会在实例数据根内安装精确版本的官方 `@deepseek-ai/dsh`，与桌面 AppImage 及全局 npm/pnpm 隔离。
   - **多种 DSH 安装形态支持**：受管实例默认使用私有运行时（`<实例根>/runtimes/<runtimeId>/`）；离线预检与 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs) 同时兼容 npm/pnpm 全局安装（自动发现或 `--dsh-bin`）、DSH 源码目录（`DSH_SOURCE_DIR`）与私有运行时（`--runtime-root`）。若终端默认 `dsh` 为桌面 AppImage 包装脚本，因无法定位同树 `dsh-web-app`，工具会给出明确提示引导指定私有运行时、全局包或源码目录。
-  - 旧非受管全局实例不再支持旧版全局升级脚本，请通过 `dsh-assistant legacy inventory` 盘点并按需执行 `dsh-assistant legacy adopt --prepare` 接管或重新安装。
 - 通过 fnm、nvm 等管理 Node 时，先在安装终端选择对应版本，确保 `node`、`pnpm` 和 CLI 在持久有效的目录。自定义 `PNPM_HOME` 用绝对路径。用户服务不会加载交互式 shell 初始化脚本。
 - 仅在编译 CLI 时需要 Rust / Cargo 1.74+。源码基线见 [`deploy/gen-preset.mjs`](../deploy/gen-preset.mjs)。
 - 仓库根目录的 [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) 与私有运行时安装器已内置 `minimumReleaseAgeExclude: ["@deepseek-ai/*"]`，官方预发布包无需手工放宽全局 pnpm 策略即可安装。
@@ -32,11 +31,11 @@ pnpm --version
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-cargo install --root "$HOME/.local" --path . --locked
-dsh-assistant install --local --bundle full
+cargo build --release --locked
+./target/release/dsh-assistant --repo "$PWD" install --channel source
 ```
 
-`--local` 使用选中源码，不切换分支。Rust CLI 委托 [`deploy/install.sh`](../deploy/install.sh) 准备私有运行时、装配 Profile、初始化实例和写入用户单元。也可在源码根目录执行 `./deploy/install.sh --local`，但日常维护和事务恢复建议使用同版本 CLI。自管源码请保留 checkout；离开仓库后用 `dsh-assistant --repo <checkout> <命令>` 明确路径。
+从临时位置执行安装时，如 `~/.local/bin/dsh-assistant` 尚不存在，CLI 会校验自身版本并原子安装到该路径。已存在时保留原文件，请核对 `command -v dsh-assistant`。需要更新 CLI 时运行 `dsh-assistant self-update`。
 
 ### 受管安装
 
@@ -44,17 +43,17 @@ dsh-assistant install --local --bundle full
 
 ### 部署来源和更新通道
 
-`dsh-assistant channel status` 分别显示已部署的制品来源和下次更新使用的通道。切换通道只修改实例的 `run/channel.json`，不切换运行版本。三个通道共用准备、维护切换和回滚流程。
+`dsh-assistant channel status` 分别显示活动制品来源和下次升级通道。切换通道不会切换活动代。`install` 默认使用 `stable`，加 `--start` 可在安装后启动并验收服务。
 
 | 通道 | 新装 | 已安装实例 | 默认来源 |
 | --- | --- | --- | --- |
 | stable | `install --channel stable` | `channel set stable` | GitHub Release |
 | dev | `install --channel dev` | `channel set dev` | 远端 main |
-| local | `install --local` 或 `install --channel local` | `channel set local /绝对路径/源码目录` | 已绑定的本地工作区 |
+| source | `install --channel source` | `channel set source` | 受管 Git 仓库 |
 
-受管新装使用 `--repo <目录> install` 或 `install --local` 时默认绑定 local，显式指定其他通道时按指定值记录。已有实例需首次绑定，之后可用 `channel set local` 复用路径。工作区必须独立于实例目录。路径失效时停止更新，移动工作区后需要重新绑定。指定 `upgrade --channel dev` 或 `--channel stable` 只覆盖本次选择。
+源码固定在 `${ASSISTANT_HOME:-$HOME/.dsh-assistant}/sources`，`--home` 不改变此路径。首次使用时默认克隆远端 main。可用 `--repo <目录>` 在 `install --channel source` 或 `channel set source` 前指定本地 Git 仓库，克隆已提交内容并跟踪该仓库。已有 `sources` 不会被覆盖。
 
-local 包含工作区未提交修改，按快照部署。修改源码后直接运行 `dsh-assistant upgrade`（或先用 `dsh-assistant upgrade --check` 只读预览），会先比对 `Cargo.toml` 版本号按需更新 CLI，再完成准备与停服切换。聊天仅可预检本地来源，不能远程确认。切换通道或重新绑定目录后重新执行升级即可。
+旧 `local` 通道需显式运行 `dsh-assistant channel set source`、`dsh-assistant channel set stable` 或 `dsh-assistant channel set dev`。旧工作区不会自动导入。`source` 预检只读取当前检出，正式升级在实例锁内执行 `git pull --ff-only`，工作区有修改或不能快进时中止。
 
 ### 常用安装选项速查
 
@@ -63,10 +62,7 @@ local 包含工作区未提交修改，按快照部署。修改源码后直接�
 | `--bundle core` | 基础组合含 Web、官方 IM 平台、角色与记忆，不是禁用 IM 的开关 |
 | `--bundle full` | 默认组合，另装 Telegram、企业微信、Discord、任务和语音工具 |
 | `--home <绝对路径>` | 默认 `~/.dsh-assistant`，或用 `ASSISTANT_HOME`；安装器不沿用外部 DSH 进程的 `DSH_HOME` |
-| `--link` | 仅开发时使用当前 checkout 的链接包 |
-| `--offline` | 复用受管缓存。Profile 依赖也需预先备好 |
 | `--no-systemd` | 不写用户单元。自行托管受管实例时提供对应环境，使用 `dsh-assistant run --home <实例根>` |
-| `--local --dry-run` | 从现有 checkout 预览本地安装，避免首次安装自举 |
 
 ## 配置与启动
 
@@ -92,37 +88,26 @@ dsh-assistant web
 
 已使用受管运行时的实例，参见[服务器升级与旧版本清理手册](notes/assistant-upgrade-and-cleanup.md)，了解如何识别计划编号、执行维护切换、验收服务和清理旧版本。
 
-DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check`（或 `/upgrade`）只读检查计划、`/upgrade confirm` 确认执行（支持跨基座升级，本机 `local` 工作区除外）、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。`upgrade --channel-online` 在下载、加锁或停服前拒绝，不自动改走维护模式。服务重启期间可能无法接收新消息。
+DSH 原生 IM 和助手共用进程，当前没有可保障收件连续性的跨进程交接协议。**请安排停机窗口。** 原聊天的 DSH 管理员可用 `/upgrade check`（或 `/upgrade`）只读检查计划、`/upgrade confirm` 确认执行（支持跨基座升级，本机 `source` 工作区除外）、`/upgrade cancel` 撤回未确认计划，或 `/upgrade status` 核对状态。未明确配置 DSH 原生命令管理员时只提示本机操作。服务重启期间可能无法接收新消息。
 
-日常升级只需一条命令（会自动按当前通道完成 CLI 自更新、准备候选运行时与可移动 Profile、停服备份、切换并启动、必需插件激活与 `doctor` 验收；任一步失败自动回滚到升级前快照）：
+日常升级会先核对 CLI 版本，再准备候选运行时和 Profile。运行中的实例在维护窗口内停服、备份、启动候选并验收。
 
 ```sh
 # 1. 可选：只读检查当前状态与目标版本
 dsh-assistant channel status
 dsh-assistant upgrade --check
 
-# 2. 一键升级（按当前通道：stable / dev / local）
+# 2. 按 stable、dev 或 source 通道升级
 dsh-assistant upgrade
 
 # 3. 升级后核对服务、插件激活状态与 IM 通道在线状态
 dsh-assistant health
 ```
 
-按需覆盖本次目标来源（不修改持久化通道）：
-
-```sh
-# 临时指定 dev 分支或特定提交
-dsh-assistant upgrade --channel dev --ref <完整提交>
-# 临时指定稳定版 tag（不创建版本锁）
-dsh-assistant upgrade --to <tag>
-# 使用指定本地源码目录
-dsh-assistant --repo <checkout> upgrade
-```
-
-原有两阶段参数（`--prepare`、`--maintenance --plan <planId>`、`--maintenance --sync`）仍保留为隐藏的内部兼容入口，日常运维无需使用。私有实例从活动代清单校验 DSH，不需要指定全局 `--dsh-bin`。仅显式 `pin` 或安装时的 `--pin` 锁定版本，按需用 `unpin` 解除。
+如需切换来源，先执行 `dsh-assistant channel set <通道>`。锁定版本后需先执行 `dsh-assistant unpin`。
 
 - 终态查看 CLI、日志和 `$DSH_HOME/run/upgrade-result.json`（含 `committed` / `skipped` / `rolled_back` / `failed` / `needs_attention` 及代际信息）。由聊天确认的维护会向原账号、聊天和话题汇报可核对的状态，未知送达回执绝不自动重发；直接在本机发起的操作不会主动发到聊天。
-- 事务中断时，保留事务目录和日志。受管实例可由独立恢复单元接手；处理好基座或系统问题后用 `dsh-assistant upgrade --recover` 幂等恢复未完成的维护事务。显式降版请使用 `dsh-assistant upgrade --rollback [--to-generation <genId>]`。
+- `dsh-assistant upgrade --rollback` 离线回退到上一可用快照。`dsh-assistant upgrade --recover` 离线恢复未完成的事务。两者均不更新 CLI。
 
 ### IM 升级与服务环境
 
@@ -130,15 +115,15 @@ dsh-assistant --repo <checkout> upgrade
 
 主服务读取安装时配置的环境文件，默认是 `~/.config/dsh-assistant/env`。PATH 整项覆盖，需要写完整绝对路径，保留 Node、pnpm、CLI 及系统工具目录。修改后重启主服务。IM 维护单元只转发所需的路径等变量，不加载整份环境文件。外部工具的登录凭据和非交互认证须单独核实。
 
-CLI 0.2.4（在 0.2.3 上补齐本次自更新重入，避免 `dev`/`local` 通道因同版跳过更新）及 0.2.3 从源码更新自身时按 PATH、`CARGO_HOME/bin`、`~/.cargo/bin` 查找 Cargo 和 rustc。旧 CLI 缺 Cargo 时，先在可用工具链的终端按当前来源执行 `dsh-assistant upgrade`。需要单独过渡时使用 `dsh-assistant self-update --from-source --repo-url <仓库地址> --ref <分支>`，核对版本后重新预检。0.1.0 缺少该命令，须按安装流程接管。
+源码编译需要可用的 Cargo 和 rustc。CLI 按 PATH、`CARGO_HOME/bin` 和 `~/.cargo/bin` 查找工具链。
 
 正常切换会同步主单元、维护门禁、恢复单元和启动覆盖项，保留 env、独立用户 drop-in 和原启用状态。手工修改放在独立 drop-in 中。若受管文件归属不明，先备份并核对差异。恢复失败时保留事务目录，处理冲突后再运行 `upgrade --recover`。回滚恢复已记录的服务配置，CLI 二进制单独维护。
 - 空间回收使用 `dsh-assistant gc`（默认只读预览，加 `--apply` 移入可恢复隔离区 `quarantine/`，受保护的活动代、最近可恢复旧代、未决事务与未过期计划不会被清理）。旧全局实例接管前请先运行 `dsh-assistant legacy inventory` 盘点，确认后再执行 `dsh-assistant legacy adopt`。详见[私有运行时设计](design/private-dsh-runtime.md)与[运维 CLI](design/rust-operations-cli.md)。
-- 升级默认采用 CLI-first 流程：执行 `dsh-assistant upgrade` 时会先按当前通道（`stable` / `dev` / `local`）比对并更新 CLI（通过 Release 或 `Cargo.toml` 版本号），再由新版 CLI 接管后续准备、切换与验收。也可手动执行 `dsh-assistant self-update [--from-release|--from-source]` 单独更新 CLI。旧的非受管全局升级脚本（`deploy/upgrade.sh` / `deploy/upgrade-lib.mjs`）已退场。源码保留 `deploy/upgrade.sh` 供 CLI 0.2.1 自更新前识别目录，直接调用该文件会退出，不执行升级。
+- CLI 使用发布清单的 `assistantCliVersion`，旧包从源码 `Cargo.toml` 读取。兼容的 Linux 发布资产先核对架构和 glibc，下载后校验 SHA-256。没有匹配资产时从固定源码编译。两种方式均校验 `--version` 后原子替换，随后原地重入同一目标。
 
 ## 跨基座迁移
 
-私有运行时模式在 `runtimes/<runtimeId>/` 按内容标识并存新旧官方 DSH：在线准备阶段完成下载、依赖安装与候选 Profile 隔离预检；停机窗口内完成备份、切换并原子替换 `run/active.json`；随后启动新服务并校验运行代、插件激活门控（`failed` 始终阻断，核心必需插件缺失或未 `loaded` 阻断，无关可选插件 `pending` 记录诊断而不误阻断）与 `doctor` 复验。若启动或验收失败，自动隔离失败候选、恢复旧 Profile 与原服务状态。`stable` / `dev` 通道支持在 IM 管理员聊天中通过 `/upgrade` + `/upgrade confirm` 确认跨基座升级（`local` 本地工作区仅限本机终端执行）。
+运行中的服务先启动候选，核验运行代、必需插件与 `doctor`，再原子提交 `run/active.json`。提交前切换失败按事务回滚，提交后失败用 `upgrade --recover` 补齐链接、通道与回执。`stable`、`dev` 支持 IM 管理员确认维护，`source` 仅限本机。
 
 ### 跨存储代际策略
 
@@ -178,7 +163,7 @@ node deploy/migrate-im-sessions.mjs /path/to/snapshot/storages --output /path/to
 
 ### Profile 调整
 
-新制品在 `upgrade --prepare` 时通过[目标宿主的 Bundle 解析器](../deploy/check-profile-bundles.mjs)核对候选 Profile。启用的 Bundle 被跳过时，不生成可激活计划。检查额外插件的 `engines.dsh`、依赖来源以及补丁。可用独立的版本目录保留旧副本，核对新版本后再准备计划。不要通过关闭兼容性检查来保留插件。
+新制品在升级准备时通过[目标宿主的 Bundle 解析器](../deploy/check-profile-bundles.mjs)核对候选 Profile。启用的 Bundle 被跳过时，不生成可激活计划。检查额外插件的 `engines.dsh`、依赖来源以及补丁。可用独立的版本目录保留旧副本，核对新版本后再准备计划。不要通过关闭兼容性检查来保留插件。
 
 如在 Profile 或实例补丁中手动覆盖了 `im-session-commands.config.passthrough`，将其中原本允许的 `model` 换为 `assistant-model`。保留现有的管理员、准入和其他命令设置，原先未开放此命令的入口无需添加。默认组合已更新，Telegram 菜单与 IM 聊天继续使用 `/model`。这样 Web 的[原生模型选择器](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/packages/client/ui-model-selection/src/client/index.ts)与宿主目录可以同时加载。
 
@@ -207,15 +192,14 @@ dsh-assistant service start
 
 归档包含可能带凭据的 DSH 存储、会话、身份与工作区、助手业务记录及 `backup-meta.json`（部署清单与版本来源）；默认不含外部 `env` 与可重建的私有运行时缓存，需要时可分别显式指定 `--include-env` 或 `--offline-bundle`。不归档旧 `channels/`、`devices/`、`im-gateway/`、代码缓存或运行锁。
 
-使用同版本 checkout 和匹配的运行时，在停止且独立的目标环境执行 `dsh-assistant --repo <checkout> restore --input <归档> --home <目标目录>`。恢复 Profile 后先核对实际路径、凭据、定时任务和机器人归属，确认没有另一个实例消费相同账号，再启用服务。卸载时 `dsh-assistant uninstall` 默认仅注销服务，传 `--remove-runtimes` 另行移除私有程序，仅同时传 `--purge --yes` 才删除用户数据。更多细节见[备份与恢复演练](design/rust-operations-cli.md#备份与恢复演练)。
+使用同版本 checkout 和匹配的运行时，在停止且独立的目标环境执行 `dsh-assistant --repo <checkout> restore --input <归档> --home <目标目录>`。恢复 Profile 后先核对实际路径、凭据、定时任务和机器人归属，确认没有另一个实例消费相同账号，再启用服务。卸载时 `dsh-assistant uninstall` 默认仅注销服务，传 `--remove-runtimes` 另行移除私有程序、活动指针与受管 repo 链接，仅同时传 `--purge --yes` 才删除用户数据。更多细节见[备份与恢复演练](design/rust-operations-cli.md#备份与恢复演练)。 未决事务或停止单元失败会中止卸载。清理目标不能是 `/` 或用户主目录。
 
 ## 受管维护和旧版接管
 
 使用与本仓库同步的 CLI。以下命令以默认数据根为例，自定义实例对每条命令追加同一个 `--home <目录>`。
 
-- 日常升级直接运行 `dsh-assistant upgrade`（或先用 `dsh-assistant upgrade --check` 只读检查更新），完成后用 `dsh-assistant health` 核对服务、插件激活状态与各 IM 通道在线状态。内部兼容参数（`--prepare`、`--plan`、`--maintenance`、`--sync`）仍保留但不作为日常入口。原服务处于运行状态时需要短暂维护窗口。
+- 日常升级直接运行 `dsh-assistant upgrade`（或先用 `dsh-assistant upgrade --check` 只读检查更新），完成后用 `dsh-assistant health` 核对服务、插件激活状态与各 IM 通道在线状态。
 - 如需在 IM 中执行 `/upgrade` / `/upgrade confirm`，在 `~/.dsh-assistant/profiles/assistant/cordis.patch.yml` 的 `im-session-commands.config` 中显式配置 `allow: admins` 与 `admins`（注意纯数字 ID 须加引号，建议写成 `"<bot>|<senderId>"` 且覆盖所有需要用斜杠命令的机器人，并完整保留 `passthrough` 列表）。
-- `channel status` 显示活动代与 repo 指向。确认是受管链接缺失或指向旧制品时用 `upgrade --repair-repo`。外部链接、自管目录和归属不明的缓存需要先人工核实。不要在 repo 中执行 git pull。
-- 旧实例运行 `legacy inventory`、`legacy adopt` 只读盘点，核实来源后执行 `legacy adopt --prepare`。同版接管要求可还原的原生助手 file: 包。执行 `upgrade --maintenance --plan <planId>` 时先停稳并在数据根上级目录创建业务备份，另行妥善保管环境文件、旧单元和全局 DSH。首次接管成功后再单独升级目标版本。
-- 已停服的实例切换后保持停止。无用户单元时显式传 `--no-systemd` 并确认无其他写入者。systemd 实例首次启动后运行 `upgrade --verify-start` 核实运行代和心跳。离线实例不能据此宣称已完成运行验收。
+- 用 `channel status` 核对活动代与 repo 指向。
+- 已停服的实例切换后保持停止。
 - 中断后运行 `upgrade --recover`。检查活动代、回执和 `health`。已提交的事务只补齐链接、通道和结果。遇到 `needs_attention` 时保留事务和数据，核实兼容性后再人工恢复。显式回滚使用 `upgrade --rollback`，不覆盖业务数据。

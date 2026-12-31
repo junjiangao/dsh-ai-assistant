@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CHANNEL_HELP: &str = "\
-用法：dsh-assistant channel [status | set <stable|dev> | set local [源码目录]] [--home <数据根>]
+用法：dsh-assistant channel [status | set <stable|dev|source>] [--home <数据根>]
 
 查看或切换应用更新通道（状态记录在 <数据根>/run/channel.json）：
   status        查看当前安装模式、更新通道与版本锁定状态（默认）
   set stable    切换为稳定通道（从 GitHub Releases 拉取稳定版压缩包）
   set dev       切换为开发通道（跟随 GitHub 仓库 main 分支）
-  set local [目录] 绑定本地工作区（包含未提交修改），省略目录时复用已有绑定";
+  set source    使用 ASSISTANT_HOME 下的 sources Git 仓库";
 
 const PIN_HELP: &str = "\
 用法：dsh-assistant pin [<版本或提交> | --current] [--home <数据根>]
@@ -28,7 +28,7 @@ const PIN_HELP: &str = "\
 const UNPIN_HELP: &str = "\
 用法：dsh-assistant unpin [--home <数据根>]
 
-解除版本锁定，恢复按当前通道（stable / dev）自动追踪更新。";
+解除版本锁定，恢复按当前通道（stable / dev / source）自动追踪更新。";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelState {
@@ -59,6 +59,8 @@ impl Default for ChannelState {
 
 #[derive(Clone, Debug)]
 pub struct ReleaseBundle {
+    pub assistant_cli_version: Option<String>,
+    pub cli_asset: Option<crate::self_update::Asset>,
     pub version: String,
     pub commit: Option<String>,
     pub dsh_baseline: String,
@@ -85,15 +87,23 @@ pub fn state_path(home: &Path) -> PathBuf {
     home.join("run/channel.json")
 }
 
-pub fn load_state(home: &Path) -> ChannelState {
-    let path = state_path(home);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return ChannelState::default();
+pub fn load_state(home: &Path) -> Result<ChannelState, String> {
+    let state = read_state(home)?;
+    if !matches!(state.channel.as_str(), "stable" | "dev" | "source") {
+        return Err(format!("不支持通道 {}，请执行 dsh-assistant channel set source 或改用 stable / dev", state.channel));
+    }
+    Ok(state)
+}
+
+// 显式改通道和离线事务收尾须保留旧状态中的版本锁与来源。
+pub(crate) fn read_state(home: &Path) -> Result<ChannelState, String> {
+    let text = match fs::read_to_string(state_path(home)) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ChannelState::default()),
+        Err(e) => return Err(e.to_string()),
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return ChannelState::default();
-    };
-    ChannelState {
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(ChannelState {
         install_mode: value["installMode"]
             .as_str()
             .filter(|v| *v == "cli" || *v == "source")
@@ -101,8 +111,7 @@ pub fn load_state(home: &Path) -> ChannelState {
             .to_owned(),
         channel: value["channel"]
             .as_str()
-            .filter(|v| matches!(*v, "stable" | "dev" | "local"))
-            .unwrap_or("stable")
+            .unwrap_or("未知")
             .to_owned(),
         local_repo: value["localRepo"].as_str().map(PathBuf::from),
         repo_url: value["repoUrl"]
@@ -126,7 +135,7 @@ pub fn load_state(home: &Path) -> ChannelState {
             .as_str()
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(str::to_owned),
-    }
+    })
 }
 
 pub fn save_state(home: &Path, state: &ChannelState) -> Result<(), String> {
@@ -167,11 +176,51 @@ pub fn save_state(home: &Path, state: &ChannelState) -> Result<(), String> {
 pub fn local_root(home: &Path, path: &Path) -> Result<PathBuf, String> {
     let root = crate::repo_root(Some(path), home)?.ok_or("缺少本地源码目录")?;
     let home = home.canonicalize().map_err(|e| e.to_string())?;
-    if root.starts_with(&home) || home.starts_with(&root) {
+    if (root.starts_with(&home) && root != home.join("sources")) || home.starts_with(&root) {
         return Err("本地源码必须独立于实例目录，不能绑定 repo 软链接或部署制品".into());
     }
     crate::require_native_checkout(&root)?;
     Ok(root)
+}
+
+pub fn sources() -> Result<PathBuf, String> {
+    Ok(home_dir(&[])?.join("sources"))
+}
+
+pub fn managed_sources(import: Option<&Path>, url: &str) -> Result<PathBuf, String> {
+    let base = home_dir(&[])?;
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let dir = sources()?;
+    if !dir.exists() {
+        let mut git = Command::new("git");
+        git.arg("clone");
+        if let Some(repo) = import {
+            git.arg("--").arg(local_root(&base, repo)?);
+        } else {
+            git.args(["--branch", "main", "--", url]);
+        }
+        if !git.arg(&dir).status().map_err(|e| e.to_string())?.success() {
+            return Err("克隆 sources 失败".into());
+        }
+    } else if import.is_some() {
+        return Err("sources 已存在，拒绝覆盖".into());
+    }
+    source_root()
+}
+
+pub fn source_root() -> Result<PathBuf, String> {
+    let base = home_dir(&[])?;
+    let dir = local_root(&base, &sources()?)?;
+    if dir
+        != base
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join("sources")
+        || !dir.join(".git").is_dir()
+    {
+        return Err("sources 必须是实例下独立的 Git 仓库".into());
+    }
+    Ok(dir)
 }
 
 pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String> {
@@ -183,7 +232,7 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
     let positional = positional_args(args)?;
     match positional.as_slice() {
         [] | ["status"] => {
-            let mut state = load_state(&home);
+            let mut state = load_state(&home)?;
             if crate::private_runtime::resolver::is_managed_instance(&home) {
                 let r = crate::private_runtime::resolver::resolve_managed_runtime(&home, None)?;
                 let source = &r.manifest["assistant"];
@@ -192,7 +241,7 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
                 let kind = match source["kind"].as_str() {
                     Some("git") => "dev（Git）",
                     Some("release") => "stable（Release）",
-                    Some("local") => "local（本地快照）",
+                    Some("local") => "source（本地快照）",
                     _ => "未记录",
                 };
                 println!("部署来源：{kind}");
@@ -239,15 +288,8 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
             }
             println!("安装模式：{}", state.install_mode);
             println!("更新通道：{}", state.channel);
-            if state.channel == "local" {
-                println!(
-                    "更新源码目录：{}",
-                    state
-                        .local_repo
-                        .as_deref()
-                        .and_then(Path::to_str)
-                        .unwrap_or("未绑定")
-                );
+            if state.channel == "source" {
+                println!("更新源码目录：{}", sources()?.display());
             } else {
                 println!("仓库地址：{}", state.repo_url);
             }
@@ -262,25 +304,15 @@ pub fn run_channel(repo: Option<&Path>, args: &[OsString]) -> Result<(), String>
             println!("版本锁定：{}", state.pinned.as_deref().unwrap_or("未锁定"));
             Ok(())
         }
-        ["set", target @ ("stable" | "dev" | "local")] | ["set", target @ "local", _] => {
+        ["set", target @ ("stable" | "dev" | "source")] => {
             let _guard = upgrade_transaction::UpgradeLock::acquire_exclusive(&home)?;
             upgrade_transaction::require_clear_transaction(&home)?;
-            let mut state = load_state(&home);
-            if *target == "local" {
-                if !crate::private_runtime::resolver::is_managed_instance(&home) {
-                    return Err("local 更新需要先安装或接管受管实例".into());
-                }
-                if repo.is_some() && positional.len() == 3 {
-                    return Err("请只指定一个本地源码目录".into());
-                }
-                let path = positional
-                    .get(2)
-                    .map(Path::new)
-                    .or(repo)
-                    .or(state.local_repo.as_deref())
-                    .ok_or("请使用 channel set local <源码目录> 绑定工作区")?;
-                state.local_repo = Some(local_root(&home, path)?);
-            }
+            let mut state = read_state(&home)?;
+            state.local_repo = if *target == "source" {
+                Some(managed_sources(repo, &state.repo_url)?)
+            } else {
+                None
+            };
             state.channel = (*target).to_owned();
             save_state(&home, &state)?;
             println!("已切换更新通道为：{target}");
@@ -321,7 +353,7 @@ pub fn run_pin(args: &[OsString]) -> Result<(), String> {
     if use_current && target.is_some() {
         return Err("--current 不能与显式版本参数同时使用".into());
     }
-    let mut state = load_state(&home);
+    let mut state = load_state(&home)?;
     let pin_value = match target {
         Some(value) => value,
         None => state
@@ -348,7 +380,7 @@ pub fn run_unpin(args: &[OsString]) -> Result<(), String> {
     if !positional.is_empty() {
         return Err(format!("未知 unpin 参数。{UNPIN_HELP}"));
     }
-    let mut state = load_state(&home);
+    let mut state = load_state(&home)?;
     state.pinned = None;
     save_state(&home, &state)?;
     println!("已解除版本锁定（当前通道：{}）", state.channel);
@@ -468,6 +500,8 @@ pub(crate) fn parse_release_bundle(release: &Value) -> Result<ReleaseBundle, Str
         .to_owned();
 
     Ok(ReleaseBundle {
+        assistant_cli_version: manifest["assistantCliVersion"].as_str().map(str::to_owned),
+        cli_asset: crate::self_update::compatible_asset(&manifest, assets),
         version,
         commit: manifest["commit"]
             .as_str()
@@ -740,7 +774,7 @@ mod tests {
     fn channel_state_round_trips_and_defaults_to_cli_stable() {
         let base = env::temp_dir().join(format!("dsh-channel-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let default = load_state(&base);
+        let default = load_state(&base).unwrap();
         assert_eq!(default.install_mode, "cli");
         assert_eq!(default.channel, "stable");
         assert_eq!(default.pinned, None);
@@ -756,7 +790,7 @@ mod tests {
             current_sha256: Some("a".repeat(64)),
         };
         save_state(&base, &updated).unwrap();
-        assert_eq!(load_state(&base), updated);
+        assert_eq!(load_state(&base).unwrap(), updated);
         let _ = fs::remove_dir_all(&base);
     }
 }

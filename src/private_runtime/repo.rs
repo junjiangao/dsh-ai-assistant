@@ -27,37 +27,18 @@ pub fn snapshot(home: &Path) -> Result<Value, String> {
         let owned = read_json_file(&marker(home))
             .ok()
             .is_some_and(|m| m["target"] == json!(target) && m["id"] == id);
-        let old = real.file_name().is_some_and(|n| n == "repo")
-            && real.parent().and_then(Path::parent)
-                == Some(home.join("assistant-releases").as_path())
-            && crate::is_checkout(&real);
         let artifact = real.parent() == Some(home.join("releases").as_path())
             && read_json_file(&real.join("artifact.json"))
                 .ok()
                 .is_some_and(|m| {
                     m["artifactId"].as_str() == real.file_name().and_then(|n| n.to_str())
                 });
-        if !(owned || old || artifact) {
+        if !(owned || artifact) {
             return Err(format!("repo 链接归属不明，保留原状：{}", raw.display()));
         }
         return Ok(json!({"kind":"link","raw":raw,"id":id}));
     }
-    if meta.is_dir() && crate::is_checkout(&path) {
-        let state = crate::channel::load_state(home);
-        let commit = crate::upgrade_transaction::app_commit(&path);
-        if state.install_mode == "cli" && commit.is_some() && commit == state.current_commit {
-            let out = std::process::Command::new("git")
-                .args(["--no-optional-locks", "-C"])
-                .arg(&path)
-                .args(["status", "--porcelain", "--untracked-files=all"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if out.status.success() && out.stdout.is_empty() {
-                return Ok(json!({"kind":"cache","id":id,"commit":commit}));
-            }
-        }
-    }
-    Err("repo 是自管目录、未核实的旧缓存或含本地修改，请先保留并移出该入口".into())
+    Err("repo 不是受管符号链接，请先保留并移出该入口".into())
 }
 
 pub fn publish(home: &Path, before: &Value) -> Result<(), String> {
@@ -76,26 +57,14 @@ pub fn publish(home: &Path, before: &Value) -> Result<(), String> {
     if !super::model::is_valid_id(&txn) {
         return Err("事务编号无效".into());
     }
-    let backup = home.join(format!(".repo-before-{txn}"));
     if fs::read_link(&path).ok().as_ref() != Some(&target) {
         let current = snapshot(home)?;
-        let moved = before["kind"] == "cache"
-            && current.is_null()
-            && fs::symlink_metadata(&backup)
-                .is_ok_and(|m| m.is_dir() && json!([m.dev(), m.ino()]) == before["id"]);
-        if &current != before && !moved {
+        if &current != before {
             return Err("repo 已被外部修改，保留未决事务".into());
         }
         let next = home.join(format!(".repo-next-{txn}"));
         if fs::read_link(&next).ok().as_ref() != Some(&target) {
             symlink(&target, &next).map_err(|e| e.to_string())?;
-        }
-        if current["kind"] == "cache" {
-            if fs::symlink_metadata(&backup).is_ok() {
-                return Err("旧缓存备份路径冲突".into());
-            }
-            fs::rename(&path, &backup).map_err(|e| e.to_string())?;
-            sync_dir(home)?;
         }
         fs::rename(next, &path).map_err(|e| format!("发布 repo 失败：{e}"))?;
         sync_dir(home)?;
@@ -117,8 +86,5 @@ pub fn repair(home: &Path) -> Result<(), String> {
     let home = home.canonicalize().map_err(|e| e.to_string())?;
     ActivePointer::load(&home)?.ok_or("缺少活动代")?;
     let before = snapshot(&home)?;
-    if before["kind"] == "cache" {
-        return Err("实体缓存须通过维护事务迁移".into());
-    }
     publish(&home, &before)
 }

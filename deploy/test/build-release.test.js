@@ -17,13 +17,11 @@ afterEach(() => {
 });
 
 describe('deploy/build-release.mjs', () => {
-  it('CLI 0.2.1 自更新前能识别源码目录，旧脚本本身拒绝升级', () => {
-    for (const file of ['install.sh', 'upgrade.sh', 'bin/doctor.sh']) {
+  it('保留安装与诊断脚本入口，已移除旧版 upgrade.sh', () => {
+    for (const file of ['install.sh', 'bin/doctor.sh']) {
       assert.ok(existsSync(join(import.meta.dirname, '..', file)), file);
     }
-    const result = spawnSync('sh', [join(import.meta.dirname, '../upgrade.sh')], { encoding: 'utf8' });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /dsh-assistant upgrade/);
+    assert.ok(!existsSync(join(import.meta.dirname, '../upgrade.sh')));
   });
 
   it('清单遵循 DSH 的 npm dist-tag，RC 属于 next，不能跟随 alpha', () => {
@@ -61,7 +59,8 @@ describe('deploy/build-release.mjs', () => {
       join(fakeRepo, 'deploy', 'gen-preset.mjs'),
       "const BASELINE_VERSION = '0.4.1-alpha.1';\n"
     );
-    writeFileSync(fakeCli, '#!/bin/sh\necho dsh-assistant 0.1.0\n');
+    writeFileSync(fakeCli, readFileSync('/usr/bin/true'));
+    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[package]\nversion = "0.2.5"\n');
 
     const result = buildRelease({
       version: 'v2026.12.07',
@@ -88,6 +87,8 @@ describe('deploy/build-release.mjs', () => {
     assert.ok(!inputs.includes('deploy/migrate-rc4-snapshot.mjs'), 'release-profile-inputs.json 不应再包含已退场的 migrate-rc4-snapshot.mjs');
     assert.deepEqual(result.manifest.profileInputs.files,
       Object.fromEntries(inputs.map(/** @param {string} name */ name=>[name,sha256File(join(fakeRepo,name))])));
+    assert.equal(result.manifest.assistantCliVersion, '0.2.5');
+    assert.match(result.manifest.cliAssets[0].minGlibc, /^\d+\.\d+$/u);
     assert.equal(result.manifest.cliAssets.length, 1);
     assert.equal(result.manifest.cliAssets[0].os, 'linux');
     assert.equal(result.manifest.cliAssets[0].arch, 'x86_64');

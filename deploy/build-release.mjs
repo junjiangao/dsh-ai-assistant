@@ -297,7 +297,7 @@ export function buildRelease(options) {
   }));
   const profileInputsDigest = computeProfileInputsDigest(files);
   const artifactDigest = computeReleaseArtifactDigest({ version, tarballSha256, profileInputsDigest });
-  /** @type {Array<{ name: string, sha256: string, os: string | null, arch: string | null }>} */
+  /** @type {Array<{ name: string, sha256: string, os: string | null, arch: string | null, minGlibc: string }>} */
   const cliEntries = [];
   /** @type {string[]} */
   const checksumLines = [`${tarballSha256}  ${tarballName}`];
@@ -313,11 +313,21 @@ export function buildRelease(options) {
     }
     const digest = sha256File(targetPath);
     const { os, arch } = parseAssetPlatform(name);
-    cliEntries.push({ name, sha256: digest, os, arch });
+    const symbols = execFileSync('readelf', ['--version-info', '--wide', targetPath], { encoding: 'utf8' });
+    const versions = [...symbols.matchAll(/\bGLIBC_(\d+)\.(\d+)/gu)]
+      .map(([, major, minor]) => [Number(major), Number(minor)])
+      .sort(([a, b], [c, d]) => c - a || d - b);
+    if (!versions.length) throw new Error('无法确定 CLI 最低 glibc 版本 ' + name);
+    cliEntries.push({ name, sha256: digest, os, arch, minGlibc: versions[0].join('.') });
     checksumLines.push(`${digest}  ${name}`);
   }
 
+  const cargo = readFileSync(join(root, 'Cargo.toml'), 'utf8');
+  const pkgSection = cargo.split(/^\[package\]\s*$/mu)[1]?.split(/^\[/mu)[0];
+  const assistantCliVersion = pkgSection?.match(/^version\s*=\s*["']([^"']+)["']/mu)?.[1];
+  if (!assistantCliVersion) throw new Error('Cargo.toml 缺少 package.version');
   const manifest = {
+    assistantCliVersion,
     schemaVersion: 1,
     version,
     commit,

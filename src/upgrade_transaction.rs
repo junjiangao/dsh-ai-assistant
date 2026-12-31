@@ -220,24 +220,6 @@ pub(crate) fn with_start_permit(
     result
 }
 
-pub(crate) fn probe_dsh_version(dsh_bin: Option<&Path>) -> String {
-    let bin = dsh_bin
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("dsh"));
-    let Ok(output) = Command::new(&bin).arg("--version").output() else {
-        return String::new();
-    };
-    if !output.status.success() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned()
-}
-
 /// repo 的 HEAD。git 不可用（例如 tarball 安装）或不在仓库里时返回 None，不当作错误。
 pub(crate) fn app_commit(repo: &Path) -> Option<String> {
     // A file-based Release may live under another Git checkout. Its parent's

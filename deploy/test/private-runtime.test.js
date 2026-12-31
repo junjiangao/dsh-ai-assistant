@@ -139,6 +139,7 @@ describe('P1：发布清单交叉校验与私有运行时树校验', () => {
       mkdirSync(dirname(target), { recursive: true });
       copyFileSync(join(REPO_ROOT, rel), target);
     }
+    copyFileSync(join(REPO_ROOT, 'Cargo.toml'), join(fakeRepo, 'Cargo.toml'));
     const extraPreset = join(fakeRepo, 'packages/assistant-bundle/generated/preset-standard.patch.yml');
     mkdirSync(dirname(extraPreset), { recursive: true });
     copyFileSync(join(REPO_ROOT, 'packages/assistant-bundle/generated/preset-standard.patch.yml'), extraPreset);

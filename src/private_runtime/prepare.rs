@@ -184,7 +184,7 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         return Err("数据根不得位于源码目录内".into());
     }
     let initial_config = compute_user_config_fingerprint(&home)?;
-    let initial_channel = channel::load_state(&home);
+    let initial_channel = channel::load_state(&home)?;
     let space_budget = check_space_budget(&home, default_required_space_bytes())?;
     let toolchain = probe_toolchain(req.explicit_node.as_deref(), req.explicit_pnpm.as_deref())?;
 
@@ -340,10 +340,6 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         }
     }
 
-    // Q9.1 只读预览不阻断程序升级；预览不可用时保留空列表并报告不可用。
-    let bot_preset_migration = preview_bot_preset_migration(&home).unwrap_or_else(|reason| {
-        json!({"schema": 1, "source": null, "unavailable": true, "reason": reason, "affected": [], "skipped": []})
-    });
     let user_config_fingerprint = compute_user_config_fingerprint(&home)?;
     if user_config_fingerprint != initial_config {
         return Err("准备期间用户配置发生变化，请重新准备".into());
@@ -484,7 +480,6 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         "rollbackEligibility": rollback_eligibility,
         "compatibility": compatibility,
         "spaceBudget": space_budget,
-        "botPresetMigration": bot_preset_migration,
         "preparedAt": created_at,
     });
     atomic_write_json(&p_dir.join("prepare-report.json"), &report, 0o644)?;
@@ -495,60 +490,6 @@ pub fn prepare_upgrade(req: &PrepareRequest) -> Result<PrepareOutcome, String> {
         plan,
         report,
     })
-}
-
-/// Read-only preview of connector bots whose dispatch uses standard (Q9.1).
-/// Secrets live in the credential store and are never read here.
-fn preview_bot_preset_migration(home: &Path) -> Result<Value, String> {
-    let file = home.join("storages/im_connector.json");
-    if !file.exists() {
-        return Ok(json!({"schema": 1, "source": null, "affected": [], "skipped": []}));
-    }
-    let meta = fs::symlink_metadata(&file)
-        .map_err(|e| format!("无法检查 {}：{e}", file.display()))?;
-    if !meta.file_type().is_file() || meta.len() > 4 * 1024 * 1024 {
-        return Err("im_connector 存储文件类型异常或过大".into());
-    }
-    let data = read_json_file(&file)?;
-    if data["unit"]["name"] != "im_connector" || data["unit"]["version"] != 1 {
-        return Err("im_connector 存储格式或版本不支持".into());
-    }
-    let bots = data["tables"]["bots"]
-        .as_object()
-        .ok_or("im_connector 存储缺少 bots 表")?;
-    let mut affected = Vec::new();
-    let mut skipped = Vec::new();
-    for (id, bot) in bots {
-        if bot["id"].as_str() != Some(id.as_str()) || bot["satoriId"].as_str().is_none() {
-            continue;
-        }
-        let preset = bot["access"]["dispatch"]["agentPreset"].as_str();
-        if preset == Some("standard") {
-            affected.push(json!({
-                "botId": id,
-                "platform": bot["platform"],
-                "label": bot["label"],
-                "satoriId": bot["satoriId"],
-                "from": "standard",
-                "to": "ptc",
-            }));
-        } else {
-            skipped.push(json!({
-                "botId": id,
-                "platform": bot["platform"],
-                "label": bot["label"],
-                "satoriId": bot["satoriId"],
-                "reason": if preset.is_none() { "no-dispatch" } else { "other-mode" },
-                "agentPreset": preset,
-            }));
-        }
-    }
-    Ok(json!({
-        "schema": 1,
-        "source": "storages/im_connector.json",
-        "affected": affected,
-        "skipped": skipped,
-    }))
 }
 
 fn materialize_artifact(
@@ -982,9 +923,9 @@ pub fn verify_plan_binding(home: &Path, plan_id: &str) -> Result<Value, String> 
         ));
     }
     // Channel pin and plan status must still match before switching.
-    let channel = channel::load_state(&home);
+    let channel = channel::load_state(&home)?;
     if plan["channel"] != channel.channel
-        || (channel.channel == "local" && plan["localRepo"] != json!(channel.local_repo))
+        || (channel.channel == "source" && plan["localRepo"] != json!(channel.local_repo))
         || plan["status"] != "prepared"
     {
         return Err("通道或计划状态已变化，请重新准备".into());

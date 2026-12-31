@@ -2,6 +2,7 @@
 use super::resolver::ResolvedInstance;
 use crate::channel::{self, SourceStage};
 use crate::upgrade_target::{Probe, Target, UpgradePlan};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub enum Source {
@@ -18,10 +19,100 @@ pub struct Checkout {
     pub sha256: Option<String>,
     pub url: Option<String>,
     pub dirty: bool,
+    pub cli_version: Option<String>,
+    pub asset: Option<crate::self_update::Asset>,
     _stage: Option<SourceStage>,
 }
 
+impl Checkout {
+    pub fn dev_asset(&self, version: &str) -> Option<crate::self_update::Asset> {
+        if self.kind != "git" {
+            return None;
+        }
+        crate::self_update::dev_asset(self.url.as_deref()?, self.commit.as_deref()?, version)
+    }
+
+    pub fn fixed_target(&self, version: &str) -> Value {
+        json!({"kind": self.kind, "commit": self.commit, "tag": self.tag, "sha256": self.sha256,
+            "url": self.url, "cliVersion": version, "stage": self._stage.as_ref().map(|s| &s.0)})
+    }
+}
+
 impl Source {
+    pub fn upgrade_checkout(
+        self,
+        fixed: Option<&Value>,
+        reentered: bool,
+    ) -> Result<Checkout, String> {
+        if let Self::Local(root) = &self {
+            if crate::is_git_dirty(root)? {
+                return Err("sources 含未提交修改，已中止升级".into());
+            }
+            if !reentered
+                && !std::process::Command::new("git")
+                    .current_dir(root)
+                    .args(["pull", "--ff-only"])
+                    .status()
+                    .map_err(|e| e.to_string())?
+                    .success()
+            {
+                return Err("sources 无法快进更新，已中止升级".into());
+            }
+        }
+        let Some(v) = fixed else {
+            return self.checkout();
+        };
+        let field = |key: &str| v[key].as_str().map(str::to_owned);
+        let (kind, url) = match self {
+            Self::Local(root) => {
+                let src = Self::Local(root).checkout()?;
+                if v["kind"] != "local"
+                    || v["commit"] != channel::read_git_commit(&src.root, "HEAD")?
+                {
+                    return Err("重入后 sources 提交已变化".into());
+                }
+                return Ok(src);
+            }
+            Self::Git { url, .. } => ("git", url),
+            Self::Release { url, .. } => ("release", url),
+        };
+        if v["kind"] != kind || v["url"] != url {
+            return Err("重入后升级来源已变化".into());
+        }
+        // exec 保持 PID，复用本进程已校验的私有目录，并接续其清理责任。
+        let path = PathBuf::from(field("stage").ok_or("缺少固定目标目录")?);
+        let prefix = format!("dsh-check-target-{}-", std::process::id());
+        if path.parent() != Some(std::env::temp_dir().as_path())
+            || !path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(&prefix))
+        {
+            return Err("无效的固定目标目录".into());
+        }
+        let stage = SourceStage(path);
+        let root = if kind == "git" {
+            if v["commit"] != channel::read_git_commit(&stage.0, "HEAD")? {
+                return Err("重入后 Git 提交已变化".into());
+            }
+            stage.0.clone()
+        } else {
+            stage.0.join("repo")
+        };
+        Ok(Checkout {
+            root,
+            kind,
+            url: Some(url),
+            commit: field("commit"),
+            tag: field("tag"),
+            sha256: field("sha256"),
+            cli_version: field("cliVersion"),
+            dirty: false,
+            asset: None,
+            _stage: Some(stage),
+        })
+    }
+
     pub fn configured(
         home: &Path,
         channel: Option<&str>,
@@ -29,42 +120,21 @@ impl Source {
         reference: Option<String>,
         tag: Option<String>,
     ) -> Result<Self, String> {
-        let state = channel::load_state(home);
-        if let Some(pin) = state.pinned.filter(|_| tag.is_none()) {
-            return Err(format!(
-                "当前助手已锁定在 {pin}，请使用 --to 指定版本或先解除锁定"
-            ));
+        let state = channel::load_state(home)?;
+        if let Some(pin) = state.pinned {
+            return Err(format!("当前助手已锁定在 {pin}，请先解除锁定"));
         }
-        if channel == Some("local") && (tag.is_some() || reference.is_some() || url.is_some()) {
-            return Err("local 不能与 --to、--repo-url 或 --ref 同用".into());
-        }
-        if channel.unwrap_or(&state.channel) == "local"
-            && tag.is_none()
-            && reference.is_none()
-            && url.is_none()
-        {
-            let path = state
-                .local_repo
-                .as_deref()
-                .filter(|p| p.is_absolute())
-                .ok_or("未绑定本地源码，请先执行 channel set local <源码目录>")?;
-            let root = channel::local_root(home, path)?;
-            if root != path {
-                return Err("本地源码路径已重定向，请重新绑定".into());
+        if channel.unwrap_or(&state.channel) == "source" {
+            if reference.is_some() || url.is_some() {
+                return Err("source 不能同时指定远端目标".into());
             }
-            return Ok(Self::Local(root));
+            return Ok(Self::Local(channel::source_root()?));
         }
         let env = |key| std::env::var(key).ok().filter(|s| !s.is_empty());
         let url = url
             .or_else(|| env("DSH_ASSISTANT_REPO_URL"))
             .unwrap_or(state.repo_url);
-        let reference = reference.or_else(|| env("DSH_ASSISTANT_REPO_REF"));
-        if tag.is_some()
-            || (channel.unwrap_or(&state.channel) == "stable"
-                && reference.is_none()
-                && (channel::github_slug(&url).is_some()
-                    || env("DSH_ASSISTANT_RELEASE_API_URL").is_some()))
-        {
+        if channel.unwrap_or(&state.channel) == "stable" && reference.is_none() {
             Ok(Self::Release { url, tag })
         } else {
             Ok(Self::Git {
@@ -110,6 +180,9 @@ impl Source {
                 if manifest.status.success() {
                     target.cli_version = crate::self_update::cargo_version(&String::from_utf8_lossy(&manifest.stdout));
                 }
+                if let Some(version) = target.cli_version.as_deref().filter(|v| *v != env!("CARGO_PKG_VERSION")) {
+                    target.has_asset = crate::self_update::dev_asset(url, &commit, version).is_some();
+                }
                 if let Some(old) = previous.filter(|v| *v != commit && matches!(v.len(), 40 | 64)
                     && v.bytes().all(|b| b.is_ascii_hexdigit())) {
                     // 浅克隆不一定有旧提交。无法比较时按一般变更处理。
@@ -119,10 +192,15 @@ impl Source {
                 }
                 Ok(target)
             }
-            Self::Release { url, tag } => Ok(Target::release(&channel::fetch_release_manifest(
-                url,
-                tag.as_deref(),
-            )?)),
+            Self::Release { url, tag } => {
+                let mut release = channel::fetch_release_manifest(url, tag.as_deref())?;
+                if release.assistant_cli_version.is_none() {
+                    let stage = SourceStage::new()?;
+                    let root = channel::install_release_tarball(&stage.0, &mut release)?;
+                    release.assistant_cli_version = crate::self_update::read_cargo_toml_version(&root);
+                }
+                Ok(Target::release(&release))
+            }
         }
     }
 
@@ -135,11 +213,13 @@ impl Source {
             sha256: None,
             url: None,
             dirty: false,
+            cli_version: None,
+            asset: None,
             _stage: None,
         };
         match self {
             Self::Local(root) => {
-                source.dirty = crate::is_git_dirty(&root);
+                source.dirty = root.join(".git").exists() && crate::is_git_dirty(&root)?;
                 source.commit = crate::upgrade_transaction::app_commit(&root);
                 source.root = root;
             }
@@ -157,6 +237,8 @@ impl Source {
                 source.root = channel::install_release_tarball(&stage.0, &mut release)?;
                 source._stage = Some(stage);
                 source.kind = "release";
+                source.cli_version = release.assistant_cli_version;
+                source.asset = release.cli_asset;
                 source.tag = Some(release.version);
                 source.sha256 = Some(release.tarball_sha256);
                 source.commit = release.commit;
@@ -233,7 +315,7 @@ pub fn report(
             _ if blocked.is_some() => blocked.unwrap_or_default(),
             "current" => "已是目标版本，无需重复升级",
             "docs" => "仅 Markdown 文档变化，无需部署",
-            "local" => "本地源码可能包含未提交变更，请以准备结果为准",
+            "local" => "仅检查 sources 当前提交，正式升级前将快进更新",
             _ if current.runtime.version != target.pin =>
                 "目标将同时升级助手与 DSH 基座，可执行 dsh-assistant upgrade",
             _ => "目标版本或来源不同，可执行 dsh-assistant upgrade",
@@ -253,8 +335,10 @@ pub fn report(
         )?),
         Some(change),
     );
-    plan["cliMethod"] = serde_json::json!(method);
-    plan["cliVersion"] = serde_json::json!(target.cli_version);
+    if let Some(version) = &target.cli_version {
+        plan["cliMethod"] = json!(method);
+        plan["cliVersion"] = json!(version);
+    }
     if let Some(reason) = blocked {
         plan["executable"] = false.into();
         plan["reason"] = if missing_tools {
